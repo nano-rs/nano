@@ -12,7 +12,7 @@ pub mod adapter;
 pub mod backend;
 pub mod cutover;
 pub mod detections;
-pub mod finding_breaker;
+pub use nanosiem_rules::detection::finding_breaker;
 pub(crate) mod duckdb_join;
 pub mod duckdb_pushdown;
 pub mod lanes;

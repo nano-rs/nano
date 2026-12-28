@@ -7,6 +7,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, renderHook, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useState, type ReactNode } from 'react';
 
 let granted: string[] = [];
 vi.mock('@/contexts/AuthContext', () => ({
@@ -20,6 +22,11 @@ vi.mock('@/lib/api', async (orig) => {
 
 import { useMelodStatus } from './use-api';
 
+function Wrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(() => new QueryClient());
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
 afterEach(() => {
   cleanup();
   getAiAvailability.mockClear();
@@ -28,7 +35,7 @@ afterEach(() => {
 describe('useMelodStatus gating (NAN-5724)', () => {
   it('skips the read without settings:ai or a melod:* grant', async () => {
     granted = ['search:view', 'alerts:view'];
-    const { result } = renderHook(() => useMelodStatus());
+    const { result } = renderHook(() => useMelodStatus(), { wrapper: Wrapper });
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(getAiAvailability).not.toHaveBeenCalled();
     expect(result.current.data).toBeNull();
@@ -36,14 +43,14 @@ describe('useMelodStatus gating (NAN-5724)', () => {
 
   it.each(['settings:ai', 'melod:chat', 'melod:dashboard'])('reads with %s', async (perm) => {
     granted = [perm];
-    const { result } = renderHook(() => useMelodStatus());
+    const { result } = renderHook(() => useMelodStatus(), { wrapper: Wrapper });
     await waitFor(() => expect(result.current.data).toEqual({ connected: true }));
     expect(getAiAvailability).toHaveBeenCalledTimes(1);
   });
 
   it('still honours an explicit skip', async () => {
     granted = ['settings:ai'];
-    const { result } = renderHook(() => useMelodStatus({ skip: true }));
+    const { result } = renderHook(() => useMelodStatus({ skip: true }), { wrapper: Wrapper });
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(getAiAvailability).not.toHaveBeenCalled();
   });

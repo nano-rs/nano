@@ -61,7 +61,7 @@ describe('Impact & baseline card (NAN-5842)', () => {
     const c = card([day('2026-11-10', 6), day('2026-11-14', 2)], 8);
     const quiet = within(c).getByTestId('rule-impact-quiet');
     const chart = within(c).getByTestId('rule-impact-chart');
-    expect(quiet.textContent).toBe('no matches in the last 7d · 0 vs 8 baseline');
+    expect(quiet.textContent).toBe('no matches in the last 7d; 0 vs 8 baseline');
     // Never overlaid on the chart (where the dashed baseline is drawn).
     expect(chart.contains(quiet)).toBe(false);
     expect(classes(quiet)).not.toContain('absolute');

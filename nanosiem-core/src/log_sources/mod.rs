@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Log Sources module
+//! Log Sources module (core contracts, repositories, and helpers).
 //!
-//! Unified log source management combining ingestion configuration,
-//! VRL transformation, and metadata into a single entity.
+//! `LogSourceService`, activation, and feed-lane setup live in
+//! `nanosiem-parsers::log_sources` (NAN-6171).
 
-pub mod activation;
 pub mod add_feed_sessions;
 pub mod cadence;
 pub mod change_batch;
@@ -14,34 +13,28 @@ pub mod change_batch;
 mod cadence_tests;
 pub mod connect;
 pub mod deploy_jobs;
-pub mod feed_lane_setup;
 #[cfg(test)]
 #[path = "connect_tests.rs"]
 mod connect_tests;
 #[cfg(test)]
 #[path = "connect_removed_tests.rs"]
 mod connect_removed_tests;
+pub mod health_alerts;
 pub mod health_series;
 pub mod ingest_transport;
 pub mod source_binding;
 #[cfg(test)]
 #[path = "health_series_tests.rs"]
 mod health_series_tests;
-mod repository;
-mod service;
+pub mod repository;
 mod tier_guard;
-mod types;
-mod version_repository;
+pub mod types;
+pub mod version_repository;
 
 pub use repository::{
-    LogSourceRepository, LogSourceRepositoryError, FORGED_VERSION_CHANGE_REASON,
+    ForgedOcsfAttestation, LogSourceRepository, LogSourceRepositoryError,
+    FORGED_VERSION_CHANGE_REASON,
 };
-pub use service::pipe::{pipe_route_key, pipe_route_keys, pipe_tap_component, MAX_PIPE_SAMPLES};
-pub use service::{
-    DeletedLogSource, LogSourceService, LogSourceServiceError, NanostorePipelineBatchLockGuard,
-    NanostorePipelineLockGuard, OcsfGateInput, OcsfGateOutcome, OcsfPrecheck,
-};
-pub use service::ocsf_attestation::run_ocsf_samples;
 pub use tier_guard::{data_source_cap, enforce_data_source_limit, DataSourceCap};
 pub use types::*;
 pub use version_repository::{DiscardOutcome, LogSourceVersionError, LogSourceVersionRepository};

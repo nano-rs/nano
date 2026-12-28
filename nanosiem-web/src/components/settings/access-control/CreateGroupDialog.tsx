@@ -15,8 +15,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Layers, Search as SearchIcon, X, Check } from 'lucide-react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { Search as SearchIcon, X, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import {
@@ -25,16 +24,8 @@ import {
   type UserDetail,
   type GroupDetail,
 } from '@/lib/api';
-import { Button } from '@/components/ui/button';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-  SheetFooter,
-} from '@/components/ui/sheet';
 import { Term } from '@/components/ui/term';
+import { FormSheet } from '@/components/ui/detail-sheet';
 
 interface CreateGroupDialogProps {
   open: boolean;
@@ -170,25 +161,26 @@ export function CreateGroupDialog({
   };
 
   return (
-    <Sheet open={open} onOpenChange={(v) => !v && !saving && onClose()}>
-      <SheetContent side="right" className="w-[560px] sm:max-w-[560px] p-0 gap-0 flex flex-col">
-        <SheetHeader className="px-5 py-3.5 border-b border-border flex flex-row items-center gap-3 space-y-0 pr-12">
-          <div className="w-8 h-8 rounded-md bg-primary/12 text-primary flex items-center justify-center shrink-0">
-            <Layers className="w-[14px] h-[14px]" />
-          </div>
-          <div className="flex-1 min-w-0">
-            <SheetTitle className="text-[14px] font-semibold leading-none">
-              {isEditing ? 'Edit group' : 'New group'}
-            </SheetTitle>
-            <SheetDescription className="text-[11px] text-muted-foreground mt-1">
-              Groups cluster users that share a default role and scopes.
-            </SheetDescription>
-          </div>
-        </SheetHeader>
-
-        <div className="overflow-y-auto scrollbar-thin px-5 py-4 flex flex-col gap-4 flex-1 min-h-0">
+    <FormSheet
+      open={open}
+      onOpenChange={(v) => { if (!v && !saving) onClose(); }}
+      size="md"
+      title={isEditing ? 'Edit group' : 'New group'}
+      description="Groups cluster users that share a default role and scopes."
+      onSubmit={() => void handleSubmit()}
+      submitOnEnter={false}
+      submitLabel={isEditing ? 'Save changes' : 'Create group'}
+      submitDisabled={!canSubmit}
+      pending={saving}
+      footerStart={
+        <span className="text-[11.5px] text-muted-foreground">
+          {isEditing ? 'Member changes apply immediately.' : 'You can add more members later.'}
+        </span>
+      }
+    >
+        <div className="flex flex-col gap-4">
           <div>
-            <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Name</label>
+            <label className="block text-[12px] font-medium text-foreground mb-1.5">Name</label>
             <input
               autoFocus
               value={name}
@@ -199,7 +191,7 @@ export function CreateGroupDialog({
           </div>
 
           <div>
-            <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+            <label className="block text-[12px] font-medium text-foreground mb-1.5">
               Description <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>
             </label>
             <input
@@ -212,7 +204,7 @@ export function CreateGroupDialog({
 
           {assignableRoles.length > 0 && (
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5"><Term id="default-role" nested>Default role</Term></label>
+              <label className="block text-[12px] font-medium text-foreground mb-1.5"><Term id="default-role" nested>Default role</Term></label>
               <div className="grid grid-cols-3 gap-2">
                 {assignableRoles.map(r => (
                   <button
@@ -222,14 +214,14 @@ export function CreateGroupDialog({
                     className={cn(
                       'px-2.5 py-2 rounded-md border text-left transition-colors',
                       roleId === r.id
-                        ? 'border-primary/50 bg-primary/5'
+                        ? 'border-foreground/25 bg-muted'
                         : 'border-border bg-card hover:border-foreground/20',
                     )}
                   >
-                    <div className={cn('text-[11.5px] font-medium truncate', roleId === r.id ? 'text-primary' : 'text-foreground')}>
+                    <div className={cn('text-[11.5px] font-medium truncate', 'text-foreground')}>
                       {r.name}
                     </div>
-                    <div className="font-mono text-[10px] text-muted-foreground mt-0.5 tabular-nums">
+                    <div className="text-[11px] text-muted-foreground mt-0.5">
                       {r.is_system ? 'system' : 'role'}
                     </div>
                   </button>
@@ -240,22 +232,22 @@ export function CreateGroupDialog({
 
           <div>
             <div className="flex items-center gap-2 mb-1.5">
-              <label className="text-[11px] font-medium text-foreground/80">
+              <label className="text-[12px] font-medium text-foreground">
                 {isEditing ? 'Members' : 'Initial members'}{' '}
                 <span className="text-muted-foreground/70 font-normal">({memberIds.size})</span>
               </label>
               <div className="flex-1" />
-              <div className="h-6 flex-none rounded border border-border bg-card flex items-center gap-1.5 px-1.5 w-[180px]">
+              <div className="h-8 flex-none rounded-md border border-border bg-card flex items-center gap-1.5 px-1.5 w-[180px]">
                 <SearchIcon className="w-[11px] h-[11px] text-muted-foreground" />
                 <input
                   value={memberQuery}
                   onChange={e => setMemberQuery(e.target.value)}
                   placeholder="Filter users…"
-                  className="flex-1 bg-transparent outline-none text-[11px] text-foreground placeholder:text-muted-foreground/70 min-w-0"
+                  className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70 min-w-0"
                 />
               </div>
             </div>
-            <div className="rounded-md border border-border overflow-hidden">
+            <div className="border-y border-border">
               <div className="max-h-[180px] overflow-y-auto scrollbar-thin">
                 {filteredUsers.slice(0, 50).map(u => {
                   const on = memberIds.has(u.id);
@@ -269,7 +261,7 @@ export function CreateGroupDialog({
                       onClick={() => toggleMember(u.id)}
                       className={cn(
                         'w-full flex items-center gap-2 px-2.5 h-8 border-b border-border/50 last:border-b-0 transition-colors text-left',
-                        on ? 'bg-primary/8' : 'hover:bg-foreground/[0.025]',
+                        on ? 'bg-muted' : 'hover:bg-card/50',
                       )}
                     >
                       <div className={cn(
@@ -279,7 +271,7 @@ export function CreateGroupDialog({
                         {on && <Check className="w-[9px] h-[9px]" />}
                       </div>
                       <span className="text-[11.5px] text-foreground truncate">{u.name}</span>
-                      <span className="font-mono text-[10.5px] text-muted-foreground truncate">{u.email}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground truncate">{u.email}</span>
                     </button>
                   );
                 })}
@@ -294,12 +286,12 @@ export function CreateGroupDialog({
                   const u = users.find(x => x.id === id);
                   if (!u) return null;
                   return (
-                    <span key={id} className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm bg-primary/10 text-primary text-[10.5px]">
+                    <span key={id} className="inline-flex items-center gap-1 h-5 pr-2 text-foreground text-[11.5px]">
                       {u.name}
                       <button
                         type="button"
                         onClick={() => toggleMember(id)}
-                        className="text-primary/70 hover:text-primary"
+                        className="text-muted-foreground hover:text-foreground"
                       >
                         <X className="w-[9px] h-[9px]" />
                       </button>
@@ -307,7 +299,7 @@ export function CreateGroupDialog({
                   );
                 })}
                 {memberIds.size > 6 && (
-                  <span className="inline-flex items-center h-5 px-1.5 text-[10.5px] text-muted-foreground font-mono">
+                  <span className="inline-flex items-center h-5 px-1.5 text-[11px] text-muted-foreground">
                     +{memberIds.size - 6} more
                   </span>
                 )}
@@ -316,19 +308,6 @@ export function CreateGroupDialog({
           </div>
         </div>
 
-        <SheetFooter className="border-t border-border px-5 py-3 flex flex-row items-center gap-2 sm:justify-end space-x-0">
-          <div className="text-[10.5px] text-muted-foreground mr-auto">
-            {isEditing ? 'Member changes apply immediately.' : 'You can add more members later.'}
-          </div>
-          <Button variant="ghost" size="sm" onClick={onClose} className="h-7 text-[11.5px]" disabled={saving}>
-            Cancel
-          </Button>
-          <Button size="sm" onClick={handleSubmit} disabled={!canSubmit} className="h-7 text-[11.5px]">
-            {saving && <LoadingIcon className="w-3 h-3" />}
-            {isEditing ? 'Save changes' : 'Create group'}
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }

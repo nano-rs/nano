@@ -12,9 +12,11 @@ import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { bracketMatching } from '@codemirror/language';
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { sql } from '@codemirror/lang-sql';
 import { tags } from '@lezer/highlight';
 
 import { queryLanguage } from './query-language';
+import { cn } from '@/lib/utils';
 
 /**
  * Editor ref methods
@@ -38,6 +40,10 @@ export interface QueryEditorProps {
   maxHeight?: number;
   /** Override the default 14px font size (e.g. 12 for a denser readout). */
   fontSize?: number;
+  /** Wrap long lines to fit the editor width instead of scrolling horizontally (default `true`). */
+  lineWrapping?: boolean;
+  /** Syntax language mode (default `'npl'`). */
+  language?: 'npl' | 'sql';
   /** Called when Cmd/Ctrl+Enter is pressed */
   onSubmit?: () => void;
 }
@@ -74,6 +80,9 @@ const minimalTheme = EditorView.theme({
   '.cm-line': {
     padding: '0',
   },
+  '.cm-lineWrapping .cm-line': {
+    overflowWrap: 'anywhere',
+  },
   '.cm-placeholder': {
     color: 'var(--muted-foreground)',
     fontStyle: 'italic',
@@ -104,6 +113,7 @@ const querySyntaxTheme = HighlightStyle.define([
   // Operators
   { tag: tags.operator, color: 'var(--syntax-operator)' },
   { tag: tags.compareOperator, color: 'var(--syntax-operator)' },
+  { tag: tags.arithmeticOperator, color: 'var(--syntax-operator)' },
 
   // Pipe character
   { tag: tags.separator, color: 'var(--syntax-pipe)', fontWeight: '700' },
@@ -111,15 +121,17 @@ const querySyntaxTheme = HighlightStyle.define([
   // Regex
   { tag: tags.regexp, color: 'var(--syntax-regex)', fontWeight: '500' },
 
-  // Properties/fields
+  // Properties/fields & SQL types
   { tag: tags.propertyName, color: 'var(--syntax-field)', fontWeight: '500' },
   { tag: tags.special(tags.propertyName), color: 'var(--syntax-udm-field)', fontWeight: '600' },
+  { tag: tags.typeName, color: 'var(--syntax-function)', fontWeight: '500' },
 
   // Variables
   { tag: tags.variableName, color: 'var(--foreground)' },
 
-  // Boolean
+  // Boolean & null
   { tag: tags.bool, color: 'var(--syntax-keyword)', fontWeight: '600' },
+  { tag: tags.null, color: 'var(--syntax-keyword)', fontWeight: '600' },
 ]);
 
 /**
@@ -153,6 +165,8 @@ export function QueryEditor({
   minHeight = 80,
   maxHeight = 300,
   fontSize,
+  lineWrapping = true,
+  language = 'npl',
   onSubmit,
   ref,
 }: QueryEditorProps & { ref?: React.Ref<QueryEditorRef> }) {
@@ -162,6 +176,9 @@ export function QueryEditor({
     const onSubmitRef = useRef(onSubmit);
     const isInternalChange = useRef(false);
     const readOnlyCompartment = useRef(new Compartment());
+    const lineWrappingCompartment = useRef(new Compartment());
+    const languageCompartment = useRef(new Compartment());
+    const placeholderCompartment = useRef(new Compartment());
 
     // Keep refs updated
     useEffect(() => {
@@ -206,21 +223,24 @@ export function QueryEditor({
         submitKeymap,
 
         // Language & theme
-        queryLanguage,
+        languageCompartment.current.of(language === 'sql' ? sql() : queryLanguage),
         minimalTheme,
         syntaxHighlighting(querySyntaxTheme),
         autoHeight(minHeight, maxHeight),
 
         // Placeholder
-        placeholder ? placeholderExt(placeholder) : [],
+        placeholderCompartment.current.of(placeholder ? placeholderExt(placeholder) : []),
 
         // Update listener
         createUpdateListener(),
 
+        // Line wrapping (default on so long detection queries don't scroll horizontally forever)
+        lineWrappingCompartment.current.of(lineWrapping ? EditorView.lineWrapping : []),
+
         // Read-only
         readOnlyCompartment.current.of(EditorState.readOnly.of(readOnly)),
       ].flat();
-    }, [readOnly, placeholder, minHeight, maxHeight, createUpdateListener, submitKeymap]);
+    }, [readOnly, lineWrapping, language, placeholder, minHeight, maxHeight, createUpdateListener, submitKeymap]);
 
     // Initialize editor
     useEffect(() => {
@@ -242,6 +262,9 @@ export function QueryEditor({
         view.destroy();
         viewRef.current = null;
       };
+      // Mount-only CodeMirror initialization; subsequent value/readOnly/lineWrapping/language/placeholder
+      // updates are dispatched incrementally via compartments below.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []); // Only on mount
 
     // Handle external value changes
@@ -273,6 +296,42 @@ export function QueryEditor({
       });
     }, [readOnly]);
 
+    // Handle lineWrapping changes
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+
+      view.dispatch({
+        effects: lineWrappingCompartment.current.reconfigure(
+          lineWrapping ? EditorView.lineWrapping : [],
+        ),
+      });
+    }, [lineWrapping]);
+
+    // Handle language mode switches (e.g. Piped nPL <-> SQL in PanelEditor)
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+
+      view.dispatch({
+        effects: languageCompartment.current.reconfigure(
+          language === 'sql' ? sql() : queryLanguage,
+        ),
+      });
+    }, [language]);
+
+    // Handle placeholder switches (e.g. Piped nPL <-> SQL placeholder in PanelEditor)
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+
+      view.dispatch({
+        effects: placeholderCompartment.current.reconfigure(
+          placeholder ? placeholderExt(placeholder) : [],
+        ),
+      });
+    }, [placeholder]);
+
 
     // Expose ref methods
     useImperativeHandle(ref, () => ({
@@ -292,12 +351,11 @@ export function QueryEditor({
   return (
     <div
       ref={containerRef}
-      className={`
-        border border-border rounded-xl bg-background
-        focus-within:border-ring
-        transition-colors resize-y overflow-auto
-        ${className}
-      `}
+      className={cn(
+        'border border-border rounded-md bg-background focus-within:border-ring transition-colors resize-y overflow-y-auto',
+        lineWrapping ? 'overflow-x-hidden' : 'overflow-x-auto',
+        className,
+      )}
       style={fontSize ? ({ '--cm-font-size': `${fontSize}px` } as React.CSSProperties) : undefined}
     />
   );

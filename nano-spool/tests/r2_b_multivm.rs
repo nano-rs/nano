@@ -80,11 +80,13 @@ fn upload(store: &dyn ObjectStore, scratch: &Path, seg_id: &str, key: &str, recs
         raw_wire_bytes: 0,
         source_type_ids: vec![7],
         source_type_names: BTreeMap::from([(7, "r2b_mvm".to_string())]),
+        source_type_counts: BTreeMap::from([(7, rows)]),
         tenant_ids: vec!["default".to_string()],
         tier: CatalogTier::Hot,
         compaction_level: 1,
         created_at_ms,
         tombstoned_at_ms: None,
+        flush_id: None,
     }
 }
 

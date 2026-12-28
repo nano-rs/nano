@@ -181,7 +181,8 @@ def test_siem_engineer_journey(
             page.wait_text("Generating…", exact=True, timeout_ms=300_000, gone=True)
             page.wait_text("0 err", exact=False, timeout_ms=60_000)
             page.wait_text("1/1", exact=True, timeout_ms=60_000)
-            page.wait_text("pass", exact=False, timeout_ms=60_000)
+            page.wait_text("matched", exact=False, timeout_ms=60_000)
+            page.wait_attr({"testid": "parser-test-summary"}, "data-matched", "1", timeout_ms=60_000)
             timeline.step("AI parser generated", provider=ai_mode)
         else:
             assert page.count({"role": "button", "name": uilib.rx("Generate with pivt|Regenerate")}) == 0

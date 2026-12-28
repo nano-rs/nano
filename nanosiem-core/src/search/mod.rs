@@ -23,12 +23,14 @@ pub mod external_executor;
 mod evaluator;
 /// NAN-5304: the real-time OCSF matched event applies the same empty-value
 /// stripping the search executor applies to scheduled rows.
-pub(crate) use evaluator::helpers::strip_empty_values;
+#[doc(hidden)]
+pub use evaluator::helpers::strip_empty_values;
 mod execution;
-/// Shared with the generated-SQL tripwire (`crate::query::generated_sql_tripwire`).
-pub(crate) use execution::validation::DISALLOWED_FUNCTIONS;
+/// Shared with the generated-SQL tripwire (`nanosiem_query::query::generated_sql_tripwire`).
+#[allow(unused_imports)]
+pub(crate) use nanosiem_query::query_helpers::DISALLOWED_FUNCTIONS;
 pub mod field_usage;
-pub mod field_utils;
+pub use nanosiem_query::query_helpers::field_utils;
 /// Log a search failure at the level its cause deserves (NAN-5817): WARN for
 /// a caller's query or request error, ERROR only for an internal failure (see
 /// [`SearchError::is_internal`]). A macro so the event keeps the call site's
@@ -56,11 +58,12 @@ pub mod request_actor;
 mod request_timing_tests;
 #[cfg(test)]
 mod client_error_message_tests;
-#[cfg(test)]
-pub(crate) mod log_capture;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod log_capture;
 #[cfg(test)]
 mod clickhouse_rejection_tests;
-pub mod settled_reuse;
+pub use nanosiem_query::query_helpers::settled_reuse;
 pub mod service;
 pub mod streaming;
 mod types;
@@ -129,4 +132,5 @@ pub use types::{
     RetroRequest, RetroResponse, RetroTopEntity, RetroVerdict, SearchError, SearchRequest,
     SearchResponse, TimeRangeInput, UdmFieldQueryRequest, UdmQueryOperator,
 };
-pub(crate) use types::SearchExecutionLimits;
+#[doc(hidden)]
+pub use types::SearchExecutionLimits;

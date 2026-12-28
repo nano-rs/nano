@@ -16,7 +16,7 @@ const installed = {
 
 it('shows revision, last update and next refresh, and no credential inputs', () => {
   const { getByTestId, container } = render(<BundleFeedStatus provision={installed} />);
-  expect(getByTestId('inventory-bundle').textContent).toMatch(/signed bundle · ipinfo_lite/);
+  expect(getByTestId('inventory-bundle').textContent).toMatch(/signed bundle, ipinfo_lite/);
   expect(getByTestId('bundle-feed-revision').textContent).toBe('12');
   expect(getByTestId('bundle-feed-state').textContent).toBe('fresh');
   expect(getByTestId('bundle-feed-last-update').textContent).toMatch(/2026|Nov/);
@@ -29,7 +29,7 @@ it('says when no bundle carries the feed yet and when online updates are off', (
   const { getByTestId } = render(
     <BundleFeedStatus provision={{ ...installed, revision: null, state: 'not_installed', active: false, produced_at: null, auto_update: false, next_check_at: null, detail: 'No feed bundle installed yet.' }} />,
   );
-  expect(getByTestId('bundle-feed-revision').textContent).toBe('—');
+  expect(getByTestId('bundle-feed-revision').textContent).toBe('-');
   expect(getByTestId('bundle-feed-state').textContent).toBe('not installed');
   expect(getByTestId('bundle-feed-next-refresh').textContent).toMatch(/import a bundle file/);
   expect(getByTestId('bundle-feed-detail').textContent).toMatch(/No feed bundle installed/);

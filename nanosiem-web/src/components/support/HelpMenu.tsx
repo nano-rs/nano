@@ -27,7 +27,7 @@ export function HelpMenu() {
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" sideOffset={6} className="w-48">
-        <DropdownMenuLabel className="text-[10.5px] font-medium uppercase tracking-wide text-muted-foreground">
+        <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">
           Help
         </DropdownMenuLabel>
         <DropdownMenuItem className={ITEM} onSelect={() => openSupportDialog('bug')}>

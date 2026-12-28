@@ -28,3 +28,9 @@ rand = "0.9"
 
 # Fast concurrent data structures
 parking_lot = "0.12"
+
+[dev-dependencies]
+# In-process VRL compiler + runtime for deploy/parsers-ocsf/ OCSF parser
+# verification in CI (no external `vector` binary required). Uses the
+# workspace-vendored `vendor/vrl` (0.38) via root `[patch.crates-io]`.
+vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }

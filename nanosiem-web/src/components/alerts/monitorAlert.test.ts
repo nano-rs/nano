@@ -48,7 +48,7 @@ describe('RC16 SLO and synthetic recovery alert schemas', () => {
     expect(monitorScope(parsed!)).toBe('checkout-api · availability · 30d');
     expect(breachFigures(parsed!)).toEqual({
       primary: '98.50%',
-      secondary: 'target 99.90% · 15.0×',
+      secondary: 'target 99.90%, 15.0×',
     });
   });
 

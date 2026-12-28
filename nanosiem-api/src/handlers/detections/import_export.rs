@@ -12,7 +12,7 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, RULES_EXPORTED, RULES_IMPORTED,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::detection::rule_transfer::{render_rules_export, resolve_import_rules};
+use nanosiem_rules::detection::rule_transfer::{render_rules_export, resolve_import_rules};
 use nanosiem_core::DetectionRule;
 
 use super::types::*;

@@ -27,14 +27,18 @@ vi.mock('@/hooks/useRecentActivity', () => ({
   useRecordActivity: () => ({ recordView: vi.fn() }),
 }));
 
-vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({
+vi.mock('@/contexts/AuthContext', () => {
+  const auth = {
     hasPermission: () => true,
     hasAnyPermission: () => true,
     hasAllPermissions: () => true,
-    user: { id: 'analyst-1', name: 'Analyst' },
-  }),
-}));
+    user: { id: 'analyst-1', name: 'Analyst', role: 'admin' },
+  };
+  return {
+    useAuth: () => auth,
+    useAuthOptional: () => auth,
+  };
+});
 
 vi.mock('@/components/dashboard/GridLayout', () => ({
   compactLayout: (items: unknown[]) => items,
@@ -632,5 +636,123 @@ describe('DashboardView & DashboardEditor Wave 3 race & fallback guards (P1 #5, 
     });
     await waitFor(() => expect(mock.panelQuery).toHaveBeenCalledTimes(1));
     expect(mock.panelQuery.mock.calls[0][0].bypass_cache).toBe(true);
+  });
+
+  it('DashboardView loads query variables before Run, avoids render-storm refetches as panels settle, and substitutes SQL panels with SQL escaping (NAN-6252)', async () => {
+    const base = makeKpiDashboard();
+    mock.dashboard = {
+      ...base,
+      layout: {
+        columns: 12,
+        rowHeight: 80,
+        autoRun: false,
+        variables: [
+          {
+            name: 'source',
+            label: 'Log Source',
+            type: 'query',
+            query: '* | stats count() by metadata.log_source | table metadata.log_source',
+            queryField: 'metadata.log_source',
+          },
+          {
+            name: 'user',
+            label: 'User',
+            type: 'text',
+          },
+        ],
+        items: [
+          { i: 'npl_panel', x: 0, y: 0, w: 6, h: 4 },
+          { i: 'sql_panel', x: 6, y: 0, w: 6, h: 4 },
+        ],
+      },
+      panels: [
+        {
+          id: 'npl_panel',
+          title: 'nPL Auth',
+          query: 'class_uid=3002 AND (user.name=$user OR actor.user.name=$user) | stats count()',
+          queryMode: 'piped',
+          visualizationType: 'table',
+          visualizationConfig: {},
+          timeRangeMode: 'dashboard',
+          drilldownEnabled: false,
+        },
+        {
+          id: 'sql_panel',
+          title: 'SQL Auth',
+          query: `SELECT count() FROM ocsf_logs WHERE $__timeFilter(timestamp) AND "user.name" = '$user'`,
+          queryMode: 'sql',
+          visualizationType: 'table',
+          visualizationConfig: {},
+          timeRangeMode: 'dashboard',
+          drilldownEnabled: false,
+        },
+      ],
+    };
+
+    const varQueries: PanelQueryRequest[] = [];
+    const panelQueries: PanelQueryRequest[] = [];
+    mock.panelQuery.mockImplementation(async (req) => {
+      if (req.query.includes('table metadata.log_source')) {
+        varQueries.push(req);
+        return {
+          results: [{ 'metadata.log_source': '' }, { 'metadata.log_source': 'windows_sysmon' }],
+          total_count: 2,
+          execution_time_ms: 2,
+        };
+      }
+      panelQueries.push(req);
+      return {
+        results: [{ count: 42 }],
+        total_count: 1,
+        execution_time_ms: 5,
+      };
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/dashboards/dash-wave3']}>
+          <BreadcrumbProvider>
+            <Routes>
+              <Route path="/dashboards/:id" element={<DashboardView />} />
+            </Routes>
+          </BreadcrumbProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText('Wave 3 KPIs');
+    // Wait for deployment flags (`storage_engine: 'nanostore'` -> DuckDB SQL dialect) to hydrate.
+    await waitFor(() => expect(client.getQueryData(['system', 'deployment'])).toBeTruthy());
+    // 1. Query variable MUST populate on mount even while `!hasRunOnce`, while 0 panels fire.
+    await waitFor(() => expect(varQueries).toHaveLength(1));
+    expect(panelQueries).toHaveLength(0);
+
+    // 2. Typing into a text variable + blurring commits the value WITHOUT flipping hasRunOnce prematurely.
+    const userInput = screen.getByRole('textbox');
+    fireEvent.change(userInput, { target: { value: `CORP\\O'Brien` } });
+    fireEvent.blur(userInput);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(panelQueries).toHaveLength(0);
+    expect(screen.getByTestId('dashboard-run').textContent).toContain('Run');
+
+    // 3. Clicking Run executes both panels with mode-appropriate substitution (DuckDB SQL vs nPL).
+    fireEvent.click(screen.getByTestId('dashboard-run'));
+    await waitFor(() => expect(panelQueries).toHaveLength(2));
+
+    const nplReq = panelQueries.find((q) => q.query_mode === 'piped');
+    const sqlReq = panelQueries.find((q) => q.query_mode === 'sql');
+    expect(nplReq?.query).toBe(
+      `class_uid=3002 AND (user.name="CORP\\\\O'Brien" OR actor.user.name="CORP\\\\O'Brien") | stats count()`,
+    );
+    // On nano/spool (DuckDB), backslashes MUST stay single (`CORP\O''Brien`), NOT doubled!
+    expect(sqlReq?.query).toBe(
+      `SELECT count() FROM ocsf_logs WHERE $__timeFilter(timestamp) AND "user.name" = 'CORP\\O''Brien'`,
+    );
+
+    // 4. Both panels settling & re-rendering DashboardView MUST NOT re-fire the query variable!
+    await waitFor(() => expect(screen.getAllByTestId('viz-value')).toHaveLength(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(varQueries).toHaveLength(1);
   });
 });

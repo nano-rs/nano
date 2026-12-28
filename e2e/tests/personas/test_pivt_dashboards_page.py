@@ -74,11 +74,16 @@ def test_pivt_grounds_on_a_dashboard_and_adds_a_panel_as_the_analyst(
     if persona_ai is None:
         pytest.skip("pivt is enterprise-only")
     name = f"pivt_dash_{mark[-10:].replace('-', '_')}"
-    persona_cleanup.dashboard(name)
     query = f'source_type="{ocsf_lane.lane}" | stats count by src_endpoint.ip'
 
     with login_persona(stack, nano, ui, artifact_dir, "pivt-builder", BUILDER) as persona:
-        dashboard = _create(persona.client, name)  # owned by the analyst
+        dashboard = _create(persona.client, name)  # owned by the analyst (private by default)
+        # Register teardown by ID directly: private dashboards owned by the persona are not
+        # visible in admin's GET /api/dashboards?filter=all, while admin DELETE by ID succeeds.
+        persona_cleanup.actions.register_http(
+            f"dashboard {dashboard['id']}",
+            lambda did=dashboard["id"]: nano.api.delete(f"/api/dashboards/{did}"),
+        )
         page = persona.page
         _open(page, dashboard)
 
@@ -93,12 +98,12 @@ def test_pivt_grounds_on_a_dashboard_and_adds_a_panel_as_the_analyst(
         assert page.attr(CARD, "data-mutates") == "true"
         # "1 row" or "N rows" (pluralized; a filtered run may see one source IP).
         page.wait_text(" in the current time range", exact=False, timeout_ms=30_000)  # the read-only preview ran
-        assert expect(nano.api.get(f"/api/dashboards/{dashboard['id']}"), 200)["panels"] == [], "nothing changes before Apply"
+        assert expect(persona.client.api.get(f"/api/dashboards/{dashboard['id']}"), 200)["panels"] == [], "nothing changes before Apply"
         page.screenshot("pivt-dashboard-add-card.png")
 
         page.click({"testid": "pivt-page-action-apply"})
         eventually(lambda: page.count({"testid": "pivt-page-action-done"}), timeout=60, interval=0.5, desc="panel added", ok=bool)
-        saved = expect(nano.api.get(f"/api/dashboards/{dashboard['id']}"), 200)
+        saved = expect(persona.client.api.get(f"/api/dashboards/{dashboard['id']}"), 200)
         assert [(p["title"], p["query"], p["queryMode"], p["visualizationType"]) for p in saved["panels"]] == [
             ("Top sources", query, "piped", "table")
         ]

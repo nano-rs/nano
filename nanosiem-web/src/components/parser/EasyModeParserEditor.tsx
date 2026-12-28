@@ -16,13 +16,9 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  Code2,
   Copy,
-  FileCode2,
   Play,
   Plus,
-  SlidersHorizontal,
-  Table2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -33,6 +29,8 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { CodeBlock } from '@/components/ui/code-block';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { SuggestionInput } from '@/components/ui/suggestion-input';
 import { Term } from '@/components/ui/term';
 import { detectCodeLanguage } from '@/lib/code-highlight';
 import { api } from '@/lib/api';
@@ -48,6 +46,9 @@ import type {
   ForgeVerificationReport,
 } from '@/lib/api/parsers-forge';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
+
+const EMPTY_SUGGESTIONS: readonly string[] = [];
 
 export type EasyModeTab = 'visual' | 'recipe' | 'compiled';
 
@@ -304,7 +305,7 @@ export function inspectTransform(op: ForgeTransformOp): ParsedSimpleTransform {
   return {
     kind: 'complex',
     sourceExpr: '',
-    summary: `${op.op}(...) — edit in Recipe YAML`,
+    summary: `${op.op}(...), edit in Recipe YAML`,
   };
 }
 
@@ -533,14 +534,12 @@ function CompileGatePill({ label, ok }: { label: string; ok: boolean }) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[10px] tabular-nums',
-        ok
-          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
-          : 'bg-destructive/10 text-destructive border-destructive/30',
+        'inline-flex items-center gap-1 text-[11.5px]',
+        ok ? 'text-muted-foreground' : 'font-medium text-destructive',
       )}
     >
       {ok ? (
-        <CheckCircle2 className="w-3 h-3 shrink-0" strokeWidth={1.5} />
+        <CheckCircle2 className="w-3 h-3 shrink-0 text-success" strokeWidth={1.5} />
       ) : (
         <AlertTriangle className="w-3 h-3 shrink-0" strokeWidth={1.5} />
       )}
@@ -555,8 +554,9 @@ function CompiledVrlViewer({ vrl }: { vrl: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    if (!vrl || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(vrl).then(() => {
+    if (!vrl) return;
+    void copyText(vrl).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     });
@@ -564,23 +564,23 @@ function CompiledVrlViewer({ vrl }: { vrl: string }) {
 
   if (!vrl.trim()) {
     return (
-      <div className="rounded border border-border bg-background/60 px-3 py-4 font-mono text-[11px] text-muted-foreground">
+      <div className="py-3 text-[12px] text-muted-foreground">
         Click <strong>Compile &amp; Preview</strong> to generate <Term id="vrl">VRL</Term> from the recipe.
       </div>
     );
   }
 
   return (
-    <div className="rounded border border-border bg-background overflow-hidden" data-testid="easy-mode-compiled-vrl">
-      <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-border bg-card/60">
-        <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-          Compiled <Term id="vrl">VRL</Term> (read-only · {lines.length} lines)
+    <div className="rounded-md border border-border overflow-hidden" data-testid="easy-mode-compiled-vrl">
+      <div className="flex items-center justify-between px-3 py-1 border-b border-border">
+        <span className="text-[11px] text-muted-foreground">
+          Compiled <Term id="vrl">VRL</Term> (read-only, {lines.length} lines)
         </span>
         <Button
           type="button"
           size="sm"
           variant="outline"
-          className="h-6 px-2 text-[10px] font-mono"
+          className="h-7 px-2.5 text-[11.5px]"
           onClick={handleCopy}
         >
           {copied ? <Check className="w-3 h-3 mr-1" strokeWidth={1.5} /> : <Copy className="w-3 h-3 mr-1" strokeWidth={1.5} />}
@@ -689,7 +689,10 @@ export function EasyModeParserEditor({
     ? classSchemaQuery.data.activities
     : selectedClassMeta?.activities ?? [{ id: 1, name: 'Logon' }];
 
-  const classFields: ForgeSchemaFieldInfo[] = classSchemaQuery.data?.fields ?? [];
+  const classFields: ForgeSchemaFieldInfo[] = useMemo(
+    () => classSchemaQuery.data?.fields ?? [],
+    [classSchemaQuery.data?.fields],
+  );
   const fieldByPath = useMemo(() => {
     const map = new Map<string, ForgeSchemaFieldInfo>();
     for (const f of classFields) {
@@ -831,8 +834,14 @@ export function EasyModeParserEditor({
   const safePreviewIdx = Math.min(previewIdx, Math.max(0, previews.length - 1));
   const activePreview = previews[safePreviewIdx];
 
-  const sourceListId = `${idPrefix}-source-fields`;
-  const targetListId = `${idPrefix}-ocsf-targets`;
+  const targetFieldOptions = useMemo(
+    () =>
+      classFields.map((f) => ({
+        value: f.path,
+        description: `${f.type_name} (${f.requirement})`,
+      })),
+    [classFields],
+  );
 
   const formatKind = typeof ir.framing.format === 'string' ? ir.framing.format : ir.framing.format.kind;
 
@@ -850,16 +859,15 @@ export function EasyModeParserEditor({
 
   return (
     <div
-      className="rounded-md border border-border bg-background/80 overflow-hidden"
+      className="border-t border-border"
       data-testid="easy-mode-parser-editor"
     >
       {/* Top Bar: Mode Title + Tabs + Compile Action */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2 border-b border-border bg-card/50">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-b border-border">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-1.5 pb-2">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-primary shrink-0" strokeWidth={1.5} />
-            <span className="text-[12px] font-medium text-foreground">Easy Mode Mapper</span>
-            <span className="font-mono text-[10px] text-muted-foreground">
+            <span className="text-[12.5px] font-semibold text-foreground">Easy Mode Mapper</span>
+            <span className="font-mono text-[11.5px] text-muted-foreground">
               (<Term id="ocsf">OCSF</Term> {ir.ocsf_version})
             </span>
           </div>
@@ -873,13 +881,12 @@ export function EasyModeParserEditor({
               aria-controls={`${idPrefix}-panel-visual`}
               onClick={() => setActiveTab('visual')}
               className={cn(
-                'inline-flex items-center gap-1.5 px-2.5 pb-2 pt-1 font-mono text-[11px] border-b-2 transition-colors',
+                'inline-flex items-center gap-1.5 px-2.5 pb-2 pt-1 text-[12px] border-b-2 transition-colors',
                 activeTab === 'visual'
                   ? 'border-primary text-foreground font-medium'
                   : 'border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              <Table2 className="w-3 h-3" strokeWidth={1.5} />
               Visual Mapper
             </button>
             <button
@@ -890,13 +897,12 @@ export function EasyModeParserEditor({
               aria-controls={`${idPrefix}-panel-recipe`}
               onClick={() => setActiveTab('recipe')}
               className={cn(
-                'inline-flex items-center gap-1.5 px-2.5 pb-2 pt-1 font-mono text-[11px] border-b-2 transition-colors',
+                'inline-flex items-center gap-1.5 px-2.5 pb-2 pt-1 text-[12px] border-b-2 transition-colors',
                 activeTab === 'recipe'
                   ? 'border-primary text-foreground font-medium'
                   : 'border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              <FileCode2 className="w-3 h-3" strokeWidth={1.5} />
               Recipe YAML
             </button>
             <button
@@ -907,13 +913,12 @@ export function EasyModeParserEditor({
               aria-controls={`${idPrefix}-panel-compiled`}
               onClick={() => setActiveTab('compiled')}
               className={cn(
-                'inline-flex items-center gap-1.5 px-2.5 pb-2 pt-1 font-mono text-[11px] border-b-2 transition-colors',
+                'inline-flex items-center gap-1.5 px-2.5 pb-2 pt-1 text-[12px] border-b-2 transition-colors',
                 activeTab === 'compiled'
                   ? 'border-primary text-foreground font-medium'
                   : 'border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              <Code2 className="w-3 h-3" strokeWidth={1.5} />
               Compiled <Term id="vrl">VRL</Term>
             </button>
           </div>
@@ -921,13 +926,13 @@ export function EasyModeParserEditor({
 
         <div className="flex items-center gap-2 pb-1.5">
           {dirty && (
-            <span className="font-mono text-[10px] text-amber-700 dark:text-amber-400">
-              unsynced edits
+            <span className="text-[11.5px] text-warning">
+              Unsynced edits
             </span>
           )}
           <label
             htmlFor={`${idPrefix}-auto-normalize`}
-            className="inline-flex items-center gap-1.5 cursor-pointer select-none font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
+            className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-foreground"
             title="Automatically derive OCSF enum labels and profiles, cast scalar types, and move leftover fields into unmapped after VRL executes."
           >
             <Checkbox
@@ -942,7 +947,7 @@ export function EasyModeParserEditor({
           <Button
             type="button"
             size="sm"
-            className="h-6 px-2.5 text-[11px] font-mono"
+            className="h-8 px-2.5 text-[12px]"
             disabled={compiling}
             onClick={() =>
               activeTab === 'recipe' ? onCompileFromRecipeYaml() : onCompileFromIr()
@@ -950,7 +955,7 @@ export function EasyModeParserEditor({
             data-testid="easy-mode-compile-btn"
           >
             {compiling ? (
-              <LoadingIcon className="w-3 h-3 mr-1" />
+              <LoadingIcon variant="parse" className="w-3 h-3 mr-1" />
             ) : (
               <Play className="w-3 h-3 mr-1" strokeWidth={1.5} />
             )}
@@ -974,7 +979,7 @@ export function EasyModeParserEditor({
       {compileError && (
         <div
           role="alert"
-          className="px-3 py-2 border-b border-destructive/30 bg-destructive/5 font-mono text-[11px] text-destructive"
+          className="mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 font-mono text-[11.5px] text-destructive"
           data-testid="easy-mode-compile-error"
         >
           {compileError}
@@ -987,14 +992,14 @@ export function EasyModeParserEditor({
           id={`${idPrefix}-panel-visual`}
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-visual`}
-          className="p-3 space-y-3"
+          className="space-y-4 pt-3"
         >
           {/* Metadata & Wire Framing */}
           <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
             <div className="space-y-1">
               <label
                 htmlFor={`${idPrefix}-parser-name`}
-                className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                className="block text-[11px] text-muted-foreground"
               >
                 Parser name
               </label>
@@ -1005,13 +1010,13 @@ export function EasyModeParserEditor({
                 autoCorrect="off"
                 autoCapitalize="off"
                 spellCheck={false}
-                className="h-7 font-mono text-[11px]"
+                className="h-8 font-mono text-[11.5px]"
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor={`${idPrefix}-source-type`}
-                className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                className="block text-[11px] text-muted-foreground"
               >
                 Source type
               </label>
@@ -1022,13 +1027,13 @@ export function EasyModeParserEditor({
                 autoCorrect="off"
                 autoCapitalize="off"
                 spellCheck={false}
-                className="h-7 font-mono text-[11px]"
+                className="h-8 font-mono text-[11.5px]"
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor={`${idPrefix}-vendor`}
-                className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                className="block text-[11px] text-muted-foreground"
               >
                 Vendor
               </label>
@@ -1036,13 +1041,13 @@ export function EasyModeParserEditor({
                 id={`${idPrefix}-vendor`}
                 value={ir.vendor_name}
                 onChange={(e) => onIrChange({ ...ir, vendor_name: e.target.value })}
-                className="h-7 font-mono text-[11px]"
+                className="h-8 font-mono text-[11.5px]"
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor={`${idPrefix}-product`}
-                className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                className="block text-[11px] text-muted-foreground"
               >
                 Product
               </label>
@@ -1050,88 +1055,89 @@ export function EasyModeParserEditor({
                 id={`${idPrefix}-product`}
                 value={ir.product_name}
                 onChange={(e) => onIrChange({ ...ir, product_name: e.target.value })}
-                className="h-7 font-mono text-[11px]"
+                className="h-8 font-mono text-[11.5px]"
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor={`${idPrefix}-envelope`}
-                className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                className="block text-[11px] text-muted-foreground"
               >
                 Envelope
               </label>
-              <select
-                id={`${idPrefix}-envelope`}
+              <Select
                 value={ir.framing.envelope}
-                onChange={(e) =>
-                  onIrChange({
-                    ...ir,
-                    framing: { ...ir.framing, envelope: e.target.value },
-                  })
+                onValueChange={(envelope) =>
+                  onIrChange({ ...ir, framing: { ...ir.framing, envelope } })
                 }
-                className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
               >
-                {envelopeOptions.map((env) => (
-                  <option key={env} value={env}>
-                    {env}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger id={`${idPrefix}-envelope`} className="h-8 w-full font-mono text-[11.5px]">
+                  <SelectValue>{ir.framing.envelope}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {envelopeOptions.map((env) => (
+                    <SelectItem key={env} value={env} className="font-mono text-[11.5px]">
+                      {env}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <div className="space-y-1">
               <label
                 htmlFor={`${idPrefix}-format`}
-                className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                className="block text-[11px] text-muted-foreground"
               >
                 Format
               </label>
-              <select
-                id={`${idPrefix}-format`}
+              <Select
                 value={formatKind}
-                onChange={(e) =>
+                onValueChange={(kind) =>
                   onIrChange({
                     ...ir,
                     framing: {
                       ...ir.framing,
-                      format:
-                        e.target.value === 'csv'
-                          ? { kind: 'csv', headers: [] }
-                          : { kind: e.target.value },
+                      format: kind === 'csv' ? { kind: 'csv', headers: [] } : { kind },
                     },
                   })
                 }
-                className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
               >
-                {formatOptions.map((fmt) => (
-                  <option key={fmt} value={fmt}>
-                    {fmt}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger id={`${idPrefix}-format`} className="h-8 w-full font-mono text-[11.5px]">
+                  <SelectValue>{formatKind}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {formatOptions.map((fmt) => (
+                    <SelectItem key={fmt} value={fmt} className="font-mono text-[11.5px]">
+                      {fmt}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           </div>
 
           {/* Branch Switcher & Class / Activity / Timestamp */}
-          <div className="rounded border border-border bg-card/30 p-2.5 space-y-2.5">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                <span className="text-[11px] text-muted-foreground">
                   Branches
                 </span>
                 {ir.router.branches.map((b, idx) => (
                   <div
                     key={`${b.name}-${idx}`}
                     className={cn(
-                      'inline-flex items-center rounded border font-mono text-[10.5px]',
+                      'inline-flex h-7 items-center rounded-md font-mono text-[11.5px]',
                       idx === safeBranchIdx
-                        ? 'border-primary bg-primary/10 text-foreground font-medium'
-                        : 'border-border bg-background text-muted-foreground',
+                        ? 'bg-muted font-medium text-foreground'
+                        : 'text-muted-foreground hover:bg-muted/50',
                     )}
                   >
                     <button
                       type="button"
                       onClick={() => setActiveBranchIdx(idx)}
-                      className="px-2 py-0.5"
+                      aria-pressed={idx === safeBranchIdx}
+                      className="h-full px-2"
                     >
                       {b.name} ({b.class_uid})
                     </button>
@@ -1140,7 +1146,7 @@ export function EasyModeParserEditor({
                         type="button"
                         onClick={() => handleRemoveBranch(idx)}
                         aria-label={`Remove branch ${b.name}`}
-                        className="px-1 py-0.5 border-l border-border/60 text-muted-foreground hover:text-destructive"
+                        className="h-full pr-1.5 text-muted-foreground hover:text-destructive"
                       >
                         <X className="w-2.5 h-2.5" strokeWidth={1.5} />
                       </button>
@@ -1151,7 +1157,7 @@ export function EasyModeParserEditor({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-2 text-[10px] font-mono"
+                  className="h-7 px-2.5 text-[11.5px]"
                   onClick={handleAddBranch}
                 >
                   <Plus className="w-3 h-3 mr-0.5" strokeWidth={1.5} />
@@ -1163,7 +1169,7 @@ export function EasyModeParserEditor({
                 <div className="flex items-center gap-2">
                   <label
                     htmlFor={`${idPrefix}-discriminator`}
-                    className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                    className="text-[11px] text-muted-foreground"
                   >
                     Route by field
                   </label>
@@ -1185,7 +1191,7 @@ export function EasyModeParserEditor({
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
-                    className="h-6 w-36 font-mono text-[10.5px]"
+                    className="h-7 w-36 font-mono text-[11.5px]"
                   />
                 </div>
               )}
@@ -1195,48 +1201,52 @@ export function EasyModeParserEditor({
               <div className="space-y-1">
                 <label
                   htmlFor={`${idPrefix}-branch-class`}
-                  className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                  className="block text-[11px] text-muted-foreground"
                 >
                   OCSF class
                 </label>
-                <select
-                  id={`${idPrefix}-branch-class`}
-                  value={branch.class_uid}
-                  onChange={(e) => handleClassChange(Number(e.target.value))}
-                  className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
-                  data-testid="easy-mode-class-select"
-                >
+                <Select
+                value={String(branch.class_uid)}
+                onValueChange={(v) => handleClassChange(Number(v))}
+              >
+                <SelectTrigger id={`${idPrefix}-branch-class`} data-testid="easy-mode-class-select" className="h-8 w-full font-mono text-[11.5px]">
+                  <SelectValue>{`${branch.class_uid} ${branch.class_name}`}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
                   {catalogClasses.map((cls) => (
-                    <option key={cls.class_uid} value={cls.class_uid}>
-                      {cls.class_uid} · {cls.class_name}
-                    </option>
+                    <SelectItem key={cls.class_uid} value={String(cls.class_uid)} className="font-mono text-[11.5px]">
+                      {cls.class_uid} {cls.class_name}
+                    </SelectItem>
                   ))}
-                </select>
+                </SelectContent>
+              </Select>
               </div>
 
               <div className="space-y-1">
                 <label
                   htmlFor={`${idPrefix}-branch-activity`}
-                  className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                  className="block text-[11px] text-muted-foreground"
                 >
                   Activity
                 </label>
                 {branch.activity.kind === 'constant' ? (
-                  <select
-                    id={`${idPrefix}-branch-activity`}
-                    value={branch.activity.activity_id}
-                    onChange={(e) => handleActivityChange(Number(e.target.value))}
-                    className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
-                    data-testid="easy-mode-activity-select"
-                  >
-                    {activities.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.id} · {a.name}
-                      </option>
-                    ))}
-                  </select>
+                  <Select
+                value={String(branch.activity.activity_id)}
+                onValueChange={(v) => handleActivityChange(Number(v))}
+              >
+                <SelectTrigger id={`${idPrefix}-branch-activity`} data-testid="easy-mode-activity-select" className="h-8 w-full font-mono text-[11.5px]">
+                  <SelectValue>{`${branch.activity.activity_id} ${branch.activity.activity_name}`}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {activities.map((a) => (
+                    <SelectItem key={a.id} value={String(a.id)} className="font-mono text-[11.5px]">
+                      {a.id} {a.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
                 ) : (
-                  <div className="h-7 flex items-center px-2 rounded-md border border-border bg-muted/40 font-mono text-[10.5px] text-muted-foreground">
+                  <div className="h-7 flex items-center px-2 rounded-md border border-border bg-muted/40 font-mono text-[11.5px] text-muted-foreground">
                     Mapped activity (edit in Recipe YAML)
                   </div>
                 )}
@@ -1245,16 +1255,14 @@ export function EasyModeParserEditor({
               <div className="space-y-1">
                 <label
                   htmlFor={`${idPrefix}-branch-time`}
-                  className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                  className="block text-[11px] text-muted-foreground"
                 >
                   Timestamp field
                 </label>
-                <Input
+                <SuggestionInput
                   id={`${idPrefix}-branch-time`}
-                  list={sourceListId}
                   value={timeSourceExpr}
-                  onChange={(e) => {
-                    const val = e.target.value;
+                  onValueChange={(val) => {
                     updateBranch((b) => ({
                       ...b,
                       time: val.trim()
@@ -1266,11 +1274,13 @@ export function EasyModeParserEditor({
                         : null,
                     }));
                   }}
+                  options={sourceFieldSuggestions}
                   placeholder="e.g. ts or timestamp"
                   autoCorrect="off"
                   autoCapitalize="off"
                   spellCheck={false}
-                  className="h-7 font-mono text-[11px]"
+                  className="h-8 font-mono text-[11.5px]"
+                  optionClassName="font-mono text-[11.5px]"
                 />
               </div>
 
@@ -1278,7 +1288,7 @@ export function EasyModeParserEditor({
                 <div className="space-y-1">
                   <label
                     htmlFor={`${idPrefix}-branch-match`}
-                    className="block font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+                    className="block text-[11px] text-muted-foreground"
                   >
                     Match values (comma-sep)
                   </label>
@@ -1298,31 +1308,31 @@ export function EasyModeParserEditor({
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
-                    className="h-7 font-mono text-[11px]"
+                    className="h-8 font-mono text-[11.5px]"
                   />
                 </div>
               )}
             </div>
 
             {/* Field Mappings Table */}
-            <div className="rounded border border-border bg-background overflow-x-auto">
+            <div className="overflow-x-auto">
               <table className="w-full text-[11px]" data-testid="easy-mode-bindings-table">
                 <thead>
-                  <tr className="border-b border-border bg-card/60 text-left font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                    <th className="py-1.5 px-2.5 font-medium w-[30%]">Source field / value</th>
-                    <th className="py-1.5 px-2.5 font-medium w-[22%]">Transform</th>
-                    <th className="py-1.5 px-2.5 font-medium w-[36%]">OCSF target path</th>
+                  <tr className="border-b border-border text-left text-[11.5px] text-muted-foreground">
+                    <th className="py-1.5 pr-3 font-medium w-[30%]">Source field / value</th>
+                    <th className="py-1.5 pr-3 font-medium w-[22%]">Transform</th>
+                    <th className="py-1.5 pr-3 font-medium w-[36%]">OCSF target path</th>
                     <th className="py-1.5 px-2 font-medium text-center w-[8%]">Omit</th>
                     <th className="py-1.5 px-2 font-medium text-right w-[4%]">
                       <span className="sr-only">Remove</span>
                     </th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className="divide-y divide-border/60">
                   {branch.bindings.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-3 px-2.5 font-mono text-[10.5px] text-muted-foreground">
-                        No field mappings yet. Click <strong>Add mapping</strong> below — auto-normalize will place
+                      <td colSpan={5} className="py-3 text-[12px] text-muted-foreground">
+                        No field mappings yet. Click <strong>Add mapping</strong> below. Auto-normalize places
                         any leftover keys in <Term id="unmapped-field">unmapped</Term>.
                       </td>
                     </tr>
@@ -1333,91 +1343,95 @@ export function EasyModeParserEditor({
                       return (
                         <tr
                           key={idx}
-                          className="border-b border-border/60 last:border-b-0 hover:bg-muted/15"
+                          className="hover:bg-card/50"
                           data-testid={`easy-mode-binding-row-${idx}`}
                         >
-                          <td className="py-1 px-2">
+                          <td className="py-1 pr-3">
                             {parsed.kind === 'complex' ? (
                               <span
-                                className="inline-block font-mono text-[10.5px] text-muted-foreground truncate max-w-[220px]"
+                                className="inline-block font-mono text-[11.5px] text-muted-foreground truncate max-w-full"
                                 title={parsed.summary}
                               >
                                 {parsed.summary}
                               </span>
                             ) : (
-                              <input
-                                type="text"
+                              <SuggestionInput
                                 aria-label={`Source field row ${idx + 1}`}
-                                list={parsed.kind === 'constant' ? undefined : sourceListId}
                                 value={parsed.sourceExpr}
-                                onChange={(e) =>
+                                onValueChange={(val) =>
                                   handleUpdateBinding(idx, (b) => ({
                                     ...b,
                                     transform: buildSimpleTransform(
                                       parsed.kind as SimpleTransformKind,
-                                      e.target.value,
+                                      val,
                                       true,
                                     ),
                                   }))
+                                }
+                                options={
+                                  parsed.kind === 'constant'
+                                    ? EMPTY_SUGGESTIONS
+                                    : sourceFieldSuggestions
                                 }
                                 placeholder={parsed.kind === 'constant' ? 'literal value' : 'e.g. src_ip'}
                                 autoCorrect="off"
                                 autoCapitalize="off"
                                 spellCheck={false}
-                                className="w-full h-6 rounded border border-border bg-background px-1.5 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
+                                className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11.5px] text-foreground focus:outline-none focus:border-primary"
+                                optionClassName="font-mono text-[11.5px]"
                               />
                             )}
                           </td>
-                          <td className="py-1 px-2">
+                          <td className="py-1 pr-3">
                             {parsed.kind === 'complex' ? (
-                              <span className="inline-flex px-1.5 py-0.5 rounded border border-border bg-muted/40 font-mono text-[10px] text-muted-foreground">
+                              <span className="font-mono text-[11.5px] text-muted-foreground">
                                 {binding.transform.op}
                               </span>
                             ) : (
-                              <select
-                                aria-label={`Transform row ${idx + 1}`}
-                                value={parsed.kind}
-                                onChange={(e) =>
+                              <Select
+                value={parsed.kind}
+                onValueChange={(kind) =>
                                   handleUpdateBinding(idx, (b) => ({
                                     ...b,
-                                    transform: buildSimpleTransform(
-                                      e.target.value as SimpleTransformKind,
-                                      parsed.sourceExpr,
-                                    ),
+                                    transform: buildSimpleTransform(kind as SimpleTransformKind, parsed.sourceExpr),
                                   }))
                                 }
-                                className="w-full h-6 rounded border border-border bg-background px-1.5 font-mono text-[10.5px] text-foreground focus:outline-none focus:border-primary"
-                              >
-                                {SIMPLE_TRANSFORM_OPTIONS.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
+              >
+                <SelectTrigger aria-label={`Transform row ${idx + 1}`} className="h-7 w-full font-mono text-[11.5px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SIMPLE_TRANSFORM_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value} className="font-mono text-[11.5px]">
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
                             )}
                           </td>
-                          <td className="py-1 px-2">
+                          <td className="py-1 pr-3">
                             <div className="flex items-center gap-1.5">
-                              <input
-                                type="text"
+                              <SuggestionInput
                                 aria-label={`OCSF target row ${idx + 1}`}
-                                list={targetListId}
                                 value={binding.target_path}
-                                onChange={(e) =>
+                                onValueChange={(val) =>
                                   handleUpdateBinding(idx, (b) => ({
                                     ...b,
-                                    target_path: e.target.value,
+                                    target_path: val,
                                   }))
                                 }
+                                options={targetFieldOptions}
                                 placeholder="e.g. src_endpoint.ip"
                                 autoCorrect="off"
                                 autoCapitalize="off"
                                 spellCheck={false}
-                                className="flex-1 min-w-0 h-6 rounded border border-border bg-background px-1.5 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
+                                className="flex-1 min-w-0 h-7 rounded-md border border-border bg-background px-2 font-mono text-[11.5px] text-foreground focus:outline-none focus:border-primary"
+                                optionClassName="font-mono text-[11.5px]"
                               />
                               {targetMeta && (
                                 <span
-                                  className="shrink-0 font-mono text-[9.5px] px-1 py-px rounded border border-border bg-muted/40 text-muted-foreground"
+                                  className="shrink-0 font-mono text-[11px] text-muted-foreground"
                                   title={`${targetMeta.type_name} (${targetMeta.requirement})`}
                                 >
                                   {targetMeta.type_name}
@@ -1455,12 +1469,12 @@ export function EasyModeParserEditor({
                 </tbody>
               </table>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-t border-border bg-card/40">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border py-2">
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-6 px-2 text-[10.5px] font-mono"
+                  className="h-7 px-2.5 text-[11.5px]"
                   onClick={() => handleAddBinding()}
                   data-testid="easy-mode-add-binding"
                 >
@@ -1470,13 +1484,13 @@ export function EasyModeParserEditor({
 
                 {quickAddFields.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1">
-                    <span className="font-mono text-[9.5px] text-muted-foreground">Quick add:</span>
+                    <span className="text-[11.5px] text-muted-foreground">Quick add:</span>
                     {quickAddFields.map((f) => (
                       <button
                         key={f.path}
                         type="button"
                         onClick={() => handleAddBinding(f.path)}
-                        className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground hover:text-foreground hover:border-primary/50"
+                        className="h-7 rounded-md px-1.5 font-mono text-[11.5px] text-muted-foreground hover:bg-muted hover:text-foreground"
                         title={`Add ${f.path} (${f.type_name}, ${f.requirement})`}
                       >
                         + {f.path}
@@ -1487,19 +1501,6 @@ export function EasyModeParserEditor({
               </div>
             </div>
           </div>
-
-          <datalist id={sourceListId}>
-            {sourceFieldSuggestions.map((p) => (
-              <option key={p} value={p} />
-            ))}
-          </datalist>
-          <datalist id={targetListId}>
-            {classFields.map((f) => (
-              <option key={f.path} value={f.path}>
-                {f.type_name} · {f.requirement}
-              </option>
-            ))}
-          </datalist>
         </div>
       )}
 
@@ -1509,17 +1510,17 @@ export function EasyModeParserEditor({
           id={`${idPrefix}-panel-recipe`}
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-recipe`}
-          className="p-3 space-y-2"
+          className="space-y-2 pt-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor={`${idPrefix}-recipe-yaml`}
-              className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground"
+              className="text-[11px] text-muted-foreground"
             >
               Concise Recipe YAML (compiles cleanly to Visual Mapper &amp; VRL)
             </label>
-            <span className="font-mono text-[10px] text-muted-foreground">
-              Syntax: <code>lower(x)</code> · <code>ip(x)</code> · <code>int(x)</code> · <code>timestamp(x)</code> · <code>coalesce(a, b)</code>
+            <span className="text-[11.5px] text-muted-foreground">
+              Syntax: <code>lower(x)</code>, <code>ip(x)</code>, <code>int(x)</code>, <code>timestamp(x)</code>, <code>coalesce(a, b)</code>
             </span>
           </div>
           <textarea
@@ -1543,20 +1544,20 @@ export function EasyModeParserEditor({
           id={`${idPrefix}-panel-compiled`}
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-compiled`}
-          className="p-3 space-y-3"
+          className="space-y-4 pt-3"
         >
           <CompiledVrlViewer vrl={compiledVrl} />
 
-          <div className="rounded border border-border bg-card/30 p-2.5 space-y-2">
+          <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+              <span className="text-[11px] text-muted-foreground">
                 Generated parser.yaml (promoted artifact)
               </span>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-6 px-2 text-[10px] font-mono"
+                className="h-7 px-2.5 text-[11.5px]"
                 onClick={() => setRawYamlDetached((v) => !v)}
               >
                 {rawYamlDetached ? 'Lock parser.yaml' : 'Detach & edit raw parser.yaml'}
@@ -1588,18 +1589,16 @@ export function EasyModeParserEditor({
       {/* Live 5-Gate Verification + Side-by-Side Raw -> Normalized OCSF Preview */}
       {(verification || previews.length > 0) && (
         <div
-          className="border-t border-border bg-card/20 p-3 space-y-2.5"
+          className="mt-4 border-t border-border pt-3 space-y-3"
           data-testid="easy-mode-preview-section"
         >
           {verification && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span
                   className={cn(
-                    'font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border',
-                    verification.passed
-                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
-                      : 'bg-destructive/10 text-destructive border-destructive/30',
+                    'text-[11.5px] font-medium',
+                    verification.passed ? 'text-success' : 'text-destructive',
                   )}
                 >
                   {verification.passed ? '5-Gate Pass' : '5-Gate Failed'}
@@ -1610,7 +1609,7 @@ export function EasyModeParserEditor({
                 <CompileGatePill label="G4 Linter" ok={verification.gate4_linter_ok} />
                 <CompileGatePill label="G5 Coverage" ok={verification.gate5_coverage_ok} />
               </div>
-              <div className="flex flex-wrap items-center gap-x-3 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-4 text-[11.5px] text-muted-foreground tabular-nums">
                 <span>
                   parsed <strong className="text-foreground">{verification.samples_parsed_ok}/{verification.samples_tested}</strong>
                 </span>
@@ -1625,12 +1624,12 @@ export function EasyModeParserEditor({
           )}
 
           {verification && verification.errors.length > 0 && (
-            <ul className="space-y-0.5 rounded border border-destructive/30 bg-destructive/5 px-2.5 py-1.5">
+            <ul className="space-y-0.5 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2">
               {verification.errors.map((err, i) => (
-                <li key={`${err.code}-${i}`} className="font-mono text-[10.5px] text-destructive">
-                  [{err.gate} · {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
+                <li key={`${err.code}-${i}`} className="font-mono text-[11.5px] text-destructive">
+                  [{err.gate} / {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
                   {err.message}
-                  {err.suggestion ? ` — ${err.suggestion}` : ''}
+                  {err.suggestion ? `. ${err.suggestion}` : ''}
                 </li>
               ))}
             </ul>
@@ -1640,7 +1639,7 @@ export function EasyModeParserEditor({
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                  <span className="text-[11px] text-muted-foreground">
                     Live Normalized Preview
                   </span>
                   {previews.length > 1 && (
@@ -1651,10 +1650,10 @@ export function EasyModeParserEditor({
                           type="button"
                           onClick={() => setPreviewIdx(idx)}
                           className={cn(
-                            'px-1.5 py-0.5 rounded border font-mono text-[10px] tabular-nums',
+                            'h-7 rounded-md px-2 text-[11.5px] tabular-nums',
                             idx === safePreviewIdx
-                              ? 'border-primary bg-primary/10 text-foreground'
-                              : 'border-border bg-background text-muted-foreground',
+                              ? 'bg-muted text-foreground'
+                              : 'text-muted-foreground hover:bg-muted/50',
                           )}
                         >
                           #{idx + 1}
@@ -1666,12 +1665,12 @@ export function EasyModeParserEditor({
 
                 {activePreview.normalization && (
                   <div
-                    className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] tabular-nums"
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] tabular-nums"
                     data-testid="easy-mode-norm-badges"
                   >
                     {(activePreview.normalization.derived_fields?.length ?? 0) > 0 && (
                       <span
-                        className="px-1.5 py-0.5 rounded border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                        className="text-success"
                         title={`Auto-derived: ${activePreview.normalization.derived_fields.join(', ')}`}
                       >
                         +{activePreview.normalization.derived_fields.length} derived
@@ -1679,7 +1678,7 @@ export function EasyModeParserEditor({
                     )}
                     {(activePreview.normalization.cast_fields?.length ?? 0) > 0 && (
                       <span
-                        className="px-1.5 py-0.5 rounded border border-border bg-background text-foreground"
+                        className="text-foreground"
                         title={`Auto-cast: ${activePreview.normalization.cast_fields.join(', ')}`}
                       >
                         ~{activePreview.normalization.cast_fields.length} cast
@@ -1687,14 +1686,14 @@ export function EasyModeParserEditor({
                     )}
                     {(activePreview.normalization.spilled_to_unmapped?.length ?? 0) > 0 && (
                       <span
-                        className="px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                        className="text-warning"
                         title={`Moved to unmapped: ${activePreview.normalization.spilled_to_unmapped.join(', ')}`}
                       >
                         {activePreview.normalization.spilled_to_unmapped.length} -&gt; unmapped
                       </span>
                     )}
                     {(activePreview.normalization.added_profiles?.length ?? 0) > 0 && (
-                      <span className="px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
+                      <span className="text-muted-foreground">
                         profiles: {activePreview.normalization.added_profiles.join(', ')}
                       </span>
                     )}
@@ -1703,8 +1702,8 @@ export function EasyModeParserEditor({
               </div>
 
               <div className="grid gap-2 lg:grid-cols-2">
-                <div className="rounded border border-border bg-background overflow-hidden">
-                  <div className="px-2 py-1 border-b border-border bg-card/50 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                <div className="rounded-md border border-border overflow-hidden">
+                  <div className="px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground">
                     Raw sample
                   </div>
                   <CodeBlock
@@ -1715,12 +1714,12 @@ export function EasyModeParserEditor({
                     maxHeightClassName="max-h-56"
                   />
                 </div>
-                <div className="rounded border border-border bg-background overflow-hidden">
-                  <div className="px-2 py-1 border-b border-border bg-card/50 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                <div className="rounded-md border border-border overflow-hidden">
+                  <div className="px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground">
                     Normalized OCSF output
                   </div>
                   {activePreview.error ? (
-                    <pre className="p-2 font-mono text-[10.5px] text-destructive overflow-auto max-h-56 whitespace-pre-wrap">
+                    <pre className="p-2 font-mono text-[11.5px] text-destructive overflow-auto max-h-56 whitespace-pre-wrap">
                       {activePreview.error}
                     </pre>
                   ) : (

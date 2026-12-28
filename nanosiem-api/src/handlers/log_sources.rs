@@ -35,14 +35,14 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::health::deleted_sources::{self, SourceRemoval};
 use nanosiem_core::system_health::SystemHealthEvent;
-use nanosiem_core::log_sources::{
+use nanosiem_parsers::log_sources::{
     DeletedLogSource, LogSourceServiceError,
     DeploymentResult, IngestionHistoryPoint, LiveTestResult, LogSource, LogSourceDeployment,
     CollectorError, LogSourceHealth, LogSourceVersion, LogSourceWithDraftStatus, NewLogSource,
     ParserTestResult,
     UpdateLogSource, VrlDiagnostic, VrlValidationResult,
 };
-use nanosiem_core::parsers::vector_config_remote_delivery::{
+use nanosiem_parsers::parsers::vector_config_remote_delivery::{
     self as remote_delivery, DeliveryState, GenerationDelivery, GenerationDeliveryStatus,
     IngestHostDelivery,
 };
@@ -55,7 +55,7 @@ use utoipa::{IntoParams, ToSchema};
 use super::log_source_deploy_jobs::{run_deploy_job, DeployAudit, DeployOk, DeployWaitQuery};
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
-use nanosiem_core::log_sources::deploy_jobs::{DeployJob, DeployJobKind, DeployPhase};
+use nanosiem_parsers::log_sources::deploy_jobs::{DeployJob, DeployJobKind, DeployPhase};
 use std::sync::Arc;
 
 // Permission constants for log sources
@@ -255,22 +255,32 @@ pub async fn update_log_source(
             )
             .await;
     }
-    state.emit_audit(
-        AuditEvent::builder(AuditSource::LogSource, LOG_SOURCE_UPDATED)
-            .actor(Some(auth.user_id()), None)
-            .api_key(auth.api_key_id, auth.api_key_name.clone())
-            .resource(
-                "log_source",
-                Some(log_source.id),
-                Some(log_source.name.clone()),
-            )
-            .client_context(&client)
-            .details(serde_json::json!({
-                "monitoring": monitoring,
-                "health_alerts_left_open": flagged,
-            }))
-            .build(),
-    );
+    let auto_heal_change = (before.auto_heal_enabled != log_source.auto_heal_enabled).then(|| {
+        serde_json::json!({
+            "from": before.auto_heal_enabled,
+            "to": log_source.auto_heal_enabled,
+        })
+    });
+    let update_event = AuditEvent::builder(AuditSource::LogSource, LOG_SOURCE_UPDATED)
+        .actor(Some(auth.user_id()), None)
+        .api_key(auth.api_key_id, auth.api_key_name.clone())
+        .resource(
+            "log_source",
+            Some(log_source.id),
+            Some(log_source.name.clone()),
+        )
+        .client_context(&client)
+        .details(serde_json::json!({
+            "monitoring": monitoring,
+            "health_alerts_left_open": flagged,
+            "auto_heal_enabled": auto_heal_change,
+        }))
+        .build();
+    if before.auto_heal_enabled != log_source.auto_heal_enabled {
+        state.emit_audit_durable(update_event).await;
+    } else {
+        state.emit_audit(update_event);
+    }
 
     Ok(Json(log_source))
 }
@@ -379,7 +389,7 @@ async fn delete_and_audit(
                                 scope_denied.push((
                                     id,
                                     Err(LogSourceServiceError::RepositoryError(
-                                        nanosiem_core::log_sources::LogSourceRepositoryError::NotFound(
+                                        nanosiem_parsers::log_sources::LogSourceRepositoryError::NotFound(
                                             id.to_string(),
                                         ),
                                     )),
@@ -848,7 +858,7 @@ pub async fn deploy_log_source(
 
     let deploy_user_id = auth.user_id();
     let system_install = request.unattested_system_install;
-    let gate = nanosiem_core::log_sources::OcsfGateInput {
+    let gate = nanosiem_parsers::log_sources::OcsfGateInput {
         samples: request.ocsf_sample_logs,
         acknowledge_unattested: request.acknowledge_unattested
             || request.unattested_system_install,
@@ -871,7 +881,7 @@ pub async fn deploy_log_source(
         // NAN-5079: the full OCSF gate (first go-live only).
         let checked = state.log_source_service.ocsf_deploy_precheck(id, &gate).await?;
         let _ = gate_outcome.set(serde_json::json!({ "ocsf_gate": format!("{:?}", checked.outcome) }));
-        if checked.outcome == nanosiem_core::log_sources::OcsfGateOutcome::Unattested {
+        if checked.outcome == nanosiem_parsers::log_sources::OcsfGateOutcome::Unattested {
             audit_unattested_go_live(&state, &auth, &client, id, "deploy", system_install);
         }
         // A save between the check and the deploy must not go live unchecked.
@@ -889,7 +899,7 @@ pub async fn deploy_log_source(
                 crate::handlers::pipeline_sync::ServicePipelineSyncStore::new(&state.log_source_service);
             let expected_updated_at = Some(checked.revision);
             let expected_parser_sha256 = (checked.outcome
-                != nanosiem_core::log_sources::OcsfGateOutcome::NotRequired)
+                != nanosiem_parsers::log_sources::OcsfGateOutcome::NotRequired)
                 .then_some(checked.parser_sha256.as_str());
             let res = crate::handlers::pipeline_sync::deploy_nanostore_pipeline(
                 &sync_store,
@@ -1181,24 +1191,11 @@ pub async fn get_all_ingestion_history(
     let scope = auth.effective_viewer_scope();
     if let Some(ref nano) = state.nano_ocsf {
         let hours = params.hours.unwrap_or(24).clamp(1, 24 * 365);
-        let (counts, _) = nano
-            .for_tenant(auth.explicit_tenant_id())
-            .hourly_source_counts(None, hours, chrono::Utc::now(), &scope)
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let now = chrono::Utc::now();
+        let history = nano_ingestion_history(&scoped_nano, hours, now, &scope)
             .await
-            .map_err(|e| ApiError::InternalError(e.to_string()))?;
-        let mut history: Vec<IngestionHistoryPoint> = counts
-            .into_iter()
-            .map(|c| IngestionHistoryPoint {
-                source_type: c.route_key,
-                timestamp: c.hour,
-                count: c.events,
-            })
-            .collect();
-        history.sort_by(|a, b| {
-            a.timestamp
-                .cmp(&b.timestamp)
-                .then_with(|| a.source_type.cmp(&b.source_type))
-        });
+            .map_err(|e| ApiError::InternalError(e))?;
         return Ok(Json(history));
     }
 
@@ -1207,6 +1204,64 @@ pub async fn get_all_ingestion_history(
         .get_all_ingestion_history(params.hours, &scope)
         .await?;
     Ok(Json(history))
+}
+
+/// NAN-6187: NanoStore ingestion-history helper.
+///
+/// For `hours == 1` (used by the footer `events/min` readout), `hourly_source_counts`
+/// aligns `data_start` to `hour_floor(now) - 1h`, which includes the ENTIRE previous
+/// calendar hour plus the elapsed portion of the current hour (60–119 minutes of events,
+/// inflating `sum / 60` by up to ~2x — e.g. reporting 243 evt/min when the 24h chart
+/// peaked at 170). Using exact rolling `[now - 1h, now]` via `source_activity` matches
+/// ClickHouse's `bucket_start >= now() - INTERVAL 1 HOUR` and keeps footer `events/min`
+/// mathematically consistent with the 24h chart.
+pub(crate) async fn nano_ingestion_history(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    hours: i64,
+    now: chrono::DateTime<chrono::Utc>,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<IngestionHistoryPoint>, String> {
+    let hours = hours.clamp(1, 24 * 365);
+    if hours == 1 {
+        let nano_clone = std::sync::Arc::clone(nano);
+        let scope_clone = scope.clone();
+        let activity = tokio::task::spawn_blocking(move || {
+            nano_clone.source_activity(None, 1, &scope_clone, now)
+        })
+        .await
+        .map_err(|e| format!("source_activity worker failed: {e}"))?;
+        let bucket = nanosiem_core::log_sources::health_series::hour_floor(now);
+        let mut history: Vec<IngestionHistoryPoint> = activity
+            .into_iter()
+            .filter(|a| a.events_24h > 0)
+            .map(|a| IngestionHistoryPoint {
+                source_type: a.route_key,
+                timestamp: bucket,
+                count: i64::try_from(a.events_24h).unwrap_or(i64::MAX),
+            })
+            .collect();
+        history.sort_by(|a, b| a.source_type.cmp(&b.source_type));
+        return Ok(history);
+    }
+
+    let (counts, _) = nano
+        .hourly_source_counts(None, hours, now, scope)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut history: Vec<IngestionHistoryPoint> = counts
+        .into_iter()
+        .map(|c| IngestionHistoryPoint {
+            source_type: c.route_key,
+            timestamp: c.hour,
+            count: c.events,
+        })
+        .collect();
+    history.sort_by(|a, b| {
+        a.timestamp
+            .cmp(&b.timestamp)
+            .then_with(|| a.source_type.cmp(&b.source_type))
+    });
+    Ok(history)
 }
 
 /// Namespace validation request
@@ -1285,14 +1340,14 @@ pub async fn validate_vrl(
     ensure_permission(&auth, LOG_SOURCES_VIEW).map_err(IntoResponse::into_response)?;
     // NAN-5400: a view-only caller's draft compiles only in the bounded
     // parser-test worker, under the same per-principal admission as tests.
-    let permit = nanosiem_core::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
+    let permit = nanosiem_parsers::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
         .await
         .map_err(refused)?;
     let service = state.log_source_service.clone();
     let vrl_code = request.vrl_code;
     let result = run_admitted(
         permit,
-        nanosiem_core::parsers::test_sandbox::admitted(async move {
+        nanosiem_parsers::parsers::test_sandbox::admitted(async move {
             service.validate_vrl_isolated(&vrl_code).await
         }),
     )
@@ -1360,7 +1415,7 @@ pub async fn test_vrl(
     check_test_sample(&request.sample_log).map_err(IntoResponse::into_response)?;
     // NAN-5396: the replica's one parser-test admission, per principal,
     // before any validation, compile or query work.
-    let permit = nanosiem_core::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
+    let permit = nanosiem_parsers::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
         .await
         .map_err(refused)?;
 
@@ -1370,7 +1425,7 @@ pub async fn test_vrl(
     let vrl_code = request.vrl_code.clone();
     let extension_vrl = request.extension_vrl.clone();
     let sample_log = request.sample_log.clone();
-    let mut result = run_admitted(permit, nanosiem_core::parsers::test_sandbox::admitted(async move {
+    let mut result = run_admitted(permit, nanosiem_parsers::parsers::test_sandbox::admitted(async move {
         if validate_ocsf && !auto_normalize {
             service
                 .test_vrl_chain_ocsf(&vrl_code, extension_vrl.as_deref(), &sample_log)
@@ -1432,7 +1487,7 @@ fn apply_auto_normalize_and_ocsf_validation(
             .map(|m| m.len() as u32)
             .unwrap_or(0);
         if validate_ocsf {
-            let validation = nanosiem_core::parsers::validate_ocsf_event(output);
+            let validation = nanosiem_parsers::parsers::validate_ocsf_event(output);
             if !validation.valid {
                 let summary = validation
                     .errors
@@ -1530,7 +1585,7 @@ pub async fn test_vrl_batch(
 
     // Acquire ONE parser-test admission permit for the entire batch so the VRL
     // parser compiles once across all samples without tripping per-user limits.
-    let permit = nanosiem_core::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
+    let permit = nanosiem_parsers::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
         .await
         .map_err(refused)?;
 
@@ -1542,7 +1597,7 @@ pub async fn test_vrl_batch(
     let samples = request.samples;
     let mut results = run_admitted(
         permit,
-        nanosiem_core::parsers::test_sandbox::admitted(async move {
+        nanosiem_parsers::parsers::test_sandbox::admitted(async move {
             service
                 .test_vrl_chain_batch(
                     &vrl_code,
@@ -1576,7 +1631,14 @@ fn parser_test_error(error: LogSourceServiceError) -> Response {
     }
 }
 
-/// Test VRL against real events from ClickHouse
+/// Maximum events returned by `POST /api/log-sources/test-live` (NAN-6202).
+pub const MAX_TEST_VRL_LIVE_LIMIT: usize = 50;
+
+fn clamp_test_vrl_live_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(10).clamp(1, MAX_TEST_VRL_LIVE_LIMIT)
+}
+
+/// Test VRL against real events from NanoStore or ClickHouse
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct TestVrlLiveRequest {
     /// The new/edited VRL code to test
@@ -1584,8 +1646,12 @@ pub struct TestVrlLiveRequest {
     /// The currently deployed VRL code (for comparison). If omitted, only the new parse is returned.
     pub current_vrl: Option<String>,
     pub source_type: String,
-    /// Number of events to test (default 10, max 20)
+    /// Number of events to test (default 10, max 50)
     pub limit: Option<usize>,
+    /// When true, constrain the fetch to recent events that landed on Base Event
+    /// (`class_uid=0`) or carry a truthy/reason `unmapped.parse_fallback` marker (NAN-6202).
+    #[serde(default)]
+    pub unmatched_only: bool,
 }
 
 /// Test VRL against real events
@@ -1632,18 +1698,19 @@ async fn test_vrl_live_inner(
     ensure_permission(&auth, nanosiem_core::auth::permissions::SEARCH_EXECUTE).map_err(api)?;
     // NAN-5396: the replica's one parser-test admission, per principal,
     // before any validation, compile or query work.
-    let permit = nanosiem_core::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
+    let permit = nanosiem_parsers::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
         .await
         .map_err(refused)?;
 
-    let limit = request.limit.unwrap_or(10).clamp(1, 20);
+    let limit = clamp_test_vrl_live_limit(request.limit);
+    let unmatched_only = request.unmatched_only;
     let service = state.log_source_service.clone();
     let scope = auth.effective_viewer_scope();
     let nano = state
         .nano_ocsf
         .as_ref()
         .map(|n| n.for_tenant(auth.explicit_tenant_id()));
-    let results = run_admitted(permit, nanosiem_core::parsers::test_sandbox::admitted(async move {
+    let results = run_admitted(permit, nanosiem_parsers::parsers::test_sandbox::admitted(async move {
         if let Some(nano) = nano {
             test_vrl_live_nanostore(
                 &nano,
@@ -1652,16 +1719,18 @@ async fn test_vrl_live_inner(
                 request.current_vrl.as_deref(),
                 &request.source_type,
                 limit,
+                unmatched_only,
                 &scope,
             )
             .await
         } else {
             service
-                .test_vrl_live(
+                .test_vrl_live_filtered(
                     &request.vrl_code,
                     request.current_vrl.as_deref(),
                     &request.source_type,
                     limit,
+                    unmatched_only,
                     &scope,
                 )
                 .await
@@ -1672,59 +1741,195 @@ async fn test_vrl_live_inner(
     Ok(Json(results))
 }
 
-/// Extract the best raw sample representation from a `nanostore` OCSF event row:
-/// prefers `raw_data`, then `message`, falling back to the compact JSON event.
-pub(crate) fn extract_nanostore_sample_text(row: &serde_json::Value) -> Option<String> {
-    if let Some(raw) = row
-        .get("raw_data")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(raw.to_string());
+/// Reconstruct a nested JSON object from `unmapped.*` flattened OCSF keys (and/or
+/// a nested `unmapped` object) when neither `raw_data` nor `message` is present,
+/// preventing double-wrapped `unmapped.unmapped.*` samples during Test Lab runs (`NAN-6201`).
+fn unflatten_unmapped_fields(row: &serde_json::Value) -> Option<serde_json::Value> {
+    const MAX_NESTING_DEPTH: usize = 16;
+
+    fn insert_dotted(
+        target: &mut serde_json::Map<String, serde_json::Value>,
+        path: &str,
+        value: serde_json::Value,
+    ) {
+        let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() || parts.len() > MAX_NESTING_DEPTH {
+            return;
+        }
+        let mut cursor = target;
+        for segment in &parts[..parts.len() - 1] {
+            let entry = cursor
+                .entry((*segment).to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            match entry {
+                serde_json::Value::Object(map) => cursor = map,
+                // Avoid overwriting an existing scalar collision.
+                _ => return,
+            }
+        }
+        let leaf = parts[parts.len() - 1];
+        cursor.entry(leaf.to_string()).or_insert(value);
     }
-    if let Some(msg) = row
-        .get("message")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(msg.to_string());
+
+    let obj = row.as_object()?;
+    let mut out = serde_json::Map::new();
+
+    if let Some(serde_json::Value::Object(unmapped_obj)) = obj.get("unmapped") {
+        for (k, v) in unmapped_obj {
+            if !v.is_null() {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in obj {
+        if let Some(rest) = k.strip_prefix("unmapped.") {
+            if !v.is_null() {
+                insert_dotted(&mut out, rest, v.clone());
+            }
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(out))
+    }
+}
+
+fn has_meaningful_json_field(row: &serde_json::Value) -> bool {
+    match row {
+        serde_json::Value::Object(map) => map.values().any(|v| match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(m) => !m.is_empty(),
+            _ => true,
+        }),
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Null => false,
+        _ => true,
+    }
+}
+
+fn is_indexed_nanostore_ocsf_row(row: &serde_json::Value) -> bool {
+    let Some(map) = row.as_object() else {
+        return false;
+    };
+    if !map.get("class_uid").is_some_and(serde_json::Value::is_number) {
+        return false;
+    }
+    map.contains_key("metadata.log_source")
+        || map.contains_key("metadata.version")
+        || map.contains_key("source_type")
+        || map.contains_key("event_time_ms")
+        || map.keys().any(|k| k.starts_with("unmapped."))
+}
+
+/// Extract the best raw sample representation from a `nanostore` OCSF event row:
+/// prefers `raw_data` (top-level or nested under `event`), then `message`
+/// (top-level or under `event`), then reconstructed nested JSON from `unmapped.*`
+/// (avoiding double-wrapped OCSF fallback rows), and NEVER serializes an
+/// already-indexed NanoStore OCSF row (`class_uid` + `source_type`/`metadata.log_source`)
+/// as a raw wire sample (`NAN-6201`).
+pub(crate) fn extract_nanostore_sample_text(row: &serde_json::Value) -> Option<String> {
+    let pick_str = |val: Option<&serde_json::Value>| -> Option<String> {
+        val.and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(raw) = pick_str(row.get("raw_data")) {
+        return Some(raw);
+    }
+    if let Some(raw) = pick_str(row.get("event").and_then(|e| e.get("raw_data"))) {
+        return Some(raw);
+    }
+    if let Some(msg) = pick_str(row.get("message")) {
+        return Some(msg);
+    }
+    if let Some(msg) = pick_str(row.get("event").and_then(|e| e.get("message"))) {
+        return Some(msg);
+    }
+    // Only reconstruct nested vendor JSON from `unmapped.*` on non-indexed rows
+    // or `class_uid == 0` AutoOCSF fallback rows; an already-parsed `class_uid > 0`
+    // row without `raw_data`/`message` must NOT emit a 1-field overflow fragment (P2-4).
+    let allow_unmapped_unflatten = !is_indexed_nanostore_ocsf_row(row)
+        || row.get("class_uid").and_then(serde_json::Value::as_u64) == Some(0);
+    if allow_unmapped_unflatten {
+        if let Some(unmapped) = unflatten_unmapped_fields(row) {
+            if let Ok(serialized) = serde_json::to_string(&unmapped) {
+                if !serialized.is_empty() {
+                    return Some(serialized);
+                }
+            }
+        }
+    }
+    if is_indexed_nanostore_ocsf_row(row) || !has_meaningful_json_field(row) {
+        return None;
     }
     serde_json::to_string(row).ok().filter(|s| !s.is_empty())
 }
 
-/// Fetch recent raw sample events for `source_type` from `nanostore` over the
-/// last 24 hours, strictly honoring the caller's per-source RBAC [`ScopeSet`].
-///
-/// A denied `source_type` yields zero rows and returns the same "No events found"
-/// error as an empty source (no existence oracle).
-pub(crate) async fn fetch_nanostore_recent_samples(
-    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
-    source_type: &str,
-    limit: usize,
-    scope: &nanosiem_core::auth::ScopeSet,
-) -> Result<Vec<String>, LogSourceServiceError> {
-    fetch_nanostore_recent_samples_for_keys(nano, &[source_type], limit, scope).await
-}
-
 /// Fetch recent raw sample events across all `route_keys` aliases of a log source
 /// using OCSF `metadata.log_source="..." OR ...` from `nano/spool` over the last 24h.
+///
+/// Explicitly projects `raw_data, message` via `| table raw_data, message` because
+/// Gear-1 deliberately omits `raw_data` on bare `SELECT *` queries (`NAN-6201`).
+/// Falls back to the full row query only when matching rows exist without `raw_data`
+/// or `message` populated.
 pub(crate) async fn fetch_nanostore_recent_samples_for_keys(
     nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
     route_keys: &[&str],
     limit: usize,
     scope: &nanosiem_core::auth::ScopeSet,
 ) -> Result<Vec<String>, LogSourceServiceError> {
-    let limit = limit.clamp(1, 100);
-    let query = nanostore_samples_query(route_keys);
-    if query.is_empty() {
+    fetch_nanostore_recent_samples_for_keys_filtered(nano, route_keys, limit, false, scope).await
+}
+
+/// [`fetch_nanostore_recent_samples_for_keys`] with optional unmatched/fallback filtering (`NAN-6202`).
+pub(crate) async fn fetch_nanostore_recent_samples_for_keys_filtered(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    route_keys: &[&str],
+    limit: usize,
+    unmatched_only: bool,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<String>, LogSourceServiceError> {
+    fetch_nanostore_recent_samples_for_keys_bounded(
+        nano,
+        route_keys,
+        limit.clamp(1, 100),
+        unmatched_only,
+        unmatched_only,
+        scope,
+    )
+    .await
+}
+
+/// Bounded 24h raw-log sample fetcher across `route_keys` (up to `500` rows, `NAN-6207`).
+///
+/// When `allow_empty` is `true`, returns `Ok(Vec::new())` when 0 matching events exist in the
+/// last 24 hours (preventing HTTP 500 on `test-live` and cold-start `/forge/samples` fallback);
+/// when `allow_empty` is `false`, preserves `InvalidSourceType("No events found ...")` for
+/// callers such as `POST /api/pipelines/{id}/samples` that intentionally map empty to HTTP 404.
+pub(crate) async fn fetch_nanostore_recent_samples_for_keys_bounded(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    route_keys: &[&str],
+    limit: usize,
+    unmatched_only: bool,
+    allow_empty: bool,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<String>, LogSourceServiceError> {
+    let limit = limit.clamp(1, 500);
+    let base_query = nanostore_samples_query_filtered(route_keys, unmatched_only);
+    if base_query.is_empty() {
         // Never an unfiltered read: a blank key would match every source.
         return Err(LogSourceServiceError::InvalidSourceType(
             "metadata.log_source is required to fetch recent samples".to_string(),
         ));
     }
+    let raw_query = nanostore_raw_samples_query_filtered(route_keys, unmatched_only);
     let now = chrono::Utc::now();
     let start = now - chrono::Duration::hours(24);
-    let request = nanosiem_core::search::SearchRequest {
+    let make_request = |query: String| nanosiem_core::search::SearchRequest {
         query,
         time_range: nanosiem_core::search::TimeRangeInput::new(start, now),
         limit: Some(limit),
@@ -1740,21 +1945,48 @@ pub(crate) async fn fetch_nanostore_recent_samples_for_keys(
         dataset: None,
     };
 
-    let response = nano.execute_search(&request, scope).await.map_err(|e| {
-        LogSourceServiceError::InvalidVrl(format!(
-            "Failed to fetch recent sample events from nano/spool: {}",
-            e
-        ))
-    })?;
+    let response = nano
+        .execute_search(&make_request(raw_query), scope)
+        .await
+        .map_err(|e| {
+            LogSourceServiceError::InvalidVrl(format!(
+                "Failed to fetch recent sample events from nano/spool: {}",
+                e
+            ))
+        })?;
 
-    let samples: Vec<String> = response
+    let mut samples: Vec<String> = response
         .results
         .iter()
         .filter_map(extract_nanostore_sample_text)
         .take(limit)
         .collect();
 
+    // If events exist for this source but none stored `raw_data` or `message`, fall
+    // back to the full row query so `extract_nanostore_sample_text` can reconstruct
+    // nested JSON from `unmapped.*` (or fall back to the structured row).
+    if samples.is_empty() && !response.results.is_empty() {
+        let fallback_response = nano
+            .execute_search(&make_request(base_query), scope)
+            .await
+            .map_err(|e| {
+                LogSourceServiceError::InvalidVrl(format!(
+                    "Failed to fetch recent sample events from nano/spool: {}",
+                    e
+                ))
+            })?;
+        samples = fallback_response
+            .results
+            .iter()
+            .filter_map(extract_nanostore_sample_text)
+            .take(limit)
+            .collect();
+    }
+
     if samples.is_empty() {
+        if allow_empty {
+            return Ok(Vec::new());
+        }
         let label = route_keys
             .iter()
             .map(|k| k.trim())
@@ -1770,42 +2002,124 @@ pub(crate) async fn fetch_nanostore_recent_samples_for_keys(
     Ok(samples)
 }
 
-/// The OCSF nPL filter for recent samples of one or more route keys:
-/// `metadata.log_source="a" OR metadata.log_source="b"`. Empty and duplicate
-/// keys are dropped; values are quote-escaped.
-pub(crate) fn nanostore_samples_query(route_keys: &[&str]) -> String {
+fn nanostore_sample_clauses(route_keys: &[&str]) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     route_keys
         .iter()
         .map(|k| k.trim())
         .filter(|k| !k.is_empty() && seen.insert(k.to_lowercase()))
         .map(|k| {
-            let escaped = k.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("metadata.log_source=\"{escaped}\"")
+            format!(
+                "metadata.log_source={}",
+                nanosiem_core::query::pretty_print::npl_quoted_literal(k)
+            )
         })
-        .collect::<Vec<_>>()
-        .join(" OR ")
+        .collect()
+}
+
+const NANOSTORE_UNMATCHED_FILTER: &str =
+    r#"(class_uid=0 OR (unmapped.parse_fallback=* AND unmapped.parse_fallback!=false AND unmapped.parse_fallback!="0"))"#;
+
+/// The OCSF nPL filter for recent samples of one or more route keys:
+/// `metadata.log_source="a" OR metadata.log_source="b"`. Empty and duplicate
+/// keys are dropped; values are quoted via canonical `npl_quoted_literal` so
+/// quotes, pipes, and OR operators cannot break out of the literal (`NAN-6201`).
+pub(crate) fn nanostore_samples_query(route_keys: &[&str]) -> String {
+    nanostore_samples_query_filtered(route_keys, false)
+}
+
+/// [`nanostore_samples_query`] with optional unmatched/fallback constraint (`NAN-6202`).
+pub(crate) fn nanostore_samples_query_filtered(
+    route_keys: &[&str],
+    unmatched_only: bool,
+) -> String {
+    let clauses = nanostore_sample_clauses(route_keys);
+    if clauses.is_empty() {
+        return String::new();
+    }
+    let base = clauses.join(" OR ");
+    if !unmatched_only {
+        return base;
+    }
+    if clauses.len() > 1 {
+        format!("({base}) AND {NANOSTORE_UNMATCHED_FILTER}")
+    } else {
+        format!("{base} AND {NANOSTORE_UNMATCHED_FILTER}")
+    }
+}
+
+/// The OCSF nPL query projecting `raw_data, message` for live sample fetching
+/// (`NAN-6201`: Gear-1 excludes `raw_data` from bare `SELECT *` queries unless
+/// explicitly named in a projection stage).
+pub(crate) fn nanostore_raw_samples_query(route_keys: &[&str]) -> String {
+    nanostore_raw_samples_query_filtered(route_keys, false)
+}
+
+/// [`nanostore_raw_samples_query`] with optional unmatched/fallback constraint (`NAN-6202`).
+pub(crate) fn nanostore_raw_samples_query_filtered(
+    route_keys: &[&str],
+    unmatched_only: bool,
+) -> String {
+    let clauses = nanostore_sample_clauses(route_keys);
+    if clauses.is_empty() {
+        return String::new();
+    }
+    let base = clauses.join(" OR ");
+    if unmatched_only {
+        if clauses.len() > 1 {
+            format!("({base}) AND {NANOSTORE_UNMATCHED_FILTER} | table raw_data, message")
+        } else {
+            format!("{base} AND {NANOSTORE_UNMATCHED_FILTER} | table raw_data, message")
+        }
+    } else if clauses.len() > 1 {
+        format!("({base}) | table raw_data, message")
+    } else {
+        format!("{base} | table raw_data, message")
+    }
 }
 
 async fn test_vrl_live_nanostore(
     nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
-    service: &nanosiem_core::log_sources::LogSourceService,
+    service: &nanosiem_parsers::log_sources::LogSourceService,
     new_vrl: &str,
     current_vrl: Option<&str>,
     source_type: &str,
     limit: usize,
+    unmatched_only: bool,
     scope: &nanosiem_core::auth::ScopeSet,
 ) -> Result<Vec<LiveTestResult>, LogSourceServiceError> {
-    let samples = fetch_nanostore_recent_samples(nano, source_type, limit.clamp(1, 20), scope).await?;
+    let samples = fetch_nanostore_recent_samples_for_keys_bounded(
+        nano,
+        &[source_type],
+        limit.clamp(1, MAX_TEST_VRL_LIVE_LIMIT),
+        unmatched_only,
+        true,
+        scope,
+    )
+    .await?;
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    let samples = nanosiem_parsers::log_sources::service::bound_live_test_samples(samples);
     let distinct_current = current_vrl.filter(|vrl| !vrl.trim().is_empty() && *vrl != new_vrl);
 
+    // Single-compile batch evaluation over all fetched samples (up to 50) with
+    // full OCSF validation so large live tests stay fast and well within the
+    // interactive request deadline (NAN-6202).
+    let new_parses = service
+        .test_vrl_chain_batch(new_vrl, None, &samples, true)
+        .await?;
+    let current_parses = match distinct_current {
+        Some(vrl) => Some(service.test_vrl_chain_batch(vrl, None, &samples, true).await?),
+        None => None,
+    };
+
     let mut results = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let new_parse = service.test_vrl_chain_ocsf(new_vrl, None, &sample).await?;
-        let current_parse = match distinct_current {
-            Some(vrl) => Some(service.test_vrl_chain_ocsf(vrl, None, &sample).await?),
-            None => None,
-        };
+    for (idx, (sample, new_parse)) in samples.into_iter().zip(new_parses).enumerate() {
+        let current_parse = current_parses
+            .as_ref()
+            .and_then(|parses| parses.get(idx))
+            .cloned();
         results.push(LiveTestResult {
             input: sample,
             new_parse,
@@ -1816,7 +2130,7 @@ async fn test_vrl_live_nanostore(
 }
 
 /// Retry-After for a refused parser test.
-const PARSER_TEST_RETRY_AFTER_SECS: u64 = nanosiem_core::parsers::test_sandbox::RETRY_AFTER_SECONDS;
+const PARSER_TEST_RETRY_AFTER_SECS: u64 = nanosiem_parsers::parsers::test_sandbox::RETRY_AFTER_SECONDS;
 
 /// Largest raw `sample_log` accepted by test-vrl. Real events are tens of KiB.
 pub const MAX_TEST_SAMPLE_BYTES: usize = 1024 * 1024;
@@ -2138,7 +2452,7 @@ pub async fn publish_log_source(
         if let Some(expected) = request.expected_updated_at {
             if source.updated_at != expected {
                 return Err(LogSourceServiceError::RepositoryError(
-                    nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(id),
+                    nanosiem_parsers::log_sources::LogSourceRepositoryError::StaleVersion(id),
                 )
                 .into());
             }
@@ -2155,7 +2469,7 @@ pub async fn publish_log_source(
             enforce_data_source_limit(&state).await?;
         }
     }
-    let gate = nanosiem_core::log_sources::OcsfGateInput {
+    let gate = nanosiem_parsers::log_sources::OcsfGateInput {
         samples: request.ocsf_sample_logs,
         acknowledge_unattested: request.acknowledge_unattested,
     };
@@ -2186,7 +2500,7 @@ pub async fn publish_log_source(
         let _ = gate_outcome.set(serde_json::json!({ "ocsf_gate": format!("{:?}", checked.outcome) }));
         // Audited at the acknowledgement itself: once the job creates the
         // version it is active even if its deploy then fails.
-        if checked.outcome == nanosiem_core::log_sources::OcsfGateOutcome::Unattested {
+        if checked.outcome == nanosiem_parsers::log_sources::OcsfGateOutcome::Unattested {
             audit_unattested_go_live(&state, &auth, &client, id, "publish", false);
         }
         let result = if state.nano_ocsf.is_some() {
@@ -2417,10 +2731,10 @@ pub async fn get_log_source_draft_status(
         ExpectedRevision,
         PublishLogSourceRequest,
         DeployLogSourceRequest,
-        nanosiem_core::log_sources::OcsfAttestationStatus,
-        nanosiem_core::log_sources::OcsfAttestationState,
-        nanosiem_core::parsers::OcsfValidationResult,
-        nanosiem_core::parsers::OcsfValidationDiagnostic,
+        nanosiem_parsers::log_sources::OcsfAttestationStatus,
+        nanosiem_parsers::log_sources::OcsfAttestationState,
+        nanosiem_parsers::parsers::OcsfValidationResult,
+        nanosiem_parsers::parsers::OcsfValidationDiagnostic,
         ToggleRequest,
         BulkDeleteLogSourcesRequest,
         BulkDeleteLogSourcesResponse,
@@ -2506,10 +2820,13 @@ mod f036_scope_tests {
 
     #[test]
     fn nanostore_samples_query_is_ocsf_and_ors_every_key() {
-        assert_eq!(nanostore_samples_query(&["pan_traffic"]), r#"metadata.log_source="pan_traffic""#);
+        assert_eq!(
+            nanostore_samples_query(&["pan_traffic"]),
+            r#"metadata.log_source="pan_traffic""#
+        );
         assert_eq!(
             nanostore_samples_query(&["a", " A ", "", "b\"x"]),
-            r#"metadata.log_source="a" OR metadata.log_source="b\"x""#
+            r#"metadata.log_source="a" OR metadata.log_source='b"x'"#
         );
         assert!(!nanostore_samples_query(&["x"]).contains("source_type="));
         assert_eq!(nanostore_samples_query(&["  "]), "");
@@ -2651,6 +2968,496 @@ mod f036_scope_tests {
         assert!(!failed.success);
         assert!(failed.schema_validation.is_none());
         assert_eq!(failed.error.as_deref(), Some("compile error"));
+    }
+
+    #[test]
+    fn nanostore_raw_samples_query_projects_raw_data_and_wraps_or_predicates() {
+        assert_eq!(
+            nanostore_raw_samples_query(&["gcp_logging"]),
+            r#"metadata.log_source="gcp_logging" | table raw_data, message"#
+        );
+        assert_eq!(
+            nanostore_raw_samples_query(&["gcp_logging", "gcp_audit"]),
+            r#"(metadata.log_source="gcp_logging" OR metadata.log_source="gcp_audit") | table raw_data, message"#
+        );
+        // Single key containing literal " OR " must NOT be spuriously parenthesized.
+        assert_eq!(
+            nanostore_raw_samples_query(&["foo OR bar"]),
+            r#"metadata.log_source="foo OR bar" | table raw_data, message"#
+        );
+        assert_eq!(nanostore_raw_samples_query(&["  "]), "");
+
+        // P1-4: quote/OR/pipe injection payloads MUST stay trapped inside one literal
+        // and produce a single `| table raw_data, message` command in both nPL parsers.
+        for payload in [
+            r#"x" OR class_uid>=0 OR y=""#,
+            r#"x" | eval raw_data="injected" | where a=""#,
+            r#"x"' | eval raw_data="injected""#,
+            "foo OR bar",
+        ] {
+            let q = nanostore_raw_samples_query(&[payload]);
+            let parsed_core = nanosiem_core::query::parse_query(&q)
+                .unwrap_or_else(|e| panic!("core parse_query failed for `{q}`: {e:?}"));
+            match parsed_core {
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    assert!(
+                        matches!(command, nanosiem_core::query::Command::Table { .. }),
+                        "expected single `| table` stage for `{q}`, got: {command:?}"
+                    );
+                    assert!(
+                        matches!(
+                            source.as_ref(),
+                            nanosiem_core::query::Query::Search(
+                                nanosiem_core::query::SearchExpr::FieldFilter { ref field, .. }
+                            ) if field == "metadata.log_source"
+                        ),
+                        "injected OR/pipe/comparison escaped literal in core parser for `{q}`: {source:?}"
+                    );
+                }
+                other => panic!("expected single piped query for `{q}`, got: {other:?}"),
+            }
+            let parsed_spool = nano_spool::query::npl::parse_npl(&q)
+                .unwrap_or_else(|e| panic!("nano-spool parse_npl failed for `{q}`: {e:?}"));
+            assert_eq!(
+                parsed_spool.stages.len(),
+                1,
+                "injected pipe stage escaped literal in nano-spool parser for `{q}`"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_nanostore_sample_text_prefers_raw_data_and_unflattens_unmapped_fallback() {
+        // 1. Top-level raw_data wins over message and flattened fields.
+        let with_raw = serde_json::json!({
+            "raw_data": r#"{"logName":"projects/demo/logs/vpc","severity":"INFO"}"#,
+            "message": "summary",
+            "class_uid": 0
+        });
+        assert_eq!(
+            extract_nanostore_sample_text(&with_raw).as_deref(),
+            Some(r#"{"logName":"projects/demo/logs/vpc","severity":"INFO"}"#)
+        );
+
+        // 2. Nested event.raw_data is also picked before message.
+        let nested_raw = serde_json::json!({
+            "event": { "raw_data": "{\"nested\":true}" },
+            "message": "summary"
+        });
+        assert_eq!(
+            extract_nanostore_sample_text(&nested_raw).as_deref(),
+            Some("{\"nested\":true}")
+        );
+
+        // 3. When raw_data & message are absent, flattened unmapped.* is reconstructed
+        // into nested vendor JSON instead of double-wrapping OCSF metadata + unmapped.*.
+        let flattened = serde_json::json!({
+            "activity_id": 0,
+            "class_uid": 0,
+            "unmapped.jsonPayload.connection.dest_ip": "10.0.0.5",
+            "unmapped.jsonPayload.connection.dest_port": 443,
+            "unmapped.severity": "INFO"
+        });
+        let reconstructed: serde_json::Value =
+            serde_json::from_str(&extract_nanostore_sample_text(&flattened).unwrap()).unwrap();
+        assert_eq!(reconstructed["jsonPayload"]["connection"]["dest_ip"], "10.0.0.5");
+        assert_eq!(reconstructed["jsonPayload"]["connection"]["dest_port"], 443);
+        assert_eq!(reconstructed["severity"], "INFO");
+        assert!(reconstructed.get("class_uid").is_none());
+        assert!(reconstructed.get("unmapped").is_none());
+
+        // 4. Null-only projection row returns None (never "{}").
+        let empty_proj = serde_json::json!({ "raw_data": null, "message": "   " });
+        assert_eq!(extract_nanostore_sample_text(&empty_proj), None);
+
+        // 5. Already-indexed NanoStore OCSF row with NO raw_data/message/unmapped.* returns None
+        //    instead of serializing the indexed OCSF row as a raw wire sample!
+        let indexed_ocsf_zero = serde_json::json!({
+            "class_uid": 0,
+            "activity_id": 0,
+            "metadata.log_source": "gcp_logging",
+            "source_type": "gcp_logging"
+        });
+        assert_eq!(extract_nanostore_sample_text(&indexed_ocsf_zero), None);
+
+        // 6. P2-4: Already-parsed `class_uid > 0` row without `raw_data`/`message` must NOT
+        //    unflatten an overflow `unmapped.*` fragment as a fake full raw log!
+        let parsed_ocsf_overflow = serde_json::json!({
+            "class_uid": 6003,
+            "activity_id": 1,
+            "metadata.log_source": "gcp_logging",
+            "unmapped.extra_tag": "fragment_only"
+        });
+        assert_eq!(extract_nanostore_sample_text(&parsed_ocsf_overflow), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_nanostore_recent_samples_returns_real_raw_data_on_gear1_segment() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_search::NanoOcsfBackend;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(5)).timestamp_millis();
+        let stid = deterministic_source_type_id("gcp_logging");
+
+        let raw_gcp_older = r#"{"insertId":"old-1","logName":"projects/p/logs/vpc","jsonPayload":{"connection":{"dest_ip":"10.0.0.1","dest_port":80}},"severity":"INFO"}"#;
+        let raw_gcp_newer = r#"{"insertId":"new-2","logName":"projects/p/logs/vpc","jsonPayload":{"connection":{"dest_ip":"10.0.0.2","dest_port":443}},"severity":"WARNING"}"#;
+
+        let make_rec = |offset_ms: i64, rand: u64, raw: &str, dest_ip: &str| {
+            let payload = serde_json::json!({
+                "class_uid": 0,
+                "activity_id": 0,
+                "time": base_ms + offset_ms,
+                "metadata": { "log_source": "gcp_logging" },
+                "raw_data": raw,
+                "unmapped": {
+                    "jsonPayload": { "connection": { "dest_ip": dest_ip } }
+                }
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(base_ms + offset_ms, 0, 1, rand),
+                event_time_ms: base_ms + offset_ms,
+                ingest_time_ms: base_ms + offset_ms + 5,
+                class_uid: 0,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: "gcp_logging".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("seg_gcp.seg"),
+            vec![
+                make_rec(1_000, 1, raw_gcp_older, "10.0.0.1"),
+                make_rec(5_000, 2, raw_gcp_newer, "10.0.0.2"),
+            ],
+            WriterConfig {
+                segment_id: "seg_gcp".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_gcp.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(NanoOcsfBackend::open(dir.path()).unwrap());
+        let samples = fetch_nanostore_recent_samples_for_keys(
+            &nano,
+            &["gcp_logging"],
+            5,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("must return raw_data samples from Gear-1 segment");
+
+        assert_eq!(samples.len(), 2);
+        // Newest-first ordering preserved and exact raw_data returned (NOT flattened OCSF JSON!).
+        assert_eq!(samples[0], raw_gcp_newer);
+        assert_eq!(samples[1], raw_gcp_older);
+        assert!(
+            !samples[0].contains("\"unmapped."),
+            "must never return flattened OCSF unmapped.* keys as raw sample: {}",
+            samples[0]
+        );
+    }
+
+    #[test]
+    fn nanostore_unmatched_samples_query_parses_cleanly_and_blocks_injection() {
+        assert_eq!(
+            nanostore_samples_query_filtered(&["gcp_logging"], true),
+            format!(r#"metadata.log_source="gcp_logging" AND {NANOSTORE_UNMATCHED_FILTER}"#)
+        );
+        assert_eq!(
+            nanostore_samples_query_filtered(&["gcp_logging", "gcp_audit"], true),
+            format!(r#"(metadata.log_source="gcp_logging" OR metadata.log_source="gcp_audit") AND {NANOSTORE_UNMATCHED_FILTER}"#)
+        );
+        assert_eq!(
+            nanostore_raw_samples_query_filtered(&["gcp_logging"], true),
+            format!(r#"metadata.log_source="gcp_logging" AND {NANOSTORE_UNMATCHED_FILTER} | table raw_data, message"#)
+        );
+        assert_eq!(
+            nanostore_raw_samples_query_filtered(&["gcp_logging", "gcp_audit"], true),
+            format!(r#"(metadata.log_source="gcp_logging" OR metadata.log_source="gcp_audit") AND {NANOSTORE_UNMATCHED_FILTER} | table raw_data, message"#)
+        );
+        assert_eq!(nanostore_raw_samples_query_filtered(&["  "], true), "");
+
+        // Verify both nPL parsers accept single-key, multi-key, and injection payloads
+        // with exactly one `| table` stage and the source literal safely trapped.
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["gcp_logging"],
+            vec!["gcp_logging", "gcp_audit"],
+            vec![r#"x" OR class_uid>=0 OR y=""#],
+            vec![r#"x" | eval raw_data="injected" | where a=""#],
+            vec![r#"x"' | eval raw_data="injected""#],
+            vec!["foo OR bar"],
+        ];
+        for keys in cases {
+            let q = nanostore_raw_samples_query_filtered(&keys, true);
+            let parsed_core = nanosiem_core::query::parse_query(&q)
+                .unwrap_or_else(|e| panic!("core parse_query failed for `{q}`: {e:?}"));
+            match parsed_core {
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    assert!(
+                        matches!(command, nanosiem_core::query::Command::Table { .. }),
+                        "expected single `| table` stage for `{q}`, got: {command:?}"
+                    );
+                    assert!(
+                        matches!(
+                            source.as_ref(),
+                            nanosiem_core::query::Query::Search(
+                                nanosiem_core::query::SearchExpr::And(_, _)
+                            )
+                        ),
+                        "expected top-level AND search expr for `{q}`, got: {source:?}"
+                    );
+                }
+                other => panic!("expected single piped query for `{q}`, got: {other:?}"),
+            }
+            let parsed_spool = nano_spool::query::npl::parse_npl(&q)
+                .unwrap_or_else(|e| panic!("nano-spool parse_npl failed for `{q}`: {e:?}"));
+            assert_eq!(
+                parsed_spool.stages.len(),
+                1,
+                "injected pipe stage escaped literal in nano-spool parser for `{q}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_vrl_live_request_defaults_and_limit_clamp_support_50() {
+        let req_default: TestVrlLiveRequest = serde_json::from_value(serde_json::json!({
+            "vrl_code": ". = .",
+            "source_type": "gcp_logging"
+        }))
+        .expect("default TestVrlLiveRequest");
+        assert!(!req_default.unmatched_only);
+        assert_eq!(clamp_test_vrl_live_limit(req_default.limit), 10);
+
+        let req_unmatched: TestVrlLiveRequest = serde_json::from_value(serde_json::json!({
+            "vrl_code": ". = .",
+            "source_type": "gcp_logging",
+            "limit": 50,
+            "unmatched_only": true
+        }))
+        .expect("unmatched TestVrlLiveRequest");
+        assert!(req_unmatched.unmatched_only);
+        assert_eq!(clamp_test_vrl_live_limit(req_unmatched.limit), 50);
+
+        assert_eq!(clamp_test_vrl_live_limit(Some(0)), 1);
+        assert_eq!(clamp_test_vrl_live_limit(Some(25)), 25);
+        assert_eq!(clamp_test_vrl_live_limit(Some(50)), 50);
+        assert_eq!(clamp_test_vrl_live_limit(Some(100)), 50);
+    }
+
+    #[tokio::test]
+    async fn fetch_nanostore_recent_samples_unmatched_only_filters_base_and_fallback_events() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_search::NanoOcsfBackend;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(5)).timestamp_millis();
+        let stid = deterministic_source_type_id("gcp_logging");
+
+        let raw_matched = r#"{"protoPayload":{"methodName":"storage.buckets.update"}}"#;
+        let raw_matched_false_flag = r#"{"protoPayload":{"methodName":"compute.instances.list"}}"#;
+        let raw_base = r#"2026/12/26 14:31:21 [watchdog.executeEndpoint] endpoint=Auth service; success=true"#;
+        let raw_fallback_bool = r#"{"textPayload":"custom fallback bool event"}"#;
+        let raw_fallback_reason = r#"{"textPayload":"unparsable flow record"}"#;
+
+        let make_rec = |offset_ms: i64,
+                        rand: u64,
+                        class_uid: u32,
+                        raw: &str,
+                        parse_fallback: Option<serde_json::Value>| {
+            let mut payload = serde_json::json!({
+                "class_uid": class_uid,
+                "activity_id": if class_uid == 0 { 99 } else { 3 },
+                "time": base_ms + offset_ms,
+                "metadata": { "log_source": "gcp_logging" },
+                "raw_data": raw,
+            });
+            if let Some(marker) = parse_fallback {
+                payload["unmapped"] = serde_json::json!({ "parse_fallback": marker });
+            }
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(base_ms + offset_ms, class_uid, 1, rand),
+                event_time_ms: base_ms + offset_ms,
+                ingest_time_ms: base_ms + offset_ms + 5,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: "gcp_logging".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let (meta_4001, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("seg_unmatched_4001.seg"),
+            vec![
+                make_rec(1_000, 1, 4001, raw_matched, None),
+                make_rec(2_000, 2, 4001, raw_matched_false_flag, Some(serde_json::json!(false))),
+                make_rec(4_000, 4, 4001, raw_fallback_bool, Some(serde_json::json!(true))),
+                make_rec(
+                    5_000,
+                    5,
+                    4001,
+                    raw_fallback_reason,
+                    Some(serde_json::json!("unparsable input")),
+                ),
+            ],
+            WriterConfig {
+                segment_id: "seg_unmatched_4001".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(
+                    &meta_4001,
+                    "seg_unmatched_4001.seg".to_string(),
+                    "l0",
+                ),
+                None,
+            )
+            .unwrap();
+
+        let (meta_0, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("seg_unmatched_0.seg"),
+            vec![make_rec(3_000, 3, 0, raw_base, None)],
+            WriterConfig {
+                segment_id: "seg_unmatched_0".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_0, "seg_unmatched_0.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(NanoOcsfBackend::open(dir.path()).unwrap());
+
+        let all = fetch_nanostore_recent_samples_for_keys_filtered(
+            &nano,
+            &["gcp_logging"],
+            10,
+            false,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("all samples");
+        assert_eq!(
+            all,
+            vec![
+                raw_fallback_reason,
+                raw_fallback_bool,
+                raw_base,
+                raw_matched_false_flag,
+                raw_matched,
+            ]
+        );
+
+        let unmatched = fetch_nanostore_recent_samples_for_keys_filtered(
+            &nano,
+            &["gcp_logging"],
+            10,
+            true,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("unmatched samples");
+        assert_eq!(
+            unmatched,
+            vec![raw_fallback_reason, raw_fallback_bool, raw_base]
+        );
+
+        // P2-1: zero unmatched events (including denied source, preserving no-existence-oracle)
+        // must return Ok(vec![]) instead of Err/500.
+        let denied_scope =
+            ScopeSet::from_denied(["gcp_logging".to_string()].into_iter().collect());
+        let denied_unmatched = fetch_nanostore_recent_samples_for_keys_filtered(
+            &nano,
+            &["gcp_logging"],
+            10,
+            true,
+            &denied_scope,
+        )
+        .await
+        .expect("denied unmatched must return empty Vec, not error");
+        assert!(denied_unmatched.is_empty());
+
+        let clean_source_unmatched = fetch_nanostore_recent_samples_for_keys_filtered(
+            &nano,
+            &["other_source_with_zero_unmatched"],
+            10,
+            true,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("source with 0 unmatched events must return empty Vec");
+        assert!(clean_source_unmatched.is_empty());
+
+        // NAN-6207: bounded fetcher with `allow_empty = true` returns Ok(vec![]) for `unmatched_only = false`
+        // too (used by `test-live` and `/api/parsers/forge/samples` cold-start fallback so 0-event sources
+        // return `200 OK []` instead of `500 InvalidSourceType`), while `allow_empty = false` preserves
+        // `InvalidSourceType("No events found ...")` for `/api/pipelines/{id}/samples`.
+        let empty_allowed = fetch_nanostore_recent_samples_for_keys_bounded(
+            &nano,
+            &["brand_new_zero_event_source"],
+            50,
+            false,
+            true,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("allow_empty=true must return Ok(vec![]) for zero-event source");
+        assert!(empty_allowed.is_empty());
+
+        let empty_rejected = fetch_nanostore_recent_samples_for_keys_bounded(
+            &nano,
+            &["brand_new_zero_event_source"],
+            50,
+            false,
+            false,
+            &ScopeSet::unrestricted(),
+        )
+        .await;
+        assert!(
+            matches!(empty_rejected, Err(LogSourceServiceError::InvalidSourceType(_))),
+            "allow_empty=false must preserve InvalidSourceType for pipeline samples, got {empty_rejected:?}"
+        );
     }
 }
 

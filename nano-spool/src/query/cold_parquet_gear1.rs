@@ -12256,11 +12256,13 @@ mod tests {
             raw_wire_bytes: ref_a.raw_wire_bytes,
             source_type_ids: ref_a.source_type_ids.clone(),
             source_type_names: ref_a.source_type_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: ref_a.tenant_ids.clone(),
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: ref_a.tiered_at_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         // Hold a live pin on `ref_a` so cache is 100% pinned full; requesting `ref_b` must fail with `ColdCachePinnedFull`!
         let _held_pin = tight_cache

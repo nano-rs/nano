@@ -8,19 +8,26 @@
 // contract whole and the keyboard shortcut handlers no-ops.
 
 export type PivtMode = 'dock' | 'float' | 'hidden';
+export type PivtDockSide = 'left' | 'right';
 
 export interface PivtState {
+  open: boolean;
   mode: PivtMode;
-  isOpen: boolean;
+  dockSide: PivtDockSide;
+  opacity: number;
   dockWidth: number;
-  floatPos: { x: number; y: number };
+  unread: number;
+  notebookId: string;
   toggle: () => void;
-  open: () => void;
-  close: () => void;
+  setOpen: (open: boolean) => void;
   setMode: (mode: PivtMode) => void;
-  setDockWidth: (width: number) => void;
-  setFloatPos: (pos: { x: number; y: number }) => void;
+  setDockSide: (side: PivtDockSide) => void;
   switchDockFloat: () => void;
+  setOpacity: (opacity: number) => void;
+  setDockWidth: (width: number) => void;
+  setNotebookId: (id: string) => void;
+  incrementUnread: (n?: number) => void;
+  clearUnread: () => void;
 }
 
 export const MIN_DOCK_WIDTH = 320;
@@ -29,17 +36,23 @@ export const MAX_DOCK_WIDTH = 640;
 const NOOP = () => {};
 
 const STUB_STATE: PivtState = {
+  open: false,
   mode: 'hidden',
-  isOpen: false,
+  dockSide: 'right',
+  opacity: 100,
   dockWidth: MIN_DOCK_WIDTH,
-  floatPos: { x: 0, y: 0 },
+  unread: 0,
+  notebookId: '',
   toggle: NOOP,
-  open: NOOP,
-  close: NOOP,
+  setOpen: NOOP,
   setMode: NOOP,
-  setDockWidth: NOOP,
-  setFloatPos: NOOP,
+  setDockSide: NOOP,
   switchDockFloat: NOOP,
+  setOpacity: NOOP,
+  setDockWidth: NOOP,
+  setNotebookId: NOOP,
+  incrementUnread: NOOP,
+  clearUnread: NOOP,
 };
 
 export function usePivtState(): PivtState {

@@ -649,9 +649,15 @@ impl SecurityAuditOutbox {
                     lower(regexp_replace(event::text, '"([^"\\]|\\.)*"\s*:', ' ', 'g')),
                     lower($8)) > 0)
         "#;
+        // Fixed text, no bind: see `ROUTINE_AUDIT_ACTIONS`.
+        let routine = if query.exclude_routine {
+            "AND NOT (success AND lower(action) IN ('apikey_authenticated', 'auth_session_refreshed', 'token_refresh'))"
+        } else {
+            ""
+        };
 
         let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT event_id, occurred_at, event {FILTER} ORDER BY occurred_at DESC LIMIT $9 OFFSET $10"
+            "SELECT event_id, occurred_at, event {FILTER} {routine} ORDER BY occurred_at DESC LIMIT $9 OFFSET $10"
         )))
         .bind(start)
         .bind(end)
@@ -666,7 +672,7 @@ impl SecurityAuditOutbox {
         .fetch_all(&self.pool)
         .await?;
 
-        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {FILTER}")))
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {FILTER} {routine}")))
             .bind(start)
             .bind(end)
             .bind(query.actor_id)
@@ -725,3 +731,7 @@ fn truncate_error(error: &str) -> String {
 #[cfg(test)]
 #[path = "outbox_error_text_tests.rs"]
 mod error_text_tests;
+
+#[cfg(test)]
+#[path = "outbox_routine_live_tests.rs"]
+mod routine_live_tests;

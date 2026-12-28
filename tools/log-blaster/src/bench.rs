@@ -28,7 +28,8 @@ use tokio::time::{Duration as TokioDuration, Instant as TokioInstant};
 use event_core::entity::WorldState;
 use event_core::event::Event;
 use event_core::generators::{
-    generate_attack_needle, LateralChainGenerator, RealisticBaselineConfig, ATTACK_SCENARIO_COUNT,
+    generate_attack_needle, LateralChainGenerator, PayloadProfile, RealisticBaselineConfig,
+    ATTACK_SCENARIO_COUNT,
 };
 use event_core::http::{send_batch_with_retry_bytes, Transport};
 
@@ -99,11 +100,116 @@ impl Router {
         self.by_source.get(source_type).unwrap_or(&self.default)
     }
 
-    /// Group `events` by source type (stable order) and post each group with
-    /// its own token. A failed group never aborts the others. Takes the batch
-    /// by value so grouping moves events instead of cloning them (blast mode
-    /// pushes 100k+ events/s through here).
+    /// Route and POST `events`.
+    ///
+    /// Fast paths avoid unnecessary regrouping and HTTP POST fragmentation:
+    /// 1. In-band transports (`Transport::Hec`, `Transport::Tenzir`) with no
+    ///    per-source tokens send the entire mixed batch in ONE HTTP POST.
+    /// 2. Homogeneous batches (all events sharing one `source_type`, as emitted
+    ///    by [`event_core::http::SourceBatcher`]) skip `HashMap` grouping and
+    ///    issue ONE HTTP POST with that source's bound token.
+    /// 3. Mixed batches on `Transport::Vector` (e.g. multi-source attack needles
+    ///    or a data batch plus a `bench_marker` record) fall back to per-source
+    ///    grouping in stable order; a failed group never aborts the others.
     pub async fn send(&self, client: &Client, events: Vec<Event>, retries: u32) -> SendOutcome {
+        if events.is_empty() {
+            return SendOutcome::default();
+        }
+
+        // Fast path 1: HEC / Tenzir carry `source_type` in-band and reject
+        // `--tokens-file`, so all non-marker mixed events ship in ONE HTTP POST
+        // while any `bench_marker` events are posted separately (keeping marker
+        // counts and wire-byte accounting identical to Vector mode).
+        if self.by_source.is_empty() && !self.default.requires_per_source_batching() {
+            let has_marker = events.iter().any(|e| e.source_type == MARKER_SOURCE);
+            let (data_events, marker_events) = if has_marker {
+                events
+                    .into_iter()
+                    .partition(|e| e.source_type != MARKER_SOURCE)
+            } else {
+                (events, Vec::new())
+            };
+            let mut out = SendOutcome::default();
+            if !data_events.is_empty() {
+                let n = data_events.len() as u64;
+                let outcome =
+                    send_batch_with_retry_bytes(client, &self.default, &data_events, retries).await;
+                out.wire_bytes_ok += outcome.wire_bytes_ok;
+                out.wire_bytes_failed += outcome.wire_bytes_failed;
+                match outcome.result {
+                    Ok(()) => out.events_ok += n,
+                    Err(e) => {
+                        tracing::error!(
+                            "send {} x{} failed after retries: {:#}",
+                            self.default.kind(),
+                            n,
+                            e
+                        );
+                        out.events_failed += n;
+                        if data_events.iter().any(|ev| ev.source_type == NEEDLE_SOURCE) {
+                            out.cloudtrail_failed = true;
+                        }
+                    }
+                }
+            }
+            if !marker_events.is_empty() {
+                let n = marker_events.len() as u64;
+                let outcome =
+                    send_batch_with_retry_bytes(client, &self.default, &marker_events, retries)
+                        .await;
+                match outcome.result {
+                    Ok(()) => out.markers_ok += n,
+                    Err(e) => {
+                        tracing::error!(
+                            "send {} {} x{} failed after retries: {:#}",
+                            self.default.kind(),
+                            MARKER_SOURCE,
+                            n,
+                            e
+                        );
+                        out.markers_failed += n;
+                    }
+                }
+            }
+            return out;
+        }
+
+        // Fast path 2: homogeneous single-source batch (common path with
+        // `SourceBatcher`) — zero HashMap/Vec regrouping, 1 HTTP POST.
+        let first_source = events[0].source_type.as_str();
+        if events.iter().all(|e| e.source_type == first_source) {
+            let n = events.len() as u64;
+            let marker = first_source == MARKER_SOURCE;
+            let outcome = send_batch_with_retry_bytes(
+                client,
+                self.transport_for(first_source),
+                &events,
+                retries,
+            )
+            .await;
+            let mut out = SendOutcome::default();
+            if !marker {
+                out.wire_bytes_ok = outcome.wire_bytes_ok;
+                out.wire_bytes_failed = outcome.wire_bytes_failed;
+            }
+            match outcome.result {
+                Ok(()) if marker => out.markers_ok = n,
+                Ok(()) => out.events_ok = n,
+                Err(e) => {
+                    tracing::error!("send {} x{} failed after retries: {:#}", first_source, n, e);
+                    if marker {
+                        out.markers_failed = n;
+                    } else {
+                        out.events_failed = n;
+                        if first_source == NEEDLE_SOURCE {
+                            out.cloudtrail_failed = true;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
         let mut order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<Event>> = HashMap::new();
         for e in events {
@@ -131,7 +237,7 @@ impl Router {
                 Ok(()) if marker => out.markers_ok += n,
                 Ok(()) => out.events_ok += n,
                 Err(e) => {
-                    tracing::error!("send {} x{} failed after retries: {}", key, n, e);
+                    tracing::error!("send {} x{} failed after retries: {:#}", key, n, e);
                     if marker {
                         out.markers_failed += n;
                     } else {
@@ -290,16 +396,61 @@ pub fn resolve_target_bytes_per_sec(
 
 /// Clamp batch size in wire-rate mode so each worker fires at least ~1 batch/s
 /// instead of multi-second megabyte bursts at low target rates or high thread
-/// counts. Uses a conservative 500 B/event lower bound.
-pub fn resolve_wire_batch_size(requested: usize, per_thread_bps: f64) -> usize {
-    const CONSERVATIVE_BYTES_PER_EVENT: f64 = 500.0;
-    let max_for_1s = (per_thread_bps / CONSERVATIVE_BYTES_PER_EVENT).floor();
+/// counts. Uses `bytes_per_event` (e.g. 500 B for `standard`, 1,600 B for
+/// `enterprise`).
+pub fn resolve_wire_batch_size(
+    requested: usize,
+    per_thread_bps: f64,
+    bytes_per_event: f64,
+) -> usize {
+    let bpe = if bytes_per_event.is_finite() && bytes_per_event > 0.0 {
+        bytes_per_event
+    } else {
+        500.0
+    };
+    let max_for_1s = (per_thread_bps / bpe).floor();
     let cap = if !max_for_1s.is_finite() || max_for_1s >= usize::MAX as f64 {
         usize::MAX
     } else {
         (max_for_1s as usize).max(1)
     };
     requested.max(1).min(cap)
+}
+
+/// Clamp per-source batcher target size on multi-source Vector runs when
+/// `per_thread_eps / active_sources` cannot organically fill `effective_batch_size`
+/// within 2 seconds (well below the 5s `DEFAULT_BATCH_MAX_AGE` wall). This keeps
+/// high-rate blasts emitting full `--batch-size` POSTs while preventing moderate-EPS
+/// runs from synchronizing every bucket onto a 5-second expiry thundering herd.
+///
+/// In-band transports (`requires_per_source_batching == false`), single-source
+/// mixes, and uncapped (`per_thread_eps == None`) blasts return `effective_batch_size`
+/// unchanged.
+pub fn resolve_per_source_batch_size(
+    effective_batch_size: usize,
+    per_thread_eps: Option<f64>,
+    active_sources: usize,
+    requires_per_source_batching: bool,
+) -> usize {
+    const TARGET_FILL_WINDOW_SECS: f64 = 2.0;
+    let base = effective_batch_size.max(1);
+    if !requires_per_source_batching || active_sources <= 1 {
+        return base;
+    }
+    let Some(eps) = per_thread_eps else {
+        return base;
+    };
+    if !eps.is_finite() || eps <= 0.0 {
+        return base;
+    }
+    let avg_per_source_eps = eps / active_sources as f64;
+    let max_for_window = (avg_per_source_eps * TARGET_FILL_WINDOW_SECS).floor();
+    let cap = if !max_for_window.is_finite() || max_for_window >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        (max_for_window as usize).max(1)
+    };
+    base.min(cap).max(1)
 }
 
 /// Per-worker panic-proof deadline pacer for wire-byte throughput targets.
@@ -622,6 +773,8 @@ pub struct RunSummary {
     pub needles: Vec<NeedleRecord>,
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub attack_needles_injected: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_profile: Option<&'static str>,
 }
 
 impl RunSummary {
@@ -637,11 +790,12 @@ impl RunSummary {
     }
 }
 
-/// Optional extensions for `--output` mode (2.7.3 realistic baselines & attack needles).
+/// Optional extensions for `--output` mode (realistic baselines, attack needles, payload profile).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OutputModeOptions {
     pub realistic: Option<RealisticBaselineConfig>,
     pub inject_attacks: bool,
+    pub payload_profile: PayloadProfile,
 }
 
 /// Offline generation: `events` records on a simulated clock starting at
@@ -697,7 +851,9 @@ pub fn run_output_mode_with_options(
     let mut chain_rng = event_core::rng::stream_rng(1_000);
     let mut attack_rng = event_core::rng::stream_rng(2_000);
 
-    let mix = if opts.realistic.is_some() {
+    let mix = if opts.payload_profile == PayloadProfile::Enterprise {
+        crate::spike::ENTERPRISE_HEAVY_MIX
+    } else if opts.realistic.is_some() {
         crate::spike::REALISTIC_BASELINES_MIX
     } else {
         crate::spike::DEFAULT_MIX
@@ -736,6 +892,7 @@ pub fn run_output_mode_with_options(
             &gens,
             &mix,
             opts.realistic,
+            opts.payload_profile,
             &mut rng,
         );
         serde_json::to_writer(&mut out, &ev)?;
@@ -821,6 +978,7 @@ mod tests {
                 oom_stress_rate: 0.20,
             }),
             inject_attacks: true,
+            payload_profile: PayloadProfile::Standard,
         };
 
         let gen_once = |name: &str| {
@@ -1023,9 +1181,20 @@ mod tests {
         assert!(resolve_target_bytes_per_sec(None, Some(0.0)).is_err());
 
         // Low wire rate clamps batch size so threads don't fire multi-second megabyte bursts
-        assert_eq!(resolve_wire_batch_size(1000, 125_000.0), 250);
-        assert_eq!(resolve_wire_batch_size(1000, 100.0), 1);
-        assert_eq!(resolve_wire_batch_size(1000, 20_000_000.0), 1000);
+        assert_eq!(resolve_wire_batch_size(1000, 125_000.0, 500.0), 250);
+        assert_eq!(resolve_wire_batch_size(1000, 100.0, 500.0), 1);
+        assert_eq!(resolve_wire_batch_size(1000, 20_000_000.0, 500.0), 1000);
+        // Enterprise ~1,600 B/event profile sizes wire batches ~3.2x tighter at moderate MB/s
+        assert_eq!(resolve_wire_batch_size(1000, 320_000.0, 1_600.0), 200);
+        assert_eq!(resolve_wire_batch_size(1000, 20_000_000.0, 1_600.0), 1000);
+
+        // Per-source batch scaling: high EPS preserves full batch_size; moderate EPS
+        // scales smoothly so buckets flush organically instead of hitting 5s expiry walls;
+        // HEC/Tenzir (requires_per_source_batching=false) never downscales.
+        assert_eq!(resolve_per_source_batch_size(500, Some(12_500.0), 10, true), 500);
+        assert_eq!(resolve_per_source_batch_size(500, Some(125.0), 10, true), 25);
+        assert_eq!(resolve_per_source_batch_size(500, Some(125.0), 10, false), 500);
+        assert_eq!(resolve_per_source_batch_size(500, None, 10, true), 500);
 
         let t0 = TokioInstant::now();
         let mut pacer = WirePacer::new(1_000_000.0, t0);

@@ -45,10 +45,10 @@ python3 tools/baseline-calibration/datasets.py \
   --out /tmp/flaws_ocsf.ndjson
 ```
 
-### Plugging in the Compiled Rust Scorer (`nanosiem-core::behavior`)
+### Plugging in the Compiled Rust Scorer (`nanosiem-behavior`)
 
 ```bash
-scripts/capped-run.sh cargo build --release -p nanosiem-core --example behavior_scorer_cli
+scripts/capped-run.sh cargo build --release -p nanosiem-behavior --example behavior_scorer_cli
 scripts/capped-run.sh python3 tools/baseline-calibration/calibrate.py \
   --scale standard \
   --no-write \

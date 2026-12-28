@@ -320,7 +320,7 @@ export function EpisodeDetailSheet({
       invalidate();
       const mitreHint =
         res.mitreTechniques && res.mitreTechniques.length > 0
-          ? ` · MITRE: ${res.mitreTechniques.join(', ')}`
+          ? `, MITRE: ${res.mitreTechniques.join(', ')}`
           : '';
       toast({
         title: 'Staging rule drafted',
@@ -445,7 +445,7 @@ export function EpisodeDetailSheet({
               <span
                 data-testid="episode-detail-tier1-badge"
                 title="Tier-1 elevated asset"
-                className="inline-flex h-5 items-center whitespace-nowrap rounded-sm border border-amber-500/40 bg-amber-500/10 px-1.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                className="inline-flex h-5 items-center whitespace-nowrap rounded-sm bg-warning/10 px-1.5 text-[11px] font-medium text-warning"
               >
                 Tier-1
               </span>
@@ -536,7 +536,7 @@ export function EpisodeDetailSheet({
                       onClick={() => draftRuleMutation.mutate()}
                       data-testid="episode-draft-rule"
                     >
-                      {draftRuleMutation.isPending && <LoadingIcon className="h-3 w-3" />}
+                      {draftRuleMutation.isPending && <LoadingIcon variant="sweep" className="h-3 w-3" />}
                       Draft rule
                     </Button>
                   )}
@@ -552,7 +552,7 @@ export function EpisodeDetailSheet({
                   data-testid="episode-promote-case"
                 >
                   {promoteCaseMutation.isPending ? (
-                    <LoadingIcon className="h-3 w-3" />
+                    <LoadingIcon variant="sweep" className="h-3 w-3" />
                   ) : (
                     <Briefcase className="h-3 w-3" strokeWidth={1.5} />
                   )}
@@ -570,7 +570,7 @@ export function EpisodeDetailSheet({
             data-testid="episode-detail-loading"
             className="flex items-center justify-center gap-2 py-12 font-mono text-[11.5px] text-muted-foreground"
           >
-            <LoadingIcon className="h-4 w-4" />
+            <LoadingIcon variant="sweep" className="h-4 w-4" />
             Loading baseline episode…
           </div>
         ) : detailQuery.isError ? (
@@ -595,24 +595,18 @@ export function EpisodeDetailSheet({
           />
 
           {/* Quiet context bar: categories, sources, and pivots (zero extra card boxes) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5 font-mono text-[10.5px] text-muted-foreground">
-            <div className="flex flex-wrap items-center gap-2">
-              <span>{activeEpisode.families.map(familyLabel).join(' · ')}</span>
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/60 pb-2.5 text-[11.5px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span>{activeEpisode.families.map(familyLabel).join(', ')}</span>
               {activeEpisode.originSourceTypes.length > 0 && (
-                <>
-                  <span className="opacity-40">·</span>
-                  <span>
-                    via <span className="text-foreground/85">{activeEpisode.originSourceTypes.join(', ')}</span>
-                  </span>
-                </>
+                <span>
+                  via <span className="text-foreground/85">{activeEpisode.originSourceTypes.join(', ')}</span>
+                </span>
               )}
               {suggestedMitreTechniques.length > 0 && (
-                <>
-                  <span className="opacity-40">·</span>
-                  <span data-testid="episode-suggested-mitre" title="Suggested MITRE ATT&CK techniques for drafted rules">
-                    MITRE <span className="text-foreground/85">{suggestedMitreTechniques.slice(0, 4).join(', ')}</span>
-                  </span>
-                </>
+                <span data-testid="episode-suggested-mitre" title="Suggested MITRE ATT&CK techniques for drafted rules">
+                  MITRE <span className="text-foreground/85">{suggestedMitreTechniques.slice(0, 4).join(', ')}</span>
+                </span>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-3">
@@ -642,31 +636,25 @@ export function EpisodeDetailSheet({
               className="rounded-md border border-border bg-card/50 p-3.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-foreground/90">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
                   <Globe className="h-3.5 w-3.5 text-primary" strokeWidth={1.5} />
                   Front-door attribution
                 </div>
-                <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-muted-foreground">
                   <span className="text-foreground/85">
                     {fd.status === 'attributed'
                       ? formatFrontDoorTier(fd.tier)
                       : fd.status.replace(/_/g, ' ')}
                   </span>
                   {fd.status === 'attributed' && (
-                    <>
-                      <span className="opacity-40">·</span>
-                      <span className="tabular-nums text-foreground">
-                        {Math.round(fd.confidence * 100)}% conf
-                      </span>
-                    </>
+                    <span className="tabular-nums text-foreground">
+                      {Math.round(fd.confidence * 100)}% conf
+                    </span>
                   )}
                   {fd.scannersFiltered > 0 && (
-                    <>
-                      <span className="opacity-40">·</span>
-                      <span className="tabular-nums">
-                        {fd.scannersFiltered} scanners filtered
-                      </span>
-                    </>
+                    <span className="tabular-nums">
+                      {fd.scannersFiltered} scanners filtered
+                    </span>
                   )}
                 </div>
               </div>
@@ -715,7 +703,7 @@ export function EpisodeDetailSheet({
 
               {fd.ambiguousCandidates && fd.ambiguousCandidates.length > 0 && (
                 <div className="mt-2.5 space-y-1 border-t border-border/50 pt-2 font-mono text-[10.5px]">
-                  <div className="text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+                  <div className="text-[11px] text-muted-foreground">
                     Top tied candidates
                   </div>
                   {fd.ambiguousCandidates.map((cand, idx) => (
@@ -726,7 +714,7 @@ export function EpisodeDetailSheet({
                         {cand.route}
                       </span>
                       <span className="ml-auto tabular-nums">
-                        {cand.lagMs}ms · score {cand.score.toFixed(1)}
+                        {cand.lagMs}ms, score {cand.score.toFixed(1)}
                       </span>
                     </div>
                   ))}
@@ -821,7 +809,7 @@ export function EpisodeDetailSheet({
                               className={cn(
                                 'font-mono text-[10px]',
                                 step.status === 'ok' || step.status === 'confirmed'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  ? 'text-success'
                                   : step.status === 'error' || step.status === 'failed'
                                     ? 'text-destructive'
                                     : 'text-muted-foreground',
@@ -903,7 +891,7 @@ export function EpisodeDetailSheet({
           <section aria-label="Observed versus expected measurements" className="rounded-md border border-border bg-card/30">
             <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3 py-2">
               <div className="flex items-center gap-2">
-                <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-foreground/85">
+                <span className="text-[12.5px] font-semibold text-foreground">
                   Unusual signals
                 </span>
                 <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
@@ -922,7 +910,7 @@ export function EpisodeDetailSheet({
             </div>
             {detailQuery.isLoading ? (
               <div className="flex items-center gap-2 px-3 py-4 font-mono text-[11px] text-muted-foreground">
-                <LoadingIcon className="h-3.5 w-3.5" />
+                <LoadingIcon variant="sweep" className="h-3.5 w-3.5" />
                 Loading signals…
               </div>
             ) : detailQuery.isError ? (
@@ -939,17 +927,17 @@ export function EpisodeDetailSheet({
                 <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Episode measurements">
                   <table className="w-full border-collapse text-left">
                     <thead>
-                      <tr className="border-b border-border/60 bg-background/40 font-mono text-[9.5px] uppercase tracking-[0.08em] text-muted-foreground">
-                        <th className="px-3 py-1.5 font-semibold">Signal</th>
-                        <th className="px-2 py-1.5 text-right font-semibold">Seen</th>
-                        <th className="px-2 py-1.5 text-right font-semibold">Normal</th>
-                        <th className="px-3 py-1.5 text-right font-semibold">Surprise</th>
+                      <tr className="border-b border-border/60 bg-background/40 text-[11.5px] text-muted-foreground">
+                        <th className="px-3 py-1.5 font-medium">Signal</th>
+                        <th className="px-2 py-1.5 text-right font-medium">Seen</th>
+                        <th className="px-2 py-1.5 text-right font-medium">Normal</th>
+                        <th className="px-3 py-1.5 text-right font-medium">Surprise</th>
                         {showMathDetails && (
                           <>
-                            <th className="px-2 py-1.5 text-right font-semibold">Peer</th>
-                            <th className="px-2 py-1.5 text-right font-semibold">EWMA</th>
-                            <th className="px-2 py-1.5 text-right font-semibold">Perp</th>
-                            <th className="px-2 py-1.5 text-right font-semibold">Days</th>
+                            <th className="px-2 py-1.5 text-right font-medium">Peer</th>
+                            <th className="px-2 py-1.5 text-right font-medium">EWMA</th>
+                            <th className="px-2 py-1.5 text-right font-medium">Perp</th>
+                            <th className="px-2 py-1.5 text-right font-medium">Days</th>
                           </>
                         )}
                       </tr>
@@ -976,7 +964,7 @@ export function EpisodeDetailSheet({
                                 {m.parserQuarantined && (
                                   <span
                                     title="Parser version changed recently (quarantined from auto-escalation)"
-                                    className="text-amber-600 dark:text-amber-400"
+                                    className="text-warning"
                                   >
                                     parser quarantined
                                   </span>
@@ -1039,7 +1027,7 @@ export function EpisodeDetailSheet({
           {/* Hydrated exemplar events — real logs right behind the signals */}
           <section aria-label="Hydrated exemplar events" className="rounded-md border border-border bg-card/30">
             <div className="flex items-center justify-between border-b border-border/70 px-3 py-2">
-              <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-foreground/85">
+              <span className="text-[12.5px] font-semibold text-foreground">
                 Evidence events ({exemplars.length})
               </span>
               <Link
@@ -1081,11 +1069,11 @@ export function EpisodeDetailSheet({
                   strokeWidth={1.5}
                 />
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
-                <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-foreground/85">
+                <span className="text-[12.5px] font-semibold text-foreground">
                   Automated checks
                 </span>
-                <span className="truncate font-mono text-[10.5px] text-muted-foreground">
-                  · {benignSummaryLabel}
+                <span className="truncate text-[11.5px] text-muted-foreground">
+                  {benignSummaryLabel}
                 </span>
               </div>
               <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
@@ -1118,13 +1106,13 @@ export function EpisodeDetailSheet({
           {/* Human ruling controls */}
           <section aria-label="Analyst ruling" className="rounded-md border border-border bg-card/30 p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-foreground/85">
+              <span className="text-[12.5px] font-semibold text-foreground">
                 Analyst ruling
               </span>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="text-[11px] text-muted-foreground">
                 {canRecordRuling
-                  ? 'feeds evals and future benign checks'
-                  : 'read-only'}
+                  ? 'Feeds evals and future benign checks'
+                  : 'Read-only'}
               </span>
             </div>
 
@@ -1134,7 +1122,7 @@ export function EpisodeDetailSheet({
                 className="mb-2.5 rounded-sm border border-border bg-background/80 px-2.5 py-2"
               >
                 <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
-                  <span className="font-semibold uppercase tracking-[0.08em] text-foreground">
+                  <span className="font-semibold text-foreground">
                     Enterprise noise suggestion
                   </span>
                   {proposedSuppression.noiseCategory && (
@@ -1178,7 +1166,7 @@ export function EpisodeDetailSheet({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 text-[11.5px] hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-400"
+                  className="h-7 text-[11.5px] hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
                   disabled={busy || !canRecordRuling}
                   title={
                     !canRecordRuling
@@ -1200,7 +1188,7 @@ export function EpisodeDetailSheet({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 text-[11.5px] hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-emerald-400"
+                  className="h-7 text-[11.5px] hover:border-success/40 hover:bg-success/10 hover:text-success"
                   disabled={busy || !canRecordRuling}
                   title={
                     !canRecordRuling
@@ -1275,7 +1263,7 @@ export function EpisodeDetailSheet({
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="h-7 gap-1.5 text-[11.5px] hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-emerald-400"
+                    className="h-7 gap-1.5 text-[11.5px] hover:border-success/40 hover:bg-success/10 hover:text-success"
                     disabled={busy}
                     onClick={() =>
                       rulingMutation.mutate({

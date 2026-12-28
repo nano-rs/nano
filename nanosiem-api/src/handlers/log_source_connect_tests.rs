@@ -51,10 +51,10 @@ fn nano_ocsf_connect_status_and_unassigned_enforce_rbac() {
     };
     use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
     use nanosiem_core::auth::ScopeSet;
-    use nanosiem_core::log_sources::connect::{
+    use nanosiem_parsers::log_sources::connect::{
         connect_statuses, unassigned_sources, ConnectState, ACTIVITY_WINDOW_HOURS,
     };
-    use nanosiem_core::log_sources::LogSource;
+    use nanosiem_parsers::log_sources::LogSource;
     use serde_json::json;
 
     let dir = std::env::temp_dir().join(format!("nano_ls_connect_{}", Uuid::now_v7()));
@@ -130,7 +130,9 @@ fn nano_ocsf_connect_status_and_unassigned_enforce_rbac() {
         validation_error: None,
         deployed: true,
         deployed_at: Some(now),
+        first_deployed_at: Some(now),
         enabled: true,
+        auto_heal_enabled: true,
         lifecycle_status: "active".to_string(),
         stale_alert_enabled: false,
         stale_threshold_minutes: 60,
@@ -146,6 +148,7 @@ fn nano_ocsf_connect_status_and_unassigned_enforce_rbac() {
         source_parser_linked: false,
         created_at: now,
         updated_at: now,
+        pipeline_updated_at: None,
     };
 
     let statuses = connect_statuses(std::slice::from_ref(&known_source), &activity, &[]);
@@ -157,6 +160,91 @@ fn nano_ocsf_connect_status_and_unassigned_enforce_rbac() {
     let unassigned = unassigned_sources(std::slice::from_ref(&known_source), &activity);
     assert_eq!(unassigned.len(), 1);
     assert_eq!(unassigned[0].route_key, "unregistered_app");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn nano_ingestion_history_one_hour_uses_exact_rolling_60m_window() {
+    use chrono::{Duration, TimeZone, Utc};
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::{
+        write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+    };
+    use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+    use nanosiem_core::auth::ScopeSet;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    // 18:30 UTC: an event at 17:10 UTC is inside `hour_floor(now) - 1h` (17:00)
+    // but OUTSIDE the rolling last 60 minutes `[17:30, 18:30]`.
+    // Previously `hourly_source_counts(hours=1)` counted BOTH 17:10 and 18:10,
+    // causing `StatusBar` (`sum / 60`) to over-report events/min by up to 2x.
+    let now = Utc.with_ymd_and_hms(2026, 11, 10, 18, 30, 0).unwrap();
+    let old_in_prev_hour_ms = (now - Duration::minutes(80)).timestamp_millis(); // 17:10
+    let recent_in_window_ms = (now - Duration::minutes(20)).timestamp_millis(); // 18:10
+
+    let dir = std::env::temp_dir().join(format!("nano_ing_hist_1h_{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mk = |ts_ms: i64, rand: u64| {
+        let payload = json!({ "class_uid": 1007, "process": { "name": "sshd" } });
+        OcsfRecord {
+            id: mint_uuidv8(ts_ms, 1007, 1, rand),
+            event_time_ms: ts_ms,
+            ingest_time_ms: ts_ms + 3,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: deterministic_source_type_id("gcp_audit"),
+            source_type: "gcp_audit".to_string(),
+            wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+            payload,
+            matched_rule_ids: Vec::new(),
+        }
+    };
+
+    let coord = ManifestCoordinator::open(&dir).unwrap();
+    let (meta1, _) = write_segment_atomic_with_sidecar(
+        &dir.join("old.seg"),
+        vec![mk(old_in_prev_hour_ms, 1), mk(old_in_prev_hour_ms + 1_000, 2)],
+        WriterConfig {
+            segment_id: "old".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    coord
+        .commit_segment(ManifestSegmentEntry::from_meta(&meta1, "old.seg".into(), "l0"), None)
+        .unwrap();
+
+    let (meta2, _) = write_segment_atomic_with_sidecar(
+        &dir.join("new.seg"),
+        vec![mk(recent_in_window_ms, 3)],
+        WriterConfig {
+            segment_id: "new".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    coord
+        .commit_segment(ManifestSegmentEntry::from_meta(&meta2, "new.seg".into(), "l0"), None)
+        .unwrap();
+
+    let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+    let pts = crate::handlers::log_sources::nano_ingestion_history(
+        &nano,
+        1,
+        now,
+        &ScopeSet::unrestricted(),
+    )
+    .await
+    .unwrap();
+
+    let total: i64 = pts.iter().map(|p| p.count).sum();
+    assert_eq!(
+        total, 1,
+        "hours=1 must count only the 1 event within rolling [now-60m, now], not the 2 events at 17:10: {pts:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

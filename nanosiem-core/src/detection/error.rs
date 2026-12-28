@@ -93,7 +93,7 @@ impl DetectionError {
     /// NAN-5424: decided by TYPE only. `WindowTooLarge` is produced from the
     /// ClickHouse error code (memory limit 241, too many rows / bytes 158 /
     /// 307 / 396), a server-side timeout that reports elapsed time, or an
-    /// oversized response ([`crate::detection::service::detection_error_from_search`]).
+    /// oversized response (`detection_error_from_search` in `nanosiem-rules`).
     /// Error text is never scanned: ClickHouse quotes event values in it.
     pub fn is_window_size_dependent(&self) -> bool {
         matches!(self, Self::WindowTooLarge(_))
@@ -162,7 +162,8 @@ impl DetectionError {
 /// See [`DetectionError::is_persistence_data_error`]: PostgreSQL refused the
 /// data being written (SQLSTATE class 22 data exception or 54 program limit).
 /// Shared with the real-time signal processor (NAN-5428).
-pub(crate) fn sqlx_error_is_data(e: &sqlx::Error) -> bool {
+#[doc(hidden)]
+pub fn sqlx_error_is_data(e: &sqlx::Error) -> bool {
     match e {
         sqlx::Error::Database(db) => db
             .code()
@@ -173,7 +174,8 @@ pub(crate) fn sqlx_error_is_data(e: &sqlx::Error) -> bool {
 
 /// See [`DetectionError::is_transient_infrastructure`]. Shared with the
 /// real-time signal processor (NAN-5428).
-pub(crate) fn sqlx_error_is_transient(e: &sqlx::Error) -> bool {
+#[doc(hidden)]
+pub fn sqlx_error_is_transient(e: &sqlx::Error) -> bool {
     match e {
         sqlx::Error::Io(_)
         | sqlx::Error::PoolTimedOut

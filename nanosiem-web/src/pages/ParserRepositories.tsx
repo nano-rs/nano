@@ -22,12 +22,17 @@
 //   • Sidebar stats grid (total / used / upd / drift)
 
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useSyncCompleteEffect } from '@/hooks/use-sync-complete';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowUpRight, ChevronDown, Eye, Hammer, Rocket } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, ChevronDown, Eye, Rocket } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { Input } from '@/components/ui/input';
+import { Notice } from '@/components/ui/notice';
+import { Skeleton } from '@/components/ui/skeleton';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { ImportBundleButton } from '@/components/airgap/ImportBundleButton';
 import { importParserBundle } from '@/lib/api/airgap';
@@ -45,16 +50,14 @@ import type { SourceConfiguration } from '@/lib/api/types';
 import { ParserUpstreamDiffModal } from '@/components/repositories/ParserUpstreamDiffModal';
 import { BatchImportParsersModal } from '@/components/parser-repositories/BatchImportParsersModal';
 import { ParserRepoSidebar } from '@/components/parser-repositories/ParserRepoSidebar';
-import { RepositoryFilters } from '@/components/repositories/RepositoryFilters';
+import { SourceTypeFilterMenu } from '@/components/repositories/RepositoryFilters';
 import { filterRepositoryItems, sourceTypeCounts } from '@/components/repositories/repository-filters';
 import {
-  FilterRow,
+  ReposBulkBar,
   ReposHeader,
   ReposTable,
-  ReposToolbar,
 } from '@/components/parser-repositories/ParserReposTable';
 import { ParserRepoPreview } from '@/components/parser-repositories/ParserRepoPreview';
-import { OcsfForgePanel } from '@/components/parser/OcsfForgePanel';
 import { SyncHistoryDrawer } from '@/components/parser-repositories/ParserRepoDrawers';
 import {
   buildParserView,
@@ -77,7 +80,6 @@ import {
   sourceConfigInventoryAccess,
   type ActionAccess,
 } from '@/components/repositories/repository-action-policy';
-import { Term } from '@/components/ui/term';
 import { ingestionMethodForConfigType } from '@/lib/log-source-transports';
 
 // NAN-6036: the config_type -> ingestion_method table lives in
@@ -87,67 +89,28 @@ export function ParserRepositories() {
   useDocumentTitle('Parser Repositories');
   const { toast } = useToast();
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { hasPermission } = useAuth();
-  const canViewForge = hasPermission('parsers:view');
   const canManageRepos = hasPermission('parser_repositories:manage');
   const canSyncRepos = hasPermission('parser_repositories:sync');
-  // Default to the official Parser Catalog when opening Repositories; OCSF Forge
-  // remains one click away on the view toggle for custom parser authoring.
-  const requestedView = searchParams.get('view');
-  const activeView: 'forge' | 'catalog' =
-    requestedView === 'forge' && canViewForge ? 'forge' : 'catalog';
-  const setActiveView = (next: 'forge' | 'catalog') => {
-    if (next === 'forge' && !canViewForge) return;
-    if (next === 'forge') {
-      setSearchParams({ view: 'forge' }, { replace: true });
+  // NAN-6185: Parser Repositories is now strictly the Git-synced parser catalog.
+  // Redirect legacy `?view=forge` bookmarks/links to Log Sources:
+  // - With `?parser=` -> `/ingestion/log-sources?etch_parser=<name>(&revision=<rev>)`
+  // - Without `?parser=` -> `/ingestion/log-sources?workbench=1` (full unscoped Etch workbench)
+  const legacyForgeRedirect = useMemo(() => {
+    if (searchParams.get('view') !== 'forge') return null;
+    const next = new URLSearchParams();
+    const parser = searchParams.get('parser')?.trim();
+    const revision = searchParams.get('revision')?.trim();
+    if (parser) {
+      next.set('etch_parser', parser);
+      if (revision) next.set('revision', revision);
     } else {
-      setSearchParams({}, { replace: true });
+      next.set('workbench', '1');
     }
-  };
-  const viewToggle = (
-    <div
-      role="tablist"
-      aria-label="Parsers view"
-      className="inline-flex items-center rounded-md border border-border bg-background overflow-hidden ml-1"
-      data-testid="parsers-view-toggle"
-    >
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeView === 'catalog'}
-        onClick={() => setActiveView('catalog')}
-        className={cn(
-          'h-[24px] px-2.5 text-[11px] font-medium',
-          activeView === 'catalog'
-            ? 'bg-primary/15 text-foreground'
-            : 'text-muted-foreground hover:text-foreground',
-        )}
-      >
-        Catalog
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeView === 'forge'}
-        disabled={!canViewForge}
-        title={!canViewForge ? 'Requires parsers:view permission' : undefined}
-        onClick={() => setActiveView('forge')}
-        className={cn(
-          'h-[24px] px-2.5 text-[11px] font-medium inline-flex items-center gap-1 border-l border-border',
-          !canViewForge
-            ? 'text-muted-foreground/50 cursor-not-allowed'
-            : activeView === 'forge'
-              ? 'bg-primary/15 text-foreground'
-              : 'text-muted-foreground hover:text-foreground',
-        )}
-      >
-        <Hammer className="w-3 h-3" strokeWidth={1.5} />
-        etch
-      </button>
-    </div>
-  );
+    return `/ingestion/log-sources?${next.toString()}`;
+  }, [searchParams]);
   const previewAccess = parserPreviewAccess(hasPermission);
   const diffAccess = parserDiffAccess(hasPermission);
   const dismissAccess = parserDismissAccess(hasPermission);
@@ -337,16 +300,16 @@ export function ParserRepositories() {
     icon: 'GitBranch',
     getContext: () => ({
       pageKey: 'parser-repositories',
-      title: activeView === 'forge' ? 'OCSF Parser Forge' : activeRepo ? `Parser Repo · ${activeRepo.name}` : 'Parser Repositories',
+      title: activeRepo ? `Parser Repo — ${activeRepo.name}` : 'Parser Repositories',
       entity: selectedParser ? { kind: 'repo_parser', id: selectedParser.id, name: selectedParser.name } : undefined,
       facts: [
-        { label: 'view', value: activeView },
+        { label: 'view', value: 'catalog' },
         { label: 'parsers', value: `${filtered.length} of ${parserViews.length} (${importedCount} imported)` },
-        ...(activeRepo ? [{ label: 'repo', value: `${activeRepo.name} · ${activeRepo.raw.last_sync_status ?? 'idle'}` }] : []),
+        ...(activeRepo ? [{ label: 'repo', value: `${activeRepo.name} (${activeRepo.raw.last_sync_status ?? 'idle'})` }] : []),
         ...(selectedParser ? [{ label: 'selected', value: `${selectedParser.name} (${selectedParser.sourceType})` }] : []),
       ],
       data: {
-        active_view: activeView,
+        active_view: 'catalog',
         active_repo: activeRepo
           ? {
               id: activeRepo.id,
@@ -732,91 +695,61 @@ export function ParserRepositories() {
   const showPreview = !!selectedParser;
   const upstreamCount = upstreamData?.updates.length ?? 0;
 
+  const importBundleSlot = airGap ? (
+    <ImportBundleButton noun="parsers" onUpload={importParserBundle} onSynced={refetchCatalog} />
+  ) : undefined;
+  const hasActiveFilters = activeCat !== 'all' || selectedSourceTypes.size > 0 || !!query;
+  const clearAllFilters = () => {
+    setActiveCat('all');
+    setSelectedSourceTypes(new Set());
+    setQuery('');
+  };
+
+  if (legacyForgeRedirect) {
+    return <Navigate to={legacyForgeRedirect} replace />;
+  }
+
   if (isPageLoading) {
     return (
-      <div className="flex items-center justify-center py-16 text-muted-foreground text-[12px]">
+      <div className="w-full px-6 pt-5 pb-6 text-[12px] text-muted-foreground">
         Loading repositories…
       </div>
     );
   }
 
-  // Empty state — first-run with no repos (still exposes OCSF Forge tab!).
+  // Empty state: first run with no repos.
   if (!activeRepo) {
     return (
       <TooltipProvider>
-        <div className="-m-3 flex h-[calc(100%+1.5rem)] min-h-0 flex-col overflow-hidden [contain:layout]">
-          <div className="border-b border-border bg-card/30 px-5 py-3.5 flex items-center gap-4">
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
-                  <Term id="parser-repository">Parser repositories</Term>
-                </div>
-                {viewToggle}
-              </div>
-              {airGap && (
-                <div className="text-[10.5px] font-mono text-muted-foreground mt-0.5">offline · signed bundles only</div>
-              )}
-            </div>
-            {airGap && (
-              <ImportBundleButton
-                noun="parsers"
-                onUpload={importParserBundle}
-                onSynced={refetchCatalog}
-              />
-            )}
-          </div>
-          {activeView === 'forge' ? (
-            <OcsfForgePanel />
-          ) : reposIsError ? (
-            <div className="flex-1 flex items-center justify-center p-8 text-center">
-              <div
-                role="alert"
-                data-testid="parser-repos-error"
-                className="max-w-md rounded-md border border-destructive/40 bg-destructive/[0.06] px-5 py-4 space-y-2.5"
-              >
-                <div className="text-[13px] font-medium text-destructive">
-                  Failed to load parser repositories
-                </div>
-                <div className="text-[11.5px] text-muted-foreground">
-                  {reposError instanceof Error ? reposError.message : 'An unexpected error occurred.'}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void refetchRepos()}
-                  className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground"
-                >
-                  Retry
-                </button>
-              </div>
-            </div>
+        <div className="w-full px-6 pt-5 pb-6">
+          <ReposHeader
+            airgapSlot={importBundleSlot}
+            description={airGap ? 'Offline: signed bundles only.' : undefined}
+          />
+          {reposIsError ? (
+            <LoadError
+              testId="parser-repos-error"
+              title="Failed to load parser repositories"
+              error={reposError}
+              onRetry={() => void refetchRepos()}
+            />
           ) : (
-          <div className="flex-1 flex items-center justify-center p-8 text-center">
-            <div className="max-w-md">
-              <div className="text-[14px] font-medium text-foreground mb-2">
+            <div className="mt-8 flex flex-col items-start gap-1.5">
+              <h2 className="text-[12.5px] font-semibold text-foreground">
                 {airGap ? 'No parsers synced yet' : 'Parser catalog syncing…'}
-              </div>
+              </h2>
               {airGap ? (
-                <>
-                  <div className="text-[12px] text-muted-foreground leading-relaxed mb-4">
-                    Import a signed parser bundle (<code className="font-mono text-foreground/80">.tar.gz</code>).
-                  </div>
-                  <div className="flex items-center justify-center">
-                    <ImportBundleButton
-                      noun="parsers"
-                      onUpload={importParserBundle}
-                      onSynced={refetchCatalog}
-                    />
-                  </div>
-                </>
+                <p className="text-[12px] text-muted-foreground">
+                  Import a signed parser bundle (<code className="font-mono text-foreground">.tar.gz</code>).
+                </p>
               ) : (
-                <div className="text-[12px] text-muted-foreground leading-relaxed">
-                  Official <span className="font-mono text-foreground/80">nano</span> parser catalogs sync
-                  automatically through <span className="font-mono text-foreground/80">app.nano.rs</span> — usually
+                <p className="text-[12px] text-muted-foreground">
+                  Official <span className="font-mono text-foreground">nano</span> parser catalogs sync
+                  automatically through <span className="font-mono text-foreground">app.nano.rs</span>, usually
                   under a minute on first boot.
-                </div>
+                </p>
               )}
             </div>
-          </div>
           )}
         </div>
       </TooltipProvider>
@@ -825,67 +758,68 @@ export function ParserRepositories() {
 
   return (
     <TooltipProvider>
-      <div className="-m-3 flex h-[calc(100%+1.5rem)] min-h-0 flex-col overflow-hidden [contain:layout]">
-        <ReposHeader
-          viewToggleSlot={viewToggle}
-          airgapSlot={
-            airGap ? (
-              <ImportBundleButton
-                noun="parsers"
-                onUpload={importParserBundle}
-                onSynced={refetchCatalog}
+      <div className="w-full px-6 pt-5 pb-6">
+        <ReposHeader airgapSlot={importBundleSlot} />
+
+        <ParserRepoSidebar
+              repos={repoViews}
+              activeRepoId={activeRepoId}
+              onActivate={(id) => {
+                setActiveRepoId(id);
+                setSelectedParserId(null);
+                setSelected(new Set());
+              }}
+              onSyncNow={(id) => syncMutation.mutate(id)}
+              onOpenHistory={(id) => {
+                setActiveRepoId(id);
+                setHistoryOpen(true);
+              }}
+              onDelete={(id) => setDeleteRepoId(id)}
+              syncingId={syncMutation.isPending ? (syncMutation.variables as string) : null}
+              canSync={canSyncRepos && !airGap}
+              canDelete={canManageRepos}
+              airGap={airGap}
+            />
+
+            <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-2">
+              <FilterTabs
+                aria-label="Parser status"
+                value={activeCat}
+                onValueChange={setActiveCat}
+                options={categories.map((c) => ({ value: c.id, label: c.label, count: c.count }))}
               />
-            ) : undefined
-          }
-        />
+              <div className="flex min-w-[260px] flex-1 flex-wrap items-center justify-end gap-2">
+                <Input
+                  type="search"
+                  aria-label="Search parsers"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search parsers, vendors, source types…"
+                  className="h-8 w-[280px] text-[12px]"
+                />
+                <SourceTypeFilterMenu
+                  sourceCounts={sourceCounts}
+                  selectedSourceTypes={selectedSourceTypes}
+                  onSourceTypesChange={setSelectedSourceTypes}
+                  triggerClassName="text-[12px]"
+                />
+                {hasActiveFilters && (
+                  <Button type="button" variant="ghost" size="sm" className="h-8 text-[12px]" onClick={clearAllFilters}>
+                    Clear filters
+                  </Button>
+                )}
+              </div>
+            </div>
 
-        {activeView === 'forge' ? (
-          <OcsfForgePanel />
-        ) : (
-        <div
-          className="flex-1 min-h-0 grid"
-          style={{
-            gridTemplateColumns: showPreview ? '240px 1fr 440px' : '240px 1fr',
-          }}
-        >
-          <ParserRepoSidebar
-            repos={repoViews}
-            activeRepoId={activeRepoId}
-            onActivate={(id) => {
-              setActiveRepoId(id);
-              setSelectedParserId(null);
-              setSelected(new Set());
-            }}
-            onSyncNow={(id) => syncMutation.mutate(id)}
-            onOpenHistory={(id) => {
-              setActiveRepoId(id);
-              setHistoryOpen(true);
-            }}
-            onDelete={(id) => setDeleteRepoId(id)}
-            syncingId={syncMutation.isPending ? (syncMutation.variables as string) : null}
-            canSync={canSyncRepos && !airGap}
-            canDelete={canManageRepos}
-            airGap={airGap}
-          />
-
-          <div className="flex flex-col min-h-0 min-w-0">
-            <ReposToolbar
-              selectedCount={selectedRawParsers.length}
-              totalShown={filtered.length}
-              query={query}
-              onQueryChange={setQuery}
-              onBulkImport={() => setBulkOpen(true)}
-              onBulkClear={() => setSelected(new Set())}
-              bulkImportAccess={bulkImportAccess}
-            />
-            <FilterRow categories={categories} activeId={activeCat} onActivate={setActiveCat} />
-            <RepositoryFilters
-              sourceCounts={sourceCounts}
-              selectedSourceTypes={selectedSourceTypes}
-              onSourceTypesChange={setSelectedSourceTypes}
-              hasFilters={activeCat !== 'all' || selectedSourceTypes.size > 0 || !!query}
-              onClear={() => { setActiveCat('all'); setSelectedSourceTypes(new Set()); setQuery(''); }}
-            />
+            {selectedRawParsers.length > 0 && (
+              <ReposBulkBar
+                selectedCount={selectedRawParsers.length}
+                totalShown={filtered.length}
+                onBulkImport={() => setBulkOpen(true)}
+                onBulkClear={() => setSelected(new Set())}
+                bulkImportAccess={bulkImportAccess}
+              />
+            )}
             {upstreamCount > 0 && activeCat !== 'updated' && (
               <UpstreamBanner
                 count={upstreamCount}
@@ -905,71 +839,60 @@ export function ParserRepositories() {
                 diffAccess={diffAccess}
               />
             )}
-            {parsersLoading ? (
-              <div className="flex-1 flex items-center justify-center text-[12px] text-muted-foreground">
-                Loading parsers…
-              </div>
-            ) : parsersIsError ? (
-              <div className="flex-1 flex items-center justify-center p-6 text-center">
-                <div
-                  role="alert"
-                  data-testid="parser-repo-parsers-error"
-                  className="max-w-md rounded-md border border-destructive/40 bg-destructive/[0.06] px-4 py-3 space-y-2"
-                >
-                  <div className="text-[12.5px] font-medium text-destructive">
-                    Failed to load parsers for this repository
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">
-                    {parsersError instanceof Error ? parsersError.message : 'An unexpected error occurred.'}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void refetchParsers()}
-                    className="h-[26px] px-2.5 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground"
-                  >
-                    Retry
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <ReposTable
-                parsers={filtered}
-                selected={new Set(selectedRawParsers.map((parser) => parser.id))}
-                selectedParserId={selectedParserId}
-                onToggleSelect={toggleSelect}
-                onToggleSelectAll={toggleSelectAll}
-                onSelectParser={setSelectedParserId}
-                onAction={handleRowAction}
-                getActionAccess={getParserActionAccess}
-                activeCat={activeCat}
-              />
-            )}
-          </div>
 
-          {showPreview && selectedParser && (
-            <ParserRepoPreview
-              parser={selectedParser}
-              preview={importPreview}
-              previewLoading={previewMutation.isPending}
-              importMode={importMode}
-              onChangeImportMode={setImportMode}
-              selectedConfigId={visibleSelectedConfigId}
-              onChangeConfigId={setSelectedConfigId}
-              sourceTypeInput={sourceTypeInput}
-              onChangeSourceType={setSourceTypeInput}
-              configs={deployedConfigs}
-              importing={importMutation.isPending}
-              onImport={handleImport}
-              onClose={() => setSelectedParserId(null)}
-              onViewDiff={(id) => setDiffModalLogSourceId(id)}
-              onOpenLogSource={(id) => navigate(`/ingestion/log-sources/${id}`)}
-              importAccess={selectedImportAccess}
-              diffAccess={diffAccess}
-              openLogSourceAccess={viewLogSourceAccess}
-            />
-          )}
-        </div>
-        )}
+            <div className="mt-3 flex flex-col items-start gap-6 lg:flex-row">
+              <div className="w-full min-w-0 flex-1">
+                {parsersLoading ? (
+                  <div className="space-y-3 pt-2" role="status" aria-label="Loading parsers">
+                    {Array.from({ length: 6 }, (_, i) => (
+                      <Skeleton key={i} className="h-9 w-full" />
+                    ))}
+                  </div>
+                ) : parsersIsError ? (
+                  <LoadError
+                    testId="parser-repo-parsers-error"
+                    title="Failed to load parsers for this repository"
+                    error={parsersError}
+                    onRetry={() => void refetchParsers()}
+                  />
+                ) : (
+                  <ReposTable
+                    parsers={filtered}
+                    selected={new Set(selectedRawParsers.map((parser) => parser.id))}
+                    selectedParserId={selectedParserId}
+                    onToggleSelect={toggleSelect}
+                    onToggleSelectAll={toggleSelectAll}
+                    onSelectParser={setSelectedParserId}
+                    onAction={handleRowAction}
+                    getActionAccess={getParserActionAccess}
+                    activeCat={activeCat}
+                  />
+                )}
+              </div>
+
+              {showPreview && selectedParser && (
+                <ParserRepoPreview
+                  parser={selectedParser}
+                  preview={importPreview}
+                  previewLoading={previewMutation.isPending}
+                  importMode={importMode}
+                  onChangeImportMode={setImportMode}
+                  selectedConfigId={visibleSelectedConfigId}
+                  onChangeConfigId={setSelectedConfigId}
+                  sourceTypeInput={sourceTypeInput}
+                  onChangeSourceType={setSourceTypeInput}
+                  configs={deployedConfigs}
+                  importing={importMutation.isPending}
+                  onImport={handleImport}
+                  onClose={() => setSelectedParserId(null)}
+                  onViewDiff={(id) => setDiffModalLogSourceId(id)}
+                  onOpenLogSource={(id) => navigate(`/ingestion/log-sources/${id}`)}
+                  importAccess={selectedImportAccess}
+                  diffAccess={diffAccess}
+                  openLogSourceAccess={viewLogSourceAccess}
+                />
+              )}
+            </div>
 
         <SyncHistoryDrawer
           open={historyOpen}
@@ -1022,6 +945,35 @@ export function ParserRepositories() {
   );
 }
 
+function LoadError({
+  testId,
+  title,
+  error,
+  onRetry,
+}: {
+  testId: string;
+  title: string;
+  error: unknown;
+  onRetry: () => void;
+}) {
+  return (
+    <Notice
+      role="alert"
+      tone="danger"
+      title={title}
+      data-testid={testId}
+      className="mt-5"
+      actions={
+        <Button type="button" variant="outline" size="sm" className="h-8 text-[12px]" onClick={onRetry}>
+          Retry
+        </Button>
+      }
+    >
+      {error instanceof Error ? error.message : 'An unexpected error occurred.'}
+    </Notice>
+  );
+}
+
 // ------------------------------------------------------------------
 // Upstream-update banner + expandable list (preserves legacy behavior)
 // ------------------------------------------------------------------
@@ -1046,57 +998,60 @@ function UpstreamBanner({
   updateAccess: ActionAccess;
 }) {
   return (
-    <div className="border-b border-warning/30 bg-warning/5 px-3.5 py-2 flex items-center gap-2">
-      <AlertTriangle className="w-[12px] h-[12px] text-warning shrink-0" strokeWidth={2} />
-      <span className="text-[11.5px] text-warning font-medium">
-        <span className="font-mono tabular-nums">{count}</span> imported{' '}
-        {count === 1 ? 'parser has' : 'parsers have'} upstream updates
-      </span>
-      <button
-        type="button"
-        onClick={onToggleExpanded}
-        className="text-[10.5px] text-warning/80 font-mono hover:text-warning flex items-center gap-1 ml-2"
-      >
-        {expanded ? 'Hide' : 'Review'}
-        <ChevronDown
-          className={`w-[10px] h-[10px] transition-transform ${expanded ? 'rotate-180' : ''}`}
-          strokeWidth={1.5}
-        />
-      </button>
-      <button
-        type="button"
-        onClick={onReview}
-        className="text-[10.5px] text-warning/80 font-mono hover:text-warning flex items-center gap-1 ml-1"
-      >
-        Filter <ArrowUpRight className="w-[10px] h-[10px]" strokeWidth={1.5} />
-      </button>
-      <span className="flex-1" />
-      <PermissionAction access={updateAccess}>
+    <Notice
+      tone="warning"
+      className="mt-3 items-center"
+      icon={<AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.5} />}
+      actions={
+        <PermissionAction access={updateAccess}>
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 gap-1.5 text-[12px]"
+            onClick={onUpdateAll}
+            disabled={running || !updateAccess.allowed}
+          >
+            {running ? (
+              <>
+                <LoadingIcon variant="parse" className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {progress ?? 'Working…'}
+              </>
+            ) : (
+              <>
+                <Rocket className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Update & Deploy All
+              </>
+            )}
+          </Button>
+        </PermissionAction>
+      }
+    >
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <span>
+          <span className="font-medium tabular-nums">{count}</span> imported{' '}
+          {count === 1 ? 'parser has' : 'parsers have'} upstream updates
+        </span>
         <button
           type="button"
-          onClick={onUpdateAll}
-          disabled={running || !updateAccess.allowed}
-          className={cn(
-            'h-[26px] px-2.5 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed',
-            running
-              ? 'bg-primary/60 text-primary-foreground cursor-not-allowed'
-              : 'bg-primary text-primary-foreground hover:bg-primary/90',
-          )}
+          onClick={onToggleExpanded}
+          aria-expanded={expanded}
+          className="inline-flex items-center gap-1 font-medium text-warning hover:underline"
         >
-          {running ? (
-            <>
-              <LoadingIcon className="w-[11px] h-[11px]" strokeWidth={1.5} />
-              {progress ?? 'Working…'}
-            </>
-          ) : (
-            <>
-              <Rocket className="w-[11px] h-[11px]" strokeWidth={1.5} />
-              Update & Deploy All
-            </>
-          )}
+          {expanded ? 'Hide' : 'Review'}
+          <ChevronDown
+            className={cn('h-3.5 w-3.5 transition-transform', expanded && 'rotate-180')}
+            strokeWidth={1.5}
+          />
         </button>
-      </PermissionAction>
-    </div>
+        <button
+          type="button"
+          onClick={onReview}
+          className="inline-flex items-center gap-1 font-medium text-warning hover:underline"
+        >
+          Filter <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </button>
+      </div>
+    </Notice>
   );
 }
 
@@ -1110,19 +1065,19 @@ function UpstreamList({
   diffAccess: ActionAccess;
 }) {
   return (
-    <div className="border-b border-border bg-card/30 px-3.5 py-2 max-h-[260px] overflow-y-auto space-y-1.5">
+    <div className="mt-2 max-h-[260px] divide-y divide-border/60 overflow-y-auto border-b border-border">
       {updates.map((u) => (
         <div
           key={u.log_source_id}
-          className="flex items-center justify-between rounded-md border border-border bg-card px-2.5 py-1.5"
+          className="flex items-center gap-4 py-2"
         >
-          <div className="flex-1 min-w-0">
-            <div className="text-[11.5px] font-medium truncate">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-medium truncate">
               {u.display_name || u.file_path.split('/').pop()}
             </div>
-            <div className="text-[10px] text-muted-foreground font-mono truncate">{u.file_path}</div>
+            <div className="text-[11.5px] text-muted-foreground font-mono truncate">{u.file_path}</div>
           </div>
-          <span className="font-mono text-[9px] uppercase tracking-wider text-muted-foreground border border-border rounded px-1 py-px ml-2">
+          <span className="shrink-0 text-[11.5px] text-muted-foreground">
             {u.import_type}
           </span>
           <PermissionAction access={diffAccess}>
@@ -1130,9 +1085,9 @@ function UpstreamList({
               type="button"
               onClick={() => onViewDiff(u.log_source_id)}
               disabled={!diffAccess.allowed}
-              className="ml-2 h-[24px] px-2 rounded-md border border-border bg-card hover:bg-muted text-[10.5px] font-mono text-foreground/70 inline-flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
+              className="h-7 shrink-0 px-2.5 rounded-md border border-border hover:bg-muted text-[11.5px] text-foreground inline-flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              <Eye className="w-[10px] h-[10px]" strokeWidth={1.5} />
+              <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
               View diff
             </button>
           </PermissionAction>

@@ -10,7 +10,6 @@ import {
   ArrowUpRight,
   Check,
   GitCommit,
-  Info,
   Link as LinkIcon,
   Eye,
   X,
@@ -85,50 +84,40 @@ export function ParserRepoPreview({
   const linkedLogSourceId = parser.raw.linked_log_source_id ?? preview?.existing_log_source_id ?? null;
 
   return (
-    <div className="h-full min-h-0 flex flex-col border-l border-border bg-card/30">
+    <aside
+      aria-label="Parser preview"
+      className="flex w-full min-w-0 shrink-0 flex-col overflow-hidden rounded-md border border-border lg:sticky lg:top-6 lg:max-h-[calc(100vh-7rem)] lg:w-[400px] xl:w-[440px]"
+    >
       {/* Header */}
-      <div className="px-4 pt-3 pb-0 shrink-0">
+      <div className="px-4 pt-4 pb-0 shrink-0">
         <div className="flex items-start gap-2.5">
           <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1 flex-wrap">
-              <StatusChip status={parser.status} />
-              <CategoryChip cat={parser.category} />
-              <TransportChip t={parser.transport} />
-            </div>
-            <div className="font-mono text-[14px] text-foreground leading-tight break-words">
+            <StatusChip status={parser.status} />
+            <h2 className="mt-1 font-mono text-[13px] font-medium leading-[19px] text-foreground [overflow-wrap:anywhere]">
               {parser.name}
-            </div>
-            <div className="text-[10.5px] text-muted-foreground mt-1 truncate">
-              {[parser.vendor, parser.product].filter(Boolean).join(' · ') || '—'}
-            </div>
+            </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="h-[24px] w-[24px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5 shrink-0"
+            className="h-7 w-7 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5 shrink-0"
             aria-label="Close preview"
           >
-            <X className="w-[13px] h-[13px]" strokeWidth={1.5} />
+            <X className="h-4 w-4" strokeWidth={1.5} />
           </button>
         </div>
 
         {/* Commit / author strip */}
-        <div className="mt-3 flex items-center gap-2 text-[10.5px] font-mono text-muted-foreground flex-wrap">
+        <div className="mt-2 flex items-center gap-x-3 gap-y-1 text-[11.5px] font-mono text-muted-foreground flex-wrap">
           <span className="flex items-center gap-1">
             <GitCommit className="w-[11px] h-[11px]" strokeWidth={1.5} />
-            <span className="text-foreground/70">{parser.commit}</span>
+            {parser.commit}
           </span>
           {parser.version && (
-            <>
-              <span>·</span>
-              <span>v{parser.version}</span>
-            </>
+            <span>v{parser.version}</span>
           )}
           {parser.updated && (
-            <>
-              <span>·</span>
-              <span>{parser.updated}</span>
-            </>
+            <span>{parser.updated}</span>
           )}
         </div>
 
@@ -148,7 +137,7 @@ export function ParserRepoPreview({
               disabled={t.disabled}
               onClick={() => setTab(t.id)}
               className={cn(
-                'px-2.5 h-[28px] text-[11.5px] border-b-[1.5px] transition font-medium',
+                'px-2.5 h-8 text-[12px] border-b-2 transition-colors font-medium',
                 tab === t.id
                   ? 'border-primary text-foreground'
                   : t.disabled
@@ -158,10 +147,10 @@ export function ParserRepoPreview({
             >
               {t.label}
               {t.id === 'vrl' && isUpdated && (
-                <span className="ml-1 font-mono text-[9.5px] text-warning">UPDATED</span>
+                <span className="ml-1 text-[11px] text-warning">Updated</span>
               )}
               {t.id === 'vrl' && isDrift && (
-                <span className="ml-1 font-mono text-[9.5px] text-destructive">DRIFT</span>
+                <span className="ml-1 text-[11px] text-destructive">Drift</span>
               )}
             </button>
           ))}
@@ -197,7 +186,7 @@ export function ParserRepoPreview({
       </div>
 
       {/* Footer actions */}
-      <div className="shrink-0 border-t border-border px-4 py-3 flex items-center gap-2 bg-card">
+      <div className="shrink-0 border-t border-border px-4 py-3 flex items-center gap-2">
         {isImported && linkedLogSourceId ? (
           <>
             <div className="flex-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -209,7 +198,7 @@ export function ParserRepoPreview({
                 type="button"
                 onClick={() => onOpenLogSource(linkedLogSourceId)}
                 disabled={!openLogSourceAccess.allowed}
-                className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 disabled:opacity-60 disabled:cursor-not-allowed"
+                className="h-8 px-3 rounded-md border border-border hover:bg-muted text-[12px] font-medium text-foreground/80 disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 View log source
               </button>
@@ -231,7 +220,7 @@ export function ParserRepoPreview({
                 type="button"
                 onClick={() => onViewDiff(linkedLogSourceId)}
                 disabled={!diffAccess.allowed}
-                className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+                className="h-8 px-3 rounded-md border border-border hover:bg-muted text-[12px] font-medium text-foreground/80 flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 <Eye className="w-[12px] h-[12px]" strokeWidth={1.5} />
                 Resolve
@@ -248,7 +237,7 @@ export function ParserRepoPreview({
                 type="button"
                 onClick={() => onViewDiff(linkedLogSourceId)}
                 disabled={!diffAccess.allowed}
-                className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+                className="h-8 px-3 rounded-md border border-border hover:bg-muted text-[12px] font-medium text-foreground/80 flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 <Eye className="w-[12px] h-[12px]" strokeWidth={1.5} />
                 View diff
@@ -257,14 +246,14 @@ export function ParserRepoPreview({
           </>
         ) : (
           <>
-            <div className="flex items-center rounded-md border border-border bg-background overflow-hidden shrink-0">
+            <div className="flex items-center rounded-md border border-border overflow-hidden shrink-0">
               <ModeBtn
                 active={importMode === 'linked'}
                 onClick={() => onChangeImportMode('linked')}
                 label="Linked"
                 tooltip="Auto-update from upstream"
               />
-              <div className="w-px h-[22px] bg-border" />
+              <div className="w-px self-stretch bg-border" />
               <ModeBtn
                 active={importMode === 'forked'}
                 onClick={() => onChangeImportMode('forked')}
@@ -276,7 +265,7 @@ export function ParserRepoPreview({
             <button
               type="button"
               onClick={() => setTab('import')}
-              className="h-[28px] px-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px] shrink-0"
+              className="h-8 px-2.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px] shrink-0"
             >
               Options
             </button>
@@ -291,14 +280,14 @@ export function ParserRepoPreview({
                   !importAccess.allowed
                 }
                 className={cn(
-                  'h-[28px] px-3 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-60 disabled:cursor-not-allowed',
+                  'h-8 px-3 rounded-md text-[12px] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-60 disabled:cursor-not-allowed',
                   importing || previewLoading
                     ? 'bg-primary/60 text-primary-foreground cursor-not-allowed'
                     : 'bg-primary text-primary-foreground hover:bg-primary/90',
                 )}
               >
                 {importing ? (
-                  <LoadingIcon className="w-[12px] h-[12px]" strokeWidth={2} />
+                  <LoadingIcon variant="parse" className="w-[12px] h-[12px]" strokeWidth={2} />
                 ) : null}
                 Import
               </button>
@@ -306,7 +295,7 @@ export function ParserRepoPreview({
           </>
         )}
       </div>
-    </div>
+    </aside>
   );
 }
 
@@ -328,7 +317,7 @@ function ModeBtn({
           type="button"
           onClick={onClick}
           className={cn(
-            'h-[28px] px-2.5 flex items-center gap-1.5 text-[11px] font-medium transition',
+            'h-8 px-2.5 flex items-center gap-1.5 text-[11px] font-medium transition',
             active
               ? 'bg-primary/10 text-primary'
               : 'text-muted-foreground hover:text-foreground hover:bg-foreground/5',
@@ -386,11 +375,11 @@ function OverviewPane({
   return (
     <div className="p-4 space-y-4">
       <div>
-        <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
+        <div className="text-[11.5px] text-muted-foreground mb-1.5">
           Description
         </div>
         <div className="text-[12.5px] text-foreground/80 leading-relaxed">
-          {parser.desc !== '—' ? parser.desc : 'No description provided.'}
+          {parser.desc !== '-' ? parser.desc : 'No description provided.'}
         </div>
       </div>
 
@@ -398,7 +387,7 @@ function OverviewPane({
           often adjust before importing. Grouped in a card so they read as the
           actionable settings on this tab. */}
       {showRouting && (
-        <div className="rounded-md border border-border bg-card p-3 space-y-4">
+        <div className="space-y-4">
           <SourceTypeField
             sourceTypeInput={sourceTypeInput}
             onChangeSourceType={onChangeSourceType}
@@ -417,16 +406,17 @@ function OverviewPane({
           <>
             <Meta
               k="Enrich kind"
-              v={<span className="font-mono">{parser.raw.enrich_kind || '—'}</span>}
+              v={<span className="font-mono">{parser.raw.enrich_kind || '-'}</span>}
             />
             <Meta
               k="Enrich source"
-              v={<span className="font-mono">{parser.raw.enrich_source || '—'}</span>}
+              v={<span className="font-mono">{parser.raw.enrich_source || '-'}</span>}
             />
             <Meta
               k="Target table"
-              v={<span className="font-mono">{parser.raw.target_table || '—'}</span>}
+              v={<span className="font-mono">{parser.raw.target_table || '-'}</span>}
             />
+            {parser.transport && <Meta k="Transport" v={<TransportChip t={parser.transport} />} />}
           </>
         ) : (
           <>
@@ -440,42 +430,20 @@ function OverviewPane({
             )}
             <Meta
               k="Transport"
-              v={parser.transport ? <TransportChip t={parser.transport} /> : <span>—</span>}
+              v={parser.transport ? <TransportChip t={parser.transport} /> : <span>-</span>}
             />
           </>
         )}
         <Meta
           k="Category"
-          v={parser.category ? <CategoryChip cat={parser.category} /> : <span>—</span>}
+          v={parser.category ? <CategoryChip cat={parser.category} /> : <span>-</span>}
         />
-        <Meta
-          k="Vendor / product"
-          v={
-            <span className="text-foreground/80">
-              {[parser.vendor, parser.product].filter(Boolean).join(' · ') || '—'}
-            </span>
-          }
-        />
+        <Meta k="Vendor / product" v={[parser.vendor, parser.product].filter(Boolean).join(' / ') || '-'} />
         <Meta
           k="Path"
           v={
-            <span className="font-mono text-[10.5px] text-muted-foreground truncate block">
+            <span className="font-mono text-[11.5px] text-muted-foreground truncate block">
               {parser.path}
-            </span>
-          }
-        />
-        <Meta
-          k="Version"
-          v={
-            <span className="font-mono">
-              {parser.version ? `v${parser.version}` : '—'}
-              {parser.upstreamVersion &&
-                parser.upstreamVersion !== parser.version &&
-                parser.status === 'UPDATED' && (
-                  <span className="text-muted-foreground line-through ml-2 text-[10.5px]">
-                    v{parser.version}
-                  </span>
-                )}
             </span>
           }
         />
@@ -499,11 +467,11 @@ function OverviewPane({
       {/* Drift warning */}
       {parser.status === 'DRIFT' && (
         <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-destructive mb-1">
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-destructive mb-1">
             <AlertTriangle className="w-[12px] h-[12px]" strokeWidth={2} />
             Forked copy diverges from upstream
           </div>
-          <div className="text-[10.5px] text-muted-foreground leading-relaxed">
+          <div className="text-[11.5px] text-muted-foreground leading-relaxed">
             Open the diff to merge upstream or keep your local edits.
           </div>
           {linkedId && (
@@ -512,7 +480,7 @@ function OverviewPane({
                 type="button"
                 onClick={() => onViewDiff(linkedId)}
                 disabled={!diffAccess.allowed}
-                className="mt-2 h-[24px] px-2 rounded-md border border-destructive/30 bg-destructive/5 text-destructive text-[10.5px] font-mono hover:bg-destructive/10 inline-flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
+                className="mt-2 h-7 px-2.5 rounded-md border border-destructive/30 text-destructive text-[11.5px] hover:bg-destructive/10 inline-flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 <Eye className="w-[10px] h-[10px]" strokeWidth={1.5} />
                 View diff
@@ -525,15 +493,15 @@ function OverviewPane({
       {/* Updated hint */}
       {parser.status === 'UPDATED' && (
         <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warning mb-1">
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-warning mb-1">
             <ArrowUpRight className="w-[12px] h-[12px]" strokeWidth={2} />
             Upstream update available
           </div>
-          <div className="text-[10.5px] text-muted-foreground leading-relaxed">
+          <div className="text-[11.5px] text-muted-foreground leading-relaxed">
             Use Update to apply it to the linked log source.
           </div>
           {parser.upstreamVersion && parser.version && (
-            <div className="mt-1.5 font-mono text-[10px] text-muted-foreground">
+            <div className="mt-1.5 font-mono text-[11.5px] text-muted-foreground">
               v{parser.version} → v{parser.upstreamVersion}
             </div>
           )}
@@ -546,7 +514,7 @@ function OverviewPane({
 function Meta({ k, v }: { k: string; v: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="text-[9.5px] uppercase tracking-wider text-muted-foreground mb-0.5">{k}</div>
+      <div className="text-[11.5px] text-muted-foreground mb-0.5">{k}</div>
       <div className="text-[11.5px] text-foreground">{v}</div>
     </div>
   );
@@ -567,7 +535,7 @@ function SourceTypeField({
 }) {
   return (
     <div>
-      <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
+      <div className="text-[11.5px] text-muted-foreground mb-1.5">
         Source type
       </div>
       <input
@@ -575,9 +543,9 @@ function SourceTypeField({
         value={sourceTypeInput}
         onChange={(e) => onChangeSourceType(e.target.value)}
         placeholder="e.g., apache"
-        className="w-full h-[30px] px-2.5 rounded-md border border-border bg-card text-[12px] font-mono focus:outline-none focus:border-primary"
+        className="w-full h-8 px-2.5 rounded-md border border-border bg-transparent text-[12px] font-mono focus:outline-none focus:border-primary"
       />
-      <div className="text-[10.5px] text-muted-foreground mt-1 leading-relaxed">
+      <div className="text-[11.5px] text-muted-foreground mt-1 leading-relaxed">
         {sourceTypeInput ? (
           <>
             Routes by <code className="text-foreground">metadata.log_source = &quot;{sourceTypeInput}&quot;</code>
@@ -603,7 +571,7 @@ function DispatchFromField({
 }) {
   return (
     <div>
-      <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
+      <div className="flex items-center gap-1 text-[11.5px] text-muted-foreground mb-2">
         Dispatch from
         <InfoTip label="About dispatch inputs" side="top">
           The input that sends events to this parser: a pull source or a push listener. Inputs that match the way
@@ -611,7 +579,7 @@ function DispatchFromField({
         </InfoTip>
       </div>
       {configs.length === 0 ? (
-        <div className="rounded-md border border-border bg-card px-3 py-2.5 text-[11px] text-muted-foreground leading-relaxed">
+        <div className="text-[12px] text-muted-foreground leading-relaxed">
           No deployed <Term id="input">inputs</Term>. Add one under <Term id="cloud-pull">Cloud pull</Term> or Credentials; until then the draft receives no events.
         </div>
       ) : (
@@ -628,7 +596,7 @@ function DispatchFromField({
                   'w-full text-left rounded-md border px-3 py-2 flex items-center gap-2.5 transition',
                   active
                     ? 'border-primary/40 bg-primary/5'
-                    : 'border-border bg-card hover:border-border/80 hover:bg-muted/40',
+                    : 'border-border hover:border-border/80 hover:bg-muted/40',
                 )}
               >
                 <span
@@ -641,17 +609,17 @@ function DispatchFromField({
                   <div className="text-[12px] font-medium text-foreground flex items-center gap-1.5">
                     {c.name}
                     {compat ? (
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-success border border-success/30 bg-success/5 rounded px-1 py-px">
-                        compat
+                      <span className="text-[11px] font-normal text-success">
+                        Compatible
                       </span>
                     ) : (
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1 py-px">
+                      <span className="font-mono text-[11px] font-normal text-muted-foreground">
                         {c.config_type}
                       </span>
                     )}
                   </div>
                   {c.description && (
-                    <div className="text-[10.5px] text-muted-foreground truncate">
+                    <div className="text-[11.5px] text-muted-foreground truncate">
                       {c.description}
                     </div>
                   )}
@@ -709,17 +677,16 @@ function SchemaPane({ parser }: { parser: RepoParserView }) {
   const fields = useMemo(() => extractFieldsFromVrl(vrl), [vrl]);
   return (
     <div className="p-4 space-y-3">
-      <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+      <div className="text-[11px] text-muted-foreground">
         Normalized fields
       </div>
       {fields.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap gap-x-4 gap-y-1.5">
           {fields.map((f) => (
             <span
               key={f}
-              className="font-mono text-[10.5px] text-foreground bg-card border border-border rounded px-2 py-1 inline-flex items-center gap-1.5"
+              className="font-mono text-[11.5px] text-foreground inline-flex items-center"
             >
-              <span className="w-1 h-1 rounded-full bg-primary" />
               {f}
             </span>
           ))}
@@ -776,7 +743,7 @@ function ImportOptionsPane({
     <div className="p-4 space-y-4">
       {previewLoading && (
         <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
-          <LoadingIcon className="w-[13px] h-[13px]" strokeWidth={1.5} />
+          <LoadingIcon variant="parse" className="w-[13px] h-[13px]" strokeWidth={1.5} />
           Loading import preview…
         </div>
       )}
@@ -789,7 +756,7 @@ function ImportOptionsPane({
 
       {/* Mode */}
       <div>
-        <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
+        <div className="text-[11.5px] text-muted-foreground mb-2">
           Import mode
         </div>
         <div className="space-y-2">
@@ -814,15 +781,14 @@ function ImportOptionsPane({
 
       {/* Enrichment routing summary — replaces dispatch/source-type below */}
       {isEnrichment && (
-        <div className="rounded-md border border-border bg-card px-3 py-2.5 space-y-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground/80 mb-1">
-            <Info className="w-[12px] h-[12px]" strokeWidth={1.5} />
+        <div className="space-y-1">
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground/80 mb-1">
             Enrichment routing
           </div>
-          <div className="text-[10.5px] text-muted-foreground leading-relaxed">
-            This parser normalizes pushed <span className="font-mono text-foreground">{parser.raw.enrich_source || '—'}</span>{' '}
+          <div className="text-[11.5px] text-muted-foreground leading-relaxed">
+            This parser normalizes pushed <span className="font-mono text-foreground">{parser.raw.enrich_source || '-'}</span>{' '}
             {parser.raw.enrich_kind || ''} records into{' '}
-            <span className="font-mono text-foreground">{parser.raw.target_table || '—'}</span>. Routing is
+            <span className="font-mono text-foreground">{parser.raw.target_table || '-'}</span>. Routing is
             fixed by the parser.
           </div>
         </div>
@@ -830,9 +796,8 @@ function ImportOptionsPane({
 
       {/* Proposed metadata from preview */}
       {preview && !preview.already_imported && (
-        <div className="rounded-md border border-border bg-card px-3 py-2.5 space-y-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground/80 mb-1">
-            <Info className="w-[12px] h-[12px]" strokeWidth={1.5} />
+        <div className="space-y-1">
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground/80 mb-1">
             Proposed log source
           </div>
           <Row k="Name" v={preview.proposed_name} />
@@ -843,9 +808,8 @@ function ImportOptionsPane({
       )}
 
       {/* Draft notice */}
-      <div className="rounded-md border border-border bg-card px-3 py-2.5 text-[10.5px] text-muted-foreground leading-relaxed">
+      <div className="text-[11.5px] text-muted-foreground leading-relaxed">
         <div className="flex items-center gap-1.5 text-foreground/80 font-medium mb-1">
-          <Info className="w-[12px] h-[12px]" strokeWidth={1.5} />
           Imports as a draft
         </div>
         Nothing changes in production until you{' '}
@@ -857,9 +821,9 @@ function ImportOptionsPane({
 
 function Row({ k, v }: { k: string; v: React.ReactNode }) {
   return (
-    <div className="flex items-baseline justify-between gap-3 text-[11px]">
+    <div className="grid grid-cols-[80px_minmax(0,1fr)] items-baseline gap-3 text-[11.5px]">
       <span className="text-muted-foreground shrink-0">{k}</span>
-      <span className="text-foreground/80 font-mono truncate">{v}</span>
+      <span className="text-foreground truncate">{v}</span>
     </div>
   );
 }
@@ -885,32 +849,25 @@ function ModeCard({
       onClick={onClick}
       className={cn(
         'w-full text-left rounded-md border px-3 py-2.5 transition',
-        active ? 'border-primary/40 bg-primary/5' : 'border-border bg-card hover:border-border/80 hover:bg-muted/40',
+        active ? 'border-primary/40 bg-primary/5' : 'border-border hover:border-border/80 hover:bg-muted/40',
       )}
     >
       <div className="flex items-start gap-2.5">
-        <div
-          className={cn(
-            'w-[26px] h-[26px] rounded-md border flex items-center justify-center shrink-0',
-            active ? 'border-primary/40 bg-primary/10' : 'border-border bg-background',
-          )}
-        >
-          <Icon
-            className={cn('w-[13px] h-[13px]', active ? 'text-primary' : 'text-muted-foreground')}
-            strokeWidth={1.5}
-          />
-        </div>
+        <Icon
+          className={cn('mt-0.5 h-4 w-4 shrink-0', active ? 'text-primary' : 'text-muted-foreground')}
+          strokeWidth={1.5}
+        />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="text-[12.5px] font-semibold text-foreground">{title}</span>
-            <span className="text-[10.5px] text-muted-foreground">· {tagline}</span>
+            <span className="text-[11.5px] text-muted-foreground">{tagline}</span>
             {active && (
-              <span className="ml-auto text-[9px] font-mono uppercase tracking-wider text-primary">
-                selected
+              <span className="ml-auto text-[11px] text-primary">
+                Selected
               </span>
             )}
           </div>
-          <div className="text-[10.5px] text-muted-foreground mt-1 leading-relaxed">{body}</div>
+          <div className="text-[11.5px] text-muted-foreground mt-1 leading-relaxed">{body}</div>
         </div>
       </div>
     </button>

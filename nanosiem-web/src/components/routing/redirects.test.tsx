@@ -103,3 +103,14 @@ describe('legacy hunt redirects', () => {
     );
   });
 });
+
+describe('legacy Playbooks redirects (NAN-6156)', () => {
+  it.each([
+    '/playbooks',
+    '/automation/playbooks',
+    '/playbooks/new',
+    '/playbooks/repositories',
+  ])('App.tsx redirects %s to /automation/flows', (from) => {
+    expect(app).toContain(`<Route path="${from}" element={<Navigate to="/automation/flows" replace />} />`);
+  });
+});

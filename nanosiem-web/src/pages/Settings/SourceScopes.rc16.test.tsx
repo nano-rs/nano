@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -103,5 +103,34 @@ describe('SourceScopes (P1/P2)', () => {
       expect(await screen.findByText('Visible to everyone')).toBeTruthy();
       expect(await screen.findByText('effectively un-restricted')).toBeTruthy();
     }
+  });
+
+  it('offers themed SuggestionInput options for un-restricted ingested log sources (NAN-6258)', async () => {
+    mocks.perms = new Set(['source_scopes:view', 'source_scopes:manage']);
+    mocks.listRestrictedSources.mockResolvedValue({
+      restricted: [{ source_type: 'hr_audit', created_at: '2026-01-01T00:00:00Z' }],
+    });
+    mocks.getSourceTypes.mockResolvedValue([
+      ['hr_audit', 12],
+      ['aws_cloudtrail', 45],
+      ['okta_system', 8],
+    ]);
+
+    render(
+      <MemoryRouter>
+        <SourceScopes />
+      </MemoryRouter>,
+    );
+
+    const addBtn = await screen.findByTitle('Restrict a source');
+    fireEvent.click(addBtn);
+
+    const input = (await screen.findByPlaceholderText('e.g. aws_cloudtrail')) as HTMLInputElement;
+    // Clicking the autoFocused input opens the themed suggestion listbox (filtering out already-restricted hr_audit).
+    fireEvent.click(input);
+    expect(screen.queryByRole('option', { name: 'hr_audit' })).toBeNull();
+    const oktaOpt = await screen.findByRole('option', { name: 'okta_system' });
+    fireEvent.click(oktaOpt);
+    expect(input.value).toBe('okta_system');
   });
 });

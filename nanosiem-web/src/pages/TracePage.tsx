@@ -112,10 +112,10 @@ export function TracePage() {
   };
 
   return (
-    <div className="px-4 py-3 w-full">
+    <div className="w-full px-6 pt-5 pb-6">
       {isLoading ? (
         <div className="flex items-center justify-center py-16">
-          <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+          <LoadingIcon variant="tail" className="w-5 h-5 text-muted-foreground" />
         </div>
       ) : error ? (
         <div role="alert" className="flex flex-col items-center gap-3 py-16 text-sm text-destructive">

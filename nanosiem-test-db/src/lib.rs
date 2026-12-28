@@ -417,6 +417,23 @@ pub async fn connect_pg(options: sqlx::postgres::PgPoolOptions, url: &str) -> sq
         .unwrap_or_else(|e| panic!("connect to test Postgres at {}: {e}", redact(url)))
 }
 
+/// Counters returned by [`PgSchema::table_reads`]. Subtract two readings to
+/// get the cost of what ran between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableReads {
+    /// Rows read by sequential scans plus rows fetched through an index.
+    pub rows: i64,
+    /// Index scans started (one per loop of a nested-loop inner side).
+    pub index_scans: i64,
+}
+
+impl std::ops::Sub for TableReads {
+    type Output = Self;
+    fn sub(self, earlier: Self) -> Self {
+        Self { rows: self.rows - earlier.rows, index_scans: self.index_scans - earlier.index_scans }
+    }
+}
+
 /// A throwaway Postgres schema: created on [`PgSchema::create`], every pool
 /// connection's `search_path` pinned to it (then `public`, so extensions and
 /// shared types still resolve), removed by [`PgSchema::drop`].
@@ -459,6 +476,48 @@ impl PgSchema {
         });
         let pool = connect_pg(options, url).await;
         Self { pool, name }
+    }
+
+    /// Copy the shape (columns, defaults, checks, indexes; no rows, triggers or
+    /// foreign keys) of migrated `public` tables into this schema. Unqualified
+    /// names then resolve to the empty copies, so code under test runs against
+    /// rows only this test wrote.
+    pub async fn clone_public_tables(&self, tables: &[&str]) {
+        for table in tables {
+            assert!(
+                table.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "table name must be lowercase ASCII letters, digits and _: {table:?}"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE {}.{table} (LIKE public.{table} INCLUDING ALL)",
+                self.name
+            )))
+            .execute(&self.pool)
+            .await
+            .unwrap_or_else(|e| panic!("clone public.{table} (is the test database migrated?): {e}"));
+        }
+    }
+
+    /// Rows read and index scans started on `table` since it was created: a
+    /// plan-shape probe that goes through the code under test instead of a
+    /// copy of its SQL. Needs a one-connection pool, because PostgreSQL keeps
+    /// the counters of an unflushed session private to that session.
+    pub async fn table_reads(&self, table: &str) -> TableReads {
+        assert_eq!(self.pool.options().get_max_connections(), 1, "table_reads needs PgSchema::create(_, 1)");
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&self.pool)
+            .await
+            .unwrap_or_else(|e| panic!("flush table statistics: {e}"));
+        let (rows, index_scans): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0), COALESCE(idx_scan, 0) \
+             FROM pg_stat_user_tables WHERE schemaname = $1 AND relname = $2",
+        )
+        .bind(&self.name)
+        .bind(table)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or_else(|e| panic!("read statistics of {}.{table}: {e}", self.name));
+        TableReads { rows, index_scans }
     }
 
     /// Drop the schema and everything in it, then close the pool.

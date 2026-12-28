@@ -4,7 +4,7 @@
 //! not execute tenant VRL in-process. Before NAN-5234 this test's program ran
 //! inside the calling process and succeeded.
 
-use nanosiem_core::parsers::VrlValidator;
+use nanosiem_parsers::parsers::VrlValidator;
 
 #[tokio::test]
 async fn parser_tests_never_execute_in_an_unregistered_process() {
@@ -64,7 +64,7 @@ async fn the_validate_endpoint_never_compiles_in_the_api_process() {
 }
 
 fn stored_plan(steps: &[(&str, serde_json::Value)]) -> String {
-    use nanosiem_core::parsers::pipe::{Plan, Step};
+    use nanosiem_parsers::parsers::pipe::{Plan, Step};
     Plan {
         version: 2,
         revision: 1,

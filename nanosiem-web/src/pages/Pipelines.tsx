@@ -57,7 +57,7 @@ function PipelineInventory() {
     suggestions: ['Which pipelines are in draft or need publishing?', 'Help me design a VRL pipeline for a log source'],
   });
   return (
-    <div className="h-full min-h-[480px]">
+    <div className="w-full px-6 pt-5 pb-6">
       <PipelineList
         pipelines={pipelines}
         loading={sources.isLoading}
@@ -84,10 +84,10 @@ function PipelineWorkspace({ sourceId }: { sourceId: string }) {
   }, [workspace.dirty]);
   // In-app route changes keep drafts in the in-memory query cache; only a
   // document unload needs a warning.
-  if (workspace.loading) return <div className="py-8 text-[12px] text-muted-foreground" role="status">Loading pipeline…</div>;
+  if (workspace.loading) return <div className="px-6 pt-5 pb-6 text-[12px] text-muted-foreground" role="status">Loading pipeline…</div>;
   if (!workspace.pipeline || !workspace.draft) {
     return (
-      <div className="flex flex-col gap-3 text-[12px]" role="alert">
+      <div className="flex flex-col gap-3 px-6 pt-5 pb-6 text-[12px]" role="alert">
         <p>{workspace.loadError ?? 'This pipeline could not be found.'}</p>
         <Button variant="outline" className="w-fit" onClick={workspace.retry}>Retry</Button>
       </div>

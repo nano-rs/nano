@@ -747,7 +747,7 @@ def run_full_calibration(
     rust_verification: Optional[Dict[str, Any]] = None
     if rust_scorer_cmd:
         cmd = shlex.split(rust_scorer_cmd)
-        # Default to the calibrated 2.7.3-rc.1 defaults (matching nanosiem_core::behavior::DEFAULT_*)
+        # Default to the calibrated 2.7.3-rc.1 defaults (matching nanosiem_behavior::DEFAULT_*)
         eval_params = rust_params or ScorerParams(surprise_floor_bits=8.0)
         raw_out = run_rust_scorer_cmd(
             cmd, events, eval_params, cohort_members=manifest.cohort_members

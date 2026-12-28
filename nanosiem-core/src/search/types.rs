@@ -765,7 +765,8 @@ pub struct SearchRequest {
 /// cannot opt out of count companions or choose ClickHouse overflow settings.
 /// Detection tuning installs them on a cloned `SearchService` for one replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SearchExecutionLimits {
+#[doc(hidden)]
+pub struct SearchExecutionLimits {
     pub max_result_rows: u64,
     pub max_result_bytes: u64,
 }
@@ -1284,7 +1285,7 @@ mod tests {
 // UDM Field Query Types
 // ============================================================================
 
-use crate::udm::{UdmField, UdmFieldCategory};
+use crate::udm::UdmField;
 
 /// Display type hint for the frontend to select the appropriate visualization
 /// This is determined by the terminal command in the query AST
@@ -1657,41 +1658,6 @@ impl Default for UdmQueryOperator {
     }
 }
 
-impl UdmFieldCategory {
-    /// Convert to string representation
-    pub fn to_string(&self) -> String {
-        match self {
-            UdmFieldCategory::Alerts => "alerts".to_string(),
-            UdmFieldCategory::Authentication => "authentication".to_string(),
-            UdmFieldCategory::Certificate => "certificate".to_string(),
-            UdmFieldCategory::Change => "change".to_string(),
-            UdmFieldCategory::DataAccess => "data_access".to_string(),
-            UdmFieldCategory::Database => "database".to_string(),
-            UdmFieldCategory::DataLossPrevention => "data_loss_prevention".to_string(),
-            UdmFieldCategory::Dns => "dns".to_string(),
-            UdmFieldCategory::Email => "email".to_string(),
-            UdmFieldCategory::Endpoint => "endpoint".to_string(),
-            UdmFieldCategory::InterprocessMessaging => "interprocess_messaging".to_string(),
-            UdmFieldCategory::Intrusion => "intrusion".to_string(),
-            UdmFieldCategory::Inventory => "inventory".to_string(),
-            UdmFieldCategory::Malware => "malware".to_string(),
-            UdmFieldCategory::Network => "network".to_string(),
-            UdmFieldCategory::Performance => "performance".to_string(),
-            UdmFieldCategory::Vulnerability => "vulnerability".to_string(),
-            UdmFieldCategory::Web => "web".to_string(),
-            UdmFieldCategory::Custom => "custom".to_string(),
-            UdmFieldCategory::System => "system".to_string(),
-            UdmFieldCategory::Enrichment => "enrichment".to_string(),
-            UdmFieldCategory::ThreatIntelligence => "threat_intelligence".to_string(),
-            UdmFieldCategory::CustomEnrichment => "custom_enrichment".to_string(),
-            UdmFieldCategory::Prevalence => "prevalence".to_string(),
-            UdmFieldCategory::Risk => "risk".to_string(),
-            UdmFieldCategory::Detection => "detection".to_string(),
-            UdmFieldCategory::Cloud => "cloud".to_string(),
-        }
-    }
-}
-
 // ============================================================================
 // Asset Pagination Types
 // ============================================================================
@@ -1856,6 +1822,7 @@ pub struct EntityCrossReference {
 #[cfg(test)]
 mod udm_tests {
     use super::*;
+    use crate::udm::UdmFieldCategory;
 
     #[test]
     fn test_udm_query_operator_default() {

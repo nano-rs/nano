@@ -27,6 +27,67 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Fast per-map seeded `xxh3_64` hasher for temporary stripe/segment path-counting and column
+/// dictionary maps/sets (eliminates SipHash overhead while staying HashDoS-resistant via a
+/// per-map random seed).
+#[derive(Clone, Copy)]
+pub(crate) struct Xxh3BuildHasher(u64);
+
+impl Xxh3BuildHasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        use std::hash::BuildHasher;
+        Self(std::collections::hash_map::RandomState::new().hash_one(0u64))
+    }
+}
+
+pub(crate) struct Xxh3Hasher(u64);
+
+impl std::hash::BuildHasher for Xxh3BuildHasher {
+    type Hasher = Xxh3Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Xxh3Hasher(self.0)
+    }
+}
+
+impl std::hash::Hasher for Xxh3Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.0);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, Xxh3BuildHasher>;
+type FastHashSet<K> = HashSet<K, Xxh3BuildHasher>;
+
+/// Explicit caller decision for the segment-wide `MAX_PROMOTED_NON_UNMAPPED_COLS` (`512`) cap.
+///
+/// Separating `Compute` from `All` eliminates the double full-tree scan where `BatchPlan::new`
+/// returned `None` (`<= 512` distinct paths) and `encode_stripe` treated `None` as "uncomputed"
+/// and re-scanned every stripe a second time.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PromotedNonUnmapped<'a> {
+    /// Caller has not scanned the records; compute the per-stripe promotion set locally.
+    Compute,
+    /// Caller already proved `<= MAX_PROMOTED_NON_UNMAPPED_COLS` distinct non-`unmapped` paths
+    /// across all records — promote all non-`unmapped` paths without re-scanning.
+    All,
+    /// Caller computed the exact segment-wide top-`MAX_PROMOTED_NON_UNMAPPED_COLS` subset.
+    Subset(&'a HashSet<String>),
+}
+
 /// Canonical column name for unshredded `< 1%` dynamic `unmapped.*` key-value pairs.
 pub const UNMAPPED_TAIL_COLUMN: &str = "unmapped_tail";
 
@@ -1239,50 +1300,60 @@ pub(crate) fn insert_dotted(root: &mut Map<String, Value>, dotted: &str, val: Va
 // Internal Builders for Segment-Wide Unmapped Thresholding & Stripe Encoding
 // ============================================================================
 
-/// Collect all dotted leaf paths under `unmapped` for one JSON value into `row_paths` (deduped per row).
+/// Increment per-path row counts for all dotted leaf paths under `unmapped` in one JSON value.
 /// Keys containing a literal `.` are never shredded so they stay verbatim in `unmapped_tail`.
-fn collect_unmapped_paths_in_value(val: &Value, prefix: &str, row_paths: &mut HashSet<String>) {
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                if k.contains('.') {
-                    continue;
+/// Because JSON object keys at every level are unique and `.`-containing keys are skipped, every
+/// dotted path emitted within a single row is strictly unique — no per-row `HashSet` or per-leaf
+/// `String` allocation is needed once a path has been seen once in the segment.
+fn count_unmapped_paths_in_value(
+    val: &Value,
+    path_buf: &mut String,
+    counts: &mut FastHashMap<String, usize>,
+) {
+    if let Value::Object(map) = val {
+        let orig_len = path_buf.len();
+        for (k, v) in map {
+            if k.contains('.') {
+                continue;
+            }
+            path_buf.push('.');
+            path_buf.push_str(k);
+            match v {
+                Value::Object(sub) if !sub.is_empty() => {
+                    count_unmapped_paths_in_value(v, path_buf, counts);
                 }
-                let next = format!("{prefix}.{k}");
-                match v {
-                    Value::Object(sub) if !sub.is_empty() => {
-                        collect_unmapped_paths_in_value(v, &next, row_paths);
-                    }
-                    Value::Null => {}
-                    _ => {
-                        row_paths.insert(next);
+                Value::Null => {}
+                _ => {
+                    if let Some(cnt) = counts.get_mut(path_buf.as_str()) {
+                        *cnt += 1;
+                    } else {
+                        counts.insert(path_buf.clone(), 1);
                     }
                 }
             }
+            path_buf.truncate(orig_len);
         }
-        _ => {}
     }
 }
 
 /// Scan all records in a segment and determine which `unmapped.*` dotted paths meet the
 /// auto-shredding threshold: `count >= 64 || (count >= 2 && count / total_rows >= 0.01)`
 /// (capped at `MAX_SHREDDED_UNMAPPED_COLS`).
-pub(crate) fn compute_shredded_unmapped_paths(records: &[OcsfRecord]) -> HashSet<String> {
+pub(crate) fn compute_shredded_unmapped_paths(records: &[&OcsfRecord]) -> HashSet<String> {
     let total_rows = records.len();
     if total_rows == 0 {
         return HashSet::new();
     }
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut row_paths: HashSet<String> = HashSet::new();
+    let mut counts: FastHashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(32, Xxh3BuildHasher::new());
+    let mut path_buf = String::with_capacity(96);
 
     for rec in records {
         if let Some(unmapped) = rec.payload.get("unmapped") {
-            row_paths.clear();
-            collect_unmapped_paths_in_value(unmapped, "unmapped", &mut row_paths);
-            for p in row_paths.drain() {
-                *counts.entry(p).or_insert(0) += 1;
-            }
+            path_buf.clear();
+            path_buf.push_str("unmapped");
+            count_unmapped_paths_in_value(unmapped, &mut path_buf, &mut counts);
         }
     }
 
@@ -1357,7 +1428,14 @@ fn is_priority_non_unmapped_path(path: &str) -> bool {
         )
 }
 
-fn collect_non_unmapped_paths_in_value(val: &Value, path_buf: &mut String, row_paths: &mut HashSet<String>) {
+/// Count non-`unmapped` leaf/array paths directly into `counts` without per-row `HashSet` or
+/// per-leaf `String` allocations. Because JSON object keys are unique at every level and keys
+/// containing `.` are skipped, each dotted path emitted within one row is strictly unique.
+fn count_non_unmapped_paths_in_value(
+    val: &Value,
+    path_buf: &mut String,
+    counts: &mut FastHashMap<String, usize>,
+) {
     match val {
         Value::Null => {}
         Value::Object(map) => {
@@ -1371,20 +1449,30 @@ fn collect_non_unmapped_paths_in_value(val: &Value, path_buf: &mut String, row_p
                 }
                 path_buf.push('.');
                 path_buf.push_str(k);
-                collect_non_unmapped_paths_in_value(v, path_buf, row_paths);
+                count_non_unmapped_paths_in_value(v, path_buf, counts);
                 path_buf.truncate(orig_len);
             }
         }
         Value::Array(_) => {
-            row_paths.insert(path_buf.clone());
+            if let Some(cnt) = counts.get_mut(path_buf.as_str()) {
+                *cnt += 1;
+            } else {
+                counts.insert(path_buf.clone(), 1);
+            }
         }
         _ => {
-            row_paths.insert(path_buf.clone());
+            if let Some(cnt) = counts.get_mut(path_buf.as_str()) {
+                *cnt += 1;
+            } else {
+                counts.insert(path_buf.clone(), 1);
+            }
         }
     }
 }
 
-fn select_promoted_non_unmapped_from_counts(counts: HashMap<String, usize>) -> Option<HashSet<String>> {
+fn select_promoted_non_unmapped_from_counts(
+    counts: FastHashMap<String, usize>,
+) -> Option<HashSet<String>> {
     if counts.len() <= MAX_PROMOTED_NON_UNMAPPED_COLS {
         return None;
     }
@@ -1407,25 +1495,21 @@ fn select_promoted_non_unmapped_from_counts(counts: HashMap<String, usize>) -> O
 fn compute_promoted_non_unmapped_paths_iter<'a>(
     records: impl IntoIterator<Item = &'a OcsfRecord>,
 ) -> Option<HashSet<String>> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut row_paths: HashSet<String> = HashSet::new();
+    let mut counts: FastHashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(64, Xxh3BuildHasher::new());
     let mut path_buf = String::with_capacity(96);
     let mut seen_any = false;
 
     for rec in records {
         seen_any = true;
         if let Value::Object(root) = &rec.payload {
-            row_paths.clear();
             for (k, v) in root {
                 if k == "unmapped" || k.contains('.') {
                     continue;
                 }
                 path_buf.clear();
                 path_buf.push_str(k);
-                collect_non_unmapped_paths_in_value(v, &mut path_buf, &mut row_paths);
-            }
-            for p in row_paths.drain() {
-                *counts.entry(p).or_insert(0) += 1;
+                count_non_unmapped_paths_in_value(v, &mut path_buf, &mut counts);
             }
         }
     }
@@ -1441,11 +1525,7 @@ fn compute_promoted_non_unmapped_paths_iter<'a>(
 /// `SegmentFooter` can NEVER exceed `MAX_DECOMPRESSED_CHUNK_BYTES`.
 ///
 /// Returns `None` on the common fast path (`<= 512` distinct paths -> promote all).
-pub(crate) fn compute_promoted_non_unmapped_paths(records: &[OcsfRecord]) -> Option<HashSet<String>> {
-    compute_promoted_non_unmapped_paths_iter(records.iter())
-}
-
-fn compute_promoted_non_unmapped_paths_for_slice(records: &[&OcsfRecord]) -> Option<HashSet<String>> {
+pub(crate) fn compute_promoted_non_unmapped_paths(records: &[&OcsfRecord]) -> Option<HashSet<String>> {
     compute_promoted_non_unmapped_paths_iter(records.iter().copied())
 }
 
@@ -1465,7 +1545,10 @@ pub(crate) fn union_promoted_non_unmapped_paths<'a>(
     for (scalars, arrays) in inputs {
         let mut input_paths: HashSet<String> = HashSet::new();
         for c in scalars {
-            if c.starts_with('_') || c == UNMAPPED_TAIL_COLUMN || c == "unmapped" || c.starts_with("unmapped.") {
+            // Only skip encoder-owned reserved system columns (not user-defined `_`-prefixed
+            // payload keys such as `_custom` / `_env` / `_ecs.version`, which `encode_stripe`
+            // promotes and counts against `MAX_PROMOTED_NON_UNMAPPED_COLS`).
+            if is_reserved_stripe_column(c) || c == "unmapped" || c.starts_with("unmapped.") {
                 continue;
             }
             input_paths.insert(c.clone());
@@ -1538,38 +1621,54 @@ impl ColumnBuilder {
     }
 
     fn new_from_json_value(row_idx: usize, val: &Value) -> Self {
-        let mut presence = PresenceBitmap::new_all_false(row_idx);
+        Self::new_from_json_value_with_cap(row_idx, val, row_idx + 1)
+    }
+
+    fn new_from_json_value_with_cap(row_idx: usize, val: &Value, cap_hint: usize) -> Self {
+        let cap = cap_hint.max(row_idx + 1);
+        let mut presence = PresenceBitmap {
+            len: row_idx,
+            bytes: vec![0u8; row_idx.div_ceil(8)],
+        };
+        presence.bytes.reserve(cap.div_ceil(8).saturating_sub(presence.bytes.len()));
         let mut json_types = None;
         let values = match val {
             Value::String(s) => {
-                let mut v = vec![String::new(); row_idx];
+                let mut v = Vec::with_capacity(cap);
+                v.resize(row_idx, String::new());
                 v.push(s.clone());
                 ColumnValues::String(v)
             }
             Value::Bool(b) => {
-                let mut v = vec![false; row_idx];
+                let mut v = Vec::with_capacity(cap);
+                v.resize(row_idx, false);
                 v.push(*b);
                 ColumnValues::Bool(v)
             }
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    let mut v = vec![0i64; row_idx];
+                    let mut v = Vec::with_capacity(cap);
+                    v.resize(row_idx, 0i64);
                     v.push(i);
                     ColumnValues::Int64(v)
                 } else if let Some(u) = n.as_u64() {
-                    let mut v = vec![0u64; row_idx];
+                    let mut v = Vec::with_capacity(cap);
+                    v.resize(row_idx, 0u64);
                     v.push(u);
                     ColumnValues::UInt64(v)
                 } else {
-                    let mut v = vec![0.0f64; row_idx];
+                    let mut v = Vec::with_capacity(cap);
+                    v.resize(row_idx, 0.0f64);
                     v.push(n.as_f64().unwrap_or(0.0));
                     ColumnValues::Float64(v)
                 }
             }
             other => {
-                let mut v = vec![String::new(); row_idx];
+                let mut v = Vec::with_capacity(cap);
+                v.resize(row_idx, String::new());
                 v.push(serde_json::to_string(other).unwrap_or_default());
-                let mut jt = vec![JTYPE_ABSENT; row_idx];
+                let mut jt = Vec::with_capacity(cap);
+                jt.resize(row_idx, JTYPE_ABSENT);
                 jt.push(JTYPE_JSON);
                 json_types = Some(jt);
                 ColumnValues::String(v)
@@ -1919,18 +2018,23 @@ pub(crate) struct EncodedStripe {
 pub(crate) fn encode_stripe(
     records: &[&OcsfRecord],
     shredded_unmapped: &HashSet<String>,
-    promoted_non_unmapped: Option<&HashSet<String>>,
+    promoted_non_unmapped: PromotedNonUnmapped<'_>,
 ) -> EncodedStripe {
     let row_count = records.len();
-    let local_promoted = if promoted_non_unmapped.is_none() {
-        compute_promoted_non_unmapped_paths_for_slice(records)
-    } else {
-        None
+    let local_promoted = match promoted_non_unmapped {
+        PromotedNonUnmapped::Compute => compute_promoted_non_unmapped_paths(records),
+        PromotedNonUnmapped::All | PromotedNonUnmapped::Subset(_) => None,
     };
-    let eff_promoted = promoted_non_unmapped.or(local_promoted.as_ref());
-    let mut promoted_non_unmapped_seen: HashSet<String> = HashSet::new();
+    let eff_promoted = match promoted_non_unmapped {
+        PromotedNonUnmapped::Compute => local_promoted.as_ref(),
+        PromotedNonUnmapped::All => None,
+        PromotedNonUnmapped::Subset(set) => Some(set),
+    };
+    let mut promoted_non_unmapped_seen: FastHashSet<String> =
+        HashSet::with_capacity_and_hasher(64, Xxh3BuildHasher::new());
 
-    let mut scalars: BTreeMap<String, ColumnBuilder> = BTreeMap::new();
+    let mut scalars: FastHashMap<String, ColumnBuilder> =
+        HashMap::with_capacity_and_hasher(64, Xxh3BuildHasher::new());
     let mut arrays: BTreeMap<String, ArrayBuilder> = BTreeMap::new();
 
     // Built-in system columns.
@@ -2009,10 +2113,13 @@ pub(crate) fn encode_stripe(
                                 } else {
                                     umap
                                 };
+                                path_buf.clear();
+                                path_buf.push_str("unmapped");
                                 encode_unmapped_object(
                                     umap,
-                                    "unmapped",
+                                    &mut path_buf,
                                     row_idx,
+                                    row_count,
                                     shredded_unmapped,
                                     &mut scalars,
                                     &mut arrays,
@@ -2045,6 +2152,7 @@ pub(crate) fn encode_stripe(
                     v,
                     &mut path_buf,
                     row_idx,
+                    row_count,
                     eff_promoted,
                     &mut promoted_non_unmapped_seen,
                     &mut scalars,
@@ -2187,9 +2295,10 @@ pub(crate) fn encode_stripe(
 }
 
 fn set_scalar(
-    scalars: &mut BTreeMap<String, ColumnBuilder>,
+    scalars: &mut FastHashMap<String, ColumnBuilder>,
     path: &str,
     row_idx: usize,
+    row_count: usize,
     val: &Value,
 ) {
     if let Some(builder) = scalars.get_mut(path) {
@@ -2197,26 +2306,30 @@ fn set_scalar(
     } else {
         scalars.insert(
             path.to_string(),
-            ColumnBuilder::new_from_json_value(row_idx, val),
+            ColumnBuilder::new_from_json_value_with_cap(row_idx, val, row_count),
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_unmapped_object(
     umap: &Map<String, Value>,
-    prefix: &str,
+    path_buf: &mut String,
     row_idx: usize,
+    row_count: usize,
     shredded_unmapped: &HashSet<String>,
-    scalars: &mut BTreeMap<String, ColumnBuilder>,
+    scalars: &mut FastHashMap<String, ColumnBuilder>,
     arrays: &mut BTreeMap<String, ArrayBuilder>,
     tail_out: &mut Map<String, Value>,
 ) {
+    let orig_len = path_buf.len();
     for (k, v) in umap {
         if k.contains('.') {
             tail_out.insert(k.clone(), v.clone());
             continue;
         }
-        let full_path = format!("{prefix}.{k}");
+        path_buf.push('.');
+        path_buf.push_str(k);
         match v {
             Value::Null => {
                 tail_out.insert(k.clone(), Value::Null);
@@ -2224,37 +2337,39 @@ fn encode_unmapped_object(
             Value::Object(sub) => {
                 if sub.is_empty() {
                     tail_out.insert(k.clone(), Value::Object(Map::new()));
-                    continue;
-                }
-                let mut sub_tail = Map::new();
-                encode_unmapped_object(
-                    sub,
-                    &full_path,
-                    row_idx,
-                    shredded_unmapped,
-                    scalars,
-                    arrays,
-                    &mut sub_tail,
-                );
-                if !sub_tail.is_empty() {
-                    tail_out.insert(k.clone(), Value::Object(sub_tail));
+                } else {
+                    let mut sub_tail = Map::new();
+                    encode_unmapped_object(
+                        sub,
+                        path_buf,
+                        row_idx,
+                        row_count,
+                        shredded_unmapped,
+                        scalars,
+                        arrays,
+                        &mut sub_tail,
+                    );
+                    if !sub_tail.is_empty() {
+                        tail_out.insert(k.clone(), Value::Object(sub_tail));
+                    }
                 }
             }
             Value::Array(items) => {
-                if shredded_unmapped.contains(&full_path) && !items.is_empty() {
-                    encode_array_items(&full_path, None, row_idx, items, arrays);
+                if shredded_unmapped.contains(path_buf.as_str()) && !items.is_empty() {
+                    encode_array_items(path_buf, None, row_idx, items, arrays);
                 } else {
                     tail_out.insert(k.clone(), v.clone());
                 }
             }
             _ => {
-                if shredded_unmapped.contains(&full_path) {
-                    set_scalar(scalars, &full_path, row_idx, v);
+                if shredded_unmapped.contains(path_buf.as_str()) {
+                    set_scalar(scalars, path_buf.as_str(), row_idx, row_count, v);
                 } else {
                     tail_out.insert(k.clone(), v.clone());
                 }
             }
         }
+        path_buf.truncate(orig_len);
     }
 }
 
@@ -2263,9 +2378,10 @@ fn encode_top_level_value(
     val: &Value,
     path_buf: &mut String,
     row_idx: usize,
+    row_count: usize,
     promoted_non_unmapped: Option<&HashSet<String>>,
-    promoted_non_unmapped_seen: &mut HashSet<String>,
-    scalars: &mut BTreeMap<String, ColumnBuilder>,
+    promoted_non_unmapped_seen: &mut FastHashSet<String>,
+    scalars: &mut FastHashMap<String, ColumnBuilder>,
     arrays: &mut BTreeMap<String, ArrayBuilder>,
     spilled_root: &mut Map<String, Value>,
     meta_map: &mut Map<String, Value>,
@@ -2291,6 +2407,7 @@ fn encode_top_level_value(
                     v,
                     path_buf,
                     row_idx,
+                    row_count,
                     promoted_non_unmapped,
                     promoted_non_unmapped_seen,
                     scalars,
@@ -2323,6 +2440,12 @@ fn encode_top_level_value(
             encode_array_items(&array_path, None, row_idx, items, arrays);
         }
         _ => {
+            // Fast path: a path already in `scalars` was already admitted & promoted, so one
+            // O(1) hash lookup handles 99.9%+ of fields without a second set lookup or B-tree walk.
+            if let Some(builder) = scalars.get_mut(path_buf.as_str()) {
+                builder.set_json_value(row_idx, val);
+                return;
+            }
             let can_promote = if promoted_non_unmapped_seen.contains(path_buf.as_str()) {
                 true
             } else if promoted_non_unmapped.is_none_or(|allowed| allowed.contains(path_buf.as_str()))
@@ -2334,7 +2457,10 @@ fn encode_top_level_value(
                 false
             };
             if can_promote {
-                set_scalar(scalars, path_buf, row_idx, val);
+                scalars.insert(
+                    path_buf.clone(),
+                    ColumnBuilder::new_from_json_value_with_cap(row_idx, val, row_count),
+                );
             } else {
                 insert_dotted(spilled_root, path_buf, val.clone());
             }
@@ -2714,7 +2840,7 @@ mod mythos_f030_reserved_column_tests {
     fn mythos_f030_payload_keys_never_overwrite_system_columns() {
         let records: Vec<OcsfRecord> = (0..4).map(|i| rec(i, hostile_payload(i))).collect();
         let refs: Vec<&OcsfRecord> = records.iter().collect();
-        let stripe = encode_stripe(&refs, &HashSet::new(), None);
+        let stripe = encode_stripe(&refs, &HashSet::new(), PromotedNonUnmapped::Compute);
 
         // System columns keep their encoder-owned types and values for EVERY row.
         let id_col = &stripe.scalar_columns[COL_ID];
@@ -2792,7 +2918,7 @@ mod mythos_f030_reserved_column_tests {
             "unmapped": { "vendor": "x" }
         });
         let r = rec(1, payload);
-        let stripe = encode_stripe(&[&r], &HashSet::new(), None);
+        let stripe = encode_stripe(&[&r], &HashSet::new(), PromotedNonUnmapped::Compute);
         assert!(stripe.scalar_columns.contains_key("user.name"));
         assert!(stripe.scalar_columns.contains_key("user._uid"));
         assert!(stripe.scalar_columns.contains_key("_custom"));
@@ -2857,5 +2983,129 @@ mod mythos_f030_reserved_column_tests {
         };
         assert_eq!(deep_arr.try_row_leaf_range(0), None);
         assert_eq!(deep_arr.try_reconstruct_row(0), None);
+    }
+
+    #[test]
+    fn nan6233_promoted_non_unmapped_all_matches_compute_and_subset_is_deterministic() {
+        // Common fast path (<= 512 distinct paths): `All` skips re-scanning and produces identical
+        // columns to `Compute`.
+        let small_recs: Vec<OcsfRecord> = (0..16)
+            .map(|i| {
+                rec(
+                    i,
+                    json!({
+                        "class_uid": 3002,
+                        "user": { "name": format!("u{i}"), "domain": "CORP" },
+                        "src_endpoint": { "ip": format!("10.0.0.{i}") },
+                        "observables": [{ "name": "ip", "value": format!("10.0.0.{i}") }],
+                        "unmapped": { "k1": i, "k2": { "nested": "v" }, "dot.key": "skip" }
+                    }),
+                )
+            })
+            .collect();
+        let small_refs: Vec<&OcsfRecord> = small_recs.iter().collect();
+        assert!(compute_promoted_non_unmapped_paths(&small_refs).is_none());
+        let s_compute = encode_stripe(&small_refs, &HashSet::new(), PromotedNonUnmapped::Compute);
+        let s_all = encode_stripe(&small_refs, &HashSet::new(), PromotedNonUnmapped::All);
+        assert_eq!(
+            s_compute.scalar_columns.keys().collect::<Vec<_>>(),
+            s_all.scalar_columns.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            s_compute.arrays.keys().collect::<Vec<_>>(),
+            s_all.arrays.keys().collect::<Vec<_>>()
+        );
+
+        // Overflow path (> 512 distinct non-unmapped paths): priority + frequency + lexicographic
+        // tie-breaking must be 100% deterministic across repeated calls.
+        let mut wide_recs = Vec::new();
+        for i in 0..8u64 {
+            let mut labels = Map::new();
+            for k in 0..600usize {
+                // Make `k000..k099` appear in all 8 rows, rest in 4 rows to exercise frequency +
+                // lexicographic tie-breaking.
+                if k < 100 || i < 4 {
+                    labels.insert(format!("k{k:03}"), json!(k));
+                }
+            }
+            wide_recs.push(rec(
+                i,
+                json!({
+                    "class_uid": 3002,
+                    "raw_data": "keep-priority",
+                    "user": { "name": "alice" },
+                    "metadata": { "labels": Value::Object(labels) },
+                }),
+            ));
+        }
+        let wide_refs: Vec<&OcsfRecord> = wide_recs.iter().collect();
+        let subset_a = compute_promoted_non_unmapped_paths(&wide_refs)
+            .expect("> 512 paths must return Subset");
+        let subset_b = compute_promoted_non_unmapped_paths(&wide_refs)
+            .expect("> 512 paths must return Subset");
+        assert_eq!(subset_a.len(), MAX_PROMOTED_NON_UNMAPPED_COLS);
+        assert_eq!(subset_a, subset_b, "subset selection must be 100% deterministic");
+        assert!(subset_a.contains("raw_data"), "priority path must survive cap");
+        assert!(subset_a.contains("user.name"), "priority path must survive cap");
+        assert!(subset_a.contains("metadata.labels.k000"), "high-frequency path must survive cap");
+        assert!(!subset_a.contains("metadata.labels.k599"), "lex-tail tie must be evicted");
+
+        let s_sub = encode_stripe(
+            &wide_refs,
+            &HashSet::new(),
+            PromotedNonUnmapped::Subset(&subset_a),
+        );
+        let s_comp_wide = encode_stripe(&wide_refs, &HashSet::new(), PromotedNonUnmapped::Compute);
+        assert_eq!(
+            s_sub.scalar_columns.keys().collect::<Vec<_>>(),
+            s_comp_wide.scalar_columns.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nan6233_union_promoted_counts_underscore_user_cols_and_detects_spill() {
+        // Input segment has 1 `_`-prefixed user column (`_custom`) + 511 other promoted
+        // non-`unmapped` columns (= 512 == MAX_PROMOTED_NON_UNMAPPED_COLS) plus `unmapped_tail`
+        // (meaning root keys may have spilled) and reserved system columns (`_id`, `_event_time_ms`).
+        let mut input_a: Vec<String> = vec![
+            COL_ID.to_string(),
+            COL_EVENT_TIME_MS.to_string(),
+            UNMAPPED_TAIL_COLUMN.to_string(),
+            "_custom".to_string(),
+            "raw_data".to_string(),
+            "user.name".to_string(),
+            "src_endpoint.ip".to_string(),
+        ];
+        for i in 0..508usize {
+            input_a.push(format!("metadata.labels.k{i:03}"));
+        }
+        // Input B adds extra keys so union > 512, AND even with input A alone, `_custom` + 511
+        // others == 512 + `unmapped_tail` MUST trigger `may_have_spilled` and return `Some(...)`!
+        let only_a = union_promoted_non_unmapped_paths([(input_a.as_slice(), &[][..])])
+            .expect("_custom + 511 cols + unmapped_tail must detect potential spill and NOT return None");
+        assert_eq!(only_a.len(), MAX_PROMOTED_NON_UNMAPPED_COLS);
+        assert!(only_a.contains("_custom"), "user `_custom` column must be counted and preserved");
+        assert!(only_a.contains("raw_data"), "priority path `raw_data` must be preserved");
+        assert!(only_a.contains("user.name"), "priority path `user.name` must be preserved");
+        assert!(
+            only_a.contains("src_endpoint.ip"),
+            "priority path `src_endpoint.ip` must be preserved"
+        );
+        assert!(!only_a.contains(COL_ID), "reserved system columns must remain excluded");
+        assert!(
+            !only_a.contains(UNMAPPED_TAIL_COLUMN),
+            "unmapped_tail must remain excluded"
+        );
+
+        let input_b: Vec<String> = (0..16usize).map(|i| format!("extra.b{i:02}")).collect();
+        let merged = union_promoted_non_unmapped_paths([
+            (input_a.as_slice(), &[][..]),
+            (input_b.as_slice(), &[][..]),
+        ])
+        .expect("merged > 512 paths must return ranked Subset");
+        assert_eq!(merged.len(), MAX_PROMOTED_NON_UNMAPPED_COLS);
+        assert!(merged.contains("raw_data"));
+        assert!(merged.contains("user.name"));
+        assert!(merged.contains("src_endpoint.ip"));
     }
 }

@@ -12,7 +12,7 @@
  * re-checks it, and stops as soon as it passes.
  */
 import { api } from '@/lib/api';
-import type { MelodEditParserResponse, VrlDiagnostic } from '@/lib/api';
+import type { MelodEditParserResponse, OcsfValidationResult, VrlDiagnostic } from '@/lib/api';
 
 export interface ParserValidation {
   diagnostics: VrlDiagnostic[];
@@ -22,9 +22,15 @@ export interface ParserValidation {
 
 export interface ParserSampleTest {
   name: string;
+  /** Raw sample input line/event that was tested. */
+  input?: string;
   status: 'pass' | 'fail';
   extracted: number;
   error?: string;
+  /** Full parsed output object returned by the VRL test endpoint. */
+  output?: Record<string, unknown>;
+  /** OCSF schema validation verdict when returned by the server. */
+  schemaValidation?: OcsfValidationResult;
 }
 
 export interface ParserCheck {
@@ -86,9 +92,12 @@ async function testSamplesSequentially(
         const extracted = r.extracted_field_count ?? (r.output ? Object.keys(r.output).length : 0);
         results.push({
           name: `sample ${offset + i + 1}`,
+          input: sample,
           status: r.success ? 'pass' : 'fail',
           extracted,
           error: r.error,
+          output: r.output,
+          schemaValidation: r.schema_validation,
         });
         done = true;
         break;
@@ -104,6 +113,7 @@ async function testSamplesSequentially(
     if (!done) {
       results.push({
         name: `sample ${offset + i + 1}`,
+        input: sample,
         status: 'fail',
         extracted: 0,
         error: lastErr instanceof Error ? lastErr.message : 'Test failed',
@@ -147,11 +157,12 @@ export async function testParserVrl(
           options?.ocsfAutoNormalize,
         );
         const batchResults = Array.isArray(resp?.results) ? resp.results : [];
-        chunkResults = chunk.map((_, i) => {
+        chunkResults = chunk.map((sample, i) => {
           const r = batchResults[i];
           if (!r) {
             return {
               name: `sample ${offset + i + 1}`,
+              input: sample,
               status: 'fail' as const,
               extracted: 0,
               error: 'Test failed',
@@ -160,9 +171,12 @@ export async function testParserVrl(
           const extracted = r.extracted_field_count ?? (r.output ? Object.keys(r.output).length : 0);
           return {
             name: `sample ${offset + i + 1}`,
+            input: sample,
             status: r.success ? ('pass' as const) : ('fail' as const),
             extracted,
             error: r.error,
+            output: r.output,
+            schemaValidation: r.schema_validation,
           };
         });
         break;
@@ -193,6 +207,7 @@ export async function testParserVrl(
       for (let i = 0; i < chunk.length; i++) {
         results.push({
           name: `sample ${offset + i + 1}`,
+          input: chunk[i],
           status: 'fail',
           extracted: 0,
           error: errorMsg,

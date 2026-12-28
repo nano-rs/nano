@@ -4,7 +4,7 @@
 //!
 //! CRUD over the customer's configured GitHub repo + write-only token + a
 //! connectivity/permission probe. The AI-tuning side that actually opens PRs
-//! lives in `nanosiem_core::detection_code_target` and the tuning triggers.
+//! lives in `nanosiem_rules::detection_code_target` and the tuning triggers.
 
 mod crud;
 mod test;
@@ -14,7 +14,7 @@ pub use crud::*;
 pub use test::*;
 pub use types::*;
 
-use nanosiem_core::detection_code_target::{
+use nanosiem_rules::detection_code_target::{
     DetectionCodeTarget, DetectionCodeTargetError, DetectionCodeTargetRepository,
 };
 

@@ -10,9 +10,9 @@ test_v2034_log_source_delete.py (delete) do not:
   sent over HTTP JSON land parsed as OCSF (class 3002) and are searchable by
   their OCSF fields, in the API and the search UI;
 - the parser editor on the log source page: Edit VRL, a bad edit is refused
-  with a clear error, Test events runs a sample, Save VRL makes a draft
-  ("Unpublished changes"), Publish with a passing OCSF sample makes v2, and
-  new events carry the field the edit added; Versions lists both;
+  with a clear error, Parsed events runs a pasted sample, Save draft makes a
+  draft ("Draft, not live"), Review and deploy with a passing OCSF sample makes
+  v2, and new events carry the field the edit added; Versions lists both;
 - the log source page's health: delivery receiving and the 1h count == the
   health API;
 - the Nano Pipe live tap, when the stack has a tap relay.
@@ -245,27 +245,31 @@ def test_parser_editor_draft_publish_v2_and_health(
         page.editor_fill({"css": ".cm-content"}, v2)
         page.click({"role": "button", "name": "Validate", "exact": True})
         page.wait_text(uilib.rx("VRL validated|Validated"), exact=False, timeout_ms=30_000)
-        page.click({"role": "button", "name": "Test events", "exact": True})
+        page.click({"testid": "parser-panel-tab-events"})
+        if not page.count({"testid": "parser-paste-textarea"}):
+            page.click({"testid": "parser-source-select"})
+            page.click({"role": "option", "name": "Paste raw logs", "exact": True})
         sample = json.dumps({"user": user, "ip": "198.51.100.81", "host": "ped", "message": f"{mark} lab"})
-        page.fill(uilib.field({"placeholder": "Paste 1+ raw events, one per line. Cmd/Ctrl+Enter to run."}, sample))
-        page.click({"role": "button", "name": uilib.rx("^(Test|Re-test)$")})
+        page.fill(uilib.field({"testid": "parser-paste-textarea"}, sample))
+        page.click({"testid": "parser-paste-test-btn"})
         summary = {"testid": "parser-test-summary", "visible": False}
         page.wait_attr(summary, "data-passed", "1", timeout_ms=90_000)
         assert page.attr(summary, "data-total") == "1"
 
-        page.click({"role": "button", "name": "Save VRL", "exact": True})
+        page.click({"testid": "vrl-save-draft-btn"})
         page.click({"role": "button", "name": "Save changes", "exact": True, "within": {"role": "alertdialog"}})
-        page.wait_text("Unpublished changes", exact=False, timeout_ms=30_000)
+        page.wait_for({"testid": "vrl-save-draft-btn"}, timeout_ms=30_000, gone=True)
+        page.wait_text("Draft, not live", exact=False, timeout_ms=30_000)
         draft = expect(client.api.get(f"/api/log-sources/{src['id']}"), 200)
         assert "deep-v2" in (draft.get("parser_vrl") or draft.get("draft_vrl") or json.dumps(draft)), "draft not saved"
 
-        page.click({"role": "button", "name": "Publish", "exact": True})
+        page.click({"testid": "vrl-review-deploy-btn"})
         dialog = {"role": "alertdialog"}
         page.wait_text("Publish log source?", exact=True)
         if page.count({"placeholder": "Raw event", "within": dialog}):
             page.fill(uilib.field({"placeholder": "Raw event", "within": dialog}, sample))
         page.click({"role": "button", "name": "Publish", "exact": True, "within": dialog})
-        page.wait_text("Unpublished changes", exact=False, timeout_ms=120_000, gone=True)
+        page.wait_text("Draft, not live", exact=False, timeout_ms=120_000, gone=True)
         versions = eventually(lambda: expect(client.api.get(f"/api/log-sources/{src['id']}/versions"), 200),
                               timeout=60, desc="v2 published", ok=lambda v: len(v if isinstance(v, list) else v.get("versions", [])) >= 2)
         timeline.step("v2 published", versions=len(versions if isinstance(versions, list) else versions.get("versions", [])))

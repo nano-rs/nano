@@ -64,6 +64,10 @@ pub struct ListAuditLogsQuery {
     /// event metadata (resource, API key, details). Applied server-side, so
     /// `total` counts every matching row (NAN-5308).
     pub q: Option<String>,
+    /// `true` leaves out routine rows: successful API-key authentications and
+    /// session refreshes (`apikey_authenticated`, `auth_session_refreshed`,
+    /// `token_refresh`). Their failures stay, and `total` counts what is left.
+    pub exclude_routine: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -281,6 +285,7 @@ pub async fn query_audit_logs(
         end_time: query.end_time,
         success: query.success,
         search: query.q,
+        exclude_routine: query.exclude_routine.unwrap_or(false),
         limit: Some(limit),
         offset: Some(offset),
     };
@@ -601,6 +606,7 @@ pub async fn export_audit_logs(
         end_time: query.end_time,
         success: query.success,
         search: query.q.clone(),
+        exclude_routine: false,
         limit: Some(limit),
         offset: Some(0),
     };

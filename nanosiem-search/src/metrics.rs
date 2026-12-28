@@ -47,8 +47,20 @@ impl SearchMetrics {
     /// be started with `into_make_service_with_connect_info::<SocketAddr>()`,
     /// otherwise the peer is unknown and an unconfigured listener refuses all.
     pub fn metrics_router(&self) -> Router {
-        self.metrics_router_with(
+        self.metrics_router_with_nano_ocsf(
             nanosiem_core::auth::service_credential::ServiceCredential::from_env(),
+            None,
+        )
+    }
+
+    /// Create the metrics endpoint router with optional `NanoOcsfBackend` cache/peer-mesh metrics.
+    pub fn metrics_router_for_nano_ocsf(
+        &self,
+        nano_ocsf: Option<std::sync::Arc<crate::nano_ocsf::NanoOcsfBackend>>,
+    ) -> Router {
+        self.metrics_router_with_nano_ocsf(
+            nanosiem_core::auth::service_credential::ServiceCredential::from_env(),
+            nano_ocsf,
         )
     }
 
@@ -57,6 +69,15 @@ impl SearchMetrics {
         &self,
         credential: nanosiem_core::auth::service_credential::ServiceCredential,
     ) -> Router {
+        self.metrics_router_with_nano_ocsf(credential, None)
+    }
+
+    /// [`Self::metrics_router_for_nano_ocsf`] with an explicit credential (tests).
+    pub fn metrics_router_with_nano_ocsf(
+        &self,
+        credential: nanosiem_core::auth::service_credential::ServiceCredential,
+        nano_ocsf: Option<std::sync::Arc<crate::nano_ocsf::NanoOcsfBackend>>,
+    ) -> Router {
         let handle = self.prometheus_handle.clone();
         let credential = std::sync::Arc::new(credential);
         Router::new().route(
@@ -64,6 +85,7 @@ impl SearchMetrics {
             get(move |request: axum::extract::Request| {
                 let handle = handle.clone();
                 let credential = credential.clone();
+                let nano_ocsf = nano_ocsf.clone();
                 async move {
                     if !private_route_admitted(
                         &credential,
@@ -72,7 +94,17 @@ impl SearchMetrics {
                     ) {
                         return Err(StatusCode::UNAUTHORIZED);
                     }
-                    Ok(handle.render())
+                    let mut out = handle.render();
+                    if let Some(ref nano) = nano_ocsf {
+                        let extra = nano.render_cache_prometheus_metrics();
+                        if !extra.is_empty() {
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str(&extra);
+                        }
+                    }
+                    Ok(out)
                 }
             }),
         )

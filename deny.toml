@@ -59,8 +59,9 @@ ignore = [
 # --------------------------------------------------------------------------------
 [licenses]
 confidence-threshold = 0.93
-# Permissive licenses, plus MPL-2.0 (file-level copyleft; vrl, cssparser, selectors,
-# dtoa-short are used unmodified). No GPL/AGPL/SSPL from third parties: AGPL appears
+# Permissive licenses, plus MPL-2.0 (file-level copyleft; cssparser, selectors and
+# dtoa-short are used unmodified; vrl is modified, and its source, changed files
+# included, ships in vendor/vrl of every public mirror). No GPL/AGPL/SSPL from third parties: AGPL appears
 # only on our own crates, which `private.ignore` skips.
 allow = [
     "Apache-2.0",

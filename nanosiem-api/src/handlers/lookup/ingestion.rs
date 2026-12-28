@@ -39,7 +39,7 @@ use crate::{error::ApiError, state::AppState};
 /// `splunk_hec`, `aws_s3`, `gcp_pubsub`, `kafka`, `azure_event_hubs`, `gcs`, `clickhouse`,
 /// `postgres`, `ldap`, `ssh`, and `syslog`.
 const HTTP_COMPATIBLE_CREDENTIAL_PROVIDERS: &[&str] =
-    nanosiem_core::parsers::CONNECTOR_CREDENTIAL_PROVIDERS;
+    nanosiem_parsers::parsers::CONNECTOR_CREDENTIAL_PROVIDERS;
 
 /// Deserialize an optional `connection_id` field while distinguishing:
 /// - field omitted -> `None` (keep existing binding)
@@ -292,10 +292,10 @@ pub async fn upsert_lookup_ingestion(
             ApiError::InternalError(format!("Failed to initialize credential encryption: {e}"))
         })?;
         let cred_repo =
-            nanosiem_core::parsers::CredentialRepository::with_crypto(state.pool.clone(), crypto);
+            nanosiem_parsers::parsers::CredentialRepository::with_crypto(state.pool.clone(), crypto);
         let cred = match cred_repo.get(cid).await {
             Ok(c) => c,
-            Err(nanosiem_core::parsers::CredentialRepositoryError::NotFound(_)) => {
+            Err(nanosiem_parsers::parsers::CredentialRepositoryError::NotFound(_)) => {
                 return Err(ApiError::ValidationError(format!(
                     "Referenced vault connection {cid} does not exist"
                 )));

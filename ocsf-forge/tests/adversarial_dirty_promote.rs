@@ -196,6 +196,7 @@ fn fixture2_llm_quirk_ir_torture_normalize_contract_guards_and_deep_grounding() 
         },
         router: RouterSpec {
             discriminator_path: None,
+            discriminator_normalize: None,
             branches: vec![BranchSpec {
                 name: "av".into(),
                 match_values: Vec::new(),
@@ -289,6 +290,7 @@ fn fixture3_sparse_partial_subobjects_prune_while_dead_bindings_trigger_sem006()
         },
         router: RouterSpec {
             discriminator_path: None,
+            discriminator_normalize: None,
             branches: vec![BranchSpec {
                 name: "dns".into(),
                 match_values: Vec::new(),

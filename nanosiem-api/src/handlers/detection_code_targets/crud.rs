@@ -12,7 +12,7 @@ use nanosiem_core::audit::{
     DETECTION_CODE_TARGET_DELETED, DETECTION_CODE_TARGET_UPDATED,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::detection_code_target::{
+use nanosiem_rules::detection_code_target::{
     validate_git_ref, validate_path_template, validate_ref_prefix, DetectionCodeTarget,
     GitHubWriteClient, NewDetectionCodeTarget, UpdateDetectionCodeTarget,
 };

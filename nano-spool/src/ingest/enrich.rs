@@ -28,9 +28,9 @@ use crate::storage::entity_directory::{
     EntityDirectorySnapshot, EntityIpLookupResult,
 };
 use crate::types::{
-    canonical_public_ip, canonicalize_ip, extract_registered_domain, extract_web_src_ip,
-    format_parent_child_process, is_web_prevalence_event, normalize_prevalence_domain,
-    normalize_prevalence_hex_hash, normalize_process_basename, prevalence_disk_key_hash,
+    canonicalize_ip, extract_registered_domain_from_normalized, extract_rightmost_public_xff_ip,
+    format_canonical_ip, is_web_prevalence_event, normalize_prevalence_domain_cow,
+    normalize_prevalence_hex_hash_cow, normalize_process_basename_cow, prevalence_disk_key_hash,
     EnrichmentProvenanceEntry, OcsfRecord, PrevalenceEntityKind, PrevalenceKindMaskCache,
     PrevalenceRecord, PrevalenceSnapshot, PrevalenceSpillDayBucket, PrevalenceSpillHostSketch,
     PrevalenceSpillRecord, PrevalenceSpillSink, SegmentPrevalenceSidecar,
@@ -1174,7 +1174,22 @@ impl IpinfoSource {
         Ok((Self::MmdbOwned(reader), prov))
     }
 
+    /// Returns `true` when this IPinfo backend has passed its hard expiry as of `now_ms`.
+    #[inline]
+    pub fn is_expired_at_ms(&self, now_ms: i64) -> bool {
+        match self {
+            Self::CidrSnap(snap) => snap.is_expired_at_ms(now_ms),
+            _ => false,
+        }
+    }
+
     pub fn lookup(&self, ip: IpAddr) -> Option<IpinfoRecord> {
+        self.lookup_at_ms(ip, Utc::now().timestamp_millis())
+    }
+
+    /// Perform an uncached lookup evaluated at an explicit `now_ms` timestamp (avoids repeated
+    /// wall-clock reads on hot batch misses).
+    pub fn lookup_at_ms(&self, ip: IpAddr, now_ms: i64) -> Option<IpinfoRecord> {
         let ip = canonicalize_ip(ip);
         match self {
             Self::Mmdb(reader) => reader
@@ -1189,11 +1204,455 @@ impl IpinfoSource {
                 .and_then(MmdbIpinfoRaw::into_record),
             Self::CidrTable(table) => table.lookup(ip).cloned(),
             Self::CidrSnap(snap) => {
-                if snap.is_expired_at_ms(Utc::now().timestamp_millis()) {
+                if snap.is_expired_at_ms(now_ms) {
                     return None;
                 }
                 snap.lookup(ip).and_then(|v| v.to_ipinfo_record())
             }
+        }
+    }
+}
+
+/// Conservative per-entry heap estimate for [`IpinfoLookupCache`] (`IpinfoCacheSlot` 40 B +
+/// `HashMap<IpAddr, u32>` ~32 B + `Arc<IpinfoRecord>` & heap `String`s ~232 B = ~304 B/entry).
+pub const IPINFO_CACHE_ESTIMATED_BYTES_PER_ENTRY: usize = 304;
+
+/// Maximum share of container RAM (`1%`) permitted for [`IpinfoLookupCache`] when overriding
+/// [`IPINFO_CACHE_MAX_ENTRIES_ENV`].
+const IPINFO_CACHE_MAX_RAM_DIVISOR: u64 = 100;
+
+/// Optional environment override bounding the cross-batch IPinfo lookup cache
+/// (`NANO_IPINFO_CACHE_MAX_ENTRIES`; accepts `"auto"` / empty or `64..=1_048_576`, clamped
+/// against container RAM so oversized overrides cannot OOM small containers).
+pub const IPINFO_CACHE_MAX_ENTRIES_ENV: &str = "NANO_IPINFO_CACHE_MAX_ENTRIES";
+
+/// Dynamically resolve `(shard_count, per_shard_cap)` for the cross-batch IPinfo lookup cache
+/// from the container/host's effective memory and CPU budget (`nano-budget`):
+///
+/// (`~304 B/entry` including `IpinfoCacheSlot`, hash bucket, and `Arc<IpinfoRecord>` strings):
+/// - `<= 1 GiB` RAM (sub-GiB / 1 GiB Cloudflare Containers): `2,048` entries (~0.6 MiB)
+/// - `<= 2 GiB` RAM (2 GiB Cloudflare Containers / small edge): `4,096` entries (~1.2 MiB)
+/// - `2–8 GiB` RAM: `16,384` entries (~4.8 MiB)
+/// - `8–24 GiB` RAM: `65,536` entries (~19.0 MiB)
+/// - `>= 24 GiB` RAM: `131,072` entries (~38.0 MiB)
+///
+/// Shard count is a power of two scaled from `effective_cpus` (`16..=64`), clamped so each shard
+/// holds at least `64` entries whenever `total_cap >= 64`. Explicit env overrides are clamped
+/// against `1%` of container RAM (floored at `64`, ceiling `1_048_576`).
+pub fn resolve_ipinfo_cache_sizing(
+    budget: &nano_budget::RuntimeResourceBudget,
+    env_override: Option<&str>,
+) -> (usize, usize) {
+    let memory_mib = budget.memory_mib();
+    let default_total: usize = if memory_mib <= 1_024 {
+        2_048
+    } else if memory_mib <= 2_048 {
+        4_096
+    } else if memory_mib < 8 * 1_024 {
+        16_384
+    } else if memory_mib < 24 * 1_024 {
+        65_536
+    } else {
+        131_072
+    };
+    let max_ram_bytes = (budget.effective_memory_bytes / IPINFO_CACHE_MAX_RAM_DIVISOR) as usize;
+    let max_entries_for_ram =
+        (max_ram_bytes / IPINFO_CACHE_ESTIMATED_BYTES_PER_ENTRY).clamp(64, 1_048_576);
+    let total_cap = match env_override
+        .map(str::trim)
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
+    {
+        None => default_total.min(max_entries_for_ram),
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(parsed) if parsed < 64 => {
+                tracing::warn!(
+                    env = IPINFO_CACHE_MAX_ENTRIES_ENV,
+                    value = raw,
+                    clamped = 64usize,
+                    "IPinfo cache max entries override below floor; clamping to 64"
+                );
+                64
+            }
+            Ok(parsed) if parsed > max_entries_for_ram => {
+                tracing::warn!(
+                    env = IPINFO_CACHE_MAX_ENTRIES_ENV,
+                    value = raw,
+                    clamped = max_entries_for_ram,
+                    container_memory_mib = memory_mib,
+                    "IPinfo cache max entries override exceeds container RAM cap; clamping"
+                );
+                max_entries_for_ram
+            }
+            Ok(parsed) => parsed,
+            Err(_) => {
+                tracing::warn!(
+                    env = IPINFO_CACHE_MAX_ENTRIES_ENV,
+                    value = raw,
+                    fallback = default_total.min(max_entries_for_ram),
+                    "invalid IPinfo cache max entries override; falling back to auto-sized default"
+                );
+                default_total.min(max_entries_for_ram)
+            }
+        },
+    };
+    let desired_shards = budget
+        .effective_cpus
+        .clamp(1, 16)
+        .saturating_mul(4)
+        .next_power_of_two()
+        .clamp(16, 64);
+    let max_shards_for_cap = (total_cap / 64).max(1);
+    let floor_pow2 = 1usize << (usize::BITS - 1 - max_shards_for_cap.leading_zeros());
+    let shards = desired_shards.min(floor_pow2).max(1);
+    let per_shard_cap = (total_cap / shards).max(1);
+    (shards, per_shard_cap)
+}
+
+/// Worst-case RAM bytes reserved for the cross-batch [`IpinfoLookupCache`], accounted inside
+/// `sizing::AutoSizedOcsfConfig::worst_case_total_budgeted_mib()`.
+pub fn ipinfo_cache_budget_bytes(
+    budget: &nano_budget::RuntimeResourceBudget,
+    env_override: Option<&str>,
+) -> usize {
+    let (shards, per_shard_cap) = resolve_ipinfo_cache_sizing(budget, env_override);
+    shards
+        .saturating_mul(per_shard_cap)
+        .saturating_mul(IPINFO_CACHE_ESTIMATED_BYTES_PER_ENTRY)
+}
+
+#[inline]
+fn hash_ip_bits(ip: IpAddr, seed: u64) -> u64 {
+    let mut x: u64 = match ip {
+        IpAddr::V4(v4) => (u32::from(v4) as u64) ^ seed ^ 0x9E37_79B9_7F4A_7C15,
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let lo = bits as u64;
+            let hi = (bits >> 64) as u64;
+            lo ^ hi.rotate_left(31) ^ seed ^ 0xBF58_476D_1CE4_E5B9
+        }
+    };
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[derive(Clone, Copy)]
+struct SeededIpBuildHasher {
+    seed: u64,
+}
+
+impl SeededIpBuildHasher {
+    #[inline]
+    fn new_random() -> Self {
+        Self {
+            seed: rand::random::<u64>(),
+        }
+    }
+}
+
+struct SeededIpHasher {
+    state: u64,
+}
+
+impl std::hash::Hasher for SeededIpHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.state ^= xxh3_64_with_seed(bytes, self.state);
+    }
+}
+
+impl std::hash::BuildHasher for SeededIpBuildHasher {
+    type Hasher = SeededIpHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeededIpHasher { state: self.seed }
+    }
+}
+
+struct IpinfoCacheSlot {
+    ip: IpAddr,
+    val: Option<Arc<IpinfoRecord>>,
+    referenced: bool,
+}
+
+struct IpinfoCacheShard {
+    map: HashMap<IpAddr, u32, SeededIpBuildHasher>,
+    slots: Vec<IpinfoCacheSlot>,
+    clock_hand: usize,
+}
+
+impl IpinfoCacheShard {
+    fn new(hasher: SeededIpBuildHasher) -> Self {
+        Self {
+            map: HashMap::with_hasher(hasher),
+            slots: Vec::new(),
+            clock_hand: 0,
+        }
+    }
+}
+
+/// Snapshot of runtime hit/miss/eviction/capacity counters for [`IpinfoLookupCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpinfoCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub capacity: usize,
+    pub shards: usize,
+}
+
+/// Bounded, low-contention sharded cross-batch IPinfo cache attached directly to
+/// [`EnrichmentSnapshot`].
+///
+/// - Stores `Option<Arc<IpinfoRecord>>` so BOTH positive hits (`Arc::clone`, zero MMDB decode and
+///   zero `String` clones) AND negative lookups (`None` for unrouted/missing IPs) are cached.
+/// - Per-shard Clock (Second-Chance) eviction strictly bounds memory even under random-IP floods
+///   while preserving hot Zipf IPs.
+/// - Shard locks are NEVER held across `IpinfoSource::lookup_at_ms` calls.
+/// - Dropping/swapping [`EnrichmentSnapshot`] on IPinfo reload automatically drops this cache
+///   with zero stale data.
+pub struct IpinfoLookupCache {
+    /// Lazily allocated shard table so `EnrichmentSnapshot::default()` and `clear_ipinfo()`
+    /// reserve zero shard mutex/map heap when no `ipinfo` backend is active, while still
+    /// preserving `(target_shards, per_shard_cap)` across reloads.
+    shards: std::sync::OnceLock<Box<[std::sync::Mutex<IpinfoCacheShard>]>>,
+    target_shards: usize,
+    shard_mask: usize,
+    per_shard_cap: usize,
+    seed: u64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl std::fmt::Debug for IpinfoLookupCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpinfoLookupCache")
+            .field("target_shards", &self.target_shards)
+            .field(
+                "allocated_shards",
+                &self.shards.get().map_or(0, |s| s.len()),
+            )
+            .field("per_shard_cap", &self.per_shard_cap)
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .field("evictions", &self.evictions.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Default for IpinfoLookupCache {
+    fn default() -> Self {
+        Self::new_lazy()
+    }
+}
+
+impl IpinfoLookupCache {
+    /// Construct an eagerly-allocated, dynamically-sized cache scaled to the current
+    /// container/host memory & CPU budget (`nano_budget::RuntimeResourceBudget::detect()`).
+    pub fn new() -> Self {
+        let env_val = std::env::var(IPINFO_CACHE_MAX_ENTRIES_ENV).ok();
+        let (shards, per_shard_cap) = resolve_ipinfo_cache_sizing(
+            nano_budget::RuntimeResourceBudget::detect(),
+            env_val.as_deref(),
+        );
+        Self::with_sizing(shards, per_shard_cap)
+    }
+
+    /// Construct a lazily-allocated, dynamically-sized cache that defers allocating shard
+    /// mutexes/maps until the first IP lookup (used when `ipinfo` is `None`).
+    fn new_lazy() -> Self {
+        let env_val = std::env::var(IPINFO_CACHE_MAX_ENTRIES_ENV).ok();
+        let (shards, per_shard_cap) = resolve_ipinfo_cache_sizing(
+            nano_budget::RuntimeResourceBudget::detect(),
+            env_val.as_deref(),
+        );
+        Self::with_sizing_lazy(shards, per_shard_cap)
+    }
+
+    /// Construct a cache with explicit `(shards, per_shard_cap)` bounds (power-of-2 shards in
+    /// `1..=64`, `per_shard_cap >= 1`). Useful for tight-cap scale-boundary unit tests.
+    pub fn with_sizing(shards: usize, per_shard_cap: usize) -> Self {
+        let cache = Self::with_sizing_lazy(shards, per_shard_cap);
+        cache.init_shards();
+        cache
+    }
+
+    fn with_sizing_lazy(shards: usize, per_shard_cap: usize) -> Self {
+        let shard_count = shards.max(1).next_power_of_two().min(64);
+        let cap = per_shard_cap.max(1);
+        Self {
+            shards: std::sync::OnceLock::new(),
+            target_shards: shard_count,
+            shard_mask: shard_count - 1,
+            per_shard_cap: cap,
+            seed: rand::random::<u64>(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn init_shards(&self) -> &[std::sync::Mutex<IpinfoCacheShard>] {
+        self.shards.get_or_init(|| {
+            let mut shard_vec = Vec::with_capacity(self.target_shards);
+            for _ in 0..self.target_shards {
+                shard_vec.push(std::sync::Mutex::new(IpinfoCacheShard::new(
+                    SeededIpBuildHasher::new_random(),
+                )));
+            }
+            shard_vec.into_boxed_slice()
+        })
+    }
+
+    #[inline]
+    fn sizing(&self) -> (usize, usize) {
+        (self.target_shards, self.per_shard_cap)
+    }
+
+    fn new_same_sizing(&self) -> Self {
+        Self::with_sizing(self.target_shards, self.per_shard_cap)
+    }
+
+    fn new_same_sizing_lazy(&self) -> Self {
+        Self::with_sizing_lazy(self.target_shards, self.per_shard_cap)
+    }
+
+    #[inline]
+    fn shard_index(&self, ip: IpAddr) -> usize {
+        (hash_ip_bits(ip, self.seed) as usize) & self.shard_mask
+    }
+
+    #[inline]
+    fn get_canonical(&self, canon: IpAddr) -> Option<Option<Arc<IpinfoRecord>>> {
+        let shards = self.init_shards();
+        let mut shard = shards[self.shard_index(canon)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot_idx) = shard.map.get(&canon) {
+            let slot = &mut shard.slots[slot_idx as usize];
+            slot.referenced = true;
+            let cloned = slot.val.clone();
+            drop(shard);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(cloned);
+        }
+        drop(shard);
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn insert_canonical(&self, canon: IpAddr, val: Option<Arc<IpinfoRecord>>) {
+        let shards = self.init_shards();
+        let mut shard = shards[self.shard_index(canon)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot_idx) = shard.map.get(&canon) {
+            let slot = &mut shard.slots[slot_idx as usize];
+            slot.referenced = true;
+            slot.val = val;
+            return;
+        }
+        if shard.slots.len() < self.per_shard_cap {
+            let idx = shard.slots.len() as u32;
+            shard.slots.push(IpinfoCacheSlot {
+                ip: canon,
+                val,
+                referenced: false,
+            });
+            shard.map.insert(canon, idx);
+            return;
+        }
+        let len = shard.slots.len();
+        let mut hand = shard.clock_hand;
+        loop {
+            let next_hand = if hand + 1 == len { 0 } else { hand + 1 };
+            if shard.slots[hand].referenced {
+                shard.slots[hand].referenced = false;
+                hand = next_hand;
+            } else {
+                let evicted_ip = shard.slots[hand].ip;
+                shard.map.remove(&evicted_ip);
+                shard.slots[hand] = IpinfoCacheSlot {
+                    ip: canon,
+                    val,
+                    referenced: false,
+                };
+                shard.map.insert(canon, hand as u32);
+                shard.clock_hand = next_hand;
+                drop(shard);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    /// Look up `ip` in this cache (automatically canonicalizing IPv4-mapped IPv6 addresses).
+    #[inline]
+    pub fn get(&self, ip: IpAddr) -> Option<Option<Arc<IpinfoRecord>>> {
+        self.get_canonical(canonicalize_ip(ip))
+    }
+
+    /// Insert `ip` into this cache (automatically canonicalizing IPv4-mapped IPv6 addresses).
+    pub fn insert(&self, ip: IpAddr, val: Option<Arc<IpinfoRecord>>) {
+        self.insert_canonical(canonicalize_ip(ip), val);
+    }
+
+    /// Look up `ip` in this cache (automatically canonicalizing IPv4-mapped IPv6 addresses),
+    /// populating from `source.lookup_at_ms(canon, now_ms)` on miss (with the shard lock released
+    /// during backend lookup). Expired `CidrSnap` sources bypass the cache and return `None`
+    /// immediately so expired geo data is never served.
+    #[inline]
+    pub fn get_or_lookup(
+        &self,
+        source: &IpinfoSource,
+        ip: IpAddr,
+        now_ms: i64,
+    ) -> Option<Arc<IpinfoRecord>> {
+        if source.is_expired_at_ms(now_ms) {
+            return None;
+        }
+        let canon = canonicalize_ip(ip);
+        if let Some(hit) = self.get_canonical(canon) {
+            return hit;
+        }
+        let resolved = source.lookup_at_ms(canon, now_ms).map(Arc::new);
+        self.insert_canonical(canon, resolved.clone());
+        resolved
+    }
+
+    pub fn stats(&self) -> IpinfoCacheStats {
+        let (entries, allocated_shards) = match self.shards.get() {
+            Some(shards) => {
+                let n: usize = shards
+                    .iter()
+                    .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).slots.len())
+                    .sum();
+                (n, shards.len())
+            }
+            None => (0, 0),
+        };
+        IpinfoCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            entries,
+            capacity: if allocated_shards > 0 {
+                allocated_shards.saturating_mul(self.per_shard_cap)
+            } else {
+                0
+            },
+            shards: allocated_shards,
         }
     }
 }
@@ -1330,8 +1789,17 @@ impl IocMatcher {
         if trimmed.is_empty() {
             return (None, true);
         }
-        // Zero-alloc ASCII lowercase into a stack buffer for indicators <= 128 B.
-        let hit = if trimmed.len() <= 128 {
+        // Zero-copy fast path when already lowercase ASCII (canonical IPs, lowercase hashes/domains),
+        // falling back to a 128-byte stack buffer for mixed-case indicators <= 128 B.
+        let hit = if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            if let Some(fuse) = &self.fuse {
+                let h = xxh3_64_with_seed(trimmed.as_bytes(), IOC_FUSE_SEED);
+                if !fuse.contains(&h) {
+                    return (None, true);
+                }
+            }
+            self.entries.get(trimmed).map(Vec::as_slice)
+        } else if trimmed.len() <= 128 {
             let mut buf = [0u8; 128];
             for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes().iter()) {
                 *dst = src.to_ascii_lowercase();
@@ -1754,6 +2222,9 @@ pub struct EnrichmentSnapshot {
     pub generation: u64,
     pub ipinfo: Option<Arc<IpinfoSource>>,
     pub ipinfo_provenance: Option<EnrichmentProvenanceEntry>,
+    /// Cross-batch bounded sharded IPinfo lookup cache tied to this snapshot's `ipinfo` backend
+    /// (automatically invalidated/dropped whenever `ipinfo` is hot-swapped or cleared).
+    pub(crate) ipinfo_cache: Arc<IpinfoLookupCache>,
     /// Additive declarative BulkFeed IP context slots (`ip_context_<slug>.snap`, e.g. Spur).
     pub ip_context_slots: Vec<Arc<IpContextSlot>>,
     pub ip_context_provenance: Vec<EnrichmentProvenanceEntry>,
@@ -1770,12 +2241,31 @@ pub struct EnrichmentSnapshot {
     pub endpoint_paths: Vec<String>,
 }
 
+impl EnrichmentSnapshot {
+    /// Override the cross-batch IPinfo cache sizing on this snapshot (for tight-cap tests).
+    pub fn with_ipinfo_cache_sizing(mut self, shards: usize, per_shard_cap: usize) -> Self {
+        self.ipinfo_cache = Arc::new(IpinfoLookupCache::with_sizing(shards, per_shard_cap));
+        self
+    }
+
+    #[inline]
+    pub(crate) fn lookup_ipinfo_cached_at(
+        &self,
+        canon: IpAddr,
+        now_ms: i64,
+    ) -> Option<Arc<IpinfoRecord>> {
+        let source = self.ipinfo.as_ref()?;
+        self.ipinfo_cache.get_or_lookup(source, canon, now_ms)
+    }
+}
+
 impl Default for EnrichmentSnapshot {
     fn default() -> Self {
         Self {
             generation: 0,
             ipinfo: None,
             ipinfo_provenance: None,
+            ipinfo_cache: Arc::new(IpinfoLookupCache::new_lazy()),
             ip_context_slots: Vec::new(),
             ip_context_provenance: Vec::new(),
             ioc_matcher: None,
@@ -1853,6 +2343,12 @@ impl IngestEnricher {
     }
 
     pub fn new(snapshot: EnrichmentSnapshot) -> Self {
+        if let Some(ref prev) = snapshot.prevalence {
+            prev.warm_ram_accel();
+        }
+        if snapshot.ipinfo.is_some() {
+            snapshot.ipinfo_cache.init_shards();
+        }
         Self {
             snapshot: ArcSwap::from_pointee(snapshot),
             ingest_ip_stamp_override: None,
@@ -1890,6 +2386,7 @@ impl IngestEnricher {
                 revision: "2026-11-26-lite-builtin".to_string(),
                 enriched_at_ms: now_ms,
             }),
+            ipinfo_cache: Arc::new(IpinfoLookupCache::new_lazy()),
             ip_context_slots: Vec::new(),
             ip_context_provenance: Vec::new(),
             ioc_matcher: Some(Arc::new(IocMatcher::builtin_demo())),
@@ -2040,6 +2537,14 @@ impl IngestEnricher {
 
     /// Atomically hot-swap the entire enrichment snapshot (`< 1 ms`, lock-free RCU!).
     pub fn hot_swap_snapshot(&self, next: EnrichmentSnapshot) -> u64 {
+        if let Some(ref prev) = next.prevalence {
+            prev.warm_ram_accel();
+        }
+        let fresh_cache = if next.ipinfo.is_some() {
+            Arc::new(next.ipinfo_cache.new_same_sizing())
+        } else {
+            Arc::new(next.ipinfo_cache.new_same_sizing_lazy())
+        };
         let mut assigned_gen = 0u64;
         self.snapshot.rcu(|cur| {
             let gen = cur.generation.saturating_add(1);
@@ -2048,6 +2553,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: next.ipinfo.clone(),
                 ipinfo_provenance: next.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&fresh_cache),
                 ip_context_slots: next.ip_context_slots.clone(),
                 ip_context_provenance: next.ip_context_provenance.clone(),
                 ioc_matcher: next.ioc_matcher.clone(),
@@ -2062,20 +2568,29 @@ impl IngestEnricher {
     }
 
     /// Atomically hot-swap ONLY the IPinfo Lite / `ip_geo` backend + provenance (`< 10 µs`, RCU — zero lost updates).
+    /// Replaces the cross-batch IPinfo cache atomically (preserving configured cache sizing) so old
+    /// entries are dropped with zero stale data.
     pub fn hot_swap_ipinfo(
         &self,
         ipinfo: IpinfoSource,
         provenance: EnrichmentProvenanceEntry,
     ) -> u64 {
         let ipinfo_arc = Arc::new(ipinfo);
+        let prebuilt_cache = Arc::new(self.snapshot.load().ipinfo_cache.new_same_sizing());
         let mut assigned_gen = 0u64;
         self.snapshot.rcu(|cur| {
             let gen = cur.generation.saturating_add(1);
             assigned_gen = gen;
+            let cache = if cur.ipinfo_cache.sizing() == prebuilt_cache.sizing() {
+                Arc::clone(&prebuilt_cache)
+            } else {
+                Arc::new(cur.ipinfo_cache.new_same_sizing())
+            };
             Arc::new(EnrichmentSnapshot {
                 generation: gen,
                 ipinfo: Some(Arc::clone(&ipinfo_arc)),
                 ipinfo_provenance: Some(provenance.clone()),
+                ipinfo_cache: cache,
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
@@ -2103,6 +2618,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&cur.ipinfo_cache),
                 ip_context_slots: slots.clone(),
                 ip_context_provenance: provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
@@ -2142,6 +2658,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&cur.ipinfo_cache),
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: Some(Arc::clone(&matcher_arc)),
@@ -2164,10 +2681,13 @@ impl IngestEnricher {
         self.hot_swap_iocs(matcher, provenance)
     }
 
-    /// Atomically hot-swap ONLY the immutable [`PrevalenceSnapshot`] (`< 10 µs`, lock-free RCU!).
+    /// Atomically hot-swap ONLY the immutable [`PrevalenceSnapshot`] (`< 10 µs` once pre-warmed,
+    /// lock-free RCU!). Pre-warms the RAM lookup accelerator off the hot ingest path before
+    /// publishing so ingest workers never stall on `OnceLock` initialization after a swap.
     /// If the out-of-band [`PrevalenceBuilder`] crashes or stops publishing, ingest continues
     /// stamping seamlessly from the last installed snapshot with ZERO blocking and ZERO drops.
     pub fn hot_swap_prevalence(&self, snap: Arc<PrevalenceSnapshot>) -> u64 {
+        snap.warm_ram_accel();
         let mut assigned_gen = 0u64;
         self.snapshot.rcu(|cur| {
             let gen = cur.generation.saturating_add(1);
@@ -2176,6 +2696,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&cur.ipinfo_cache),
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
@@ -2201,6 +2722,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&cur.ipinfo_cache),
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
@@ -2224,6 +2746,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&cur.ipinfo_cache),
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
@@ -2261,15 +2784,23 @@ impl IngestEnricher {
 
     /// Atomically clear the active IPinfo Lite backend + provenance (`< 10 µs`, lock-free RCU).
     /// Called when `ipinfo.mmdb` is removed or passes hard expiry so stale geo/ASN data is never stamped.
+    /// Installs a lazily-allocated cache preserving the current sizing (0 shards allocated while `ipinfo` is `None`).
     pub fn clear_ipinfo(&self) -> u64 {
+        let prebuilt_lazy = Arc::new(self.snapshot.load().ipinfo_cache.new_same_sizing_lazy());
         let mut assigned_gen = 0u64;
         self.snapshot.rcu(|cur| {
             let gen = cur.generation.saturating_add(1);
             assigned_gen = gen;
+            let cache = if cur.ipinfo_cache.sizing() == prebuilt_lazy.sizing() {
+                Arc::clone(&prebuilt_lazy)
+            } else {
+                Arc::new(cur.ipinfo_cache.new_same_sizing_lazy())
+            };
             Arc::new(EnrichmentSnapshot {
                 generation: gen,
                 ipinfo: None,
                 ipinfo_provenance: None,
+                ipinfo_cache: cache,
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
@@ -2294,6 +2825,7 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ipinfo_cache: Arc::clone(&cur.ipinfo_cache),
                 ip_context_slots: cur.ip_context_slots.clone(),
                 ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: None,
@@ -2312,6 +2844,11 @@ impl IngestEnricher {
         self.snapshot.load().ipinfo.is_some()
     }
 
+    /// Inspect runtime counters of the active snapshot's cross-batch IPinfo cache.
+    pub fn ipinfo_cache_stats(&self) -> IpinfoCacheStats {
+        self.snapshot.load().ipinfo_cache.stats()
+    }
+
     /// Number of unique normalized IOC indicators currently loaded in memory.
     pub fn ioc_count(&self) -> usize {
         self.snapshot
@@ -2322,12 +2859,13 @@ impl IngestEnricher {
             .unwrap_or(0)
     }
 
-    /// O(1) in-memory IPinfo Lite geo/ASN lookup (zero disk I/O).
+    /// O(1) in-memory IPinfo Lite geo/ASN lookup (zero disk I/O; served via cross-batch cache).
     pub fn lookup_ip(&self, ip: &str) -> Option<IpinfoRecord> {
         let parsed: IpAddr = ip.trim().parse().ok()?;
         let canon = canonicalize_ip(parsed);
         let snap = self.snapshot.load();
-        snap.ipinfo.as_ref()?.lookup(canon)
+        snap.lookup_ipinfo_cached_at(canon, Utc::now().timestamp_millis())
+            .map(|arc| (*arc).clone())
     }
 
     /// O(1) in-memory single-indicator IOC lookup (zero disk I/O).
@@ -2511,95 +3049,107 @@ impl IngestEnricher {
         let snap = self.snapshot.load();
         let do_ipinfo = grant.ipinfo_lite && snap.ipinfo.is_some();
         let do_ip_context = grant.ipinfo_lite && !snap.ip_context_slots.is_empty();
-        let do_ioc = grant.ioc_feeds && snap.ioc_matcher.is_some();
-        let do_prevalence = grant.prevalence && snap.prevalence.is_some();
-        let do_entity_dir = grant.entity_directory && snap.entity_directory.is_some();
+        let ioc_matcher = if grant.ioc_feeds {
+            snap.ioc_matcher.as_deref().filter(|m| !m.is_empty())
+        } else {
+            None
+        };
+        let do_ioc = ioc_matcher.is_some();
+        let prev_snap = if grant.prevalence {
+            snap.prevalence.as_deref()
+        } else {
+            None
+        };
+        let do_prevalence = prev_snap.is_some();
+        let ed_snap = if grant.entity_directory {
+            snap.entity_directory.as_deref().filter(|ed| !ed.is_empty())
+        } else {
+            None
+        };
+        let do_entity_dir = ed_snap.is_some();
         if !do_ipinfo && !do_ip_context && !do_ioc && !do_prevalence && !do_entity_dir {
             return bstats;
         }
 
-        // Phase 1: Batch-deduplicated public IP lookup for `ip_geo` (IPinfo Lite or `ip_geo.snap`
-        // override) AND additive `ip_context` BulkFeed slots (e.g. Spur -> `<ep>.unmapped.spur`)!
-        if do_ipinfo || do_ip_context {
-            let now_ms = Utc::now().timestamp_millis();
-            let mut ip_cache: HashMap<IpAddr, Option<IpinfoRecord>> =
-                HashMap::with_capacity(records.len().min(256));
-            let mut ctx_cache: HashMap<IpAddr, Vec<(String, Vec<String>, Map<String, JsonValue>)>> =
-                if do_ip_context {
-                    HashMap::with_capacity(records.len().min(256))
-                } else {
-                    HashMap::new()
-                };
+        let now = if do_ipinfo || do_ip_context || do_ioc {
+            Some(Utc::now())
+        } else {
+            None
+        };
+        let now_ms = now.map_or(0, |dt| dt.timestamp_millis());
+        let ipinfo_expired = do_ipinfo
+            && snap
+                .ipinfo
+                .as_ref()
+                .is_some_and(|src| src.is_expired_at_ms(now_ms));
 
-            // Pass 1a: collect unique canonical public IPs across configured OCSF endpoint paths.
-            for rec in records.iter() {
-                let Some(obj) = rec.payload.as_object() else {
-                    continue;
-                };
-                for ep_path in &snap.endpoint_paths {
-                    let Some(ep_obj) = obj.get(ep_path).and_then(JsonValue::as_object) else {
-                        continue;
-                    };
-                    let Some(ip_str) = ep_obj.get("ip").and_then(JsonValue::as_str) else {
-                        continue;
-                    };
-                    let Ok(parsed) = ip_str.trim().parse::<IpAddr>() else {
-                        continue;
-                    };
-                    let canon = canonicalize_ip(parsed);
-                    if !is_public_ip(canon) {
-                        bstats.private_ips_skipped += 1;
-                        continue;
-                    }
-                    let mut newly_seen = false;
-                    if let (true, Some(ipinfo)) = (do_ipinfo, snap.ipinfo.as_ref()) {
-                        ip_cache.entry(canon).or_insert_with(|| {
-                            newly_seen = true;
-                            ipinfo.lookup(canon)
-                        });
-                    }
-                    if do_ip_context {
-                        ctx_cache.entry(canon).or_insert_with(|| {
-                            newly_seen = true;
-                            let mut hits = Vec::new();
-                            for slot in &snap.ip_context_slots {
-                                if slot.snap.is_expired_at_ms(now_ms) {
-                                    continue;
-                                }
-                                if let Some(view) = slot.snap.lookup(canon) {
-                                    let map = view.to_json_map();
-                                    if !map.is_empty() {
-                                        hits.push((
-                                            slot.namespace.clone(),
-                                            slot.endpoints.clone(),
-                                            map,
-                                        ));
-                                    }
-                                }
-                            }
-                            hits
-                        });
-                    }
-                    if newly_seen {
-                        bstats.unique_public_ips_looked_up += 1;
-                    }
-                }
-            }
+        let eff_tenant = if tenant_id.trim().is_empty() {
+            DEFAULT_TENANT_ID
+        } else {
+            tenant_id.trim()
+        };
 
-            // Pass 1b: stamp geo/ASN and additive IP context onto endpoints.
-            // Registered BulkFeed `unmapped.<namespace>` keys are platform-owned (P2-20):
-            // strip any sender-supplied value under registered namespaces first so untrusted
-            // events can neither spoof nor suppress platform IP context.
-            if !ip_cache.is_empty() || !ctx_cache.is_empty() || do_ip_context {
-                for rec in records.iter_mut() {
-                    let Some(obj) = rec.payload.as_object_mut() else {
-                        continue;
-                    };
-                    for ep_path in &snap.endpoint_paths {
-                        let Some(ep_obj) = obj.get_mut(ep_path).and_then(JsonValue::as_object_mut)
+        let need_endpoint_parse = do_ipinfo || do_ip_context || do_ioc || do_prevalence;
+        let need_canon_str = do_ioc || do_prevalence;
+        let src_ep_idx = snap
+            .endpoint_paths
+            .iter()
+            .position(|p| p == "src_endpoint");
+        let dst_ep_idx = snap
+            .endpoint_paths
+            .iter()
+            .position(|p| p == "dst_endpoint");
+
+        // Batch-local dedup caches: small inline stack cache (<= 8 unique public IPs -> 0 heap
+        // allocs!) spilling to HashMap only for wider batches, backed by the cross-batch sharded
+        // `snap.ipinfo_cache`.
+        let mut batch_ip_cache = BatchIpinfoCache::new();
+        let mut batch_ctx_cache: HashMap<
+            IpAddr,
+            Vec<(String, Vec<String>, Map<String, JsonValue>)>,
+        > = if do_ip_context {
+            HashMap::with_capacity(records.len().min(64))
+        } else {
+            HashMap::new()
+        };
+
+        let prev_flags = prev_snap.map(PrevalenceTrackedFlags::from_snapshot);
+        let mut prev_batch_scratch = if do_prevalence && records.len() > 1 {
+            Some(PrevalenceBatchScratch::new(records.len().min(256)))
+        } else {
+            None
+        };
+
+        let (ed_ip_stamp_enabled, ed_max_lease_age_ms) = if do_entity_dir {
+            (
+                self.ingest_ip_stamp_override
+                    .unwrap_or_else(configured_ingest_ip_stamp_enabled),
+                configured_entity_dir_max_lease_age_ms(),
+            )
+        } else {
+            (false, 0)
+        };
+
+        // Reused across all records in the batch (inline [Option<ParsedEndpointIp>; 4] -> 0 heap
+        // allocs for default 2-endpoint configs!).
+        let mut parsed_eps = ParsedRecordEndpoints::new(snap.endpoint_paths.len());
+
+        // Single-pass per-record pipeline: keeps each record hot in L1 cache while parsing each
+        // endpoint IP at most ONCE across GeoIP/ASN, IP-context, IOC matching, and Prevalence.
+        for rec in records.iter_mut() {
+            // Phase 1 + Single-Pass Endpoint IP Extraction:
+            if need_endpoint_parse {
+                parsed_eps.reset(snap.endpoint_paths.len());
+                if let Some(obj) = rec.payload.as_object_mut() {
+                    for (ep_idx, ep_path) in snap.endpoint_paths.iter().enumerate() {
+                        let Some(ep_obj) =
+                            obj.get_mut(ep_path).and_then(JsonValue::as_object_mut)
                         else {
                             continue;
                         };
+                        // Registered BulkFeed `unmapped.<namespace>` keys are platform-owned
+                        // (P2-20): strip any sender-supplied value under registered namespaces
+                        // even when the endpoint has no IP or a private IP.
                         if do_ip_context {
                             clear_sender_owned_ip_context_namespaces(
                                 ep_obj,
@@ -2607,87 +3157,126 @@ impl IngestEnricher {
                                 &snap.ip_context_slots,
                             );
                         }
-                        let Some(canon) = ep_obj
+                        let parsed_opt = ep_obj
                             .get("ip")
                             .and_then(JsonValue::as_str)
-                            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-                            .map(canonicalize_ip)
-                        else {
+                            .and_then(|s| ParsedEndpointIp::parse(s, need_canon_str));
+                        parsed_eps.set(ep_idx, parsed_opt);
+
+                        let Some(parsed) = parsed_opt else {
                             continue;
                         };
-                        if let Some(Some(info)) = ip_cache.get(&canon) {
-                            if stamp_ipinfo_with_precedence(ep_obj, info) {
-                                bstats.geo_stamps_applied += 1;
+                        if !parsed.is_public {
+                            if do_ipinfo || do_ip_context {
+                                bstats.private_ips_skipped += 1;
                             }
+                            continue;
                         }
-                        if let Some(ctx_hits) = ctx_cache.get(&canon) {
-                            for (namespace, endpoints, attrs) in ctx_hits {
-                                if !endpoints.is_empty()
-                                    && !endpoints.iter().any(|e| e == ep_path)
-                                {
-                                    continue;
+                        if do_ipinfo || do_ip_context {
+                            let canon = parsed.canon;
+                            let mut newly_seen = false;
+                            if do_ipinfo {
+                                let (info_opt, is_new) =
+                                    batch_ip_cache.get_or_insert_with(canon, || {
+                                        if ipinfo_expired {
+                                            None
+                                        } else {
+                                            snap.lookup_ipinfo_cached_at(canon, now_ms)
+                                        }
+                                    });
+                                if is_new {
+                                    newly_seen = true;
                                 }
-                                stamp_ip_context_platform_owned(ep_obj, namespace, attrs);
+                                if let Some(info) = info_opt {
+                                    if stamp_ipinfo_with_precedence(ep_obj, info) {
+                                        bstats.geo_stamps_applied += 1;
+                                    }
+                                }
+                            }
+                            if do_ip_context {
+                                let ctx_hits = batch_ctx_cache.entry(canon).or_insert_with(|| {
+                                    newly_seen = true;
+                                    let mut hits = Vec::new();
+                                    for slot in &snap.ip_context_slots {
+                                        if slot.snap.is_expired_at_ms(now_ms) {
+                                            continue;
+                                        }
+                                        if let Some(view) = slot.snap.lookup(canon) {
+                                            let map = view.to_json_map();
+                                            if !map.is_empty() {
+                                                hits.push((
+                                                    slot.namespace.clone(),
+                                                    slot.endpoints.clone(),
+                                                    map,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    hits
+                                });
+                                for (namespace, endpoints, attrs) in ctx_hits.iter() {
+                                    if !endpoints.is_empty()
+                                        && !endpoints.iter().any(|e| e == ep_path)
+                                    {
+                                        continue;
+                                    }
+                                    stamp_ip_context_platform_owned(ep_obj, namespace, attrs);
+                                }
+                            }
+                            if newly_seen {
+                                bstats.unique_public_ips_looked_up += 1;
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Phase 2: `BinaryFuse8`-guarded IOC matching (lean `enrichments[]` ONLY on real hits!).
-        if let (true, Some(ioc_matcher)) = (do_ioc, snap.ioc_matcher.as_ref()) {
-            if !ioc_matcher.is_empty() {
-                let now = Utc::now();
-                for rec in records.iter_mut() {
-                    let hits = collect_record_ioc_hits(
-                        &rec.payload,
-                        &snap.endpoint_paths,
-                        ioc_matcher,
-                        now,
-                        &mut bstats.ioc_fuse_rejects,
-                    );
-                    if !hits.is_empty() {
-                        bstats.ioc_hits += hits.len();
-                        append_lean_ioc_enrichments(&mut rec.payload, hits);
-                    }
+            // Phase 2: `BinaryFuse8`-guarded IOC matching (reuses parsed canonical endpoint IPs!).
+            if let Some(matcher) = ioc_matcher {
+                let hits = collect_record_ioc_hits_with_parsed(
+                    &rec.payload,
+                    &snap.endpoint_paths,
+                    Some(&parsed_eps),
+                    matcher,
+                    now.unwrap(),
+                    &mut bstats.ioc_fuse_rejects,
+                );
+                if !hits.is_empty() {
+                    bstats.ioc_hits += hits.len();
+                    append_lean_ioc_enrichments(&mut rec.payload, hits);
                 }
             }
-        }
 
-        // Phase 3: Stateless `ArcSwap` Tenant-Isolated Prevalence Stamping (zero SlateDB, zero blocking!).
-        let eff_tenant = if tenant_id.trim().is_empty() {
-            DEFAULT_TENANT_ID
-        } else {
-            tenant_id.trim()
-        };
-        if let (true, Some(prev_snap)) = (do_prevalence, snap.prevalence.as_ref()) {
-            for rec in records.iter_mut() {
-                if stamp_prevalence_scalars(eff_tenant, &mut rec.payload, prev_snap) {
+            // Phase 3: Stateless `ArcSwap` Tenant-Isolated Prevalence Stamping (reuses parsed
+            // `src_endpoint.ip` / `dst_endpoint.ip` + zero-alloc lookups + per-batch scratch!).
+            if let (Some(psnap), Some(pflags)) = (prev_snap, prev_flags.as_ref()) {
+                let parsed_ips = PrevalenceParsedIps {
+                    dst_ip: dst_ep_idx.map(|i| parsed_eps.get(i)),
+                    src_ip: src_ep_idx.map(|i| parsed_eps.get(i)),
+                };
+                if stamp_prevalence_scalars_with_context(
+                    eff_tenant,
+                    &mut rec.payload,
+                    psnap,
+                    Some(parsed_ips),
+                    pflags,
+                    prev_batch_scratch.as_mut(),
+                ) {
                     bstats.prevalence_stamps_applied += 1;
                 }
             }
-        }
 
-        // Phase 4: Lock-Free `ArcSwap` Entity Directory Stamping (`SID -> user`,
-        // `sensor_id -> hostname`, and time-versioned `IP -> host`). Never overwrites non-empty
-        // producer-supplied `hostname` or `user.name`!
-        if let (true, Some(ed_snap)) = (do_entity_dir, snap.entity_directory.as_ref()) {
-            if !ed_snap.is_empty() {
-                let ip_stamp_enabled = self
-                    .ingest_ip_stamp_override
-                    .unwrap_or_else(configured_ingest_ip_stamp_enabled);
-                let max_lease_age_ms = configured_entity_dir_max_lease_age_ms();
-                for rec in records.iter_mut() {
-                    stamp_entity_directory_record(
-                        eff_tenant,
-                        rec,
-                        ed_snap,
-                        ip_stamp_enabled,
-                        max_lease_age_ms,
-                        &mut bstats,
-                    );
-                }
+            // Phase 4: Lock-Free `ArcSwap` Entity Directory Stamping (strictly AFTER Phases 2 & 3
+            // so stamped hostnames never alter IOC/Prevalence inputs).
+            if let Some(ed) = ed_snap {
+                stamp_entity_directory_record(
+                    eff_tenant,
+                    rec,
+                    ed,
+                    ed_ip_stamp_enabled,
+                    ed_max_lease_age_ms,
+                    &mut bstats,
+                );
             }
         }
 
@@ -2857,35 +3446,38 @@ fn stamp_entity_directory_record(
             ("src_endpoint", "src_endpoint.hostname"),
             ("device", "device.hostname"),
         ] {
-            let Some(ep_obj) = root.get_mut(container).and_then(JsonValue::as_object_mut) else {
-                continue;
-            };
-            if !is_missing_or_empty_str(ep_obj.get("hostname")) {
-                continue;
-            }
-            let Some(ip_str) = ep_obj
-                .get("ip")
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if let EntityIpLookupResult::Hit(lease) =
-                ed.lookup_ip_at(tenant_id, &ip_str, event_time_ms, max_lease_age_ms, None)
-            {
-                // Cross-worker contract (W2) + R2-30: stamp at ingest ONLY when confidence is
-                // `high` (or `medium` within 5 minutes of the winning interval), never `low`
-                // carry-forward, `ambiguous`, or reassignment-suspected attributions.
-                if should_stamp_ingest_ip_lease(&lease, event_time_ms) {
-                    if let Some(host) = lease.hostname {
-                        if !host.trim().is_empty() {
-                            ep_obj.insert("hostname".to_string(), JsonValue::String(host));
-                            bstats.entity_ip_host_stamps += 1;
-                            stamped_fields.push(dotted_field);
-                        }
+            let resolved_host = {
+                let Some(ep_obj) = root.get(container).and_then(JsonValue::as_object) else {
+                    continue;
+                };
+                if !is_missing_or_empty_str(ep_obj.get("hostname")) {
+                    continue;
+                }
+                let Some(ip_str) = ep_obj
+                    .get("ip")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                match ed.lookup_ip_at(tenant_id, ip_str, event_time_ms, max_lease_age_ms, None) {
+                    EntityIpLookupResult::Hit(lease)
+                        if should_stamp_ingest_ip_lease(&lease, event_time_ms) =>
+                    {
+                        // Cross-worker contract (W2) + R2-30: stamp at ingest ONLY when confidence
+                        // is `high` (or `medium` within 5 minutes of the winning interval), never
+                        // `low` carry-forward, `ambiguous`, or reassignment-suspected attributions.
+                        lease.hostname.filter(|h| !h.trim().is_empty())
                     }
+                    _ => None,
+                }
+            };
+            if let Some(host) = resolved_host {
+                if let Some(ep_obj) = root.get_mut(container).and_then(JsonValue::as_object_mut) {
+                    ep_obj.insert("hostname".to_string(), JsonValue::String(host));
+                    bstats.entity_ip_host_stamps += 1;
+                    stamped_fields.push(dotted_field);
                 }
             }
         }
@@ -3092,10 +3684,11 @@ fn stamp_ipinfo_with_precedence(ep_obj: &mut Map<String, JsonValue>, info: &Ipin
 
     // 1. `<ep>.location.{country, continent}` (NEVER stamp `country_name` or `continent_code`!)
     if !info.country.is_empty() || !info.continent.is_empty() {
+        let existing_loc = ep_obj.get("location");
         let loc_needs_country = !info.country.is_empty()
-            && is_missing_or_empty_str(ep_obj.get("location").and_then(|l| l.get("country")));
+            && is_missing_or_empty_str(existing_loc.and_then(|l| l.get("country")));
         let loc_needs_continent = !info.continent.is_empty()
-            && is_missing_or_empty_str(ep_obj.get("location").and_then(|l| l.get("continent")));
+            && is_missing_or_empty_str(existing_loc.and_then(|l| l.get("continent")));
 
         if loc_needs_country || loc_needs_continent {
             let loc = ep_obj
@@ -3122,14 +3715,13 @@ fn stamp_ipinfo_with_precedence(ep_obj: &mut Map<String, JsonValue>, info: &Ipin
 
     // 2. `<ep>.autonomous_system.{number, name, domain}`
     if info.asn > 0 || !info.as_name.is_empty() || !info.as_domain.is_empty() {
+        let existing_as = ep_obj.get("autonomous_system");
         let as_needs_num = info.asn > 0
-            && is_missing_or_zero_u64(ep_obj.get("autonomous_system").and_then(|a| a.get("number")));
+            && is_missing_or_zero_u64(existing_as.and_then(|a| a.get("number")));
         let as_needs_name = !info.as_name.is_empty()
-            && is_missing_or_empty_str(ep_obj.get("autonomous_system").and_then(|a| a.get("name")));
+            && is_missing_or_empty_str(existing_as.and_then(|a| a.get("name")));
         let as_needs_domain = !info.as_domain.is_empty()
-            && is_missing_or_empty_str(
-                ep_obj.get("autonomous_system").and_then(|a| a.get("domain")),
-            );
+            && is_missing_or_empty_str(existing_as.and_then(|a| a.get("domain")));
 
         if as_needs_num || as_needs_name || as_needs_domain {
             let asn_val = ep_obj
@@ -3179,9 +3771,180 @@ fn is_missing_or_zero_u64(v: Option<&JsonValue>) -> bool {
     }
 }
 
+/// Stack-allocated canonical IP parsed once per endpoint per record and reused across GeoIP/ASN,
+/// additive IP-context, IOC matching, and Prevalence stamping (zero heap allocation).
+#[derive(Clone, Copy)]
+struct ParsedEndpointIp {
+    canon: IpAddr,
+    is_public: bool,
+    canon_buf: [u8; 40],
+    canon_len: u8,
+}
+
+impl ParsedEndpointIp {
+    #[inline]
+    fn parse(raw: &str, need_canon_str: bool) -> Option<Self> {
+        let parsed: IpAddr = raw.trim().parse().ok()?;
+        let canon = canonicalize_ip(parsed);
+        let is_public = is_public_ip(canon);
+        let mut canon_buf = [0u8; 40];
+        let canon_len = if is_public && need_canon_str {
+            format_canonical_ip(canon, &mut canon_buf).len() as u8
+        } else {
+            0
+        };
+        Some(Self {
+            canon,
+            is_public,
+            canon_buf,
+            canon_len,
+        })
+    }
+
+    #[inline]
+    fn canon_str(&self) -> &str {
+        std::str::from_utf8(&self.canon_buf[..self.canon_len as usize]).unwrap_or("")
+    }
+}
+
+/// Reusable per-record parsed endpoint slots (inline `[Option<ParsedEndpointIp>; 4]` avoids heap
+/// allocation for default 2-endpoint configs while cleanly supporting arbitrary endpoint lists).
+struct ParsedRecordEndpoints {
+    inline: [Option<ParsedEndpointIp>; 4],
+    extra: Vec<Option<ParsedEndpointIp>>,
+    len: usize,
+}
+
+impl ParsedRecordEndpoints {
+    fn new(ep_count: usize) -> Self {
+        Self {
+            inline: [None; 4],
+            extra: if ep_count > 4 {
+                vec![None; ep_count - 4]
+            } else {
+                Vec::new()
+            },
+            len: ep_count,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, ep_count: usize) {
+        self.len = ep_count;
+        let inline_n = ep_count.min(4);
+        for slot in &mut self.inline[..inline_n] {
+            *slot = None;
+        }
+        if ep_count > 4 {
+            let extra_n = ep_count - 4;
+            self.extra.clear();
+            self.extra.resize(extra_n, None);
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, val: Option<ParsedEndpointIp>) {
+        if idx < 4 {
+            self.inline[idx] = val;
+        } else if let Some(slot) = self.extra.get_mut(idx - 4) {
+            *slot = val;
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<ParsedEndpointIp> {
+        if idx >= self.len {
+            return None;
+        }
+        if idx < 4 {
+            self.inline[idx]
+        } else {
+            self.extra.get(idx - 4).copied().flatten()
+        }
+    }
+}
+
+/// Zero-alloc per-batch dedup cache for up to 8 unique public IPs, spilling to a `HashMap` only
+/// when a batch touches more than 8 distinct public IPs.
+struct BatchIpinfoCache {
+    inline: [(IpAddr, Option<Arc<IpinfoRecord>>); 8],
+    inline_len: u8,
+    spill: Option<HashMap<IpAddr, Option<Arc<IpinfoRecord>>, SeededIpBuildHasher>>,
+}
+
+impl BatchIpinfoCache {
+    #[inline]
+    fn new() -> Self {
+        const ZERO_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        Self {
+            inline: [
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+                (ZERO_IP, None),
+            ],
+            inline_len: 0,
+            spill: None,
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_with(
+        &mut self,
+        canon: IpAddr,
+        compute: impl FnOnce() -> Option<Arc<IpinfoRecord>>,
+    ) -> (Option<&Arc<IpinfoRecord>>, bool) {
+        if let Some(ref mut map) = self.spill {
+            let mut is_new = false;
+            let entry = map.entry(canon).or_insert_with(|| {
+                is_new = true;
+                compute()
+            });
+            return (entry.as_ref(), is_new);
+        }
+        let n = self.inline_len as usize;
+        for i in 0..n {
+            if self.inline[i].0 == canon {
+                return (self.inline[i].1.as_ref(), false);
+            }
+        }
+        let val = compute();
+        if n < self.inline.len() {
+            self.inline[n] = (canon, val);
+            self.inline_len = (n + 1) as u8;
+            return (self.inline[n].1.as_ref(), true);
+        }
+        let mut map = HashMap::with_capacity_and_hasher(32, SeededIpBuildHasher::new_random());
+        for slot in &mut self.inline {
+            let ip = slot.0;
+            let v = slot.1.take();
+            map.insert(ip, v);
+        }
+        map.insert(canon, val);
+        let map_ref = self.spill.insert(map);
+        (map_ref.get(&canon).and_then(Option::as_ref), true)
+    }
+}
+
+#[cfg(test)]
 fn collect_record_ioc_hits(
     payload: &JsonValue,
     endpoint_paths: &[String],
+    matcher: &IocMatcher,
+    now: DateTime<Utc>,
+    fuse_rejects: &mut usize,
+) -> Vec<IocEntry> {
+    collect_record_ioc_hits_with_parsed(payload, endpoint_paths, None, matcher, now, fuse_rejects)
+}
+
+fn collect_record_ioc_hits_with_parsed(
+    payload: &JsonValue,
+    endpoint_paths: &[String],
+    parsed_eps: Option<&ParsedRecordEndpoints>,
     matcher: &IocMatcher,
     now: DateTime<Utc>,
     fuse_rejects: &mut usize,
@@ -3283,9 +4046,9 @@ fn collect_record_ioc_hits(
         }
     };
 
-    // 1. Endpoint IPs & hostnames (canonicalizing `::ffff:x.x.x.x` so mapped IPv4 hits IOCs
-    //    and `::ffff:10.0.0.1` / `2001:db8::1` / `64:ff9b::...` are skipped!).
-    for ep in endpoint_paths {
+    // 1. Endpoint IPs & hostnames (reusing single-pass parsed canonical public IPs when supplied;
+    //    `::ffff:x.x.x.x` is already unwrapped and private/doc/NAT64 addresses are skipped!).
+    for (ep_idx, ep) in endpoint_paths.iter().enumerate() {
         if let Some(ep_obj) = obj.get(ep).and_then(JsonValue::as_object) {
             let ep_port = ep_obj
                 .get("port")
@@ -3296,9 +4059,17 @@ fn collect_record_ioc_hits(
                 })
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0);
-            if let Some(ip) = ep_obj.get("ip").and_then(JsonValue::as_str) {
-                if let Some((_, canon_ip)) = canonical_public_ip(ip) {
-                    check_endpoint_ip(&mut hits, fuse_rejects, &canon_ip, ep_port);
+            if let Some(parsed_all) = parsed_eps {
+                if let Some(parsed) = parsed_all.get(ep_idx) {
+                    if parsed.is_public {
+                        check_endpoint_ip(&mut hits, fuse_rejects, parsed.canon_str(), ep_port);
+                    }
+                }
+            } else if let Some(ip) = ep_obj.get("ip").and_then(JsonValue::as_str) {
+                if let Some(parsed) = ParsedEndpointIp::parse(ip, true) {
+                    if parsed.is_public {
+                        check_endpoint_ip(&mut hits, fuse_rejects, parsed.canon_str(), ep_port);
+                    }
                 }
             }
             if let Some(host) = ep_obj.get("hostname").and_then(JsonValue::as_str) {
@@ -5642,7 +6413,7 @@ impl PrevalenceBuilder {
         }
         tenant_entries.shrink_to_fit();
 
-        Arc::new(PrevalenceSnapshot {
+        let snap = Arc::new(PrevalenceSnapshot {
             snapshot_sha256: hasher.finalize_hex(),
             revision: revision.into(),
             built_at_ms: now_ms,
@@ -5652,7 +6423,10 @@ impl PrevalenceBuilder {
             disk_index: None,
             shared_disk_index: None,
             tracked_kinds_cache: PrevalenceKindMaskCache::new(),
-        })
+        });
+        // Pre-warm the RAM lookup accelerator off the hot ingest path before publishing.
+        snap.warm_ram_accel();
+        snap
     }
 }
 
@@ -6252,14 +7026,99 @@ impl PrevalenceBuilder {
     }
 }
 
+/// Pre-computed per-batch `tracks_kind` flags for the 5 v2.6.1 entity kinds.
+#[derive(Clone, Copy)]
+struct PrevalenceTrackedFlags {
+    registered_domain: bool,
+    src_ip: bool,
+    web_src_ip: bool,
+    process_name: bool,
+    parent_child: bool,
+}
+
+impl PrevalenceTrackedFlags {
+    #[inline]
+    fn from_snapshot(snap: &PrevalenceSnapshot) -> Self {
+        Self {
+            registered_domain: snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain),
+            src_ip: snap.tracks_kind(PrevalenceEntityKind::SrcIp),
+            web_src_ip: snap.tracks_kind(PrevalenceEntityKind::WebSrcIp),
+            process_name: snap.tracks_kind(PrevalenceEntityKind::ProcessName),
+            parent_child: snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess),
+        }
+    }
+}
+
+/// Optional pre-parsed `dst_endpoint.ip` and `src_endpoint.ip` slots handed from the single-pass
+/// record parser into Phase 3 prevalence stamping.
+///
+/// Outer `Option`: `Some` means the endpoint is in `snap.endpoint_paths` and was already visited
+/// (so `Some(None)` means absent/invalid IP and skips re-parsing); `None` means the caller did not
+/// pre-parse that endpoint.
+#[derive(Clone, Copy)]
+struct PrevalenceParsedIps {
+    dst_ip: Option<Option<ParsedEndpointIp>>,
+    src_ip: Option<Option<ParsedEndpointIp>>,
+}
+
+/// Strictly bounded, batch-scoped scratch cache (dropped immediately at end of
+/// `enrich_batch_for_tenant`, zero cross-batch staleness) avoiding duplicate `psl::domain_str`
+/// folds and repeated two-tier prevalence lookups for identical entities within one batch.
+struct PrevalenceBatchScratch {
+    counts: HashMap<u128, u32, crate::types::SeededU128BuildHasher>,
+    domains: HashMap<u128, (u32, Option<u32>), crate::types::SeededU128BuildHasher>,
+}
+
+impl PrevalenceBatchScratch {
+    const MAX_ENTRIES_PER_BATCH: usize = 4_096;
+
+    fn new(cap: usize) -> Self {
+        Self {
+            counts: HashMap::with_capacity_and_hasher(
+                cap,
+                crate::types::SeededU128BuildHasher::new_random(),
+            ),
+            domains: HashMap::with_capacity_and_hasher(
+                cap / 2,
+                crate::types::SeededU128BuildHasher::new_random(),
+            ),
+        }
+    }
+}
+
 #[inline]
 fn lookup_prevalence_count(
     snap: &PrevalenceSnapshot,
     tenant_id: &str,
     kind: PrevalenceEntityKind,
     normalized_value: &str,
+    scratch: Option<&mut PrevalenceBatchScratch>,
 ) -> u32 {
-    snap.lookup_record_for_tenant(tenant_id, kind, normalized_value)
+    let val_trimmed = normalized_value.trim();
+    if val_trimmed.is_empty() {
+        return 1;
+    }
+    let t_trimmed = tenant_id.trim();
+    let tenant_eff = if t_trimmed.is_empty() {
+        "default"
+    } else {
+        t_trimmed
+    };
+    let key_hash = prevalence_disk_key_hash(tenant_eff, kind, val_trimmed);
+    if let Some(sc) = scratch {
+        if let Some(&cached) = sc.counts.get(&key_hash) {
+            return cached;
+        }
+        let count = snap
+            .lookup_record_for_tenant_prehashed(tenant_eff, kind, val_trimmed, key_hash)
+            .map(|r| r.host_count.max(1))
+            .unwrap_or(1);
+        if sc.counts.len() < PrevalenceBatchScratch::MAX_ENTRIES_PER_BATCH {
+            sc.counts.insert(key_hash, count);
+        }
+        return count;
+    }
+    snap.lookup_record_for_tenant_prehashed(tenant_eff, kind, val_trimmed, key_hash)
         .map(|r| r.host_count.max(1))
         .unwrap_or(1)
 }
@@ -6274,28 +7133,48 @@ fn lookup_prevalence_count(
 /// (novel) when present on the event; the 5 v2.6.1 kinds are gated by
 /// [`PrevalenceSnapshot::tracks_kind`] so N-1 v2.6.0 snapshots never falsely stamp `1` or drop
 /// `prevalence_min`.
+#[cfg(test)]
 fn stamp_prevalence_scalars(
     tenant_id: &str,
     payload: &mut JsonValue,
     snap: &PrevalenceSnapshot,
 ) -> bool {
+    let flags = PrevalenceTrackedFlags::from_snapshot(snap);
+    stamp_prevalence_scalars_with_context(tenant_id, payload, snap, None, &flags, None)
+}
+
+fn stamp_prevalence_scalars_with_context(
+    tenant_id: &str,
+    payload: &mut JsonValue,
+    snap: &PrevalenceSnapshot,
+    parsed_ips: Option<PrevalenceParsedIps>,
+    flags: &PrevalenceTrackedFlags,
+    mut scratch: Option<&mut PrevalenceBatchScratch>,
+) -> bool {
     let Some(obj) = payload.as_object() else {
         return false;
     };
+    let dst_ep = obj.get("dst_endpoint");
+    let proc_obj = obj.get("process");
+    let actor_proc = obj.get("actor").and_then(|a| a.get("process"));
 
-    // 1. Canonical public `dst_endpoint.ip` (unwraps `::ffff:x.x.x.x`, rejects private/doc/NAT64!)
+    // 1. Canonical public `dst_endpoint.ip` (reuses single-pass parsed IP when available!).
     let mut dst_ip_prev: Option<u32> = None;
-    if let Some(ip_str) = obj
-        .get("dst_endpoint")
-        .and_then(|d| d.get("ip"))
-        .and_then(JsonValue::as_str)
-    {
-        if let Some((_, canon_ip)) = canonical_public_ip(ip_str) {
+    let dst_parsed = match parsed_ips.and_then(|p| p.dst_ip) {
+        Some(already) => already,
+        None => dst_ep
+            .and_then(|d| d.get("ip"))
+            .and_then(JsonValue::as_str)
+            .and_then(|ip_str| ParsedEndpointIp::parse(ip_str, true)),
+    };
+    if let Some(p) = dst_parsed {
+        if p.is_public {
             dst_ip_prev = Some(lookup_prevalence_count(
                 snap,
                 tenant_id,
                 PrevalenceEntityKind::DestIp,
-                &canon_ip,
+                p.canon_str(),
+                scratch.as_deref_mut(),
             ));
         }
     }
@@ -6305,10 +7184,8 @@ fn stamp_prevalence_scalars(
     let mut file_hash_prev: Option<u32> = None;
     for file_val in [
         obj.get("file"),
-        obj.get("process").and_then(|p| p.get("file")),
-        obj.get("actor")
-            .and_then(|a| a.get("process"))
-            .and_then(|p| p.get("file")),
+        proc_obj.and_then(|p| p.get("file")),
+        actor_proc.and_then(|p| p.get("file")),
     ]
     .into_iter()
     .flatten()
@@ -6316,12 +7193,13 @@ fn stamp_prevalence_scalars(
         if let Some(hashes) = file_val.get("hashes").and_then(JsonValue::as_array) {
             for h in hashes {
                 if let Some(val) = h.get("value").and_then(JsonValue::as_str) {
-                    if let Some(norm) = normalize_prevalence_hex_hash(val) {
+                    if let Some(norm) = normalize_prevalence_hex_hash_cow(val) {
                         let c = lookup_prevalence_count(
                             snap,
                             tenant_id,
                             PrevalenceEntityKind::FileHash,
                             &norm,
+                            scratch.as_deref_mut(),
                         );
                         file_hash_prev = Some(file_hash_prev.map_or(c, |cur| cur.min(c)));
                     }
@@ -6334,7 +7212,7 @@ fn stamp_prevalence_scalars(
     //        `dst_endpoint.hostname`) + PSL eTLD+1 `RegisteredDomain` (N-1 gated via `tracks_kind`).
     let mut domain_prev: Option<u32> = None;
     let mut registered_domain_prev: Option<u32> = None;
-    let track_reg_domain = snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain);
+    let track_reg_domain = flags.registered_domain;
     for dom in [
         obj.get("query")
             .and_then(|q| q.get("hostname"))
@@ -6343,35 +7221,64 @@ fn stamp_prevalence_scalars(
             .and_then(|r| r.get("url"))
             .and_then(|u| u.get("hostname"))
             .and_then(JsonValue::as_str),
-        obj.get("dst_endpoint")
-            .and_then(|d| d.get("domain"))
-            .and_then(JsonValue::as_str),
-        obj.get("dst_endpoint")
+        dst_ep.and_then(|d| d.get("domain")).and_then(JsonValue::as_str),
+        dst_ep
             .and_then(|d| d.get("hostname"))
             .and_then(JsonValue::as_str),
     ]
     .into_iter()
     .flatten()
     {
-        if let Some(norm_dom) = normalize_prevalence_domain(dom) {
-            let c = lookup_prevalence_count(
-                snap,
-                tenant_id,
-                PrevalenceEntityKind::Domain,
-                &norm_dom,
-            );
-            domain_prev = Some(domain_prev.map_or(c, |cur| cur.min(c)));
-
-            if track_reg_domain {
-                if let Some(reg) = extract_registered_domain(&norm_dom) {
-                    let rc = lookup_prevalence_count(
-                        snap,
-                        tenant_id,
-                        PrevalenceEntityKind::RegisteredDomain,
-                        &reg,
-                    );
+        if let Some(norm_dom) = normalize_prevalence_domain_cow(dom) {
+            let t_trimmed = tenant_id.trim();
+            let tenant_eff = if t_trimmed.is_empty() {
+                "default"
+            } else {
+                t_trimmed
+            };
+            let dom_hash =
+                prevalence_disk_key_hash(tenant_eff, PrevalenceEntityKind::Domain, &norm_dom);
+            if let Some(&(c, rc_opt)) = scratch
+                .as_deref()
+                .and_then(|sc| sc.domains.get(&dom_hash))
+            {
+                domain_prev = Some(domain_prev.map_or(c, |cur| cur.min(c)));
+                if let Some(rc) = rc_opt {
                     registered_domain_prev =
                         Some(registered_domain_prev.map_or(rc, |cur| cur.min(rc)));
+                }
+                continue;
+            }
+
+            let c = snap
+                .lookup_record_for_tenant_prehashed(
+                    tenant_eff,
+                    PrevalenceEntityKind::Domain,
+                    &norm_dom,
+                    dom_hash,
+                )
+                .map(|r| r.host_count.max(1))
+                .unwrap_or(1);
+            domain_prev = Some(domain_prev.map_or(c, |cur| cur.min(c)));
+
+            let mut rc_opt = None;
+            if track_reg_domain {
+                if let Some(reg) = extract_registered_domain_from_normalized(&norm_dom) {
+                    let rc = lookup_prevalence_count(
+                        snap,
+                        tenant_eff,
+                        PrevalenceEntityKind::RegisteredDomain,
+                        reg,
+                        scratch.as_deref_mut(),
+                    );
+                    rc_opt = Some(rc);
+                    registered_domain_prev =
+                        Some(registered_domain_prev.map_or(rc, |cur| cur.min(rc)));
+                }
+            }
+            if let Some(sc) = scratch.as_deref_mut() {
+                if sc.domains.len() < PrevalenceBatchScratch::MAX_ENTRIES_PER_BATCH {
+                    sc.domains.insert(dom_hash, (c, rc_opt));
                 }
             }
         }
@@ -6387,28 +7294,50 @@ fn stamp_prevalence_scalars(
         .and_then(JsonValue::as_u64)
         .unwrap_or(0) as u32;
     if is_web_prevalence_event(class_uid, obj) {
-        if snap.tracks_kind(PrevalenceEntityKind::WebSrcIp) {
-            if let Some(canon_ip) = extract_web_src_ip(obj) {
+        if flags.web_src_ip {
+            let src_parsed = match parsed_ips.and_then(|p| p.src_ip) {
+                Some(already) => already,
+                None => obj
+                    .get("src_endpoint")
+                    .and_then(|s| s.get("ip"))
+                    .and_then(JsonValue::as_str)
+                    .and_then(|ip_str| ParsedEndpointIp::parse(ip_str, true)),
+            };
+            if let Some(p) = src_parsed.filter(|p| p.is_public) {
+                web_src_ip_prev = Some(lookup_prevalence_count(
+                    snap,
+                    tenant_id,
+                    PrevalenceEntityKind::WebSrcIp,
+                    p.canon_str(),
+                    scratch.as_deref_mut(),
+                ));
+            } else if let Some(canon_ip) = extract_rightmost_public_xff_ip(obj) {
                 web_src_ip_prev = Some(lookup_prevalence_count(
                     snap,
                     tenant_id,
                     PrevalenceEntityKind::WebSrcIp,
                     &canon_ip,
+                    scratch.as_deref_mut(),
                 ));
             }
         }
-    } else if snap.tracks_kind(PrevalenceEntityKind::SrcIp) {
-        if let Some(ip_str) = obj
-            .get("src_endpoint")
-            .and_then(|s| s.get("ip"))
-            .and_then(JsonValue::as_str)
-        {
-            if let Some((_, canon_ip)) = canonical_public_ip(ip_str) {
+    } else if flags.src_ip {
+        let src_parsed = match parsed_ips.and_then(|p| p.src_ip) {
+            Some(already) => already,
+            None => obj
+                .get("src_endpoint")
+                .and_then(|s| s.get("ip"))
+                .and_then(JsonValue::as_str)
+                .and_then(|ip_str| ParsedEndpointIp::parse(ip_str, true)),
+        };
+        if let Some(p) = src_parsed {
+            if p.is_public {
                 src_ip_prev = Some(lookup_prevalence_count(
                     snap,
                     tenant_id,
                     PrevalenceEntityKind::SrcIp,
-                    &canon_ip,
+                    p.canon_str(),
+                    scratch.as_deref_mut(),
                 ));
             }
         }
@@ -6417,11 +7346,10 @@ fn stamp_prevalence_scalars(
     // 6 & 7. Process basename (`ProcessName`) & `parent->child` pair (`ParentChildProcess`).
     let mut process_name_prev: Option<u32> = None;
     let mut parent_child_prev: Option<u32> = None;
-    let track_proc_name = snap.tracks_kind(PrevalenceEntityKind::ProcessName);
-    let track_parent_child = snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess);
+    let track_proc_name = flags.process_name;
+    let track_parent_child = flags.parent_child;
     if track_proc_name || track_parent_child {
-        let proc_obj = obj.get("process");
-        let child_match = [
+        let child_norm = [
             proc_obj.and_then(|p| p.get("name")).and_then(JsonValue::as_str),
             proc_obj
                 .and_then(|p| p.get("file"))
@@ -6434,21 +7362,21 @@ fn stamp_prevalence_scalars(
         ]
         .into_iter()
         .flatten()
-        .find_map(|raw| normalize_process_basename(raw).map(|norm| (raw, norm)));
+        .find_map(normalize_process_basename_cow);
 
-        if let Some((child_raw, child_norm)) = child_match {
+        if let Some(child_norm) = child_norm {
             if track_proc_name {
                 process_name_prev = Some(lookup_prevalence_count(
                     snap,
                     tenant_id,
                     PrevalenceEntityKind::ProcessName,
                     &child_norm,
+                    scratch.as_deref_mut(),
                 ));
             }
             if track_parent_child {
                 let parent_proc = proc_obj.and_then(|p| p.get("parent_process"));
-                let actor_proc = obj.get("actor").and_then(|a| a.get("process"));
-                let pair = [
+                let parent_norm = [
                     parent_proc.and_then(|p| p.get("name")).and_then(JsonValue::as_str),
                     parent_proc
                         .and_then(|p| p.get("file"))
@@ -6470,14 +7398,27 @@ fn stamp_prevalence_scalars(
                 ]
                 .into_iter()
                 .flatten()
-                .find_map(|parent_raw| format_parent_child_process(parent_raw, child_raw));
+                .find_map(normalize_process_basename_cow);
 
-                if let Some(norm_pair) = pair {
+                if let Some(parent_norm) = parent_norm {
+                    // Both parent and child basenames are guaranteed <= 128 B, so `parent->child`
+                    // always fits in a 258-byte stack buffer with zero heap allocation!
+                    let pb = parent_norm.as_bytes();
+                    let cb = child_norm.as_bytes();
+                    let mut pair_buf = [0u8; 258];
+                    let total_len = pb.len() + 2 + cb.len();
+                    pair_buf[..pb.len()].copy_from_slice(pb);
+                    pair_buf[pb.len()] = b'-';
+                    pair_buf[pb.len() + 1] = b'>';
+                    pair_buf[pb.len() + 2..total_len].copy_from_slice(cb);
+                    let norm_pair = std::str::from_utf8(&pair_buf[..total_len])
+                        .expect("normalized basenames + -> are valid UTF-8");
                     parent_child_prev = Some(lookup_prevalence_count(
                         snap,
                         tenant_id,
                         PrevalenceEntityKind::ParentChildProcess,
-                        &norm_pair,
+                        norm_pair,
+                        scratch.as_deref_mut(),
                     ));
                 }
             }
@@ -9872,5 +10813,1167 @@ mod determinism_tests {
             batch[3].payload["src_endpoint"].get("hostname").is_none(),
             "low carry-forward attribution must NOT be stamped at ingest"
         );
+    }
+
+    /// Build a valid 3-node IPv4 MaxMind DB v2 with 3 populated subnets + 1 unrouted miss range
+    /// (`0..63` -> US/AS15169, `64..127` -> DE/AS24940, `128..191` -> GB/AS13335, `192..255` -> miss).
+    fn build_multi_subnet_test_ipinfo_mmdb() -> Vec<u8> {
+        fn enc_str(out: &mut Vec<u8>, s: &str) {
+            let b = s.as_bytes();
+            assert!(b.len() < 29);
+            out.push((2u8 << 5) | (b.len() as u8));
+            out.extend_from_slice(b);
+        }
+        fn enc_u16(out: &mut Vec<u8>, v: u16) {
+            out.push((5u8 << 5) | 2u8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn enc_u32(out: &mut Vec<u8>, v: u32) {
+            out.push((6u8 << 5) | 4u8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn enc_u64(out: &mut Vec<u8>, v: u64) {
+            out.push(8u8);
+            out.push(2u8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn enc_map(out: &mut Vec<u8>, pairs: usize) {
+            assert!(pairs < 29);
+            out.push((7u8 << 5) | (pairs as u8));
+        }
+        fn enc_rec24(out: &mut Vec<u8>, val: u32) {
+            out.push(((val >> 16) & 0xff) as u8);
+            out.push(((val >> 8) & 0xff) as u8);
+            out.push((val & 0xff) as u8);
+        }
+
+        let mut data = Vec::new();
+        let off0 = data.len() as u32;
+        enc_map(&mut data, 5);
+        enc_str(&mut data, "country_code");
+        enc_str(&mut data, "US");
+        enc_str(&mut data, "continent");
+        enc_str(&mut data, "North America");
+        enc_str(&mut data, "asn");
+        enc_str(&mut data, "AS15169");
+        enc_str(&mut data, "as_name");
+        enc_str(&mut data, "Google LLC");
+        enc_str(&mut data, "as_domain");
+        enc_str(&mut data, "google.com");
+
+        let off1 = data.len() as u32;
+        enc_map(&mut data, 5);
+        enc_str(&mut data, "country_code");
+        enc_str(&mut data, "DE");
+        enc_str(&mut data, "continent");
+        enc_str(&mut data, "Europe");
+        enc_str(&mut data, "asn");
+        enc_str(&mut data, "AS24940");
+        enc_str(&mut data, "as_name");
+        enc_str(&mut data, "Hetzner Online GmbH");
+        enc_str(&mut data, "as_domain");
+        enc_str(&mut data, "hetzner.com");
+
+        let off2 = data.len() as u32;
+        enc_map(&mut data, 5);
+        enc_str(&mut data, "country_code");
+        enc_str(&mut data, "GB");
+        enc_str(&mut data, "continent");
+        enc_str(&mut data, "Europe");
+        enc_str(&mut data, "asn");
+        enc_str(&mut data, "AS13335");
+        enc_str(&mut data, "as_name");
+        enc_str(&mut data, "Cloudflare Inc");
+        enc_str(&mut data, "as_domain");
+        enc_str(&mut data, "cloudflare.com");
+
+        let node_count = 3u32;
+        let ptr0 = node_count + 16 + off0;
+        let ptr1 = node_count + 16 + off1;
+        let ptr2 = node_count + 16 + off2;
+        let miss = node_count;
+
+        let mut out = Vec::new();
+        // Node 0: bit 0 -> 0 => node 1, 1 => node 2
+        enc_rec24(&mut out, 1);
+        enc_rec24(&mut out, 2);
+        // Node 1: bit 1 -> 0 => ptr0 (0..63), 1 => ptr1 (64..127)
+        enc_rec24(&mut out, ptr0);
+        enc_rec24(&mut out, ptr1);
+        // Node 2: bit 1 -> 0 => ptr2 (128..191), 1 => miss (192..255)
+        enc_rec24(&mut out, ptr2);
+        enc_rec24(&mut out, miss);
+        // 16-byte data section separator
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&data);
+        // Metadata marker + map
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        enc_map(&mut out, 9);
+        enc_str(&mut out, "binary_format_major_version");
+        enc_u16(&mut out, 2);
+        enc_str(&mut out, "binary_format_minor_version");
+        enc_u16(&mut out, 0);
+        enc_str(&mut out, "build_epoch");
+        enc_u64(&mut out, 1_766_000_000);
+        enc_str(&mut out, "database_type");
+        enc_str(&mut out, "ipinfo_lite");
+        enc_str(&mut out, "ip_version");
+        enc_u16(&mut out, 4);
+        enc_str(&mut out, "node_count");
+        enc_u32(&mut out, node_count);
+        enc_str(&mut out, "record_size");
+        enc_u16(&mut out, 24);
+        enc_str(&mut out, "languages");
+        out.push(1u8);
+        out.push(4u8);
+        enc_str(&mut out, "en");
+        enc_str(&mut out, "description");
+        enc_map(&mut out, 1);
+        enc_str(&mut out, "en");
+        enc_str(&mut out, "multi-subnet bench");
+        out
+    }
+
+    #[test]
+    fn nan_6234_enrichment_hot_path_microbenchmark() {
+        use crate::storage::prevalence_disk::{
+            PrevalenceDiskCompactor, PrevalenceDiskIndex, PrevalenceSpillDir,
+        };
+        use crate::types::{
+            OcsfVersion, PrevalenceDiskLookup, PrevalenceSpillDayBucket, PrevalenceSpillHostSketch,
+            PrevalenceSpillRecord,
+        };
+
+        let is_release = !cfg!(debug_assertions);
+        let batch_count: usize = if is_release { 400 } else { 5 };
+        let batch_size: usize = 100;
+        let ioc_count: usize = if is_release { 50_000 } else { 1_000 };
+        let ram_prev_count: usize = if is_release { 10_000 } else { 300 };
+        let disk_prev_count: usize = if is_release { 25_000 } else { 300 };
+        let prev_bench_iters: usize = if is_release { 100_000 } else { 2_000 };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mmdb_path = dir.path().join("bench_ipinfo.mmdb");
+        std::fs::write(&mmdb_path, build_multi_subnet_test_ipinfo_mmdb()).unwrap();
+        let (ipinfo_src, ipinfo_prov) =
+            IpinfoSource::open_mmdb_readfile_with_provenance(&mmdb_path).unwrap();
+
+        // Build realistic IOC matcher with BinaryFuse8.
+        let mut ioc_entries = Vec::with_capacity(ioc_count + 4);
+        for i in 0..ioc_count {
+            let a = 11 + (i % 100);
+            let b = (i / 100) % 250;
+            let c = (i / 25_000) % 250;
+            let d = 1 + (i % 250);
+            ioc_entries.push(IocEntry {
+                indicator: format!("{a}.{b}.{c}.{d}"),
+                ioc_type: "ip".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "c2".to_string(),
+                confidence: 90,
+                malware: Some("CobaltStrike".to_string()),
+                expires_at: None,
+            });
+        }
+        ioc_entries.push(IocEntry {
+            indicator: "8.8.8.17".to_string(),
+            ioc_type: "ip".to_string(),
+            provider: "threatfox".to_string(),
+            threat_type: "c2".to_string(),
+            confidence: 95,
+            malware: Some("CobaltStrike".to_string()),
+            expires_at: None,
+        });
+        let ioc_matcher = IocMatcher::from_entries(ioc_entries);
+
+        // Build two-tier prevalence snapshot (hot RAM + mmap .prev disk index).
+        let now_ms = 1_770_000_000_000i64;
+        let day = crate::types::utc_day_bucket(now_ms);
+        let t_secs = (now_ms / 1_000) as u32;
+        let mut tenant_entries = HashMap::with_capacity(ram_prev_count + 512);
+        for i in 0..ram_prev_count {
+            let rec = PrevalenceRecord {
+                host_count: 10 + (i as u32 % 50),
+                is_exact: (i % 2) == 0,
+                first_seen_ms: now_ms - 86_400_000,
+                last_seen_ms: now_ms,
+                event_count: 50 + i as u64,
+            };
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::Domain,
+                    format!("svc-{i}.prod.example.com"),
+                ),
+                rec,
+            );
+        }
+        for i in 0..100usize {
+            let rec = PrevalenceRecord {
+                host_count: 12 + (i as u32 % 20),
+                is_exact: true,
+                first_seen_ms: now_ms - 86_400_000,
+                last_seen_ms: now_ms,
+                event_count: 40,
+            };
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::DestIp,
+                    format!("8.8.8.{}", 1 + (i % 200)),
+                ),
+                rec.clone(),
+            );
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::SrcIp,
+                    format!("80.80.80.{}", 1 + (i % 200)),
+                ),
+                rec.clone(),
+            );
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::WebSrcIp,
+                    format!("151.101.1.{}", 1 + (i % 200)),
+                ),
+                rec.clone(),
+            );
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::Domain,
+                    format!("api-{}.service.example.com", i % 64),
+                ),
+                rec.clone(),
+            );
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::RegisteredDomain,
+                    "example.com".to_string(),
+                ),
+                rec.clone(),
+            );
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::ProcessName,
+                    format!("worker-{}.exe", i % 32),
+                ),
+                rec.clone(),
+            );
+            tenant_entries.insert(
+                (
+                    "tenant-bench".to_string(),
+                    PrevalenceEntityKind::ParentChildProcess,
+                    format!("svchost.exe->worker-{}.exe", i % 32),
+                ),
+                rec,
+            );
+        }
+        tenant_entries.insert(
+            (
+                "tenant-bench".to_string(),
+                PrevalenceEntityKind::FileHash,
+                "a".repeat(64),
+            ),
+            PrevalenceRecord {
+                host_count: 25,
+                is_exact: false,
+                first_seen_ms: now_ms - 86_400_000,
+                last_seen_ms: now_ms,
+                event_count: 200,
+            },
+        );
+
+        let spill_dir = PrevalenceSpillDir::new(dir.path().join("spill")).unwrap();
+        let mut spill_records = Vec::with_capacity(disk_prev_count + 200);
+        for i in 0..disk_prev_count {
+            let kind = match i % 4 {
+                0 => PrevalenceEntityKind::Domain,
+                1 => PrevalenceEntityKind::DestIp,
+                2 => PrevalenceEntityKind::SrcIp,
+                _ => PrevalenceEntityKind::FileHash,
+            };
+            let val = match kind {
+                PrevalenceEntityKind::Domain => format!("cold-{i}.archive.example.org"),
+                PrevalenceEntityKind::DestIp => {
+                    format!("151.101.{}.{}", (i / 200) % 250, 1 + (i % 200))
+                }
+                PrevalenceEntityKind::SrcIp => {
+                    format!("80.80.{}.{}", 1 + (i / 200) % 250, 1 + (i % 200))
+                }
+                _ => format!("{i:064x}"),
+            };
+            spill_records.push(PrevalenceSpillRecord {
+                key_hash: prevalence_disk_key_hash("tenant-bench", kind, &val),
+                kind,
+                days: vec![PrevalenceSpillDayBucket {
+                    day,
+                    first_seen_secs: t_secs - 3_600,
+                    last_seen_secs: t_secs,
+                    event_count: 15,
+                    hosts: PrevalenceSpillHostSketch::Exact(vec![1, 2, 3, 4, 5, 6, 7]),
+                }],
+            });
+        }
+        // Overlapping RAM+disk hot DestIp keys so two-tier merge runs on hot traffic too.
+        for i in 0..50usize {
+            let ip = format!("8.8.8.{}", 1 + i);
+            spill_records.push(PrevalenceSpillRecord {
+                key_hash: prevalence_disk_key_hash("tenant-bench", PrevalenceEntityKind::DestIp, &ip),
+                kind: PrevalenceEntityKind::DestIp,
+                days: vec![PrevalenceSpillDayBucket {
+                    day,
+                    first_seen_secs: t_secs - 7_200,
+                    last_seen_secs: t_secs - 100,
+                    event_count: 100,
+                    hosts: PrevalenceSpillHostSketch::Exact((1..=16).collect()),
+                }],
+            });
+        }
+        spill_dir.write_spill_batch(spill_records).unwrap();
+        let prev_path = dir.path().join("bench.prev");
+        PrevalenceDiskCompactor::compact_to_disk_index(
+            &spill_dir,
+            Vec::new(),
+            &prev_path,
+            30,
+            now_ms,
+            now_ms,
+            1,
+        )
+        .unwrap();
+        let disk_idx: Arc<dyn PrevalenceDiskLookup> =
+            Arc::new(PrevalenceDiskIndex::open(&prev_path).unwrap());
+
+        let prev_snap = Arc::new(
+            PrevalenceSnapshot {
+                snapshot_sha256: "bench-sha".to_string(),
+                revision: "bench-rev".to_string(),
+                built_at_ms: now_ms,
+                window_days: 30,
+                entries: HashMap::new(),
+                tenant_entries,
+                ..Default::default()
+            }
+            .with_disk_index(Some(disk_idx)),
+        );
+
+        let enricher = IngestEnricher::new_empty();
+        enricher.hot_swap_ipinfo(ipinfo_src, ipinfo_prov);
+        enricher.hot_swap_iocs(ioc_matcher, Vec::new());
+        enricher.hot_swap_prevalence(Arc::clone(&prev_snap));
+
+        // Build one template batch of 100 realistic mixed OCSF events (re-cloned per batch).
+        let hash_a = "a".repeat(64);
+        let template_batch: Vec<OcsfRecord> = (0..batch_size)
+            .map(|i| {
+                // Zipf-like working set across ~250 distinct public IPs (hits + misses + mapped v6).
+                let hot_id = 1 + ((i * 7) % 80);
+                let payload = match i % 4 {
+                    0 => serde_json::json!({
+                        "class_uid": 4001,
+                        "src_endpoint": { "ip": format!("80.80.80.{hot_id}"), "port": 50000 + (i as u64) },
+                        "dst_endpoint": { "ip": format!("8.8.8.{hot_id}"), "port": 443 }
+                    }),
+                    1 => serde_json::json!({
+                        "class_uid": 4002,
+                        "src_endpoint": { "ip": format!("::ffff:151.101.1.{hot_id}"), "port": 51000 + (i as u64) },
+                        "dst_endpoint": { "ip": format!("198.51.100.{hot_id}"), "port": 443 },
+                        "http_request": { "url": { "hostname": format!("api-{}.service.example.com", i % 64) } }
+                    }),
+                    2 => serde_json::json!({
+                        "class_uid": 4003,
+                        "src_endpoint": { "ip": "10.0.1.5" },
+                        "dst_endpoint": { "ip": format!("8.8.8.{hot_id}"), "port": 53 },
+                        "query": { "hostname": format!("api-{}.service.example.com.", i % 64) }
+                    }),
+                    _ => serde_json::json!({
+                        "class_uid": 1007,
+                        "src_endpoint": { "ip": "10.0.1.9" },
+                        "dst_endpoint": { "ip": format!("151.101.1.{hot_id}") },
+                        "process": {
+                            "name": format!("worker-{}.exe", i % 32),
+                            "file": { "hashes": [{ "value": &hash_a }] },
+                            "parent_process": { "name": "svchost.exe" }
+                        }
+                    }),
+                };
+                OcsfRecord {
+                    id: crate::types::mint_uuidv8(now_ms, 4001, 0, i as u64),
+                    event_time_ms: now_ms,
+                    ingest_time_ms: now_ms,
+                    class_uid: payload["class_uid"].as_u64().unwrap() as u32,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "bench".to_string(),
+                    wire_bytes: 256,
+                    payload,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+
+        let grant = EnrichmentGrant {
+            ipinfo_lite: true,
+            ioc_feeds: true,
+            prevalence: true,
+            entity_directory: false,
+        };
+
+        // Pre-clone all batches so timing measures ONLY `enrich_batch_for_tenant`!
+        let mut all_batches: Vec<Vec<OcsfRecord>> =
+            (0..batch_count).map(|_| template_batch.clone()).collect();
+
+        let t0 = Instant::now();
+        let mut total_geo = 0usize;
+        let mut total_prev = 0usize;
+        let mut total_ioc = 0usize;
+        for batch in &mut all_batches {
+            let st = enricher.enrich_batch_for_tenant("tenant-bench", batch, &grant);
+            total_geo += st.geo_stamps_applied;
+            total_prev += st.prevalence_stamps_applied;
+            total_ioc += st.ioc_hits;
+        }
+        let enrich_dt = t0.elapsed();
+        let total_events = batch_count * batch_size;
+        let us_per_event = (enrich_dt.as_secs_f64() * 1_000_000.0) / (total_events as f64);
+
+        // Focused two-tier prevalence lookup microbenchmark (RAM hit, RAM+disk merged, disk-only, miss).
+        let t_prev = Instant::now();
+        let mut prev_sum = 0u64;
+        for i in 0..prev_bench_iters {
+            let rec = match i % 4 {
+                0 => prev_snap.lookup_record_for_tenant(
+                    "tenant-bench",
+                    PrevalenceEntityKind::Domain,
+                    "api-5.service.example.com",
+                ),
+                1 => prev_snap.lookup_record_for_tenant(
+                    "tenant-bench",
+                    PrevalenceEntityKind::DestIp,
+                    "8.8.8.10",
+                ),
+                2 => prev_snap.lookup_record_for_tenant(
+                    "tenant-bench",
+                    PrevalenceEntityKind::Domain,
+                    "cold-42.archive.example.org",
+                ),
+                _ => prev_snap.lookup_record_for_tenant(
+                    "tenant-bench",
+                    PrevalenceEntityKind::Domain,
+                    "never-seen-domain.invalid",
+                ),
+            };
+            prev_sum = prev_sum.wrapping_add(rec.map_or(0, |r| r.host_count as u64));
+        }
+        let prev_dt = t_prev.elapsed();
+        let ns_per_prev = (prev_dt.as_secs_f64() * 1_000_000_000.0) / (prev_bench_iters as f64);
+
+        println!(
+            "NAN-6234 BENCH (release={is_release}): events={total_events} ({batch_count}x{batch_size}) elapsed={:.2}ms ({us_per_event:.2} µs/ev) geo={total_geo} prev={total_prev} ioc={total_ioc} | prev_lookups={prev_bench_iters} elapsed={:.2}ms ({ns_per_prev:.1} ns/lookup) sum={prev_sum}",
+            enrich_dt.as_secs_f64() * 1000.0,
+            prev_dt.as_secs_f64() * 1000.0,
+        );
+
+        assert!(total_geo > 0);
+        assert!(total_prev == total_events);
+        assert!(total_ioc > 0);
+        assert!(prev_sum > 0);
+    }
+
+    #[test]
+    fn nan_6234_ipinfo_cache_dynamic_sizing_scales_from_cf_container_to_large_node() {
+        use nano_budget::{RuntimeResourceBudget, GIB, MIB};
+
+        // 256 MiB & 512 MiB / 1 vCPU sub-GiB containers: lean 2,048 entries (~0.6 MiB worst case).
+        let b256 = RuntimeResourceBudget::for_testing(256 * MIB, 1);
+        let (s256, c256) = resolve_ipinfo_cache_sizing(&b256, None);
+        assert!(s256.is_power_of_two() && s256 <= 16);
+        assert_eq!(s256 * c256, 2_048);
+
+        let b512 = RuntimeResourceBudget::for_testing(512 * MIB, 1);
+        let (s512, c512) = resolve_ipinfo_cache_sizing(&b512, None);
+        assert!(s512.is_power_of_two() && s512 <= 16);
+        assert_eq!(s512 * c512, 2_048);
+
+        // 1 GiB / 1 vCPU Cloudflare Container: 2,048 entries (~0.6 MiB worst case).
+        let (s1, c1) =
+            resolve_ipinfo_cache_sizing(&RuntimeResourceBudget::for_testing(GIB, 1), None);
+        assert_eq!(s1 * c1, 2_048);
+
+        // 2 GiB / 2 vCPU Cloudflare Container: 4,096 entries (~1.2 MiB worst case).
+        let (s2, c2) =
+            resolve_ipinfo_cache_sizing(&RuntimeResourceBudget::for_testing(2 * GIB, 2), None);
+        assert_eq!(s2 * c2, 4_096);
+
+        // 4 GiB / 4 vCPU small VM: 16,384 entries (~4.8 MiB).
+        let (s4, c4) =
+            resolve_ipinfo_cache_sizing(&RuntimeResourceBudget::for_testing(4 * GIB, 4), None);
+        assert_eq!(s4 * c4, 16_384);
+
+        // 16 GiB / 16 vCPU ingest pod: 65,536 entries across 64 shards (~19 MiB).
+        let (s16, c16) =
+            resolve_ipinfo_cache_sizing(&RuntimeResourceBudget::for_testing(16 * GIB, 16), None);
+        assert_eq!(s16, 64);
+        assert_eq!(s16 * c16, 65_536);
+
+        // 32 GiB / 32 vCPU AKS/EKS/GKE node: 131,072 entries across 64 shards (~38 MiB).
+        let b32 = RuntimeResourceBudget::for_testing(32 * GIB, 32);
+        let (s32, c32) = resolve_ipinfo_cache_sizing(&b32, None);
+        assert_eq!(s32, 64);
+        assert_eq!(s32 * c32, 131_072);
+
+        // Huge effective_cpus (e.g. usize::MAX) must never overflow `.next_power_of_two()`.
+        let (s_huge_cpu, c_huge_cpu) = resolve_ipinfo_cache_sizing(
+            &RuntimeResourceBudget::for_testing(32 * GIB, usize::MAX),
+            None,
+        );
+        assert_eq!(s_huge_cpu, 64);
+        assert_eq!(s_huge_cpu * c_huge_cpu, 131_072);
+
+        // Env overrides: "auto" / invalid fall back; explicit values clamp against container RAM
+        // (<= 1% RAM, floored at 64, hard ceiling 1,048,576) so huge overrides cannot OOM CF pods.
+        assert_eq!(
+            resolve_ipinfo_cache_sizing(
+                &RuntimeResourceBudget::for_testing(2 * GIB, 2),
+                Some("auto"),
+            ),
+            (s2, c2)
+        );
+        assert_eq!(
+            resolve_ipinfo_cache_sizing(
+                &RuntimeResourceBudget::for_testing(2 * GIB, 2),
+                Some("invalid"),
+            ),
+            (s2, c2)
+        );
+        assert_eq!(
+            resolve_ipinfo_cache_sizing(
+                &RuntimeResourceBudget::for_testing(16 * GIB, 16),
+                Some("32"),
+            ),
+            (1, 64)
+        );
+        let (s256_ov, c256_ov) = resolve_ipinfo_cache_sizing(&b256, Some("5000000"));
+        assert!(
+            s256_ov * c256_ov * IPINFO_CACHE_ESTIMATED_BYTES_PER_ENTRY
+                <= (b256.effective_memory_bytes / 100) as usize,
+            "256 MiB override must clamp <= 1% RAM"
+        );
+        assert!(s256_ov * c256_ov < 10_000);
+
+        let (s512_ov, c512_ov) = resolve_ipinfo_cache_sizing(&b512, Some("5000000"));
+        assert!(
+            s512_ov * c512_ov * IPINFO_CACHE_ESTIMATED_BYTES_PER_ENTRY
+                <= (b512.effective_memory_bytes / 100) as usize,
+            "512 MiB override must clamp <= 1% RAM"
+        );
+
+        // On 32 GiB, 1% RAM (~327 MiB) permits the full 1,048,576 ceiling (~304 MiB).
+        let (s_max, c_max) = resolve_ipinfo_cache_sizing(&b32, Some("5000000"));
+        assert_eq!(s_max * c_max, 1_048_576);
+        assert_eq!(
+            ipinfo_cache_budget_bytes(&b32, None),
+            s32 * c32 * IPINFO_CACHE_ESTIMATED_BYTES_PER_ENTRY
+        );
+    }
+
+    #[test]
+    fn nan_6234_cross_batch_ipinfo_cache_hits_ipv4_ipv6_negative_eviction_and_reload_invalidation() {
+        use crate::types::OcsfVersion;
+        use std::net::Ipv4Addr;
+
+        let mk_rec = |src_ip: &str, dst_ip: &str| OcsfRecord {
+            id: [1u8; 16],
+            event_time_ms: 1_770_000_000_000,
+            ingest_time_ms: 1_770_000_000_000,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "zeek".to_string(),
+            wire_bytes: 128,
+            payload: serde_json::json!({
+                "class_uid": 4001,
+                "src_endpoint": { "ip": src_ip },
+                "dst_endpoint": { "ip": dst_ip }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 1. Cross-batch IPv4 + IPv6 + negative cache hits across separate batches.
+        let mut table_b = CidrTableBuilder::new();
+        table_b
+            .add_cidr(
+                "8.8.8.0/24",
+                IpinfoRecord {
+                    country: "US".into(),
+                    continent: "North America".into(),
+                    asn: 15169,
+                    as_name: "Google LLC".into(),
+                    as_domain: "google.com".into(),
+                },
+            )
+            .unwrap();
+        table_b
+            .add_cidr(
+                "2001:4860:4860::/48",
+                IpinfoRecord {
+                    country: "US".into(),
+                    continent: "North America".into(),
+                    asn: 15169,
+                    as_name: "Google LLC".into(),
+                    as_domain: "google.com".into(),
+                },
+            )
+            .unwrap();
+        let enricher = IngestEnricher::new(
+            EnrichmentSnapshot {
+                generation: 1,
+                ipinfo: Some(Arc::new(IpinfoSource::CidrTable(table_b.build()))),
+                ..Default::default()
+            }
+            .with_ipinfo_cache_sizing(4, 8),
+        );
+        let grant = EnrichmentGrant {
+            ipinfo_lite: true,
+            ioc_feeds: false,
+            prevalence: false,
+            entity_directory: false,
+        };
+
+        // Batch 1: 1 IPv4 hit (8.8.8.8), 1 IPv6 hit (2001:4860:4860::8888), 1 IPv4 miss (198.51.100.99),
+        //          1 IPv6 miss (2606:4700:4700::9999) -> 4 misses, 0 hits.
+        let mut b1 = vec![
+            mk_rec("8.8.8.8", "2001:4860:4860::8888"),
+            mk_rec("198.51.100.99", "2606:4700:4700::9999"),
+        ];
+        let st1 = enricher.enrich_batch(&mut b1, &grant);
+        assert_eq!(st1.unique_public_ips_looked_up, 4);
+        assert_eq!(st1.geo_stamps_applied, 2);
+        assert_eq!(b1[0].payload["src_endpoint"]["location"]["country"], "US");
+        assert_eq!(b1[0].payload["dst_endpoint"]["autonomous_system"]["number"], 15169);
+        assert!(b1[1].payload["src_endpoint"].get("location").is_none());
+        assert!(b1[1].payload["dst_endpoint"].get("location").is_none());
+        let c1 = enricher.ipinfo_cache_stats();
+        assert_eq!(c1.capacity, 32);
+        assert_eq!(c1.entries, 4);
+        assert_eq!(c1.misses, 4);
+        assert_eq!(c1.hits, 0);
+
+        // Batch 2 (exact same IPs including negative misses + IPv4-mapped IPv6 + uppercase IPv6):
+        // MUST hit cross-batch cache on all 4 IPs with ZERO new backend misses!
+        let mut b2 = vec![
+            mk_rec("::ffff:8.8.8.8", "2001:4860:4860:0000::8888"),
+            mk_rec("198.51.100.99", "2606:4700:4700::9999"),
+        ];
+        let st2 = enricher.enrich_batch(&mut b2, &grant);
+        assert_eq!(st2.geo_stamps_applied, 2);
+        assert_eq!(b2[0].payload["src_endpoint"]["location"]["country"], "US");
+        assert_eq!(b2[0].payload["dst_endpoint"]["autonomous_system"]["number"], 15169);
+        let c2 = enricher.ipinfo_cache_stats();
+        assert_eq!(c2.misses, 4, "batch 2 must incur zero backend misses for cached positive & negative IPs");
+        assert_eq!(c2.hits, 4, "batch 2 must hit cache on both positive and negative IPv4/IPv6 IPs");
+
+        // Unrelated IOC hot-swap MUST preserve warm IPinfo cache!
+        enricher.hot_swap_iocs(IocMatcher::empty(), Vec::new());
+        assert_eq!(
+            enricher.ipinfo_cache_stats().entries,
+            4,
+            "unrelated IOC swap must keep warm IPinfo cache"
+        );
+
+        // 2. Tight-cap scale-boundary eviction: stream 200 unique public IPs through 32-entry cache!
+        let mut flood: Vec<OcsfRecord> = (1..=200u8)
+            .map(|oct| mk_rec(&format!("8.8.8.{oct}"), "10.0.0.1"))
+            .collect();
+        let st_flood = enricher.enrich_batch(&mut flood, &grant);
+        assert_eq!(st_flood.geo_stamps_applied, 200);
+        let c_flood = enricher.ipinfo_cache_stats();
+        assert!(
+            c_flood.entries <= 32,
+            "cache entries {} must never exceed tight cap 32",
+            c_flood.entries
+        );
+        assert!(
+            c_flood.evictions > 0,
+            "streaming 200 unique IPs over cap 32 must trigger Clock evictions"
+        );
+
+        // 3. Automatic invalidation on MMDB reload (`hot_swap_ipinfo`) & `clear_ipinfo`:
+        let dir = tempfile::tempdir().unwrap();
+        let mmdb_v1 = dir.path().join("v1.mmdb");
+        let mmdb_v2 = dir.path().join("v2.mmdb");
+        std::fs::write(&mmdb_v1, build_test_ipinfo_mmdb("DE", "AS24940", "Hetzner Online")).unwrap();
+        std::fs::write(&mmdb_v2, build_test_ipinfo_mmdb("FR", "AS16276", "OVH SAS")).unwrap();
+
+        let (src_v1, prov_v1) = IpinfoSource::open_mmdb_readfile_with_provenance(&mmdb_v1).unwrap();
+        enricher.hot_swap_ipinfo(src_v1, prov_v1);
+        let st_v1_fresh = enricher.ipinfo_cache_stats();
+        assert_eq!(
+            st_v1_fresh.entries, 0,
+            "hot_swap_ipinfo must install a fresh empty cache"
+        );
+        assert_eq!(
+            (st_v1_fresh.shards, st_v1_fresh.capacity),
+            (4, 32),
+            "hot_swap_ipinfo must preserve configured cache sizing (P3-2)"
+        );
+
+        let mut r_v1_a = vec![mk_rec("8.8.8.8", "10.0.0.1")];
+        enricher.enrich_batch(&mut r_v1_a, &grant);
+        assert_eq!(r_v1_a[0].payload["src_endpoint"]["location"]["country"], "DE");
+        assert_eq!(r_v1_a[0].payload["src_endpoint"]["autonomous_system"]["number"], 24940);
+        let mut r_v1_b = vec![mk_rec("8.8.8.8", "10.0.0.1")];
+        enricher.enrich_batch(&mut r_v1_b, &grant);
+        assert_eq!(enricher.ipinfo_cache_stats().hits, 1);
+
+        // Swap to MMDB v2 -> old DE/24940 cache entry MUST NOT bleed through!
+        let (src_v2, prov_v2) = IpinfoSource::open_mmdb_readfile_with_provenance(&mmdb_v2).unwrap();
+        enricher.hot_swap_ipinfo(src_v2, prov_v2);
+        assert_eq!(enricher.ipinfo_cache_stats().hits, 0);
+        assert_eq!(enricher.ipinfo_cache_stats().entries, 0);
+        let mut r_v2 = vec![mk_rec("8.8.8.8", "10.0.0.1")];
+        enricher.enrich_batch(&mut r_v2, &grant);
+        assert_eq!(r_v2[0].payload["src_endpoint"]["location"]["country"], "FR");
+        assert_eq!(r_v2[0].payload["src_endpoint"]["autonomous_system"]["number"], 16276);
+
+        // `clear_ipinfo` installs a lazy 0-shard cache (no 16–64 shard allocation while ipinfo=None)
+        // AND a subsequent `hot_swap_ipinfo` restores the preserved `(4, 32)` sizing!
+        enricher.clear_ipinfo();
+        let st_cleared = enricher.ipinfo_cache_stats();
+        assert_eq!(st_cleared.entries, 0);
+        assert_eq!(st_cleared.shards, 0, "clear_ipinfo must defer shard allocation when ipinfo=None");
+        assert_eq!(st_cleared.capacity, 0);
+        let mut r_cleared = vec![mk_rec("8.8.8.8", "10.0.0.1")];
+        enricher.enrich_batch(&mut r_cleared, &grant);
+        assert!(r_cleared[0].payload["src_endpoint"].get("location").is_none());
+
+        let (src_v2_again, prov_v2_again) =
+            IpinfoSource::open_mmdb_readfile_with_provenance(&mmdb_v2).unwrap();
+        enricher.hot_swap_ipinfo(src_v2_again, prov_v2_again);
+        let st_restored = enricher.ipinfo_cache_stats();
+        assert_eq!(
+            (st_restored.shards, st_restored.capacity),
+            (4, 32),
+            "hot_swap_ipinfo after clear_ipinfo must restore preserved sizing"
+        );
+
+        // Direct public API canonicalization (P3-1): inserting `::ffff:8.8.8.8` hits on `8.8.8.8`
+        // and vice-versa without caller-side canonicalization.
+        let direct_cache = IpinfoLookupCache::with_sizing(2, 4);
+        let mapped_v6: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+        let plain_v4: IpAddr = "8.8.8.8".parse().unwrap();
+        direct_cache.insert(
+            mapped_v6,
+            Some(Arc::new(IpinfoRecord {
+                country: "US".into(),
+                continent: "North America".into(),
+                asn: 15169,
+                as_name: "Google LLC".into(),
+                as_domain: "google.com".into(),
+            })),
+        );
+        assert_eq!(
+            direct_cache
+                .get(plain_v4)
+                .expect("plain IPv4 must hit entry inserted as IPv4-mapped IPv6")
+                .expect("positive entry")
+                .asn,
+            15169
+        );
+        assert_eq!(
+            direct_cache
+                .get(mapped_v6)
+                .expect("mapped IPv6 must hit same canonical slot")
+                .expect("positive entry")
+                .asn,
+            15169
+        );
+        assert_eq!(direct_cache.stats().entries, 1);
+
+        // 4. `CidrSnap` hard-expiry safety: cached hit MUST NOT be served once `now_ms >= hard_expiry_ms`!
+        let exp_ms = 1_770_000_060_000i64;
+        let snap_bytes = encode_test_nanoipc1_with_expiry(
+            "bulk_geo",
+            "bulk_geo",
+            NANOIPC1_SLOT_IP_GEO,
+            NANOIPC1_SLOT_IP_GEO,
+            &["src_endpoint"],
+            &["country_code", "JP", "asn", "AS2516"],
+            &[vec![
+                (0, BulkInternedValue::Str(1)),
+                (2, BulkInternedValue::Str(3)),
+            ]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(1, 1, 1, 0)), 0)])],
+            &[],
+            exp_ms,
+        );
+        let cidr_snap = BulkIpCidrSnap::decode_zstd(&snap_bytes, 1024 * 1024).unwrap();
+        let esnap = EnrichmentSnapshot {
+            generation: 1,
+            ipinfo: Some(Arc::new(IpinfoSource::CidrSnap(Arc::new(cidr_snap)))),
+            ..Default::default()
+        };
+        let ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(
+            esnap
+                .lookup_ipinfo_cached_at(ip, exp_ms - 1_000)
+                .expect("fresh snap hits")
+                .country,
+            "JP"
+        );
+        assert_eq!(
+            esnap
+                .lookup_ipinfo_cached_at(ip, exp_ms - 500)
+                .expect("cached hit before expiry")
+                .country,
+            "JP"
+        );
+        assert_eq!(esnap.ipinfo_cache.stats().hits, 1);
+        assert!(
+            esnap.lookup_ipinfo_cached_at(ip, exp_ms).is_none(),
+            "expired CidrSnap must bypass cache and return None at/after hard_expiry"
+        );
+    }
+
+    #[test]
+    fn nan_6234_single_pass_ip_enrichment_parity_across_geo_ioc_prevalence_and_custom_endpoints() {
+        use crate::types::OcsfVersion;
+        use std::net::Ipv4Addr;
+
+        // Build enricher with GeoIP (IPv4 + IPv6), Spur IP context, IOC (bare IP + ip:port IPv4/IPv6),
+        // and all 8 Prevalence kinds!
+        let mut cidr_b = CidrTableBuilder::new();
+        cidr_b
+            .add_cidr(
+                "198.51.100.0/24",
+                IpinfoRecord {
+                    country: "US".into(),
+                    continent: "North America".into(),
+                    asn: 13335,
+                    as_name: "Cloudflare".into(),
+                    as_domain: "cloudflare.com".into(),
+                },
+            )
+            .unwrap();
+        cidr_b
+            .add_cidr(
+                "2606:4700:4700::/48",
+                IpinfoRecord {
+                    country: "US".into(),
+                    continent: "North America".into(),
+                    asn: 13335,
+                    as_name: "Cloudflare".into(),
+                    as_domain: "cloudflare.com".into(),
+                },
+            )
+            .unwrap();
+
+        let ioc_matcher = IocMatcher::from_entries(vec![
+            IocEntry {
+                indicator: "198.51.100.66:8443".into(),
+                ioc_type: "ip:port".into(),
+                provider: "threatfox".into(),
+                threat_type: "c2".into(),
+                confidence: 95,
+                malware: Some("CobaltStrike".into()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "2606:4700:4700::abcd".into(),
+                ioc_type: "ip".into(),
+                provider: "tor_exit_nodes".into(),
+                threat_type: "tor_exit".into(),
+                confidence: 90,
+                malware: None,
+                expires_at: None,
+            },
+        ]);
+
+        let mut prev_entries = HashMap::new();
+        for (kind, val, hosts) in [
+            (PrevalenceEntityKind::DestIp, "198.51.100.66", 9u32),
+            (PrevalenceEntityKind::DestIp, "2606:4700:4700::abcd", 6u32),
+            (PrevalenceEntityKind::SrcIp, "198.51.100.10", 4u32),
+            (PrevalenceEntityKind::WebSrcIp, "198.51.100.20", 3u32),
+            (PrevalenceEntityKind::WebSrcIp, "198.51.100.30", 5u32),
+            (PrevalenceEntityKind::Domain, "sub.example.com", 7u32),
+            (PrevalenceEntityKind::RegisteredDomain, "example.com", 20u32),
+            (PrevalenceEntityKind::ProcessName, "curl", 12u32),
+            (PrevalenceEntityKind::ParentChildProcess, "bash->curl", 2u32),
+        ] {
+            prev_entries.insert(
+                ("t-parity".to_string(), kind, val.to_string()),
+                PrevalenceRecord {
+                    host_count: hosts,
+                    is_exact: true,
+                    first_seen_ms: 1_000,
+                    last_seen_ms: 2_000,
+                    event_count: hosts as u64,
+                },
+            );
+        }
+        let prev_snap = Arc::new(PrevalenceSnapshot {
+            tenant_entries: prev_entries,
+            ..Default::default()
+        });
+
+        let spur_bytes = encode_test_nanoipc1(
+            "spur_p",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint", "dst_endpoint"],
+            &["risk", "VPN"],
+            &[vec![(0, BulkInternedValue::Str(1))]],
+            &[(32, vec![(u32::from(Ipv4Addr::new(198, 51, 100, 10)), 0)])],
+            &[],
+        );
+        let spur_slot = Arc::new(IpContextSlot::from_snap(
+            BulkIpCidrSnap::decode_zstd(&spur_bytes, 1024 * 1024).unwrap(),
+        ));
+
+        let enricher = IngestEnricher::new(EnrichmentSnapshot {
+            generation: 1,
+            ipinfo: Some(Arc::new(IpinfoSource::CidrTable(cidr_b.build()))),
+            ip_context_slots: vec![spur_slot],
+            ioc_matcher: Some(Arc::new(ioc_matcher)),
+            prevalence: Some(Arc::clone(&prev_snap)),
+            endpoint_paths: vec![
+                "src_endpoint".into(),
+                "dst_endpoint".into(),
+                "proxy".into(),
+                "nat_endpoint".into(),
+                "extra_endpoint".into(), // > 4 endpoints exercises `ParsedRecordEndpoints::extra`!
+            ],
+            ..Default::default()
+        });
+
+        let mk_rec = |id: u8, payload: serde_json::Value| OcsfRecord {
+            id: [id; 16],
+            event_time_ms: 1_770_000_000_000,
+            ingest_time_ms: 1_770_000_000_000,
+            class_uid: payload["class_uid"].as_u64().unwrap() as u32,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "net".into(),
+            wire_bytes: 256,
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let template = vec![
+            // 0: IPv4-mapped IPv6 (`::ffff:198.51.100.66:8443`) + public src (`198.51.100.10`) + 5th endpoint!
+            mk_rec(
+                1,
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "  198.51.100.10  " },
+                    "dst_endpoint": { "ip": "::ffff:198.51.100.66", "port": 8443, "domain": "SUB.EXAMPLE.COM." },
+                    "extra_endpoint": { "ip": "198.51.100.10" },
+                    "process": { "name": "/usr/bin/curl", "parent_process": { "name": "/bin/bash" } }
+                }),
+            ),
+            // 1: Uppercase uncompressed IPv6 (`2606:4700:4700:0000::ABCD`) + private IPv4-mapped src (`::ffff:10.0.0.1`)
+            //    with sender-spoofed `unmapped.spur` (must STILL be stripped on private IP!).
+            mk_rec(
+                2,
+                serde_json::json!({
+                    "class_uid": 4002,
+                    "src_endpoint": {
+                        "ip": "::ffff:10.0.0.1",
+                        "unmapped": { "spur": { "risk": "SPOOF" } }
+                    },
+                    "dst_endpoint": { "ip": "2606:4700:4700:0000:0000:0000:0000:ABCD" },
+                    "http_request": { "x_forwarded_for": "198.51.100.30, 198.51.100.20, 10.1.2.3" }
+                }),
+            ),
+            // 2: Web event with direct public `src_endpoint.ip` (must beat XFF!) + doc/NAT64 non-public IPs.
+            mk_rec(
+                3,
+                serde_json::json!({
+                    "class_uid": 4002,
+                    "src_endpoint": { "ip": "198.51.100.30" },
+                    "dst_endpoint": { "ip": "64:ff9b::192.0.2.1" },
+                    "proxy": { "ip": "2001:db8::1" },
+                    "http_request": { "x_forwarded_for": "198.51.100.20" }
+                }),
+            ),
+        ];
+
+        // Compare batch execution vs record-by-record execution -> MUST be 100% byte-identical!
+        let grant = EnrichmentGrant {
+            ipinfo_lite: true,
+            ioc_feeds: true,
+            prevalence: true,
+            entity_directory: false,
+        };
+        let mut batch_recs = template.clone();
+        let batch_stats = enricher.enrich_batch_for_tenant("t-parity", &mut batch_recs, &grant);
+
+        let mut single_recs = template.clone();
+        for r in &mut single_recs {
+            enricher.enrich_record_for_tenant("t-parity", r, &grant);
+        }
+
+        for (i, (b, s)) in batch_recs.iter().zip(single_recs.iter()).enumerate() {
+            assert_eq!(
+                b.payload, s.payload,
+                "record {i} payload diverged between multi-record batch and single-record enrichment"
+            );
+        }
+
+        // Verify all expected fields on Record 0:
+        assert_eq!(batch_recs[0].payload["src_endpoint"]["location"]["country"], "US");
+        assert_eq!(batch_recs[0].payload["src_endpoint"]["unmapped"]["spur"]["risk"], "VPN");
+        assert_eq!(batch_recs[0].payload["dst_endpoint"]["location"]["country"], "US");
+        assert_eq!(batch_recs[0].payload["extra_endpoint"]["location"]["country"], "US");
+        assert_eq!(batch_recs[0].payload["enrichments"][0]["value"], "198.51.100.66:8443");
+        assert_eq!(batch_recs[0].payload["prevalence_dst_ip"], 9);
+        assert_eq!(batch_recs[0].payload["prevalence_src_ip"], 4);
+        assert_eq!(batch_recs[0].payload["prevalence_domain"], 7);
+        assert_eq!(batch_recs[0].payload["prevalence_registered_domain"], 20);
+        assert_eq!(batch_recs[0].payload["prevalence_process_name"], 12);
+        assert_eq!(batch_recs[0].payload["prevalence_parent_child"], 2);
+        assert_eq!(batch_recs[0].payload["prevalence_min"], 2);
+
+        // Verify Record 1: private `::ffff:10.0.0.1` skipped for GeoIP, spoofed spur stripped,
+        // rightmost public XFF (`198.51.100.20` -> 3) stamped, uppercase IPv6 hit GeoIP + IOC + Prevalence!
+        assert!(batch_recs[1].payload["src_endpoint"].get("location").is_none());
+        assert!(batch_recs[1].payload["src_endpoint"]["unmapped"].get("spur").is_none());
+        assert_eq!(batch_recs[1].payload["dst_endpoint"]["location"]["country"], "US");
+        assert_eq!(batch_recs[1].payload["enrichments"][0]["value"], "2606:4700:4700::abcd");
+        assert_eq!(batch_recs[1].payload["prevalence_dst_ip"], 6);
+        assert_eq!(batch_recs[1].payload["prevalence_web_src_ip"], 3);
+        assert_eq!(batch_recs[1].payload["prevalence_min"], 3);
+
+        // Verify Record 2: direct public `src_endpoint.ip` (`198.51.100.30` -> 5) wins over XFF,
+        // NAT64 and RFC3849 doc IPs skipped cleanly (`private_ips_skipped == 3`: `::ffff:10.0.0.1`, `64:ff9b::...`, `2001:db8::1`).
+        assert_eq!(batch_recs[2].payload["prevalence_web_src_ip"], 5);
+        assert!(batch_recs[2].payload["dst_endpoint"].get("location").is_none());
+        assert!(batch_recs[2].payload["proxy"].get("location").is_none());
+        assert_eq!(batch_stats.private_ips_skipped, 3);
+        assert_eq!(batch_stats.ioc_hits, 2);
+
+        // Custom `endpoint_paths` excluding `dst_endpoint` must STILL stamp `prevalence_dst_ip`!
+        let custom_enricher = IngestEnricher::new(EnrichmentSnapshot {
+            generation: 1,
+            prevalence: Some(prev_snap),
+            endpoint_paths: vec!["src_endpoint".into()],
+            ..Default::default()
+        });
+        let mut custom_rec = vec![mk_rec(
+            4,
+            serde_json::json!({
+                "class_uid": 4001,
+                "src_endpoint": { "ip": "198.51.100.10" },
+                "dst_endpoint": { "ip": "198.51.100.66" }
+            }),
+        )];
+        custom_enricher.enrich_batch_for_tenant("t-parity", &mut custom_rec, &grant);
+        assert_eq!(custom_rec[0].payload["prevalence_src_ip"], 4);
+        assert_eq!(custom_rec[0].payload["prevalence_dst_ip"], 9);
+    }
+
+    #[test]
+    fn nan_6234_ipinfo_cache_multithreaded_stress_under_tight_cap() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::sync::Barrier;
+
+        let mut tb = CidrTableBuilder::new();
+        tb.add_cidr(
+            "198.51.100.0/24",
+            IpinfoRecord {
+                country: "US".into(),
+                continent: "North America".into(),
+                asn: 13335,
+                as_name: "Cloudflare".into(),
+                as_domain: "cloudflare.com".into(),
+            },
+        )
+        .unwrap();
+        tb.add_cidr(
+            "2001:4860:4860::/48",
+            IpinfoRecord {
+                country: "US".into(),
+                continent: "North America".into(),
+                asn: 15169,
+                as_name: "Google LLC".into(),
+                as_domain: "google.com".into(),
+            },
+        )
+        .unwrap();
+        let source = Arc::new(IpinfoSource::CidrTable(tb.build()));
+        let cache = Arc::new(IpinfoLookupCache::with_sizing(4, 8)); // 32 entries max across 4 shards
+        let barrier = Arc::new(Barrier::new(8));
+        let now_ms = 1_770_000_000_000i64;
+
+        let mut handles = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let source = Arc::clone(&source);
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for step in 0..500usize {
+                    let idx = (step.wrapping_mul(37).wrapping_add(tid * 19)) % 150;
+                    match idx % 4 {
+                        0 => {
+                            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, (idx as u8) + 1));
+                            let rec = cache
+                                .get_or_lookup(&source, ip, now_ms)
+                                .expect("routed IPv4 must hit");
+                            assert_eq!(rec.asn, 13335);
+                        }
+                        1 => {
+                            // IPv4-mapped IPv6 exercises canonicalization inside `get_or_lookup`.
+                            let ip = IpAddr::V6(
+                                Ipv4Addr::new(198, 51, 100, (idx as u8) + 1).to_ipv6_mapped(),
+                            );
+                            let rec = cache
+                                .get_or_lookup(&source, ip, now_ms)
+                                .expect("mapped IPv4-in-IPv6 must hit");
+                            assert_eq!(rec.asn, 13335);
+                        }
+                        2 => {
+                            let ip = IpAddr::V6(Ipv6Addr::new(
+                                0x2001, 0x4860, 0x4860, 0, 0, 0, 0, (idx as u16) + 1,
+                            ));
+                            let rec = cache
+                                .get_or_lookup(&source, ip, now_ms)
+                                .expect("routed IPv6 must hit");
+                            assert_eq!(rec.asn, 15169);
+                        }
+                        _ => {
+                            let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, (idx as u8) + 1));
+                            assert!(
+                                cache.get_or_lookup(&source, ip, now_ms).is_none(),
+                                "unrouted IPv4 must return None"
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let st = cache.stats();
+        assert_eq!(st.shards, 4);
+        assert_eq!(st.capacity, 32);
+        assert!(
+            st.entries <= 32,
+            "concurrent Clock eviction must never exceed tight cap 32, got {}",
+            st.entries
+        );
+        assert!(
+            st.hits > 0 && st.misses > 0 && st.evictions > 0,
+            "expected concurrent hits, misses, and Clock evictions: {st:?}"
+        );
+        assert_eq!(st.hits + st.misses, 8 * 500);
     }
 }

@@ -5,8 +5,9 @@
 
 use crate::contract::{ContractFieldType, ContractPathInfo, OcsfContract};
 use crate::ir::{
-    ActivityRule, BranchMatch, BranchSpec, FieldBinding, FramingSpec, HashAlgo, HostPortPart,
-    OcsfParserIr, StatusRule, TransformOp,
+    ActivityRule, BranchMatch, BranchSpec, DiscriminatorNormalize, FieldBinding, FramingSpec,
+    HashAlgo, HostPortPart, OcsfParserIr, StatusRule, TransformOp, URL_ID_SEGMENT_REGEX,
+    URL_SCHEME_AUTHORITY_REGEX,
 };
 use crate::types::{DetectedFormat, EnvelopeKind};
 use anyhow::{bail, Result};
@@ -44,6 +45,7 @@ pub fn is_compiler_placeholder_str(s: &str) -> bool {
 pub fn is_compiler_fallback_required_path(class_uid: u32, norm_attr_path: &str) -> bool {
     match class_uid {
         3002 => matches!(norm_attr_path, "user.name"),
+        6002 => matches!(norm_attr_path, "app.name" | "application.name"),
         6003 => matches!(norm_attr_path, "src_endpoint.svc_name" | "api.operation"),
         1001 => matches!(norm_attr_path, "file.name" | "device.hostname"),
         1005 => matches!(norm_attr_path, "device.hostname" | "module.load_type_id"),
@@ -249,6 +251,34 @@ fn vrl_path_array(segments: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
+/// The same lookup as `get!(var, [...])`, written as a direct path: `var."a"[0]."b"`
+/// (NAN-6180). VRL copies the whole of `var` to pass it to `get!`, but reads a direct path in
+/// place. Both return `null` for a missing segment. Keys are quoted by [`vrl_quote_str`], so no
+/// key can end the path. A direct path keeps `var`'s static type, so `var` must hold fields of
+/// any type: see the `p` widening in [`compile_ir_to_vrl_inner`].
+fn vrl_direct_path(var: &str, segments: &[VrlPathSeg]) -> String {
+    let mut out = String::from(var);
+    for segment in segments {
+        match segment {
+            VrlPathSeg::Key(k) => {
+                out.push('.');
+                out.push_str(&vrl_quote_str(k));
+            }
+            VrlPathSeg::Index(i) => {
+                let _ = write!(out, "[{i}]");
+            }
+            VrlPathSeg::Wildcard => out.push_str(".\"*\""),
+        }
+    }
+    out
+}
+
+/// [`vrl_direct_path`] for literal keys (flat dotted JSON keys like `"client.ip"` included).
+fn vrl_direct_key_path(var: &str, keys: &[String]) -> String {
+    let segments: Vec<VrlPathSeg> = keys.iter().cloned().map(VrlPathSeg::Key).collect();
+    vrl_direct_path(var, &segments)
+}
+
 /// Emit wildcard array projection for paths containing one or two `*` segments
 /// (e.g. `msgParts.*.sha256` or `msgParts.*.urls.*.url`), collecting all non-empty
 /// non-sentinel values into an array (or `null` when nothing matched).
@@ -267,7 +297,7 @@ fn emit_wildcard_path_get(cg: &mut Codegen<'_>, out_var: &str, normalized: &[Vrl
     if prefix.is_empty() {
         cg.line("_wsrc = p");
     } else {
-        cg.line(&format!("_wsrc = get!(p, {})", vrl_path_seg_array(prefix)));
+        cg.line(&format!("_wsrc = {}", vrl_direct_path("p", prefix)));
     }
     cg.line("if is_array(_wsrc) {");
     cg.push_indent();
@@ -279,10 +309,7 @@ fn emit_wildcard_path_get(cg: &mut Codegen<'_>, out_var: &str, normalized: &[Vrl
         if mid.is_empty() {
             cg.line("_wsrc2 = _we");
         } else {
-            cg.line(&format!(
-                "_wsrc2 = if is_object(_we) || is_array(_we) {{ get!(_we, {}) }} else {{ null }}",
-                vrl_path_seg_array(mid)
-            ));
+            cg.line(&format!("_wsrc2 = {}", vrl_direct_path("_we", mid)));
         }
         cg.line("if is_array(_wsrc2) {");
         cg.push_indent();
@@ -291,10 +318,7 @@ fn emit_wildcard_path_get(cg: &mut Codegen<'_>, out_var: &str, normalized: &[Vrl
         if tail.is_empty() {
             cg.line("_wval = _we2");
         } else {
-            cg.line(&format!(
-                "_wval = if is_object(_we2) || is_array(_we2) {{ get!(_we2, {}) }} else {{ null }}",
-                vrl_path_seg_array(tail)
-            ));
+            cg.line(&format!("_wval = {}", vrl_direct_path("_we2", tail)));
         }
         cg.line("if _wval != null && _wval != \"\" && _wval != \"-\" { _wacc = push(_wacc, _wval) }");
         cg.pop_indent();
@@ -305,10 +329,7 @@ fn emit_wildcard_path_get(cg: &mut Codegen<'_>, out_var: &str, normalized: &[Vrl
         if after_first.is_empty() {
             cg.line("_wval = _we");
         } else {
-            cg.line(&format!(
-                "_wval = if is_object(_we) || is_array(_we) {{ get!(_we, {}) }} else {{ null }}",
-                vrl_path_seg_array(after_first)
-            ));
+            cg.line(&format!("_wval = {}", vrl_direct_path("_we", after_first)));
         }
         cg.line("if _wval != null && _wval != \"\" && _wval != \"-\" { _wacc = push(_wacc, _wval) }");
     }
@@ -338,10 +359,7 @@ fn emit_forgiving_path_get(cg: &mut Codegen<'_>, out_var: &str, segments: &[Stri
         {
             let tail = &normalized[prefix.len() + 1..];
             if !tail.iter().any(|s| matches!(s, VrlPathSeg::Wildcard)) {
-                let tail_arr = vrl_path_seg_array(tail);
-                cg.line(&format!(
-                    "{out_var} = if is_object({elem_var}) || is_array({elem_var}) {{ get!({elem_var}, {tail_arr}) }} else {{ null }}"
-                ));
+                cg.line(&format!("{out_var} = {}", vrl_direct_path(&elem_var, tail)));
                 return;
             }
         }
@@ -350,16 +368,11 @@ fn emit_forgiving_path_get(cg: &mut Codegen<'_>, out_var: &str, segments: &[Stri
         emit_wildcard_path_get(cg, out_var, &normalized);
         return;
     }
-    let exact_arr = vrl_path_array(segments);
-    let norm_arr = vrl_path_seg_array(&normalized);
-
-    if norm_arr == exact_arr {
-        cg.line(&format!("{out_var} = get!(p, {exact_arr})"));
-    } else {
-        cg.line(&format!("{out_var} = get!(p, {exact_arr})"));
-        cg.line(&format!(
-            "if {out_var} == null {{ {out_var} = get!(p, {norm_arr}) }}"
-        ));
+    let exact = vrl_direct_key_path("p", segments);
+    let nested = vrl_direct_path("p", &normalized);
+    cg.line(&format!("{out_var} = {exact}"));
+    if nested != exact {
+        cg.line(&format!("if {out_var} == null {{ {out_var} = {nested} }}"));
     }
 }
 
@@ -921,6 +934,47 @@ impl<'a> Codegen<'a> {
                 (out, kind)
             }
             TransformOp::IpGuard { input } => {
+                // When guarding a multi-path `Coalesce`, evaluate each candidate path through the
+                // IP guard in order so a non-IP value on one path (e.g. hostname or freeform label)
+                // falls through to subsequent valid IP paths instead of turning the field null
+                // (`NAN-6226`).
+                if let TransformOp::Coalesce { paths } = input.as_ref() {
+                    if paths.len() >= 2 {
+                        self.line(&format!("{out} = null"));
+                        for segs in paths {
+                            self.line(&format!("if {out} == null {{"));
+                            self.push_indent();
+                            emit_forgiving_path_get(self, "_t", segs);
+                            let s = self.emit_to_string("_t", VrlKind::Any);
+                            self.line(&format!("_k = strip_whitespace({s})"));
+                            self.line("if _k != \"\" && !is_ipv4(_k) && !is_ipv6(_k) {");
+                            self.push_indent();
+                            self.line("_k = replace(_k, r'[,;]+$', \"\")");
+                            self.line("if starts_with(_k, \"<\") && ends_with(_k, \">\") && length(_k) >= 3 { _k = slice!(_k, 1, -1) }");
+                            self.line("if starts_with(_k, \"[\") && ends_with(_k, \"]\") && length(_k) >= 3 { _k = slice!(_k, 1, -1) }");
+                            self.line("if !is_ipv4(_k) && !is_ipv6(_k) {");
+                            self.push_indent();
+                            self.line("_ipm, _iperr = parse_regex(_k, r'^(?:\\[(?P<v6>[^\\]]+)\\]|(?P<v4>\\d{1,3}(?:\\.\\d{1,3}){3})):\\d{1,5}$')");
+                            self.line("if _iperr == null {");
+                            self.push_indent();
+                            self.line("_iv = get!(_ipm, [\"v6\"])");
+                            self.line("if !is_string(_iv) || string!(_iv) == \"\" { _iv = get!(_ipm, [\"v4\"]) }");
+                            self.line("if is_string(_iv) && string!(_iv) != \"\" { _k = string!(_iv) }");
+                            self.pop_indent();
+                            self.line("}");
+                            self.pop_indent();
+                            self.line("}");
+                            self.pop_indent();
+                            self.line("}");
+                            self.line(&format!(
+                                "if _k != \"\" && (is_ipv4(_k) || is_ipv6(_k)) {{ {out} = downcase(_k) }}"
+                            ));
+                            self.pop_indent();
+                            self.line("}");
+                        }
+                        return (out, VrlKind::OptString);
+                    }
+                }
                 let (inv, ink) = self.emit_transform(input, depth + 1);
                 let s = self.emit_to_string(&inv, ink);
                 self.line(&format!("_k = strip_whitespace({s})"));
@@ -949,6 +1003,40 @@ impl<'a> Codegen<'a> {
                 (out, VrlKind::OptString)
             }
             TransformOp::HostnameGuard { input } => {
+                // When guarding a multi-path `Coalesce`, evaluate each candidate path through the
+                // hostname guard in order so an IP or invalid hostname on one path falls through
+                // to subsequent valid hostname paths instead of dropping `src_endpoint.hostname`
+                // to `null` (`NAN-6226`).
+                if let TransformOp::Coalesce { paths } = input.as_ref() {
+                    if paths.len() >= 2 {
+                        self.line(&format!("{out} = null"));
+                        for segs in paths {
+                            self.line(&format!("if {out} == null {{"));
+                            self.push_indent();
+                            emit_forgiving_path_get(self, "_t", segs);
+                            let s = self.emit_to_string("_t", VrlKind::Any);
+                            self.line(&format!("_k = strip_whitespace({s})"));
+                            self.line(&format!(
+                                "if _k != \"\" && _k != \"-\" && !is_ipv4(_k) && !is_ipv6(_k) && !match(_k, {}) {{",
+                                vrl_regex_lit(HOSTNAME_REGEX)
+                            ));
+                            self.push_indent();
+                            self.line("_k = replace(_k, r'[,;]+$', \"\")");
+                            self.line("if starts_with(_k, \"<\") && ends_with(_k, \">\") && length(_k) >= 3 { _k = slice!(_k, 1, -1) }");
+                            self.line("_hm, _herr = parse_regex(_k, r'^(?P<h>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?):\\d{1,5}$')");
+                            self.line("if _herr == null { _hv = get!(_hm, [\"h\"]); if is_string(_hv) && string!(_hv) != \"\" { _k = string!(_hv) } }");
+                            self.pop_indent();
+                            self.line("}");
+                            self.line(&format!(
+                                "if _k != \"\" && _k != \"-\" && length(_k) <= 255 && !is_ipv4(_k) && !is_ipv6(_k) && match(_k, {}) {{ {out} = _k }}",
+                                vrl_regex_lit(HOSTNAME_REGEX)
+                            ));
+                            self.pop_indent();
+                            self.line("}");
+                        }
+                        return (out, VrlKind::OptString);
+                    }
+                }
                 let (inv, ink) = self.emit_transform(input, depth + 1);
                 let s = self.emit_to_string(&inv, ink);
                 self.line(&format!("_k = strip_whitespace({s})"));
@@ -1702,8 +1790,8 @@ fn emit_atomic_object_array_node(
 
     cg.line(&format!("{arr_var} = []"));
     cg.line(&format!(
-        "{src_var} = get!(p, {})",
-        vrl_path_seg_array(&arr_prefix)
+        "{src_var} = {}",
+        vrl_direct_path("p", &arr_prefix)
     ));
     cg.line(&format!("if is_array({src_var}) {{"));
     cg.push_indent();
@@ -1922,6 +2010,8 @@ fn emit_conditional_leaf_assign(
 
     let is_port = contract_info.is_some_and(|i| i.is_port) || full_path.ends_with(".port");
     let is_pid = full_path.ends_with(".pid");
+    let is_risk_score = !full_path.starts_with("unmapped.")
+        && (full_path == "risk_score" || full_path.ends_with(".risk_score"));
 
     // Array targets (e.g. `answers`, `resources`, `email.to`, `file.hashes`): auto-wrap scalar/object if not already array.
     if let Some(info) = contract_info {
@@ -2127,6 +2217,70 @@ fn emit_conditional_leaf_assign(
                 cg.push_indent();
                 emit_str_to_int(cg, &format!("string!({val_var})"));
                 cg.line(&format!("if _err == null && _t >= 0 {{ {lhs} = _t }}"));
+                cg.pop_indent();
+                cg.line("}");
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // NAN-6256: Never emit `risk_score <= 0` goose-eggs. Only set `risk_score` when the parsed
+    // integer value is strictly positive (`> 0`); omit/skip otherwise.
+    if is_risk_score {
+        match val_kind {
+            VrlKind::Int => {
+                cg.line(&format!("if {val_var} > 0 {{ {lhs} = {val_var} }}"));
+            }
+            VrlKind::OptInt => {
+                cg.line(&format!("if is_integer({val_var}) {{"));
+                cg.push_indent();
+                cg.line(&format!("_t = int!({val_var})"));
+                cg.line(&format!("if _t > 0 {{ {lhs} = _t }}"));
+                cg.pop_indent();
+                cg.line("}");
+            }
+            VrlKind::Float => {
+                cg.line(&format!("_t = to_int({val_var})"));
+                cg.line(&format!("if _t > 0 {{ {lhs} = _t }}"));
+            }
+            VrlKind::OptFloat => {
+                cg.line(&format!("if is_float({val_var}) {{"));
+                cg.push_indent();
+                cg.line(&format!("_t = to_int(float!({val_var}))"));
+                cg.line(&format!("if _t > 0 {{ {lhs} = _t }}"));
+                cg.pop_indent();
+                cg.line("}");
+            }
+            VrlKind::String => {
+                emit_str_to_int(cg, val_var);
+                cg.line(&format!("if _err == null && _t > 0 {{ {lhs} = _t }}"));
+            }
+            VrlKind::OptString => {
+                cg.line(&format!("if is_string({val_var}) {{"));
+                cg.push_indent();
+                emit_str_to_int(cg, &format!("string!({val_var})"));
+                cg.line(&format!("if _err == null && _t > 0 {{ {lhs} = _t }}"));
+                cg.pop_indent();
+                cg.line("}");
+            }
+            VrlKind::Any => {
+                cg.line(&format!("_i_in = {val_var}"));
+                cg.line("if is_array(_i_in) { _i_in = get!(array!(_i_in), [0]) }");
+                cg.line("if is_integer(_i_in) {");
+                cg.push_indent();
+                cg.line("_t = int!(_i_in)");
+                cg.line(&format!("if _t > 0 {{ {lhs} = _t }}"));
+                cg.pop_indent();
+                cg.line("} else if is_float(_i_in) {");
+                cg.push_indent();
+                cg.line("_t = to_int(float!(_i_in))");
+                cg.line(&format!("if _t > 0 {{ {lhs} = _t }}"));
+                cg.pop_indent();
+                cg.line("} else if is_string(_i_in) {");
+                cg.push_indent();
+                emit_str_to_int(cg, "string!(_i_in)");
+                cg.line(&format!("if _err == null && _t > 0 {{ {lhs} = _t }}"));
                 cg.pop_indent();
                 cg.line("}");
             }
@@ -2465,7 +2619,15 @@ fn emit_contract_object_guard(
 
     let has_special_derivation = matches!(
         rule.object_type.as_str(),
-        "file" | "fingerprint" | "user" | "finding_info" | "finding" | "process" | "module" | "api"
+        "file"
+            | "fingerprint"
+            | "user"
+            | "finding_info"
+            | "finding"
+            | "process"
+            | "module"
+            | "api"
+            | "application"
     );
     let has_constraints = !rule.non_defaultable_required_attrs.is_empty()
         || !rule.at_least_one.is_empty()
@@ -2583,6 +2745,11 @@ fn emit_contract_object_guard(
                 "if get!({obj_var}, [\"operation\"]) == null {{ _api_op = if activity_name != \"\" {{ activity_name }} else {{ \"Unknown\" }}; {obj_var} = set!({obj_var}, [\"operation\"], _api_op) }}"
             ));
         }
+        "application" if class_uid == 6002 => {
+            cg.line(&format!(
+                "if get!({obj_var}, [\"name\"]) == null && get!({obj_var}, [\"uid\"]) == null {{ _app_p = get!(., [\"metadata\", \"product\", \"name\"]); _app_n = if is_string(_app_p) && string!(_app_p) != \"\" {{ string!(_app_p) }} else {{ \"unknown\" }}; {obj_var} = set!({obj_var}, [\"name\"], _app_n) }}"
+            ));
+        }
         _ => {}
     }
 
@@ -2644,7 +2811,12 @@ fn emit_contract_object_guard(
     cg.line("}");
 }
 
-fn emit_base_event(cg: &mut Codegen<'_>, ir: &OcsfParserIr, include_unmapped: bool) {
+fn emit_base_event(
+    cg: &mut Codegen<'_>,
+    ir: &OcsfParserIr,
+    include_unmapped: bool,
+    use_hoisted_time: bool,
+) {
     let q_ver = vrl_quote_str(&ir.ocsf_version);
     let q_src = vrl_quote_str(&ir.source_type);
     let prod = if ir.product_name.trim().is_empty() {
@@ -2673,10 +2845,16 @@ fn emit_base_event(cg: &mut Codegen<'_>, ir: &OcsfParserIr, include_unmapped: bo
     cg.line("\"severity\": \"Informational\",");
     cg.line("\"status_id\": 0,");
     cg.line("\"status\": \"Unknown\",");
-    cg.line("\"time\": 0,");
+    if use_hoisted_time {
+        cg.line("\"time\": _hoisted_time_ms,");
+    } else {
+        cg.line("\"time\": 0,");
+    }
     cg.line("\"raw_data\": raw_log,");
     if include_unmapped {
         cg.line("\"unmapped\": p,");
+    } else {
+        cg.line("\"unmapped\": { \"parse_fallback\": true },");
     }
     cg.line("\"metadata\": {");
     cg.push_indent();
@@ -2690,6 +2868,71 @@ fn emit_base_event(cg: &mut Codegen<'_>, ir: &OcsfParserIr, include_unmapped: bo
     cg.line("}");
     cg.pop_indent();
     cg.line("}");
+    if include_unmapped {
+        if ir.framing.envelope == EnvelopeKind::SyslogPrefix {
+            cg.line("del(.unmapped._syslog_ts)");
+        }
+        cg.line("del(.unmapped.parse_fallback); del(.unmapped.parse_error); del(.unmapped.parse_failure)");
+        cg.line(".unmapped.parse_fallback = true");
+    }
+}
+
+/// Emit O(1) VRL normalization on `disc_val: String` before route-table lookup and branch checks.
+/// Semantics MUST stay 100% identical to [`DiscriminatorNormalize::apply`].
+fn emit_discriminator_normalize(cg: &mut Codegen<'_>, norm: &DiscriminatorNormalize) {
+    match norm {
+        DiscriminatorNormalize::AfterDelimiter { delimiter } => {
+            let qd = vrl_quote_str(delimiter);
+            cg.line(&format!("_dn_parts = split(disc_val, {qd}, limit: 2)"));
+            cg.line("if length(_dn_parts) == 2 && is_string(_dn_parts[1]) && string!(_dn_parts[1]) != \"\" { disc_val = string!(_dn_parts[1]) }");
+        }
+        DiscriminatorNormalize::AwsArnResource => {
+            cg.line("_dn_arn = split(disc_val, \":\", limit: 6)");
+            cg.line("if length(_dn_arn) == 6 && is_string(_dn_arn[0]) && string!(_dn_arn[0]) == \"arn\" && is_string(_dn_arn[2]) && string!(_dn_arn[2]) != \"\" && is_string(_dn_arn[5]) && string!(_dn_arn[5]) != \"\" {");
+            cg.push_indent();
+            cg.line("_dn_res = string!(_dn_arn[5])");
+            cg.line("_dn_rp = split(_dn_res, r'[/:]', limit: 2)");
+            cg.line("_dn_pfx = if length(_dn_rp) > 0 && is_string(_dn_rp[0]) && string!(_dn_rp[0]) != \"\" { string!(_dn_rp[0]) } else { _dn_res }");
+            cg.line("disc_val = string!(_dn_arn[2]) + \":\" + _dn_pfx");
+            cg.pop_indent();
+            cg.line("}");
+        }
+        DiscriminatorNormalize::UrlPath => {
+            let scheme_re = vrl_regex_lit(URL_SCHEME_AUTHORITY_REGEX);
+            let id_re = vrl_regex_lit(URL_ID_SEGMENT_REGEX);
+            cg.line(&format!(
+                "if match(disc_val, {scheme_re}) || starts_with(disc_val, \"/\") {{"
+            ));
+            cg.push_indent();
+            cg.line("_dn_h = split(disc_val, \"#\", limit: 2)");
+            cg.line("_dn_u = if length(_dn_h) > 0 && is_string(_dn_h[0]) { string!(_dn_h[0]) } else { disc_val }");
+            cg.line("_dn_q = split(_dn_u, \"?\", limit: 2)");
+            cg.line("_dn_u = if length(_dn_q) > 0 && is_string(_dn_q[0]) { string!(_dn_q[0]) } else { _dn_u }");
+            cg.line(&format!("if match(_dn_u, {scheme_re}) {{"));
+            cg.push_indent();
+            cg.line(&format!("_dn_u = replace(_dn_u, {scheme_re}, \"\")"));
+            cg.line("if _dn_u == \"\" { _dn_u = \"/\" }");
+            cg.pop_indent();
+            cg.line("}");
+            cg.line(&format!("_dn_u = replace(_dn_u, {id_re}, \"/{{id}}$1\")"));
+            cg.line(&format!("_dn_u = replace(_dn_u, {id_re}, \"/{{id}}$1\")"));
+            cg.line("disc_val = _dn_u");
+            cg.pop_indent();
+            cg.line("}");
+        }
+        DiscriminatorNormalize::LastSegment { delimiter } => {
+            let qd = vrl_quote_str(delimiter);
+            let trim_re = vrl_regex_lit(&format!("(?:{})+$", regex::escape(delimiter)));
+            cg.line(&format!("_dn_trim = replace(disc_val, {trim_re}, \"\")"));
+            cg.line("if _dn_trim != \"\" {");
+            cg.push_indent();
+            cg.line(&format!("_dn_parts = split(_dn_trim, {qd})"));
+            cg.line("_dn_last = _dn_parts[-1]");
+            cg.line("if is_string(_dn_last) && string!(_dn_last) != \"\" { disc_val = string!(_dn_last) }");
+            cg.pop_indent();
+            cg.line("}");
+        }
+    }
 }
 
 fn transform_uses_parse_timestamp(op: &TransformOp) -> bool {
@@ -2785,7 +3028,7 @@ fn emit_framing_body(cg: &mut Codegen<'_>, framing: &FramingSpec) {
 
     let is_json = matches!(
         framing.format,
-        DetectedFormat::Json | DetectedFormat::JsonOrKv
+        DetectedFormat::Json | DetectedFormat::NativeOcsf | DetectedFormat::JsonOrKv
     );
 
     match framing.envelope {
@@ -3410,7 +3653,7 @@ fn emit_syslog_delimited_unpack(
 
 fn emit_inner_format_parse(cg: &mut Codegen<'_>, framing: &FramingSpec) {
     match &framing.format {
-        DetectedFormat::Json => {
+        DetectedFormat::Json | DetectedFormat::NativeOcsf => {
             cg.line("_parsed, _err = parse_json(work)");
             cg.line("if _err != null && starts_with(work, \"{\") {");
             cg.push_indent();
@@ -5162,6 +5405,17 @@ fn prune_redundant_consumed_paths(paths: BTreeSet<Vec<String>>) -> Vec<Vec<Strin
     kept
 }
 
+/// Remove a consumed path from `_u`: as literal keys, then as the nested path. `del` edits `_u`
+/// in place; `_u = remove!(_u, ...)` copied it for every consumed field (NAN-6180).
+fn emit_strip(cg: &mut Codegen<'_>, segments: &[String], normalized: &[VrlPathSeg]) {
+    let exact = vrl_direct_key_path("_u", segments);
+    let nested = vrl_direct_path("_u", normalized);
+    cg.line(&format!("del({exact}, compact: true)"));
+    if nested != exact {
+        cg.line(&format!("del({nested}, compact: true)"));
+    }
+}
+
 fn emit_stripped_unmapped_var(
     cg: &mut Codegen<'_>,
     consumed_paths: &[Vec<String>],
@@ -5177,12 +5431,7 @@ fn emit_stripped_unmapped_var(
         {
             continue;
         }
-        let exact_arr = vrl_path_array(segs);
-        let norm_arr = vrl_path_seg_array(&normalized);
-        cg.line(&format!("_u = remove!(_u, {exact_arr}, compact: true)"));
-        if norm_arr != exact_arr {
-            cg.line(&format!("_u = remove!(_u, {norm_arr}, compact: true)"));
-        }
+        emit_strip(cg, segs, &normalized);
     }
 
     // Collect canonical-stem lookup entries from unconditional consumed paths.
@@ -5237,25 +5486,19 @@ fn emit_stripped_unmapped_var(
             {
                 continue;
             }
-            let exact_arr = vrl_path_array(segs);
-            let norm_arr = vrl_path_seg_array(&normalized);
-            cg.line(&format!("_ct = get!(p, {exact_arr})"));
-            if norm_arr != exact_arr {
-                cg.line(&format!("if _ct == null {{ _ct = get!(p, {norm_arr}) }}"));
+            let exact = vrl_direct_key_path("p", segs);
+            let nested = vrl_direct_path("p", &normalized);
+            cg.line(&format!("_ct = {exact}"));
+            if nested != exact {
+                cg.line(&format!("if _ct == null {{ _ct = {nested} }}"));
             }
             cg.line("if _ct == \"\" || _ct == \"-\" {");
             cg.push_indent();
-            cg.line(&format!("_u = remove!(_u, {exact_arr}, compact: true)"));
-            if norm_arr != exact_arr {
-                cg.line(&format!("_u = remove!(_u, {norm_arr}, compact: true)"));
-            }
+            emit_strip(cg, segs, &normalized);
             cg.pop_indent();
             cg.line("} else if !_cwin && _ct != null {");
             cg.push_indent();
-            cg.line(&format!("_u = remove!(_u, {exact_arr}, compact: true)"));
-            if norm_arr != exact_arr {
-                cg.line(&format!("_u = remove!(_u, {norm_arr}, compact: true)"));
-            }
+            emit_strip(cg, segs, &normalized);
             cg.line("_cwin = true");
             let stems = canonical_duplicate_stems(segs);
             if !stems.is_empty() {
@@ -5354,6 +5597,7 @@ fn emit_branch(
     ir: &OcsfParserIr,
     branch: &BranchSpec,
     hoisted_time: Option<&TransformOp>,
+    emit_static_marker: bool,
 ) {
     cg.line(&format!(
         "# Branch: {} -> {} ({})",
@@ -5489,6 +5733,26 @@ fn emit_branch(
     if ir.framing.envelope == EnvelopeKind::SyslogPrefix {
         consumed_paths_set.insert(vec!["_syslog_ts".to_string()]);
     }
+    // P1-3: Strip platform-reserved health markers (`parse_fallback`, `parse_error`,
+    // `parse_failure`) from `.unmapped` spill unless explicitly bound to `unmapped.<key>`,
+    // so untrusted log senders can never spoof fallback/error status on healthy matched events.
+    let mut explicit_unmapped_targets: BTreeSet<String> = BTreeSet::new();
+    for binding in &branch.bindings {
+        if let Some(canon) =
+            canonicalize_target_path(contract, branch.class_uid, &binding.target_path)
+        {
+            if canon == "unmapped" || canon.starts_with("unmapped.") {
+                explicit_unmapped_targets.insert(canon.to_string());
+            }
+        }
+    }
+    const RESERVED_UNMAPPED_HEALTH_KEYS: &[&str] =
+        &["parse_fallback", "parse_error", "parse_failure"];
+    for &reserved in RESERVED_UNMAPPED_HEALTH_KEYS {
+        if !explicit_unmapped_targets.contains(&format!("unmapped.{reserved}")) {
+            consumed_paths_set.insert(vec![reserved.to_string()]);
+        }
+    }
 
     for binding in &branch.bindings {
         let Some(canon_path) =
@@ -5501,6 +5765,20 @@ fn emit_branch(
             ));
             continue;
         };
+        // NAN-6279: Never permit a binding to overwrite `.raw_data` — the OCSF
+        // envelope already preserves verbatim `raw_log`, and overwriting it with
+        // a sub-field poisons future Fetch events / Draft with etch / backparse runs.
+        let low_canon = canon_path
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if low_canon == "raw_data" || low_canon.starts_with("raw_data.") {
+            cg.line(&format!(
+                "# skipped reserved raw_data binding (envelope preserves verbatim raw_log): {}",
+                canon_path.replace('\n', " ")
+            ));
+            continue;
+        }
         if canon_path != "unmapped" && !canon_path.starts_with("unmapped.") {
             collect_strippable_source_paths(
                 &binding.transform,
@@ -5586,6 +5864,19 @@ fn emit_branch(
     }
 
     if tree.contains_key("unmapped") {
+        // Also scrub reserved health markers if a binding wrote the whole `unmapped` object
+        // without explicitly binding `unmapped.<marker>`.
+        if explicit_unmapped_targets.contains("unmapped") {
+            let mut dels = Vec::new();
+            for &reserved in RESERVED_UNMAPPED_HEALTH_KEYS {
+                if !explicit_unmapped_targets.contains(&format!("unmapped.{reserved}")) {
+                    dels.push(format!("del(.unmapped.{reserved})"));
+                }
+            }
+            if !dels.is_empty() {
+                cg.line(&format!("if exists(.unmapped) {{ {} }}", dels.join("; ")));
+            }
+        }
         cg.line("if exists(.unmapped) && .unmapped == {} { del(.unmapped) }");
     } else {
         emit_stripped_unmapped_var(cg, &consumed_paths, &coalesce_groups);
@@ -5639,6 +5930,31 @@ fn emit_branch(
     //   `device.hostname` if present, else `{ "svc_name": "unknown" }`).
     // Guarded on having at least one entity/context binding beyond bare `api` so incomplete stubs
     // that forgot to bind any actor/endpoint/cloud/device/resource still surface Gate 3 errors.
+    if branch.class_uid == 6002
+        && (tree.contains_key("app")
+            || tree.contains_key("application")
+            || tree.contains_key("device")
+            || tree.contains_key("cloud")
+            || tree.contains_key("actor")
+            || tree.contains_key("message")
+            || tree.contains_key("metadata")
+            || tree.contains_key("status")
+            || tree.contains_key("status_detail")
+            || tree.contains_key("duration"))
+    {
+        // OCSF 1.10.0 Application Lifecycle (6002) requires `at_least_one: ["app", "application"]`
+        // AND `application` object constraint `at_least_one: ["uid", "name"]`. Satisfy both even
+        // when `.application` was partially populated (e.g. only `type`/`region`) while `name` and
+        // `uid` were null at runtime.
+        cg.line("if !exists(.app) && (!exists(.application) || (!exists(.application.name) && !exists(.application.uid))) {");
+        cg.push_indent();
+        cg.line("_app_p = get!(., [\"metadata\", \"product\", \"name\"])");
+        cg.line("_app_n = if is_string(_app_p) && string!(_app_p) != \"\" { string!(_app_p) } else { \"unknown\" }");
+        cg.line("if !is_object(.application) { .application = {} }");
+        cg.line(".application.name = _app_n");
+        cg.pop_indent();
+        cg.line("}");
+    }
     if branch.class_uid == 6003
         && (tree.contains_key("actor")
             || tree.contains_key("src_endpoint")
@@ -5809,6 +6125,7 @@ fn emit_branch(
         if ir.framing.envelope == EnvelopeKind::SyslogPrefix {
             cg.line("del(.unmapped._syslog_ts)");
         }
+        cg.line("del(.unmapped.parse_fallback); del(.unmapped.parse_error); del(.unmapped.parse_failure)");
         cg.line("if is_string(_deg_msg) && string!(_deg_msg) != \"\" { .message = string!(_deg_msg) }");
         cg.pop_indent();
         cg.line("}");
@@ -5846,7 +6163,7 @@ fn emit_branch(
             cg.line("}");
         }
     }
-    if cg.branch_markers {
+    if emit_static_marker {
         let idx = ir
             .router
             .branches
@@ -5865,11 +6182,15 @@ fn emit_branch_match_eval(
     has_disc: bool,
 ) {
     cg.line("_bm = false");
+    let norm_disc = ir.router.discriminator_normalize.as_ref();
     if has_disc && !branch.match_values.is_empty() {
         let vals: Vec<String> = branch
             .match_values
             .iter()
-            .map(|v| vrl_quote_str(v))
+            .map(|v| {
+                let eff = norm_disc.map(|n| n.apply_to_match_literal(v));
+                vrl_quote_str(eff.as_deref().unwrap_or(v.as_str()))
+            })
             .collect();
         cg.line(&format!(
             "if includes([{}], disc_val) {{ _bm = true }}",
@@ -5902,15 +6223,31 @@ fn emit_branch_match_eval(
             None => ("work".to_string(), false),
         };
 
+        let uses_disc_val = cond.field_path().is_none() && has_disc;
         match cond {
             BranchMatch::Equals { value, .. } => {
+                let eff = if uses_disc_val {
+                    norm_disc.map(|n| n.apply_to_match_literal(value))
+                } else {
+                    None
+                };
                 cg.line(&format!(
                     "if {target_var} == {} {{ _bm = true }}",
-                    vrl_quote_str(value)
+                    vrl_quote_str(eff.as_deref().unwrap_or(value.as_str()))
                 ));
             }
             BranchMatch::EqualsAny { values, .. } => {
-                let vals: Vec<String> = values.iter().map(|v| vrl_quote_str(v)).collect();
+                let vals: Vec<String> = values
+                    .iter()
+                    .map(|v| {
+                        let eff = if uses_disc_val {
+                            norm_disc.map(|n| n.apply_to_match_literal(v))
+                        } else {
+                            None
+                        };
+                        vrl_quote_str(eff.as_deref().unwrap_or(v.as_str()))
+                    })
+                    .collect();
                 cg.line(&format!(
                     "if includes([{}], {target_var}) {{ _bm = true }}",
                     vals.join(", ")
@@ -5920,6 +6257,12 @@ fn emit_branch_match_eval(
                 cg.line(&format!(
                     "if starts_with({target_var}, {}) {{ _bm = true }}",
                     vrl_quote_str(prefix)
+                ));
+            }
+            BranchMatch::EndsWith { suffix, .. } => {
+                cg.line(&format!(
+                    "if ends_with({target_var}, {}) {{ _bm = true }}",
+                    vrl_quote_str(suffix)
                 ));
             }
             BranchMatch::RegexMatch { pattern, .. } => {
@@ -6150,6 +6493,366 @@ pub fn compile_ir_to_vrl_with_branch_markers(
     Ok(compile_ir_to_vrl_inner(ir, contract, true)?.vrl)
 }
 
+fn emit_native_ocsf_passthrough_vrl(
+    cg: &mut Codegen<'_>,
+    ir: &OcsfParserIr,
+) -> CompiledVrlWithMetrics {
+    let parser_name_clean = ir.parser_name.replace('\n', " ");
+    let ocsf_ver_clean = ir.ocsf_version.replace('\n', " ");
+    let source_type_lit = vrl_quote_str(&ir.source_type);
+    let ocsf_ver_lit = vrl_quote_str(&ir.ocsf_version);
+    let product_name_lit = vrl_quote_str(if ir.product_name.trim().is_empty() {
+        &ir.source_type
+    } else {
+        &ir.product_name
+    });
+    let vendor_name_lit = vrl_quote_str(if ir.vendor_name.trim().is_empty() {
+        "OCSF"
+    } else {
+        &ir.vendor_name
+    });
+
+    cg.line(&format!(
+        "# Deterministically compiled by etch from OcsfParserIr: {parser_name_clean} (OCSF {ocsf_ver_clean}) [native-ocsf]"
+    ));
+    cg.line("raw_log = \"\"");
+    cg.line("p = {}");
+    cg.line("parse_ok = false");
+    // 1. Prefer JSON-encoded OCSF wrapped in `.message` (standard ingest envelope),
+    //    validating strict OCSF envelope bounds (1..=999_999, excluding reserved 2099).
+    cg.line("if is_string(.message) {");
+    cg.push_indent();
+    cg.line("raw_log = string!(.message)");
+    cg.line("if raw_log != \"\" {");
+    cg.push_indent();
+    cg.line("_parsed_json, _perr = parse_json(raw_log)");
+    cg.line("if _perr == null && is_object(_parsed_json) {");
+    cg.push_indent();
+    cg.line("_cand = object!(_parsed_json)");
+    cg.line("if is_integer(_cand.class_uid) && int!(_cand.class_uid) > 0 && int!(_cand.class_uid) <= 999999 && int!(_cand.class_uid) != 2099 && is_integer(_cand.category_uid) && int!(_cand.category_uid) > 0 && is_integer(_cand.type_uid) && int!(_cand.type_uid) > 0 && is_object(_cand.metadata) {");
+    cg.push_indent();
+    cg.line("p = _cand");
+    cg.line("parse_ok = true");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    // 2. Fall back to pre-parsed root OCSF JSON objects (including those carrying a human-readable
+    //    prose `.message` field like "Admin updated policy"!).
+    cg.line("if !parse_ok && is_object(.) && is_integer(.class_uid) && int!(.class_uid) > 0 && int!(.class_uid) <= 999999 && int!(.class_uid) != 2099 && is_integer(.category_uid) && int!(.category_uid) > 0 && is_integer(.type_uid) && int!(.type_uid) > 0 && is_object(.metadata) {");
+    cg.push_indent();
+    cg.line("p = object!(.)");
+    cg.line("raw_log = encode_json(.)");
+    cg.line("parse_ok = true");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if !parse_ok {");
+    cg.push_indent();
+    cg.line("if raw_log == \"\" && is_object(.) { raw_log = encode_json(.) }");
+    emit_base_event(cg, ir, false, false);
+    cg.line("return .");
+    cg.pop_indent();
+    cg.line("}");
+    let framing_vrl_bytes = cg.buf.len();
+    // Scrub reserved NanoSIEM internal root fields (aligned with `pipe.rs`) so untrusted payloads
+    // can NEVER inject tenant/enclave identity, parser-health flags, or deviation markers.
+    cg.line(". = filter(p) -> |_k, _v| { !starts_with(_k, \"_nano_\") && _k != \"_nano\" && _k != \"tenant_id\" && _k != \"nano_tenant_id\" && _k != \"enclave_id\" && _k != \"source_type\" && _k != \"deviation\" }");
+    // Validate & coerce core OCSF integer discriminators so non-integer / negative / out-of-enum
+    // values never slip through, bound `activity_id` to 0..=99 so `type_uid` can never collide
+    // across classes or overflow, and preserve valid per-class `status_id` ranges (`NAN-6226`).
+    cg.line("if !is_integer(.activity_id) || int!(.activity_id) < 0 || int!(.activity_id) > 99 {");
+    cg.push_indent();
+    cg.line("if is_string(.activity_id) {");
+    cg.push_indent();
+    cg.line("_act_i, _act_err = to_int(strip_whitespace(string!(.activity_id)))");
+    cg.line("if _act_err == null && _act_i >= 0 && _act_i <= 99 { .activity_id = _act_i } else { .activity_id = 99 }");
+    cg.pop_indent();
+    cg.line("} else { .activity_id = 99 }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line(".type_uid = int!(.class_uid) * 100 + int!(.activity_id)");
+    cg.line("if !is_integer(.severity_id) || !((int!(.severity_id) >= 0 && int!(.severity_id) <= 6) || int!(.severity_id) == 99) {");
+    cg.push_indent();
+    cg.line("if is_string(.severity_id) {");
+    cg.push_indent();
+    cg.line("_sev_i, _sev_err = to_int(strip_whitespace(string!(.severity_id)))");
+    cg.line("if _sev_err == null && ((_sev_i >= 0 && _sev_i <= 6) || _sev_i == 99) { .severity_id = _sev_i } else { .severity_id = 1 }");
+    cg.pop_indent();
+    cg.line("} else { .severity_id = 1 }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if exists(.status_id) && !is_null(.status_id) {");
+    cg.push_indent();
+    cg.line("_max_st = if (int!(.class_uid) >= 2002 && int!(.class_uid) <= 2008) || (int!(.class_uid) >= 7001 && int!(.class_uid) <= 7004) || int!(.class_uid) == 8001 { if int!(.class_uid) == 2005 { 5 } else { 6 } } else { 2 }");
+    cg.line("if !is_integer(.status_id) || !((int!(.status_id) >= 0 && int!(.status_id) <= _max_st) || int!(.status_id) == 99) {");
+    cg.push_indent();
+    cg.line("if is_string(.status_id) {");
+    cg.push_indent();
+    cg.line("_st_i, _st_err = to_int(strip_whitespace(string!(.status_id)))");
+    cg.line("if _st_err == null && ((_st_i >= 0 && _st_i <= _max_st) || _st_i == 99) { .status_id = _st_i } else { del(.status_id) }");
+    cg.pop_indent();
+    cg.line("} else { del(.status_id) }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    // Normalize epoch ns / us / ms / sec (int, float, numeric string) or RFC3339 -> epoch ms;
+    // reject bogus small integers (< 1e9 sec) by falling back cleanly to `now()`.
+    cg.line("_t_ms = 0");
+    cg.line("if is_integer(.time) {");
+    cg.push_indent();
+    cg.line("_ti = int!(.time)");
+    cg.line("if _ti >= 1000000000000000000 { _t_ms = to_int(floor(_ti / 1000000)) } else if _ti >= 1000000000000000 { _t_ms = to_int(floor(_ti / 1000)) } else if _ti >= 1000000000000 { _t_ms = _ti } else if _ti >= 1000000000 { _t_ms = _ti * 1000 }");
+    cg.pop_indent();
+    cg.line("} else if is_float(.time) {");
+    cg.push_indent();
+    cg.line("_tf = float!(.time)");
+    cg.line("if _tf >= 1000000000000000000.0 { _t_ms = to_int(floor(_tf / 1000000.0)) } else if _tf >= 1000000000000000.0 { _t_ms = to_int(floor(_tf / 1000.0)) } else if _tf >= 1000000000000.0 { _t_ms = to_int(_tf) } else if _tf >= 1000000000.0 { _t_ms = to_int(_tf * 1000.0) }");
+    cg.pop_indent();
+    cg.line("} else if is_string(.time) {");
+    cg.push_indent();
+    cg.line("_ts_str = strip_whitespace(string!(.time))");
+    cg.line("_ti, _ti_err = to_int(_ts_str)");
+    cg.line("if _ti_err == null && _ti > 0 {");
+    cg.push_indent();
+    cg.line("if _ti >= 1000000000000000000 { _t_ms = to_int(floor(_ti / 1000000)) } else if _ti >= 1000000000000000 { _t_ms = to_int(floor(_ti / 1000)) } else if _ti >= 1000000000000 { _t_ms = _ti } else if _ti >= 1000000000 { _t_ms = _ti * 1000 }");
+    cg.pop_indent();
+    cg.line("} else {");
+    cg.push_indent();
+    cg.line("_tp, _tp_err = parse_timestamp(_ts_str, \"%+\")");
+    cg.line("if _tp_err == null { _t_ms = to_unix_timestamp(_tp, unit: \"milliseconds\") }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if _t_ms <= 0 { _t_ms = to_unix_timestamp(now(), unit: \"milliseconds\") }");
+    cg.line(".time = _t_ms");
+    // Scrub reserved platform `metadata.*` identity keys (aligned with `pipe.rs`) and
+    // unconditionally assert authoritative `version` + `log_source`.
+    cg.line("if is_object(.metadata) { .metadata = filter(object!(.metadata)) -> |_k, _v| { !starts_with(_k, \"_nano_\") && _k != \"tenant_id\" && _k != \"tenant_uid\" && _k != \"nano_credential_id\" && _k != \"nano_input\" } } else { .metadata = {} }");
+    cg.line(&format!(".metadata.version = {ocsf_ver_lit}"));
+    cg.line(&format!(".metadata.log_source = {source_type_lit}"));
+    cg.line("if !is_string(.metadata.uid) || strip_whitespace(string!(.metadata.uid)) == \"\" { .metadata.uid = uuid_v4() }");
+    cg.line(&format!(
+        "if !is_object(.metadata.product) {{ .metadata.product = {{ \"name\": {product_name_lit}, \"vendor_name\": {vendor_name_lit} }} }}"
+    ));
+    cg.line(&format!(
+        "if (!is_string(.metadata.product.name) || strip_whitespace(string!(.metadata.product.name)) == \"\") && (!is_string(.metadata.product.uid) || strip_whitespace(string!(.metadata.product.uid)) == \"\") {{ .metadata.product.name = {product_name_lit} }}"
+    ));
+    // Reconcile `metadata.profiles` dynamically from the active OCSF contract's `valid_profiles()`
+    // so both OCSF 1.9.0 and 1.10.0 native feeds infer only profiles valid in that schema version
+    // (`NAN-6226`).
+    let mut valid_profiles: Vec<&str> = cg.contract.valid_profiles();
+    valid_profiles.sort_unstable();
+    valid_profiles.dedup();
+    let known_profs_vrl = valid_profiles
+        .iter()
+        .map(|p| vrl_quote_str(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let has_prof = |name: &str| valid_profiles.binary_search(&name).is_ok();
+    cg.line(&format!("_known_profs = [{known_profs_vrl}]"));
+    cg.line("_profs = []");
+    cg.line("if is_array(.metadata.profiles) { for_each(array!(.metadata.profiles)) -> |_pi, _pv| { if is_string(_pv) && includes(_known_profs, string!(_pv)) && !includes(_profs, string!(_pv)) { _profs = push(_profs, string!(_pv)) } } }");
+    if has_prof("cloud") {
+        cg.line("if exists(.cloud) && !is_null(.cloud) && !includes(_profs, \"cloud\") { _profs = push(_profs, \"cloud\") }");
+        cg.line(&format!(
+            "if is_object(.cloud) && (!is_string(.cloud.provider) || strip_whitespace(string!(.cloud.provider)) == \"\") {{ .cloud.provider = {vendor_name_lit} }}"
+        ));
+        cg.line(&format!(
+            "if exists(.api) && !is_null(.api) && int!(.class_uid) != 6003 {{ if !includes(_profs, \"cloud\") {{ _profs = push(_profs, \"cloud\") }}; if !is_object(.cloud) {{ .cloud = {{ \"provider\": {vendor_name_lit} }} }} }}"
+        ));
+    }
+    if has_prof("host") {
+        cg.line("if exists(.device) && !is_null(.device) && !includes(_profs, \"host\") { _profs = push(_profs, \"host\") }");
+    }
+    cg.line("if is_object(.device) && (!is_integer(.device.type_id) || !((int!(.device.type_id) >= 0 && int!(.device.type_id) <= 15) || int!(.device.type_id) == 99)) { .device.type_id = 0 }");
+    if has_prof("datetime") {
+        cg.line("if ((exists(.time_dt) && !is_null(.time_dt)) || (exists(.start_time_dt) && !is_null(.start_time_dt)) || (exists(.end_time_dt) && !is_null(.end_time_dt))) && !includes(_profs, \"datetime\") { _profs = push(_profs, \"datetime\") }");
+    }
+    // NAN-6256: Never emit `risk_score <= 0` goose-eggs on pass-through OCSF events (delete
+    // before `security_control` profile inference so zero-score rows don't add spurious profiles).
+    // Preserve positive numeric strings (e.g. `"75"` -> `75`), drop `<= 0`/null/invalid, and scrub
+    // nested `*.risk_score` (e.g. `osint[].risk_score`) outside `unmapped` and `raw_data`.
+    cg.line("if exists(.risk_score) { if is_integer(.risk_score) { if int!(.risk_score) <= 0 { del(.risk_score) } } else if is_float(.risk_score) { _rs_i = to_int(float!(.risk_score)); if _rs_i > 0 { .risk_score = _rs_i } else { del(.risk_score) } } else if is_string(.risk_score) { _rs_s = strip_whitespace(string!(.risk_score)); _rs_i, _rs_e = to_int(_rs_s); if _rs_e != null { _rs_f, _rs_fe = to_float(_rs_s); if _rs_fe == null { _rs_i = to_int(_rs_f); _rs_e = null } }; if _rs_e == null && _rs_i > 0 { .risk_score = _rs_i } else { del(.risk_score) } } else { del(.risk_score) } }");
+    cg.line("_rs_root = object!(.)");
+    cg.line("for_each(_rs_root) -> |_rk, _rv| {");
+    cg.push_indent();
+    cg.line("if _rk != \"unmapped\" && _rk != \"raw_data\" {");
+    cg.push_indent();
+    cg.line("if is_object(_rv) {");
+    cg.push_indent();
+    cg.line("_ro_rs = object!(_rv)");
+    cg.line("if exists(_ro_rs.risk_score) { if is_integer(_ro_rs.risk_score) { if int!(_ro_rs.risk_score) <= 0 { del(_ro_rs.risk_score) } } else if is_float(_ro_rs.risk_score) { _nrs = to_int(float!(_ro_rs.risk_score)); if _nrs > 0 { _ro_rs.risk_score = _nrs } else { del(_ro_rs.risk_score) } } else if is_string(_ro_rs.risk_score) { _nrss = strip_whitespace(string!(_ro_rs.risk_score)); _nrs, _nrse = to_int(_nrss); if _nrse != null { _nrsf, _nrsfe = to_float(_nrss); if _nrsfe == null { _nrs = to_int(_nrsf); _nrse = null } }; if _nrse == null && _nrs > 0 { _ro_rs.risk_score = _nrs } else { del(_ro_rs.risk_score) } } else { del(_ro_rs.risk_score) }; . = set!(., [_rk], _ro_rs) }");
+    cg.pop_indent();
+    cg.line("} else if is_array(_rv) {");
+    cg.push_indent();
+    cg.line("_ra_changed = false");
+    cg.line("_ra_clean = []");
+    cg.line("for_each(array!(_rv)) -> |_rai, _rae| {");
+    cg.push_indent();
+    cg.line("if is_object(_rae) {");
+    cg.push_indent();
+    cg.line("_rao = object!(_rae)");
+    cg.line("if exists(_rao.risk_score) { _ra_changed = true; if is_integer(_rao.risk_score) { if int!(_rao.risk_score) <= 0 { del(_rao.risk_score) } } else if is_float(_rao.risk_score) { _nrs = to_int(float!(_rao.risk_score)); if _nrs > 0 { _rao.risk_score = _nrs } else { del(_rao.risk_score) } } else if is_string(_rao.risk_score) { _nrss = strip_whitespace(string!(_rao.risk_score)); _nrs, _nrse = to_int(_nrss); if _nrse != null { _nrsf, _nrsfe = to_float(_nrss); if _nrsfe == null { _nrs = to_int(_nrsf); _nrse = null } }; if _nrse == null && _nrs > 0 { _rao.risk_score = _nrs } else { del(_rao.risk_score) } } else { del(_rao.risk_score) } }");
+    cg.line("_ra_clean = push(_ra_clean, _rao)");
+    cg.pop_indent();
+    cg.line("} else { _ra_clean = push(_ra_clean, _rae) }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if _ra_changed { . = set!(., [_rk], _ra_clean) }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    if has_prof("security_control") {
+        cg.line("if ((exists(.action_id) && !is_null(.action_id)) || (exists(.disposition_id) && !is_null(.disposition_id)) || (exists(.policy) && !is_null(.policy)) || (exists(.firewall_rule) && !is_null(.firewall_rule)) || (exists(.is_alert) && !is_null(.is_alert)) || (exists(.malware) && !is_null(.malware)) || (exists(.attacks) && !is_null(.attacks)) || (exists(.risk_score) && !is_null(.risk_score)) || (exists(.risk_level_id) && !is_null(.risk_level_id))) && !includes(_profs, \"security_control\") { _profs = push(_profs, \"security_control\") }");
+    }
+    if has_prof("network_proxy") {
+        cg.line("if ((exists(.proxy_endpoint) && !is_null(.proxy_endpoint)) || (exists(.proxy_http_request) && !is_null(.proxy_http_request)) || (exists(.proxy_http_response) && !is_null(.proxy_http_response)) || (exists(.proxy_connection_info) && !is_null(.proxy_connection_info))) && !includes(_profs, \"network_proxy\") { _profs = push(_profs, \"network_proxy\") }");
+    }
+    if has_prof("osint") {
+        cg.line("if exists(.osint) && !is_null(.osint) && !includes(_profs, \"osint\") { _profs = push(_profs, \"osint\") }");
+    }
+    if has_prof("trace") {
+        cg.line("if exists(.trace) && !is_null(.trace) && !includes(_profs, \"trace\") { _profs = push(_profs, \"trace\") }");
+    }
+    if has_prof("ai_operation") {
+        cg.line("if ((exists(.ai_model) && !is_null(.ai_model)) || (exists(.ai_agent) && !is_null(.ai_agent)) || (exists(.delegation) && !is_null(.delegation))) && !includes(_profs, \"ai_operation\") { _profs = push(_profs, \"ai_operation\") }");
+    }
+    if has_prof("load_balancer") {
+        cg.line("if exists(.load_balancer) && !is_null(.load_balancer) && !includes(_profs, \"load_balancer\") { _profs = push(_profs, \"load_balancer\") }");
+    }
+    if has_prof("physical_site") {
+        cg.line("if exists(.physical_site) && !is_null(.physical_site) && !includes(_profs, \"physical_site\") { _profs = push(_profs, \"physical_site\") }");
+    }
+    if has_prof("record_integrity") {
+        cg.line("if exists(.attestation_list) && !is_null(.attestation_list) && !includes(_profs, \"record_integrity\") { _profs = push(_profs, \"record_integrity\") }");
+    }
+    cg.line("if length(_profs) > 0 { .metadata.profiles = _profs } else { del(.metadata.profiles) }");
+    // Sanitize common strict-regex OCSF scalar attributes (`ip_t`, `email_t`) so empty strings,
+    // X-Forwarded-For chains, or placeholder tokens never trip Gate 3 `type_regex_mismatch`.
+    for ep in [".src_endpoint", ".dst_endpoint", ".device"] {
+        cg.line(&format!("if is_object({ep}) && is_string({ep}.ip) {{"));
+        cg.push_indent();
+        cg.line(&format!("_ep_ip = strip_whitespace(string!({ep}.ip))"));
+        cg.line("if contains(_ep_ip, \",\") { _ep_parts = split(_ep_ip, \",\", limit: 2); _ep_ip = strip_whitespace(string!(_ep_parts[0])) }");
+        cg.line("if starts_with(downcase(_ep_ip), \"::ffff:\") && is_ipv4(slice!(_ep_ip, 7)) { _ep_ip = slice!(_ep_ip, 7) }");
+        cg.line(&format!("if _ep_ip != \"\" && (is_ipv4(_ep_ip) || is_ipv6(_ep_ip)) {{ {ep}.ip = downcase(_ep_ip) }} else {{ del({ep}.ip) }}"));
+        cg.pop_indent();
+        cg.line("}");
+    }
+    // Enforce `device` `at_least_one` AFTER `.device.ip` sanitization so deleting an invalid IP
+    // can never leave `.device` without an identifier while preserving cloud/interface IDs.
+    cg.line("if is_object(.device) && (!is_string(.device.hostname) || strip_whitespace(string!(.device.hostname)) == \"\") && (!is_string(.device.ip) || strip_whitespace(string!(.device.ip)) == \"\") && (!is_string(.device.name) || strip_whitespace(string!(.device.name)) == \"\") && (!is_string(.device.uid) || strip_whitespace(string!(.device.uid)) == \"\") && (!is_string(.device.mac) || strip_whitespace(string!(.device.mac)) == \"\") && (!is_string(.device.instance_uid) || strip_whitespace(string!(.device.instance_uid)) == \"\") && (!is_string(.device.interface_uid) || strip_whitespace(string!(.device.interface_uid)) == \"\") && (!is_string(.device.interface_name) || strip_whitespace(string!(.device.interface_name)) == \"\") { .device.name = \"unknown\" }");
+    for u_path in [".actor.user", ".user"] {
+        cg.line(&format!("if is_object({u_path}) {{"));
+        cg.push_indent();
+        cg.line(&format!("if is_string({u_path}.email_addr) {{ _em = strip_whitespace(string!({u_path}.email_addr)); if _em == \"\" || !match(_em, r'^[A-Za-z0-9!#$%&\\x27*+/=?^_`{{|}}~.-]+@[A-Za-z0-9-]+\\.[A-Za-z0-9-.]+$') {{ del({u_path}.email_addr) }} else {{ {u_path}.email_addr = _em }} }}"));
+        cg.line(&format!("if (!is_string({u_path}.name) || strip_whitespace(string!({u_path}.name)) == \"\") && (!is_string({u_path}.uid) || strip_whitespace(string!({u_path}.uid)) == \"\") && !is_object({u_path}.account) {{ if is_string({u_path}.email_addr) {{ {u_path}.name = {u_path}.email_addr }} else {{ {u_path}.name = \"unknown\" }} }}"));
+        cg.pop_indent();
+        cg.line("}");
+    }
+    // Enforce `resource_details` `at_least_one: [name, uid]` on `resources[]` items.
+    cg.line("if is_array(.resources) {");
+    cg.push_indent();
+    cg.line("_res_clean = []");
+    cg.line("for_each(array!(.resources)) -> |_ri, _rv| {");
+    cg.push_indent();
+    cg.line("if is_object(_rv) {");
+    cg.push_indent();
+    cg.line("_ro = object!(_rv)");
+    cg.line("if (!is_string(_ro.name) || strip_whitespace(string!(_ro.name)) == \"\") && (!is_string(_ro.uid) || strip_whitespace(string!(_ro.uid)) == \"\") { _ro.name = if is_string(_ro.type) && strip_whitespace(string!(_ro.type)) != \"\" { string!(_ro.type) } else { \"unknown\" } }");
+    cg.line("_res_clean = push(_res_clean, _ro)");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if length(_res_clean) > 0 { .resources = _res_clean } else { del(.resources) }");
+    cg.pop_indent();
+    cg.line("}");
+    // Enforce required OCSF object & `at_least_one` fallbacks for common native audit/auth/app
+    // classes (e.g. server/cron `ops_platform_audit` 6003 events lacking client IP `src_endpoint`).
+    cg.line("if int!(.class_uid) == 6003 {");
+    cg.push_indent();
+    cg.line("if !is_object(.src_endpoint) { .src_endpoint = {} }");
+    cg.line(&format!(
+        "if (!is_string(.src_endpoint.ip) || strip_whitespace(string!(.src_endpoint.ip)) == \"\") && (!is_string(.src_endpoint.mac) || strip_whitespace(string!(.src_endpoint.mac)) == \"\") && (!is_string(.src_endpoint.uid) || strip_whitespace(string!(.src_endpoint.uid)) == \"\") && (!is_string(.src_endpoint.name) || strip_whitespace(string!(.src_endpoint.name)) == \"\") && (!is_string(.src_endpoint.hostname) || strip_whitespace(string!(.src_endpoint.hostname)) == \"\") && (!is_string(.src_endpoint.svc_name) || strip_whitespace(string!(.src_endpoint.svc_name)) == \"\") && (!is_string(.src_endpoint.instance_uid) || strip_whitespace(string!(.src_endpoint.instance_uid)) == \"\") && (!is_string(.src_endpoint.interface_uid) || strip_whitespace(string!(.src_endpoint.interface_uid)) == \"\") && (!is_string(.src_endpoint.interface_name) || strip_whitespace(string!(.src_endpoint.interface_name)) == \"\") && (!is_string(.src_endpoint.domain) || strip_whitespace(string!(.src_endpoint.domain)) == \"\") {{ .src_endpoint.svc_name = {product_name_lit} }}"
+    ));
+    cg.line("if !is_object(.actor) { .actor = {} }");
+    cg.line(&format!(
+        "if !is_object(.actor.user) && !is_object(.actor.process) && !is_object(.actor.iam_role) && !is_object(.actor.session) && !is_object(.actor.application) && (!is_string(.actor.invoked_by) || strip_whitespace(string!(.actor.invoked_by)) == \"\") && (!is_string(.actor.app_name) || strip_whitespace(string!(.actor.app_name)) == \"\") && (!is_string(.actor.app_uid) || strip_whitespace(string!(.actor.app_uid)) == \"\") {{ .actor.app_name = {product_name_lit} }}"
+    ));
+    cg.line("if !is_object(.api) { .api = {} }");
+    cg.line("if !is_string(.api.operation) || strip_whitespace(string!(.api.operation)) == \"\" { .api.operation = \"unknown\" }");
+    cg.pop_indent();
+    cg.line("} else if int!(.class_uid) == 3002 {");
+    cg.push_indent();
+    cg.line("if !is_object(.user) { .user = { \"name\": \"unknown\" } }");
+    cg.line(&format!(
+        "if !is_object(.service) && !is_object(.dst_endpoint) {{ .service = {{ \"name\": {product_name_lit} }} }}"
+    ));
+    cg.pop_indent();
+    cg.line("} else if int!(.class_uid) == 3001 || int!(.class_uid) == 3005 {");
+    cg.push_indent();
+    cg.line("if !is_object(.user) { .user = { \"name\": \"unknown\" } }");
+    cg.pop_indent();
+    cg.line("} else if int!(.class_uid) == 6002 {");
+    cg.push_indent();
+    cg.line(&format!(
+        "if !is_object(.app) && !is_object(.application) {{ .application = {{ \"name\": {product_name_lit} }} }}"
+    ));
+    cg.pop_indent();
+    cg.line("}");
+    // Normalize non-string `message` and non-object `unmapped`, and scrub reserved `unmapped._nano_*`
+    // (including `_nano_replay`!) and parser-health markers so untrusted native OCSF events can
+    // NEVER evade Tier-1 detections or spoof fallback flags.
+    cg.line("if exists(.message) && !is_null(.message) && !is_string(.message) { .message = encode_json(.message) }");
+    cg.line("if exists(.unmapped) && is_null(.unmapped) { del(.unmapped) } else if exists(.unmapped) && !is_object(.unmapped) { .unmapped = { \"value\": .unmapped } }");
+    cg.line("if is_object(.unmapped) {");
+    cg.push_indent();
+    cg.line(".unmapped = filter(object!(.unmapped)) -> |_k, _v| { !starts_with(_k, \"_nano_\") && _k != \"parse_fallback\" && _k != \"parse_error\" && _k != \"parse_failure\" }");
+    cg.line("if .unmapped == {} { del(.unmapped) }");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if !is_string(.raw_data) || strip_whitespace(string!(.raw_data)) == \"\" { .raw_data = raw_log }");
+    if cg.branch_markers {
+        cg.line(&format!(".{BRANCH_MARKER_KEY} = 0"));
+    }
+
+    let vrl = std::mem::take(&mut cg.buf);
+    let vrl_bytes = vrl.len();
+    let branch_name = ir
+        .router
+        .branches
+        .first()
+        .map(|b| b.name.clone())
+        .unwrap_or_else(|| "native_ocsf_passthrough".to_string());
+    let branch_class = ir
+        .router
+        .branches
+        .first()
+        .map(|b| b.class_uid)
+        .unwrap_or(6003);
+    CompiledVrlWithMetrics {
+        vrl,
+        vrl_bytes,
+        vrl_byte_limit: crate::verifier::MAX_SAFE_VRL_SOURCE_BYTES,
+        framing_vrl_bytes,
+        branch_vrl_bytes: vec![BranchVrlSize {
+            name: branch_name,
+            class_uid: branch_class,
+            bytes: vrl_bytes.saturating_sub(framing_vrl_bytes),
+        }],
+    }
+}
+
 fn compile_ir_to_vrl_inner(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
@@ -6161,6 +6864,9 @@ fn compile_ir_to_vrl_inner(
 
     let mut cg = Codegen::new(contract);
     cg.branch_markers = branch_markers;
+    if matches!(ir.framing.format, DetectedFormat::NativeOcsf) {
+        return Ok(emit_native_ocsf_passthrough_vrl(&mut cg, ir));
+    }
     cg.line(&format!(
         "# Deterministically compiled by etch from OcsfParserIr: {} (OCSF {})",
         ir.parser_name.replace('\n', " "),
@@ -6175,43 +6881,18 @@ fn compile_ir_to_vrl_inner(
     // nested `IfStatement::type_info` re-evaluation multiplier.
     cg.line("if !parse_ok {");
     cg.push_indent();
-    emit_base_event(&mut cg, ir, false);
+    emit_base_event(&mut cg, ir, false, false);
     cg.line("return .");
     cg.pop_indent();
     cg.line("}");
 
+    // Never runs: the block above returned. It only makes `p`'s static type an object with fields
+    // of any type, as `get!` results are, so that direct paths type-check the same whichever
+    // framing filled `p` (`parse_regex` and `parse_apache_log` give it exact field types).
+    cg.line("if !parse_ok { p = object!(get!({}, [])) }");
+
     // Hoist KvArrayLookup indexing once per unique (array_path, key_field, value_field)
     emit_hoisted_kv_indexes(&mut cg, ir);
-
-    // Hoist shared branch timestamp parsing once when >= 2 branches use the identical `time` op
-    // (cuts duplicate 60-line ParseTimestamp compilation on multi-branch XML/EDR/firewall feeds).
-    let hoisted_time: Option<TransformOp> = if ir.router.branches.len() >= 2 {
-        let mut best_t: Option<(&TransformOp, usize)> = None;
-        for b in &ir.router.branches {
-            if let Some(t) = &b.time {
-                let cnt = ir
-                    .router
-                    .branches
-                    .iter()
-                    .filter(|other| other.time.as_ref() == Some(t))
-                    .count();
-                if cnt >= 2 && best_t.is_none_or(|(_, bc)| cnt > bc) {
-                    best_t = Some((t, cnt));
-                }
-            }
-        }
-        best_t.map(|(t, _)| t.clone())
-    } else {
-        None
-    };
-    if let Some(ref ht) = hoisted_time {
-        cg.line("_hoisted_time_ms = 0");
-        cg.emit_event_time_ms(
-            "_hoisted_time_ms",
-            ht,
-            ir.framing.envelope == EnvelopeKind::SyslogPrefix,
-        );
-    }
 
     let has_disc = ir.router.discriminator_path.is_some();
     let matched: Vec<&BranchSpec> = ir
@@ -6233,6 +6914,48 @@ fn compile_ir_to_vrl_inner(
                 .iter()
                 .any(|b| !b.match_conditions.is_empty()));
 
+    // Hoist shared branch timestamp parsing once when >= 2 branches share the identical `time` op
+    // (cuts duplicate 60-line ParseTimestamp compilation on multi-branch XML/EDR/firewall feeds),
+    // OR whenever the router emits a Base Event fallback (`use_router && default_branch.is_none()`)
+    // and at least one matched branch specifies `b.time` so unmatched events retain real event time.
+    let needs_router_fallback = use_router && default_branch.is_none();
+    let min_hoist_count = if needs_router_fallback { 1 } else { 2 };
+    let hoisted_time: Option<TransformOp> =
+        if ir.router.branches.len() >= 2 || needs_router_fallback {
+            let mut best_t: Option<(&TransformOp, usize, String)> = None;
+            for b in &ir.router.branches {
+                if let Some(t) = &b.time {
+                    let cnt = ir
+                        .router
+                        .branches
+                        .iter()
+                        .filter(|other| other.time.as_ref() == Some(t))
+                        .count();
+                    if cnt >= min_hoist_count {
+                        let key = serde_json::to_string(t).unwrap_or_default();
+                        let better = match &best_t {
+                            None => true,
+                            Some((_, bc, bkey)) => cnt > *bc || (cnt == *bc && key < *bkey),
+                        };
+                        if better {
+                            best_t = Some((t, cnt, key));
+                        }
+                    }
+                }
+            }
+            best_t.map(|(t, _, _)| t.clone())
+        } else {
+            None
+        };
+    if let Some(ref ht) = hoisted_time {
+        cg.line("_hoisted_time_ms = 0");
+        cg.emit_event_time_ms(
+            "_hoisted_time_ms",
+            ht,
+            ir.framing.envelope == EnvelopeKind::SyslogPrefix,
+        );
+    }
+
     let mut branch_vrl_bytes: Vec<BranchVrlSize> = Vec::new();
     let framing_vrl_bytes: usize;
 
@@ -6244,6 +6967,9 @@ fn compile_ir_to_vrl_inner(
             }
             let disc_val = cg.emit_to_string("_disc_raw", VrlKind::Any);
             cg.line(&format!("disc_val = {disc_val}"));
+            if let Some(norm) = &ir.router.discriminator_normalize {
+                emit_discriminator_normalize(&mut cg, norm);
+            }
         }
 
         let pure_exact_disc_router = has_disc
@@ -6263,7 +6989,14 @@ fn compile_ir_to_vrl_inner(
             let mut unique_branches: Vec<&BranchSpec> = Vec::new();
             let mut body_key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
             let mut route_map: BTreeMap<String, usize> = BTreeMap::new();
+            let mut marker_map: BTreeMap<String, usize> = BTreeMap::new();
             for branch in &matched {
+                let orig_branch_idx = ir
+                    .router
+                    .branches
+                    .iter()
+                    .position(|b| std::ptr::eq(b, *branch))
+                    .unwrap_or(usize::MAX);
                 let body_key = serde_json::to_string(&(
                     branch.class_uid,
                     &branch.class_name,
@@ -6277,14 +7010,6 @@ fn compile_ir_to_vrl_inner(
                     &branch.explicit_profiles,
                 ))
                 .unwrap_or_default();
-                // Marker builds give every branch its own body so each output names the branch
-                // that routing actually chose (same routing: values still go to the first branch
-                // that declares them).
-                let body_key = if cg.branch_markers {
-                    format!("{body_key}#{}", unique_branches.len())
-                } else {
-                    body_key
-                };
                 let u_idx = if let Some(&idx) = body_key_to_idx.get(&body_key) {
                     idx
                 } else {
@@ -6293,17 +7018,35 @@ fn compile_ir_to_vrl_inner(
                     body_key_to_idx.insert(body_key, idx);
                     idx
                 };
+                let norm_key = |raw_k: &str| -> String {
+                    match &ir.router.discriminator_normalize {
+                        Some(norm) => norm.apply_to_match_literal(raw_k),
+                        None => raw_k.to_string(),
+                    }
+                };
                 for mv in &branch.match_values {
-                    route_map.entry(mv.clone()).or_insert(u_idx);
+                    let nk = norm_key(mv);
+                    route_map.entry(nk.clone()).or_insert(u_idx);
+                    if cg.branch_markers {
+                        marker_map.entry(nk).or_insert(orig_branch_idx);
+                    }
                 }
                 for cond in &branch.match_conditions {
                     match cond {
                         BranchMatch::Equals { value, .. } => {
-                            route_map.entry(value.clone()).or_insert(u_idx);
+                            let nk = norm_key(value);
+                            route_map.entry(nk.clone()).or_insert(u_idx);
+                            if cg.branch_markers {
+                                marker_map.entry(nk).or_insert(orig_branch_idx);
+                            }
                         }
                         BranchMatch::EqualsAny { values, .. } => {
                             for v in values {
-                                route_map.entry(v.clone()).or_insert(u_idx);
+                                let nk = norm_key(v);
+                                route_map.entry(nk.clone()).or_insert(u_idx);
+                                if cg.branch_markers {
+                                    marker_map.entry(nk).or_insert(orig_branch_idx);
+                                }
                             }
                         }
                         _ => {}
@@ -6317,12 +7060,26 @@ fn compile_ir_to_vrl_inner(
             cg.line(&format!("_disc_routes = {{ {} }}", pairs.join(", ")));
             cg.line("_route_idx = null");
             cg.line("if disc_val != \"\" { _route_idx = get!(_disc_routes, [disc_val]) }");
+            if cg.branch_markers {
+                let mpairs: Vec<String> = marker_map
+                    .iter()
+                    .map(|(k, v)| format!("{}: {v}", vrl_quote_str(k)))
+                    .collect();
+                cg.line(&format!("_disc_markers = {{ {} }}", mpairs.join(", ")));
+                cg.line("_marker_idx = null");
+                cg.line("if disc_val != \"\" { _marker_idx = get!(_disc_markers, [disc_val]) }");
+            }
             framing_vrl_bytes = cg.buf.len();
             for (b_idx, branch) in unique_branches.iter().enumerate() {
                 let start = cg.buf.len();
                 cg.line(&format!("if _route_idx == {b_idx} {{"));
                 cg.push_indent();
-                emit_branch(&mut cg, ir, branch, hoisted_time.as_ref());
+                emit_branch(&mut cg, ir, branch, hoisted_time.as_ref(), false);
+                if cg.branch_markers {
+                    cg.line(&format!(
+                        "if _marker_idx != null {{ .{BRANCH_MARKER_KEY} = _marker_idx }}"
+                    ));
+                }
                 cg.line("return .");
                 cg.pop_indent();
                 cg.line("}");
@@ -6334,23 +7091,25 @@ fn compile_ir_to_vrl_inner(
             }
             if let Some(def) = default_branch {
                 let start = cg.buf.len();
-                emit_branch(&mut cg, ir, def, hoisted_time.as_ref());
+                let emit_m = cg.branch_markers;
+                emit_branch(&mut cg, ir, def, hoisted_time.as_ref(), emit_m);
                 branch_vrl_bytes.push(BranchVrlSize {
                     name: def.name.clone(),
                     class_uid: def.class_uid,
                     bytes: cg.buf.len().saturating_sub(start),
                 });
             } else {
-                emit_base_event(&mut cg, ir, true);
+                emit_base_event(&mut cg, ir, true, hoisted_time.is_some());
             }
         } else {
             framing_vrl_bytes = cg.buf.len();
+            let emit_m = cg.branch_markers;
             for branch in &matched {
                 let start = cg.buf.len();
                 emit_branch_match_eval(&mut cg, ir, branch, has_disc);
                 cg.line("if _bm {");
                 cg.push_indent();
-                emit_branch(&mut cg, ir, branch, hoisted_time.as_ref());
+                emit_branch(&mut cg, ir, branch, hoisted_time.as_ref(), emit_m);
                 cg.line("return .");
                 cg.pop_indent();
                 cg.line("}");
@@ -6362,21 +7121,22 @@ fn compile_ir_to_vrl_inner(
             }
             if let Some(def) = default_branch {
                 let start = cg.buf.len();
-                emit_branch(&mut cg, ir, def, hoisted_time.as_ref());
+                emit_branch(&mut cg, ir, def, hoisted_time.as_ref(), emit_m);
                 branch_vrl_bytes.push(BranchVrlSize {
                     name: def.name.clone(),
                     class_uid: def.class_uid,
                     bytes: cg.buf.len().saturating_sub(start),
                 });
             } else {
-                emit_base_event(&mut cg, ir, true);
+                emit_base_event(&mut cg, ir, true, hoisted_time.is_some());
             }
         }
     } else {
         framing_vrl_bytes = cg.buf.len();
         let branch = &ir.router.branches[0];
         let start = cg.buf.len();
-        emit_branch(&mut cg, ir, branch, hoisted_time.as_ref());
+        let emit_m = cg.branch_markers;
+        emit_branch(&mut cg, ir, branch, hoisted_time.as_ref(), emit_m);
         branch_vrl_bytes.push(BranchVrlSize {
             name: branch.name.clone(),
             class_uid: branch.class_uid,
@@ -7197,7 +7957,7 @@ pub fn sanitize_and_revalidate_golden_samples(
     parser_vrl: &str,
     contract: &OcsfContract,
 ) -> Vec<crate::ir::GoldenSample> {
-    let Ok(compiled) = crate::verifier::compile_vrl_safe(parser_vrl) else {
+    let Ok(compiled) = crate::verifier::compile_vrl_shared(parser_vrl) else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
@@ -7212,6 +7972,9 @@ pub fn sanitize_and_revalidate_golden_samples(
         else {
             continue;
         };
+        if crate::verifier::has_truthy_parse_fallback(&parsed_out) {
+            continue;
+        }
         let actual_class = parsed_out.get("class_uid").and_then(Value::as_u64);
         if actual_class != Some(u64::from(g.expect_class_uid)) {
             continue;
@@ -7379,62 +8142,118 @@ pub fn sanitize_parser_yaml_goldens(
 
 /// Default floor for embedded golden samples persisted in `parser.yaml` for cold replay.
 pub const DEFAULT_EMBEDDED_GOLDEN_CAP: usize = 12;
-/// Maximum number of embedded golden samples persisted in `parser.yaml` (matches max 64 IR branches).
-pub const MAX_EMBEDDED_GOLDEN_CAP: usize = 64;
+/// Maximum number of embedded golden samples persisted in `parser.yaml` (matches max 256 IR branches).
+pub const MAX_EMBEDDED_GOLDEN_CAP: usize = 256;
+/// Maximum cumulative raw payload bytes across embedded golden samples persisted in `parser.yaml` (256 KiB).
+pub const MAX_EMBEDDED_GOLDEN_TOTAL_BYTES: usize = 256 * 1024;
 
 /// Recommended embedded golden sample cap for an IR parser with `ir_branch_count` branches:
-/// `max(12, min(ir_branch_count, 64))` so every branch (up to 64) can carry at least one golden.
+/// `max(12, min(ir_branch_count, 256))` so every branch (up to 256) can carry at least one golden.
 pub fn recommended_embedded_golden_cap(ir_branch_count: usize) -> usize {
-    ir_branch_count
-        .min(MAX_EMBEDDED_GOLDEN_CAP)
-        .max(DEFAULT_EMBEDDED_GOLDEN_CAP)
+    ir_branch_count.clamp(DEFAULT_EMBEDDED_GOLDEN_CAP, MAX_EMBEDDED_GOLDEN_CAP)
+}
+
+pub(crate) fn bound_goldens_by_count_and_bytes(
+    mut goldens: Vec<crate::ir::GoldenSample>,
+    cap: usize,
+    max_total_bytes: usize,
+) -> Vec<crate::ir::GoldenSample> {
+    // Prefer compact goldens first (stable sort preserves original order on ties) so oversized
+    // payloads never starve remaining golden slots under `max_total_bytes`.
+    goldens.retain(|g| !g.raw.trim().is_empty());
+    goldens.sort_by_key(|g| g.raw.len());
+    let mut selected = Vec::with_capacity(goldens.len().min(cap));
+    let mut total_bytes = 0usize;
+    for g in goldens {
+        if selected.len() >= cap {
+            break;
+        }
+        let g_len = g.raw.len();
+        if total_bytes.saturating_add(g_len) > max_total_bytes {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(g_len);
+        selected.push(g);
+    }
+    selected
 }
 
 /// Stratify `goldens` round-robin across exercised IR branches so every exercised branch receives
-/// at least one golden before any branch receives a second. Falls back to linear truncation if the
-/// marker build cannot compile.
-fn stratify_goldens_by_ir_branch(
+/// at least one golden before any branch receives a second, while enforcing both `cap` and
+/// `max_total_bytes` (ordering each round ascending by `(front_len, branch_idx)` so compact
+/// sibling branches are guaranteed coverage before 85–128 KiB payloads exhaust the byte budget).
+/// Falls back to smallest-first bounded selection if the marker build cannot compile.
+pub(crate) fn stratify_goldens_by_ir_branch(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
-    mut goldens: Vec<crate::ir::GoldenSample>,
+    goldens: Vec<crate::ir::GoldenSample>,
     cap: usize,
+    max_total_bytes: usize,
 ) -> Vec<crate::ir::GoldenSample> {
-    if goldens.len() <= cap {
+    let total_raw_bytes: usize = goldens.iter().map(|g| g.raw.len()).sum();
+    if goldens.len() <= cap && total_raw_bytes <= max_total_bytes {
         return goldens;
     }
     let Ok(marker_vrl) = compile_ir_to_vrl_with_branch_markers(ir, contract) else {
-        goldens.truncate(cap);
-        return goldens;
+        return bound_goldens_by_count_and_bytes(goldens, cap, max_total_bytes);
     };
-    let Ok(marker_compiled) = crate::verifier::compile_vrl_safe(&marker_vrl) else {
-        goldens.truncate(cap);
-        return goldens;
+    let Ok(marker_compiled) = crate::verifier::compile_vrl_shared(&marker_vrl) else {
+        return bound_goldens_by_count_and_bytes(goldens, cap, max_total_bytes);
     };
 
-    let mut buckets: BTreeMap<usize, VecDeque<crate::ir::GoldenSample>> = BTreeMap::new();
-    let mut unmarked: VecDeque<crate::ir::GoldenSample> = VecDeque::new();
+    let mut buckets_vec: BTreeMap<usize, Vec<crate::ir::GoldenSample>> = BTreeMap::new();
+    let mut unmarked_vec: Vec<crate::ir::GoldenSample> = Vec::new();
     for g in goldens {
         let branch_idx = crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw)
             .ok()
             .and_then(|out| out.get(BRANCH_MARKER_KEY).and_then(Value::as_u64))
             .and_then(|b| usize::try_from(b).ok());
         if let Some(idx) = branch_idx {
-            buckets.entry(idx).or_default().push_back(g);
+            buckets_vec.entry(idx).or_default().push(g);
         } else {
-            unmarked.push_back(g);
+            unmarked_vec.push(g);
         }
     }
+    let mut buckets: BTreeMap<usize, VecDeque<crate::ir::GoldenSample>> = buckets_vec
+        .into_iter()
+        .map(|(idx, mut items)| {
+            items.sort_by_key(|g| g.raw.len());
+            (idx, VecDeque::from(items))
+        })
+        .collect();
+    unmarked_vec.sort_by_key(|g| g.raw.len());
+    let mut unmarked: VecDeque<crate::ir::GoldenSample> = VecDeque::from(unmarked_vec);
 
     let mut selected = Vec::with_capacity(cap);
+    let mut total_bytes = 0usize;
     while selected.len() < cap {
+        let mut round_order: Vec<(usize, usize)> = buckets
+            .iter()
+            .filter_map(|(&branch_idx, queue)| queue.front().map(|s| (s.raw.len(), branch_idx)))
+            .collect();
+        if round_order.is_empty() {
+            break;
+        }
+        round_order.sort_unstable();
         let mut progressed = false;
-        for queue in buckets.values_mut() {
+        for (_, branch_idx) in round_order {
             if selected.len() >= cap {
                 break;
             }
+            let Some(queue) = buckets.get_mut(&branch_idx) else {
+                continue;
+            };
             if let Some(sample) = queue.pop_front() {
-                selected.push(sample);
-                progressed = true;
+                let s_len = sample.raw.len();
+                if total_bytes.saturating_add(s_len) <= max_total_bytes {
+                    total_bytes = total_bytes.saturating_add(s_len);
+                    selected.push(sample);
+                    progressed = true;
+                } else {
+                    // Queue is sorted ascending by payload size; no remaining sample in this
+                    // branch can fit in the residual byte budget.
+                    queue.clear();
+                }
             }
         }
         if !progressed {
@@ -7443,7 +8262,11 @@ fn stratify_goldens_by_ir_branch(
     }
     while selected.len() < cap {
         if let Some(sample) = unmarked.pop_front() {
-            selected.push(sample);
+            let s_len = sample.raw.len();
+            if total_bytes.saturating_add(s_len) <= max_total_bytes {
+                total_bytes = total_bytes.saturating_add(s_len);
+                selected.push(sample);
+            }
         } else {
             break;
         }
@@ -7507,16 +8330,20 @@ pub fn embed_sanitized_golden_samples_in_yaml(
     } else {
         false
     };
+    let existing_total_bytes: usize = existing_goldens.iter().map(|g| g.raw.len()).sum();
+    let existing_has_base_event = existing_goldens.iter().any(|g| g.expect_class_uid == 0);
     if has_top_level_samples
         && all_existing_sanitized
+        && !existing_has_base_event
         && existing_goldens.len() <= cap
+        && existing_total_bytes <= MAX_EMBEDDED_GOLDEN_TOTAL_BYTES
         && all_external_already_present
     {
         return Ok(parser_yaml.to_string());
     }
 
     let contract = OcsfContract::global();
-    let compiled = crate::verifier::compile_vrl_safe(&parser_vrl)
+    let compiled = crate::verifier::compile_vrl_shared(&parser_vrl)
         .map_err(|e| anyhow::anyhow!("safe VRL compile failed while embedding goldens: {e}"))?;
 
     let mut seen = BTreeSet::new();
@@ -7532,6 +8359,9 @@ pub fn embed_sanitized_golden_samples_in_yaml(
             else {
                 continue;
             };
+            if crate::verifier::has_truthy_parse_fallback(&parsed_out) {
+                continue;
+            }
             if parsed_out.get("class_uid").and_then(Value::as_u64)
                 != Some(u64::from(g.expect_class_uid))
             {
@@ -7579,6 +8409,9 @@ pub fn embed_sanitized_golden_samples_in_yaml(
             else {
                 continue;
             };
+            if crate::verifier::has_truthy_parse_fallback(&out) {
+                continue;
+            }
             let Some(class_uid) = out
                 .get("class_uid")
                 .and_then(Value::as_u64)
@@ -7605,15 +8438,30 @@ pub fn embed_sanitized_golden_samples_in_yaml(
     if final_goldens.is_empty() {
         bail!("failed to derive any valid sanitized golden samples for cold replay");
     }
-    if final_goldens.len() > cap {
+    let total_raw_bytes: usize = final_goldens.iter().map(|g| g.raw.len()).sum();
+    if final_goldens.len() > cap || total_raw_bytes > MAX_EMBEDDED_GOLDEN_TOTAL_BYTES {
         if let Some(ref ir) = ir_opt {
             if ir.router.branches.len() > 1 {
-                final_goldens = stratify_goldens_by_ir_branch(ir, contract, final_goldens, cap);
+                final_goldens = stratify_goldens_by_ir_branch(
+                    ir,
+                    contract,
+                    final_goldens,
+                    cap,
+                    MAX_EMBEDDED_GOLDEN_TOTAL_BYTES,
+                );
             } else {
-                final_goldens.truncate(cap);
+                final_goldens = bound_goldens_by_count_and_bytes(
+                    final_goldens,
+                    cap,
+                    MAX_EMBEDDED_GOLDEN_TOTAL_BYTES,
+                );
             }
         } else {
-            final_goldens.truncate(cap);
+            final_goldens = bound_goldens_by_count_and_bytes(
+                final_goldens,
+                cap,
+                MAX_EMBEDDED_GOLDEN_TOTAL_BYTES,
+            );
         }
     }
 
@@ -7703,6 +8551,57 @@ mod tests {
         serde_json::to_value(&target.value).expect("VrlValue -> serde_json::Value")
     }
 
+    /// NAN-6180: `p."a"[0]` and `del(_u."a")` give exactly what `get!(p, ["a", 0])` and
+    /// `remove!(_u, ["a"])` gave, for keys that try to end the path, start a template or pass
+    /// for an index, and for paths that miss or cross a value of another type.
+    #[test]
+    fn direct_paths_read_and_remove_what_get_and_remove_did() {
+        use serde_json::json;
+        let keys = [
+            "plain", "client.ip", "a b", "", "0", "-1", "@type", "a\"b", "a\\", "a\\\"b", "a]b[0", "a)b(",
+            "a}b{", "{{x}}", "{{{{x}}}}", "\\{{x", "}}", "#c", "a;b", "a\nb", "a\tb", "a\u{0}b", "\u{7}", "é",
+            "日本", "🦀", "'q'", "r'x'", "if", "null", "*", "$x", "a\u{2028}b", "a??b", "a|b", "a=b",
+        ];
+        let mut event = serde_json::Map::new();
+        for (i, k) in keys.iter().enumerate() {
+            event.insert((*k).to_string(), json!({ *k: [i, { *k: format!("v{i}") }], "sibling": i }));
+        }
+        event.insert("scalar".into(), json!("text"));
+        event.insert("list".into(), json!([[{ "deep": 1 }], null, 7]));
+        let event = Value::Object(event);
+
+        let key = |k: &str| VrlPathSeg::Key(k.to_string());
+        let mut paths = vec![
+            vec![key("missing"), key("x")],
+            vec![key("scalar"), key("x")],
+            vec![key("scalar"), VrlPathSeg::Index(0)],
+            vec![key("list"), VrlPathSeg::Index(0), VrlPathSeg::Index(0), key("deep")],
+            vec![key("list"), VrlPathSeg::Index(99)],
+            vec![key("list"), key("0")],
+        ];
+        for k in keys {
+            paths.push(vec![key(k)]);
+            paths.push(vec![key(k), key(k), VrlPathSeg::Index(1), key(k)]);
+            paths.push(vec![key(k), key("sibling")]);
+        }
+        for path in &paths {
+            let array = vrl_path_seg_array(path);
+            let direct = vrl_direct_path("p", path);
+            let vrl = format!(
+                "p = object!(parse_json!(string!(.message)))\n\
+                 a = get!(p, {array})\nb = {direct}\n\
+                 c = remove!(p, {array}, compact: true)\nd = p\ndel({}, compact: true)\n\
+                 . = {{ \"a\": a, \"b\": b, \"c\": c, \"d\": d, \"p\": p }}\n",
+                vrl_direct_path("d", path)
+            );
+            let compiled = crate::verifier::compile_vrl_safe(&vrl).unwrap_or_else(|e| panic!("{direct}: {e}"));
+            let out = crate::verifier::execute_vrl_on_sample(&compiled.program, &event.to_string()).unwrap();
+            assert_eq!(out["a"], out["b"], "read {direct}");
+            assert_eq!(out["c"], out["d"], "remove {direct}");
+            assert_eq!(out["p"], event, "{direct} changed the source object");
+        }
+    }
+
     #[test]
     fn vrl_quote_str_blocks_injection_and_template_interpolation() {
         let evil = "a\"b\\c\n\r\t{{get_env_var(\"SECRET\")}}\x07";
@@ -7729,6 +8628,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "b".to_string(),
                     match_values: Vec::new(),
@@ -7797,6 +8697,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "ts".to_string(),
                     match_values: Vec::new(),
@@ -7864,6 +8765,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "all_ops".to_string(),
                     match_values: Vec::new(),
@@ -8290,6 +9192,7 @@ mod tests {
                 },
                 router: RouterSpec {
                     discriminator_path: None,
+                    discriminator_normalize: None,
                     branches: vec![BranchSpec {
                         name: "b".to_string(),
                         match_values: Vec::new(),
@@ -8355,6 +9258,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["event_id".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     BranchSpec {
                         name: "eid1".to_string(),
@@ -8463,6 +9367,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["eventType".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     BranchSpec {
                         name: "okta_auth_starts_with".to_string(),
@@ -8846,6 +9751,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "logon".to_string(),
                     match_values: Vec::new(),
@@ -8991,6 +9897,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["event_code".to_string()]),
+                discriminator_normalize: None,
                 branches,
             },
             golden_samples: Vec::new(),
@@ -9038,6 +9945,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "default".to_string(),
                     match_values: Vec::new(),
@@ -9178,6 +10086,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "quantum".to_string(),
                     match_values: Vec::new(),
@@ -9236,6 +10145,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "cef".to_string(),
                     match_values: Vec::new(),
@@ -9296,6 +10206,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "auth".to_string(),
                     match_values: Vec::new(),
@@ -9375,6 +10286,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".to_string(),
                     match_values: Vec::new(),
@@ -9442,6 +10354,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".to_string(),
                     match_values: Vec::new(),
@@ -9513,6 +10426,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "dns".to_string(),
                     match_values: Vec::new(),
@@ -9570,6 +10484,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -9626,6 +10541,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "flow".to_string(),
                     match_values: Vec::new(),
@@ -9676,6 +10592,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "default".to_string(),
                     match_values: Vec::new(),
@@ -9786,6 +10703,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "kv".to_string(),
                     match_values: Vec::new(),
@@ -9855,6 +10773,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "waf".to_string(),
                     match_values: Vec::new(),
@@ -9946,6 +10865,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["kind".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     BranchSpec {
                         name: "net_cloud_fw".to_string(),
@@ -10196,6 +11116,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["kind".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     BranchSpec {
                         name: "net_guards".to_string(),
@@ -10406,6 +11327,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "auth".to_string(),
                     match_values: Vec::new(),
@@ -10492,6 +11414,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "auth".to_string(),
                     match_values: Vec::new(),
@@ -10628,6 +11551,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".to_string(),
                     match_values: Vec::new(),
@@ -10704,6 +11628,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".into(),
                     match_values: Vec::new(),
@@ -10803,6 +11728,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".into(),
                     match_values: Vec::new(),
@@ -10900,6 +11826,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "api".into(),
                     match_values: Vec::new(),
@@ -11018,6 +11945,7 @@ mod tests {
                 },
                 router: RouterSpec {
                     discriminator_path: None,
+                    discriminator_normalize: None,
                     branches: vec![BranchSpec {
                         name: "edr".into(),
                         match_values: Vec::new(),
@@ -11134,6 +12062,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "finding".into(),
                     match_values: Vec::new(),
@@ -11259,6 +12188,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".into(),
                     match_values: Vec::new(),
@@ -11411,6 +12341,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".into(),
                     match_values: Vec::new(),
@@ -11584,6 +12515,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["kind".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     BranchSpec {
                         name: "mount_1007".to_string(),
@@ -11738,6 +12670,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -11888,6 +12821,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -12069,6 +13003,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["kind".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     BranchSpec {
                         name: "detection".to_string(),
@@ -12247,6 +13182,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -12410,6 +13346,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "default".to_string(),
                     match_values: Vec::new(),
@@ -12561,6 +13498,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["type".to_string()]),
+                discriminator_normalize: None,
                 branches,
             },
             golden_samples: grouped_goldens,
@@ -12619,5 +13557,166 @@ mod tests {
             hit_ext.insert(out[BRANCH_MARKER_KEY].as_u64().unwrap() as usize);
         }
         assert_eq!(hit_ext.len(), 15);
+    }
+
+    #[test]
+    fn nan_6256_compiler_guards_risk_score_strictly_positive_in_ir_and_native_ocsf() {
+        let contract = OcsfContract::global();
+        let ir = OcsfParserIr {
+            parser_name: "edr_risk_guard_ocsf".to_string(),
+            source_type: "edr_risk_guard".to_string(),
+            vendor_name: "Acme".to_string(),
+            product_name: "EDR".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: None,
+                discriminator_normalize: None,
+                branches: vec![BranchSpec {
+                    name: "finding".to_string(),
+                    match_values: Vec::new(),
+                    match_conditions: Vec::new(),
+                    class_uid: 2004,
+                    class_name: "Detection Finding".to_string(),
+                    category_uid: 2,
+                    category_name: "Findings".to_string(),
+                    activity: ActivityRule::Constant {
+                        activity_id: 1,
+                        activity_name: "Create".to_string(),
+                    },
+                    time: Some(TransformOp::ParseTimestamp {
+                        input: Box::new(TransformOp::Path {
+                            segments: vec!["ts".to_string()],
+                        }),
+                        format_hint: None,
+                    }),
+                    status: None,
+                    severity_source: None,
+                    bindings: vec![
+                        FieldBinding {
+                            target_path: "finding_info.uid".to_string(),
+                            transform: TransformOp::Path {
+                                segments: vec!["id".to_string()],
+                            },
+                            omit_if_empty: true,
+                        },
+                        FieldBinding {
+                            target_path: "finding_info.title".to_string(),
+                            transform: TransformOp::Path {
+                                segments: vec!["title".to_string()],
+                            },
+                            omit_if_empty: true,
+                        },
+                        FieldBinding {
+                            target_path: "risk_score".to_string(),
+                            transform: TransformOp::Path {
+                                segments: vec!["risk_score".to_string()],
+                            },
+                            omit_if_empty: true,
+                        },
+                    ],
+                    explicit_profiles: Vec::new(),
+                }],
+            },
+            golden_samples: Vec::new(),
+        };
+
+        let vrl = compile_ir_to_vrl_with_contract(&ir, contract).expect("compile risk guard IR");
+        let compiled = crate::verifier::compile_vrl_safe(&vrl).expect("vrl compiles");
+
+        for (raw, expected) in [
+            (r#"{"ts":"2026-12-27T19:00:00Z","id":"f1","title":"Zero int","risk_score":0}"#, None),
+            (r#"{"ts":"2026-12-27T19:00:00Z","id":"f2","title":"Zero str","risk_score":"0"}"#, None),
+            (r#"{"ts":"2026-12-27T19:00:00Z","id":"f3","title":"Neg int","risk_score":-12}"#, None),
+            (r#"{"ts":"2026-12-27T19:00:00Z","id":"f4","title":"Zero float","risk_score":0.4}"#, None),
+            (r#"{"ts":"2026-12-27T19:00:00Z","id":"f5","title":"Positive int","risk_score":85}"#, Some(85)),
+            (r#"{"ts":"2026-12-27T19:00:00Z","id":"f6","title":"Positive str","risk_score":"72"}"#, Some(72)),
+        ] {
+            let out = crate::verifier::execute_vrl_on_sample(&compiled.program, raw).unwrap();
+            assert_eq!(
+                out.get("risk_score").and_then(|v| v.as_i64()),
+                expected,
+                "unexpected risk_score for input {raw}: {out}"
+            );
+        }
+
+        // Also verify native OCSF passthrough VRL strips `risk_score <= 0` / null, coerces
+        // positive numeric strings (`"75"` -> `75`), scrubs nested `osint[].risk_score <= 0`,
+        // and preserves positive scores & `unmapped.risk_score`.
+        let native_samples = vec![
+            r#"{"class_uid":2004,"category_uid":2,"activity_id":1,"type_uid":200401,"severity_id":4,"time":1798398000000,"metadata":{"version":"1.5.0","product":{"name":"NativeEDR","vendor_name":"Acme"}},"finding_info":{"uid":"n1","title":"Zero risk"},"risk_score":0,"osint":[{"value":"1.2.3.4","type_id":1,"risk_score":0},{"value":"5.6.7.8","type_id":1,"risk_score":60}],"unmapped":{"risk_score":0}}"#.to_string(),
+            r#"{"class_uid":2004,"category_uid":2,"activity_id":1,"type_uid":200401,"severity_id":4,"time":1798398060000,"metadata":{"version":"1.5.0","product":{"name":"NativeEDR","vendor_name":"Acme"}},"finding_info":{"uid":"n2","title":"Real risk"},"risk_score":85}"#.to_string(),
+            r#"{"class_uid":2004,"category_uid":2,"activity_id":1,"type_uid":200401,"severity_id":4,"time":1798398120000,"metadata":{"version":"1.5.0","product":{"name":"NativeEDR","vendor_name":"Acme"}},"finding_info":{"uid":"n3","title":"String positive risk"},"risk_score":"75"}"#.to_string(),
+            r#"{"class_uid":2004,"category_uid":2,"activity_id":1,"type_uid":200401,"severity_id":4,"time":1798398180000,"metadata":{"version":"1.5.0","product":{"name":"NativeEDR","vendor_name":"Acme"}},"finding_info":{"uid":"n4","title":"String zero risk"},"risk_score":"0"}"#.to_string(),
+            r#"{"class_uid":2004,"category_uid":2,"activity_id":1,"type_uid":200401,"severity_id":4,"time":1798398240000,"metadata":{"version":"1.5.0","product":{"name":"NativeEDR","vendor_name":"Acme"}},"finding_info":{"uid":"n5","title":"Null risk"},"risk_score":null}"#.to_string(),
+        ];
+        let native_ir = crate::native_ocsf::build_native_ocsf_passthrough_ir(
+            &native_samples,
+            Some("native_edr"),
+            contract,
+        );
+        let native_vrl =
+            compile_ir_to_vrl_with_contract(&native_ir, contract).expect("compile native ocsf vrl");
+        assert!(
+            native_vrl.contains("[native-ocsf]"),
+            "expected native OCSF passthrough compiler path"
+        );
+        let native_compiled =
+            crate::verifier::compile_vrl_safe(&native_vrl).expect("native ocsf vrl compiles");
+        let n_zero =
+            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[0])
+                .unwrap();
+        let n_pos =
+            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[1])
+                .unwrap();
+        let n_str_pos =
+            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[2])
+                .unwrap();
+        let n_str_zero =
+            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[3])
+                .unwrap();
+        let n_null =
+            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[4])
+                .unwrap();
+        assert!(
+            n_zero.get("risk_score").is_none(),
+            "native OCSF passthrough must strip risk_score=0: {n_zero}"
+        );
+        assert!(
+            n_zero["osint"][0].get("risk_score").is_none(),
+            "native OCSF passthrough must strip nested osint[].risk_score=0: {n_zero}"
+        );
+        assert_eq!(
+            n_zero["osint"][1].get("risk_score").and_then(|v| v.as_i64()),
+            Some(60),
+            "native OCSF passthrough must preserve positive osint[].risk_score=60: {n_zero}"
+        );
+        assert_eq!(
+            n_zero["unmapped"].get("risk_score").and_then(|v| v.as_i64()),
+            Some(0),
+            "native OCSF passthrough must preserve raw unmapped.risk_score=0: {n_zero}"
+        );
+        assert_eq!(
+            n_pos.get("risk_score").and_then(|v| v.as_i64()),
+            Some(85),
+            "native OCSF passthrough must preserve risk_score=85: {n_pos}"
+        );
+        assert_eq!(
+            n_str_pos.get("risk_score").and_then(|v| v.as_i64()),
+            Some(75),
+            "native OCSF passthrough must coerce stringified risk_score=\"75\" to 75: {n_str_pos}"
+        );
+        assert!(
+            n_str_zero.get("risk_score").is_none(),
+            "native OCSF passthrough must strip stringified risk_score=\"0\": {n_str_zero}"
+        );
+        assert!(
+            n_null.get("risk_score").is_none(),
+            "native OCSF passthrough must strip null risk_score: {n_null}"
+        );
     }
 }

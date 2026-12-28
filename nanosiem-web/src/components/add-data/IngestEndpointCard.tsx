@@ -51,7 +51,7 @@ export function IngestEndpointCard({
       ? `From ${INGEST_BASE_URL_ENV} / BASE_URL`
       : `Inferred from this browser address; set ${INGEST_BASE_URL_ENV} (or BASE_URL) for senders elsewhere`;
   return (
-    <div className="rounded-md border border-border bg-card" data-testid="ingest-endpoint-card">
+    <div className="rounded-md border border-border" data-testid="ingest-endpoint-card">
       <div className="flex items-center gap-2 px-3 h-7 border-b border-border">
         <SectionLabel as="div">
           Your <Term id="ingest-endpoint">ingest endpoint</Term>
@@ -60,7 +60,7 @@ export function IngestEndpointCard({
         <StatusText
           tone={endpoint.configured && !devServer ? 'success' : 'warning'}
           dot={!(endpoint.configured && !devServer)}
-          className="font-mono text-[10.5px]"
+          className="text-[11px]"
           title={badgeTitle}
           data-testid="ingest-endpoint-state"
         >

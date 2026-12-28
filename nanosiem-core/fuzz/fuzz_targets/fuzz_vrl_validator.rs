@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nanosiem_core::parsers::VrlValidator;
+use nanosiem_parsers::parsers::VrlValidator;
 
 fuzz_target!(|data: &[u8]| {
     // Convert bytes to string, skip invalid UTF-8

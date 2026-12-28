@@ -89,7 +89,6 @@ describe('pages open without settings:view do not read /api/system/config (NAN-5
   const pages = [
     'pages/RuleRepositories.tsx',
     'pages/ParserRepositories.tsx',
-    'enterprise/pages/PlaybookRepositories.tsx',
     'pages/Marketplace.tsx',
     'components/marketplace/MarketplaceDrawer.tsx',
   ];

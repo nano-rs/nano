@@ -31,12 +31,12 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use nanosiem_api_lib::AuditExt;
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::behavior::{
+use nanosiem_behavior::{
     is_yaml_pack_path, BaselineDefinitionError, BaselineDefinitionMode, BaselineDefinitionOrigin,
     BaselineDefinitionRecord, BaselineDefinitionRepository, BaselineDefinitionSpec,
     BaselineDefinitionsFilter, BaselineLimitsSpec, BaselineMatchSpec, BaselineMetricSpec,
-    BaselineNormalizer, BaselineObjectSpec, BaselineSubjectSpec, BaselineThresholdsSpec,
-    BaselineWhereClause, BaselineWhereOp, CreateBaselineDefinitionInput,
+    BaselineNormalizer, BaselineObjectSpec, BaselineRatioSpec, BaselineSubjectSpec,
+    BaselineThresholdsSpec, BaselineWhereClause, BaselineWhereOp, CreateBaselineDefinitionInput,
     UpdateBaselineDefinitionInput, BASELINES_CONTENT_CHANNEL_ID, BUNDLED_STARTER_PACK_FILES,
 };
 use nanosiem_core::content_bundle::consumer::{ChannelError, ChannelOutcome};
@@ -875,6 +875,7 @@ pub async fn sync_baseline_definitions(
         BaselineSubjectSpec,
         BaselineObjectSpec,
         BaselineMetricSpec,
+        BaselineRatioSpec,
         BaselineThresholdsSpec,
         BaselineLimitsSpec,
         BaselineDefinitionSpec,
@@ -892,7 +893,7 @@ pub struct BaselineDefinitionsApiDoc;
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use nanosiem_core::behavior::{
+    use nanosiem_behavior::{
         SpoolBaselineDefinitionsPayload, SpoolBuiltinOverride, SpoolCustomBaselineDefinition,
         SpoolTenantBaselineDefinitions,
     };
@@ -983,20 +984,29 @@ mod tests {
                         value: None,
                         values: vec!["SELECT".into()],
                         case_sensitive: false,
+                        normalizer: None,
+                        any_of: Vec::new(),
                     }],
+                    any_of: Vec::new(),
                 },
                 subject: BaselineSubjectSpec {
                     fields: vec!["actor.user.name".into()],
                     kind: "user".into(),
                     normalizer: BaselineNormalizer::Lower,
+                    join: None,
+                    normalizers: Vec::new(),
                 },
                 object: Some(BaselineObjectSpec {
                     fields: vec!["unmapped.schema_name".into()],
                     join: None,
                     normalizer: BaselineNormalizer::Lower,
                     fan_out: false,
+                    max_fan_out: None,
                 }),
+                schema_version: 1,
+                engine_min_version: None,
                 metric: None,
+                ratio: None,
                 thresholds: BaselineThresholdsSpec::default(),
                 limits: BaselineLimitsSpec::default(),
             }),
@@ -1101,6 +1111,7 @@ mod tests {
             revision: 99,
             tenants: vec![SpoolTenantBaselineDefinitions {
                 tenant_id: "default".into(),
+                tier0_subjects: vec!["dc-01.corp.local".into()],
                 builtin_overrides: vec![SpoolBuiltinOverride {
                     relation: "network.host_destination".into(),
                     enabled: true,
@@ -1116,23 +1127,30 @@ mod tests {
                     enabled: true,
                     shadow: false,
                     spec: BaselineDefinitionSpec {
+                        schema_version: 1,
+                        engine_min_version: None,
                         match_spec: BaselineMatchSpec {
                             class_uids: vec![6003],
                             source_types: vec!["snowflake".into()],
                             where_clauses: vec![],
+                            any_of: Vec::new(),
                         },
                         subject: BaselineSubjectSpec {
                             fields: vec!["actor.user.name".into()],
                             kind: "user".into(),
                             normalizer: BaselineNormalizer::Lower,
+                            join: None,
+                            normalizers: Vec::new(),
                         },
                         object: Some(BaselineObjectSpec {
                             fields: vec!["unmapped.schema_name".into()],
                             join: None,
                             normalizer: BaselineNormalizer::Lower,
                             fan_out: false,
+                            max_fan_out: None,
                         }),
                         metric: None,
+                        ratio: None,
                         thresholds: BaselineThresholdsSpec::default(),
                         limits: BaselineLimitsSpec::default(),
                     },
@@ -1171,7 +1189,7 @@ mod tests {
 
     #[test]
     fn all_builtins_and_bundled_starter_packs_compile_cleanly_in_nano_spool() {
-        use nanosiem_core::behavior::{
+        use nanosiem_behavior::{
             build_spool_push_payload_from_records, parse_baseline_definition_yaml,
             BUILTIN_BASELINE_CATALOG, BUNDLED_STARTER_PACK_FILES,
         };

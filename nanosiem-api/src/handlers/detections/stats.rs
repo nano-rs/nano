@@ -8,7 +8,7 @@ use axum::{
 };
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, RULE_TRIGGERED};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::detection::match_scope::{DetectionMatchRepository, MatchScope};
+use nanosiem_rules::detection::match_scope::{DetectionMatchRepository, MatchScope};
 use nanosiem_core::typeid::TypeIdParam;
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ use crate::{
 /// NAN-2071 replaced the hand-rolled composition that used to live here with
 /// the canonical `AuthContext::effective_source_deny_set()` so the implicit
 /// audit gate cannot drift, and moved the SQL predicate into
-/// `nanosiem_core::detection::match_scope` so the sibling count and MUTATION
+/// `nanosiem_rules::detection::match_scope` so the sibling count and MUTATION
 /// paths enforce the identical rule.
 pub(super) fn effective_match_scope(auth: &AuthContext) -> MatchScope {
     MatchScope::from_denied(&auth.effective_source_deny_set())
@@ -459,7 +459,7 @@ pub async fn get_detection_matches(
                 let event_count = stored_count.unwrap_or(stored).max(stored);
                 let events_truncated = event_count > stored
                     || events.iter().any(|e| {
-                        e.get(nanosiem_core::detection::match_payload::TRUNCATED_MARKER).is_some()
+                        e.get(nanosiem_rules::detection::match_payload::TRUNCATED_MARKER).is_some()
                     });
                 normalize_page_events(&mut events, rule_query.as_deref());
 
@@ -644,9 +644,385 @@ fn hourly_buckets(rows: Vec<(i32, i64)>) -> Vec<i64> {
     buckets
 }
 
-/// Evaluate a scheduled non-logs dataset rule (`dataset=risk`, `dataset=spans`, `dataset=metrics`)
-/// over `[start, end]` against `NanoOcsfBackend` on the reserved `Priority0` lane under `scope`,
-/// producing [`NanoDetectionAlert`]s suitable for
+/// Default lookback in minutes used by dataset rule evaluators when `rule.lookback_minutes` is
+/// unset or zero (matches `schedulers.rs` / manual trigger default, `NAN-6223` Fable P1-1).
+const DEFAULT_DATASET_RULE_LOOKBACK_MINUTES: i64 = 15;
+
+/// Internal count column emitted when rewriting `| top` / `| rare` with `showcount=false` so
+/// sorting, `percent`, and rule `threshold` evaluation remain exact while `"count"` is omitted
+/// from output rows (`NAN-6223` Fable R2 P2-1).
+const INTERNAL_TOP_COUNT_COL: &str = "__nano_top_count";
+
+/// Split an nPL query on top-level `|` operators outside single/double quotes, parentheses, and
+/// `[...]` subsearches (`NAN-6223`).
+fn split_top_level_pipes(query: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = query.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'|' if paren_depth == 0 && bracket_depth == 0 => {
+                    parts.push(&query[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(&query[start..]);
+    parts
+}
+
+/// Find the byte index of the top-level `by` keyword (case-insensitive word boundary, outside
+/// quotes/parentheses) in a `stats` / `chart` pipe stage.
+fn find_top_level_by_keyword(stage: &str) -> Option<usize> {
+    let bytes = stage.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            _ if paren_depth == 0 && i + 2 <= bytes.len() => {
+                if stage[i..i + 2].eq_ignore_ascii_case("by") {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                    let next_ok =
+                        i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace();
+                    if prev_ok && next_ok {
+                        return Some(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Inject `max(event_time_ms) as __nano_max_event_time_ms` into aggregated non-risk dataset
+/// queries (`| stats`, `| chart`, `| top`, `| rare`, including downstream `| table ...`) so
+/// overlapping scheduled runs and 72h back-checks anchor onto the exact same event-time bucket
+/// (`NAN-6223`, Fable P1-1). Returns the original query unchanged if parsing fails or no
+/// aggregation command is present.
+pub(crate) fn inject_internal_max_ts_into_dataset_query(query: &str) -> String {
+    use nanosiem_core::query::{parse_query, Command, Query};
+    use nanosiem_search::nano_ocsf::detections::INTERNAL_MAX_TS_COL;
+
+    if query.contains(INTERNAL_MAX_TS_COL) {
+        return query.to_string();
+    }
+    let Ok(parsed) = parse_query(query) else {
+        return query.to_string();
+    };
+    let mut has_injectable_agg = false;
+    let mut cur = &parsed;
+    while let Query::Piped { source, command } = cur {
+        if matches!(
+            command,
+            Command::Stats { .. }
+                | Command::Chart { .. }
+                | Command::Top { .. }
+                | Command::Rare { .. }
+        ) {
+            has_injectable_agg = true;
+            break;
+        }
+        cur = source;
+    }
+    if !has_injectable_agg {
+        return query.to_string();
+    }
+
+    let raw_parts = split_top_level_pipes(query);
+    if raw_parts.len() < 2 {
+        return query.to_string();
+    }
+    let mut out_parts: Vec<String> = Vec::with_capacity(raw_parts.len() + 5);
+    out_parts.push(raw_parts[0].to_string());
+    let mut injected = false;
+    let mut injected_hidden_count = false;
+    let mut has_raw_ts = true;
+
+    for part in raw_parts.into_iter().skip(1) {
+        let trimmed = part.trim();
+        let lower_kw = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !injected && has_raw_ts && (lower_kw == "stats" || lower_kw == "chart") {
+            let rewritten = if let Some(by_idx) = find_top_level_by_keyword(trimmed) {
+                let before_by = trimmed[..by_idx].trim_end();
+                let from_by = &trimmed[by_idx..];
+                format!("{before_by}, max(event_time_ms) as {INTERNAL_MAX_TS_COL} {from_by}")
+            } else {
+                format!("{trimmed}, max(event_time_ms) as {INTERNAL_MAX_TS_COL}")
+            };
+            out_parts.push(format!(" {rewritten} "));
+            injected = true;
+            has_raw_ts = false;
+        } else if !injected && has_raw_ts && (lower_kw == "top" || lower_kw == "rare") {
+            // Rewrite `top`/`rare` into `where isnotnull(primary) AND trim(tostring(primary)) != ""`
+            // + `stats count, max(event_time_ms) as __nano_max_event_time_ms` + optional `percent`
+            // + `sort` + `head` so every group preserves NULL/empty filtering, `showcount=false`,
+            // and exact event-time bucket anchoring (`NAN-6223`, Fable R2 P2-1).
+            let mut limit = 10usize;
+            let mut show_count = true;
+            let mut show_percent = true;
+            let mut fields: Vec<&str> = Vec::new();
+            let mut by_fields: Vec<&str> = Vec::new();
+            let mut in_by = false;
+            for tok in trimmed.split_whitespace().skip(1) {
+                if tok.eq_ignore_ascii_case("by") {
+                    in_by = true;
+                    continue;
+                }
+                if let Some((k, v)) = tok.split_once('=') {
+                    if k.eq_ignore_ascii_case("limit") {
+                        if let Ok(n) = v.parse::<usize>() {
+                            limit = n.max(1);
+                        }
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("showcount") {
+                        show_count =
+                            !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "f");
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("showperc") {
+                        show_percent =
+                            !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "f");
+                        continue;
+                    }
+                    continue;
+                }
+                if !in_by && fields.is_empty() {
+                    if let Ok(n) = tok.parse::<usize>() {
+                        limit = n.max(1);
+                        continue;
+                    }
+                }
+                for sub in tok.split(',') {
+                    let cleaned = sub.trim();
+                    if !cleaned.is_empty() {
+                        if in_by {
+                            by_fields.push(cleaned);
+                        } else {
+                            fields.push(cleaned);
+                        }
+                    }
+                }
+            }
+            let primary_field = fields.first().copied();
+            let mut all_group_fields = fields;
+            all_group_fields.extend(by_fields);
+            if let Some(primary) = primary_field {
+                let count_col = if show_count {
+                    "count"
+                } else {
+                    injected_hidden_count = true;
+                    INTERNAL_TOP_COUNT_COL
+                };
+                // Fable R2 P2-1: Match `apply_top_rare_stage`'s non-empty primary-key filter so
+                // NULL / empty / whitespace-only values are excluded on `spans`/`metrics`/`deviations`
+                // while numeric fields (e.g. `http_status_code`) work without DuckDB cast errors.
+                out_parts.push(format!(
+                    " eval __nano_top_nonempty = trim(tostring({primary})) "
+                ));
+                out_parts.push(format!(
+                    " where isnotnull({primary}) AND __nano_top_nonempty != \"\" "
+                ));
+                let by_clause = all_group_fields.join(", ");
+                out_parts.push(format!(
+                    " stats count as {count_col}, max(event_time_ms) as {INTERNAL_MAX_TS_COL} by {by_clause} "
+                ));
+                if show_percent {
+                    out_parts.push(format!(" eventstats sum({count_col}) as __nano_top_total "));
+                    out_parts.push(format!(
+                        " eval percent = {count_col} * 100.0 / __nano_top_total "
+                    ));
+                    out_parts.push(" fields - __nano_top_total ".to_string());
+                }
+                let sort_dir = if lower_kw == "top" {
+                    format!("-{count_col}")
+                } else {
+                    count_col.to_string()
+                };
+                out_parts.push(format!(" sort {sort_dir} "));
+                out_parts.push(format!(" head {limit} "));
+                injected = true;
+                has_raw_ts = false;
+            } else {
+                out_parts.push(part.to_string());
+            }
+        } else if injected
+            && (lower_kw == "table"
+                || (lower_kw == "fields"
+                    && !trimmed["fields".len()..].trim_start().starts_with('-')))
+        {
+            if injected_hidden_count {
+                out_parts.push(format!(
+                    " {trimmed}, {INTERNAL_MAX_TS_COL}, {INTERNAL_TOP_COUNT_COL} "
+                ));
+            } else {
+                out_parts.push(format!(" {trimmed}, {INTERNAL_MAX_TS_COL} "));
+            }
+        } else {
+            if !injected
+                && (lower_kw == "table"
+                    || (lower_kw == "fields"
+                        && !trimmed["fields".len()..].trim_start().starts_with('-')))
+            {
+                let rest = trimmed[lower_kw.len()..].trim();
+                let keeps_ts = rest
+                    .split([',', ' ', '\t'])
+                    .any(|t| matches!(t.trim(), "*" | "event_time_ms"));
+                if !keeps_ts {
+                    has_raw_ts = false;
+                }
+            }
+            out_parts.push(part.to_string());
+        }
+    }
+
+    if !injected {
+        return query.to_string();
+    }
+    let candidate = out_parts.join("|");
+    if parse_query(&candidate).is_ok() {
+        candidate
+    } else {
+        query.to_string()
+    }
+}
+
+/// Extract a strictly positive event timestamp in epoch milliseconds from a dataset result row
+/// (`NAN-6223`, Fable P1-1). Rejects `<= 0` and non-finite floats so `"time": 0` never collapses
+/// alerts permanently onto epoch 0.
+fn extract_positive_row_ts_ms(
+    row: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<i64> {
+    use nanosiem_search::nano_ocsf::detections::INTERNAL_MAX_TS_COL;
+
+    for key in [
+        INTERNAL_MAX_TS_COL,
+        "event_time_ms",
+        "last_finding_at",
+        "last_seen",
+        "time",
+        "timestamp",
+        "@timestamp",
+        "_time",
+    ] {
+        let Some(val) = row.get(key) else { continue };
+        match val {
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    if i > 0 {
+                        return Some(if i < 100_000_000_000 {
+                            i.saturating_mul(1_000)
+                        } else {
+                            i
+                        });
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    if f.is_finite() && f > 0.0 {
+                        let i = f as i64;
+                        if i > 0 {
+                            return Some(if i < 100_000_000_000 {
+                                i.saturating_mul(1_000)
+                            } else {
+                                i
+                            });
+                        }
+                    }
+                }
+            }
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                    let ms = dt.timestamp_millis();
+                    if ms > 0 {
+                        return Some(ms);
+                    }
+                }
+                if let Ok(i) = trimmed.parse::<i64>() {
+                    if i > 0 {
+                        return Some(if i < 100_000_000_000 {
+                            i.saturating_mul(1_000)
+                        } else {
+                            i
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Evaluate a scheduled non-logs dataset rule (`dataset=risk`, `dataset=spans`, `dataset=metrics`,
+/// `dataset=deviations`) over `[start, end]` against `NanoOcsfBackend` on the reserved `Priority0`
+/// lane under `scope`, producing [`NanoDetectionAlert`]s suitable for
 /// [`nanosiem_search::nano_ocsf::signals::NanoSignalProcessor::process_tier1_alerts`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_nano_dataset_rule(
@@ -659,7 +1035,7 @@ pub(crate) async fn evaluate_nano_dataset_rule(
     scope: &nanosiem_core::auth::ScopeSet,
     tenant_id: &str,
 ) -> Result<Vec<nanosiem_search::nano_ocsf::NanoDetectionAlert>, ApiError> {
-    evaluate_nano_dataset_rule_with_lane(
+    evaluate_nano_dataset_rule_with_default_lookback(
         nano,
         rule,
         resolved_query,
@@ -668,6 +1044,37 @@ pub(crate) async fn evaluate_nano_dataset_rule(
         end,
         scope,
         tenant_id,
+        DEFAULT_DATASET_RULE_LOOKBACK_MINUTES,
+    )
+    .await
+}
+
+/// Like [`evaluate_nano_dataset_rule`] with an explicit scheduler `default_lookback_minutes` so
+/// rules with `lookback_minutes: None` align onto the exact same dedup bucket width as
+/// `plan_nano_rule_window` and the 72h back-check (`NAN-6223`, Fable P1-1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_nano_dataset_rule_with_default_lookback(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    rule: &nanosiem_core::DetectionRule,
+    resolved_query: &str,
+    resolved_dataset: Option<&str>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: &str,
+    default_lookback_minutes: i64,
+) -> Result<Vec<nanosiem_search::nano_ocsf::NanoDetectionAlert>, ApiError> {
+    evaluate_nano_dataset_rule_with_threshold_and_lane(
+        nano,
+        rule,
+        resolved_query,
+        resolved_dataset,
+        start,
+        end,
+        scope,
+        tenant_id,
+        1,
+        default_lookback_minutes,
         nanosiem_search::nano_ocsf::duckdb_pushdown::SearchLane::Priority0,
     )
     .await
@@ -697,13 +1104,14 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_lane(
         scope,
         tenant_id,
         1,
+        DEFAULT_DATASET_RULE_LOOKBACK_MINUTES,
         lane,
     )
     .await
 }
 
-/// Evaluate a non-log dataset rule (`risk`, `spans`, `metrics`) with an explicit `threshold`
-/// and [`SearchLane`].
+/// Evaluate a non-log dataset rule (`risk`, `spans`, `metrics`, `deviations`) with an explicit
+/// `threshold`, `default_lookback_minutes`, and [`SearchLane`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
     nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
@@ -715,6 +1123,7 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
     scope: &nanosiem_core::auth::ScopeSet,
     tenant_id: &str,
     threshold: u64,
+    default_lookback_minutes: i64,
     lane: nanosiem_search::nano_ocsf::duckdb_pushdown::SearchLane,
 ) -> Result<Vec<nanosiem_search::nano_ocsf::NanoDetectionAlert>, ApiError> {
     use nanosiem_core::models::detection_rule::Severity;
@@ -723,9 +1132,16 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
     use nanosiem_search::nano_ocsf::lanes::PRIORITY_DETECTION_VALUE;
     use nanosiem_search::nano_ocsf::NanoDetectionAlert;
 
+    let is_risk_dataset = resolved_dataset
+        .is_some_and(|d| d.eq_ignore_ascii_case("risk"));
+    let exec_query = if is_risk_dataset {
+        resolved_query.to_string()
+    } else {
+        inject_internal_max_ts_into_dataset_query(resolved_query)
+    };
     let priority = (lane == SearchLane::Priority0).then(|| PRIORITY_DETECTION_VALUE.to_string());
     let req = nanosiem_core::SearchRequest {
-        query: resolved_query.to_string(),
+        query: exec_query,
         time_range: nanosiem_core::TimeRangeInput::new(start, end),
         limit: Some(DATASET_RULE_EVAL_LIMIT),
         offset: Some(0),
@@ -784,15 +1200,29 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
     };
     let start_ms = start.timestamp_millis();
     let end_ms = end.timestamp_millis();
-    let lookback_ms = (end_ms - start_ms).max(60_000);
+    // NAN-6223 (Fable P1-1): Anchor bucket width strictly to `rule.lookback_minutes` (falling back
+    // to `default_lookback_minutes`, NEVER `(end_ms - start_ms)`) so overlapping catch-up /
+    // deviation windows (`30s` / `90s` overlap) align onto the exact same deterministic dedup
+    // buckets as normal runs and 72h back-checks even when `lookback_minutes` is `None`.
+    let effective_lookback_mins = rule
+        .lookback_minutes
+        .map(i64::from)
+        .filter(|&m| m > 0)
+        .unwrap_or_else(|| default_lookback_minutes.max(1));
+    let lookback_ms = effective_lookback_mins.saturating_mul(60_000);
     let bucket_ms = bucket_floor_ms(end_ms, lookback_ms);
-    let is_risk_dataset = resolved_dataset
-        .is_some_and(|d| d.eq_ignore_ascii_case("risk"));
 
     let mut alerts = Vec::new();
     if is_risk_dataset {
         // Each row in `dataset=risk` represents one entity meeting the rule's threshold/filter.
+        // Anchor the bucket on the entity's latest contributing finding timestamp (`last_finding_at`
+        // / `last_seen`) rather than `end_ms` so 30s overlapping runs never double-alert unchanged
+        // entities (`NAN-6223`, Fable P1-1).
         for row in resp.results {
+            let row_map: std::collections::BTreeMap<String, serde_json::Value> = row
+                .as_object()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
             let entity_key = row
                 .get("entity")
                 .and_then(serde_json::Value::as_str)
@@ -800,11 +1230,14 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
                 .filter(|s| !s.is_empty())
                 .map(|e| format!("entity={e}"))
                 .unwrap_or_else(|| "__global__".to_string());
+            let row_bucket_ms = extract_positive_row_ts_ms(&row_map)
+                .map(|ts| bucket_floor_ms(ts, lookback_ms))
+                .unwrap_or(bucket_ms);
             let dedup_hash = compute_alert_dedup_hash(
                 &rule.id.to_string(),
                 Some(tenant_id),
                 &entity_key,
-                bucket_ms,
+                row_bucket_ms,
             );
             alerts.push(NanoDetectionAlert {
                 rule_id: rule.id.to_string(),
@@ -815,7 +1248,7 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
                 match_count: 1,
                 window_start_ms: start_ms,
                 window_end_ms: end_ms,
-                window_bucket_start_ms: bucket_ms,
+                window_bucket_start_ms: row_bucket_ms,
                 dedup_hash,
                 is_late_arrival_backcheck: false,
                 matched_rows: vec![row],
@@ -823,13 +1256,14 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
             });
         }
     } else {
-        alerts = build_non_risk_dataset_alerts(
+        alerts = build_non_risk_dataset_alerts_with_lookback(
             rule,
             resolved_query,
             resp.results,
             start_ms,
             end_ms,
             bucket_ms,
+            lookback_ms,
             tenant_id,
             severity_str,
             threshold,
@@ -840,9 +1274,9 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
     Ok(alerts)
 }
 
-/// Build deduplicated alerts for non-`risk` dataset rules (`spans`, `metrics`), enforcing
-/// `threshold` (preventing zero-count aggregate false positives and custom-alias threshold
-/// bypasses), preserving per-group/per-entity keys, and honoring `AlertMode::PerEvent`.
+/// Build deduplicated alerts for non-`risk` dataset rules (`spans`, `metrics`, `deviations`),
+/// enforcing `threshold` (preventing zero-count aggregate false positives and custom-alias
+/// threshold bypasses), preserving per-group/per-entity keys, and honoring `AlertMode::PerEvent`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_non_risk_dataset_alerts(
     rule: &nanosiem_core::DetectionRule,
@@ -856,11 +1290,47 @@ pub(crate) fn build_non_risk_dataset_alerts(
     threshold: u64,
     scan_truncated: bool,
 ) -> Vec<nanosiem_search::nano_ocsf::NanoDetectionAlert> {
+    let lookback_ms = rule
+        .lookback_minutes
+        .map(i64::from)
+        .filter(|&m| m > 0)
+        .unwrap_or(DEFAULT_DATASET_RULE_LOOKBACK_MINUTES)
+        .saturating_mul(60_000);
+    build_non_risk_dataset_alerts_with_lookback(
+        rule,
+        resolved_query,
+        results,
+        start_ms,
+        end_ms,
+        bucket_ms,
+        lookback_ms,
+        tenant_id,
+        severity_str,
+        threshold,
+        scan_truncated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_non_risk_dataset_alerts_with_lookback(
+    rule: &nanosiem_core::DetectionRule,
+    resolved_query: &str,
+    results: Vec<serde_json::Value>,
+    start_ms: i64,
+    end_ms: i64,
+    bucket_ms: i64,
+    rule_lookback_ms: i64,
+    tenant_id: &str,
+    severity_str: &str,
+    threshold: u64,
+    scan_truncated: bool,
+) -> Vec<nanosiem_search::nano_ocsf::NanoDetectionAlert> {
     use nanosiem_core::models::detection_rule::AlertMode;
     use nanosiem_core::query::{parse_query, Command, Query};
     use nanosiem_search::nano_ocsf::detections::{
-        compute_alert_dedup_hash, compute_per_event_alert_dedup_hash,
+        bucket_floor_ms, compute_alert_dedup_hash, compute_per_event_alert_dedup_hash,
         extract_row_match_count_for_rule, infer_query_count_aliases, infer_row_entity_key,
+        INTERNAL_MAX_TS_COL,
     };
     use nanosiem_search::nano_ocsf::NanoDetectionAlert;
     use std::collections::BTreeMap;
@@ -868,6 +1338,8 @@ pub(crate) fn build_non_risk_dataset_alerts(
     if results.is_empty() {
         return Vec::new();
     }
+
+    let eff_lookback_ms = rule_lookback_ms.max(60_000);
 
     let min_threshold = threshold.max(1);
     let mut is_aggregated = false;
@@ -916,6 +1388,12 @@ pub(crate) fn build_non_risk_dataset_alerts(
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default()
     };
+    let strip_internal_cols = |val: &mut serde_json::Value| {
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove(INTERNAL_MAX_TS_COL);
+            obj.remove(INTERNAL_TOP_COUNT_COL);
+        }
+    };
     let dataset_entity_key = |row: &BTreeMap<String, serde_json::Value>| -> String {
         if !group_keys.is_empty() {
             let parts: Vec<String> = group_keys
@@ -954,19 +1432,30 @@ pub(crate) fn build_non_risk_dataset_alerts(
 
     let mut alerts = Vec::new();
     if is_aggregated {
-        for row_val in results {
-            let map = row_to_map(&row_val);
-            let count =
-                extract_row_match_count_for_rule(&map, &count_aliases, &group_keys).unwrap_or(1);
+        for mut row_val in results {
+            let mut map = row_to_map(&row_val);
+            let row_ts_ms = extract_positive_row_ts_ms(&map);
+            let hidden_top_count = map.remove(INTERNAL_TOP_COUNT_COL).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+            });
+            map.remove(INTERNAL_MAX_TS_COL);
+            strip_internal_cols(&mut row_val);
+            let count = hidden_top_count
+                .or_else(|| extract_row_match_count_for_rule(&map, &count_aliases, &group_keys))
+                .unwrap_or(1);
             if count < min_threshold {
                 continue;
             }
             let entity_key = dataset_entity_key(&map);
+            let row_bucket_ms = row_ts_ms
+                .map(|ts| bucket_floor_ms(ts, eff_lookback_ms))
+                .unwrap_or(bucket_ms);
             let dedup_hash = compute_alert_dedup_hash(
                 &rule.id.to_string(),
                 Some(tenant_id),
                 &entity_key,
-                bucket_ms,
+                row_bucket_ms,
             );
             alerts.push(NanoDetectionAlert {
                 rule_id: rule.id.to_string(),
@@ -977,7 +1466,7 @@ pub(crate) fn build_non_risk_dataset_alerts(
                 match_count: count,
                 window_start_ms: start_ms,
                 window_end_ms: end_ms,
-                window_bucket_start_ms: bucket_ms,
+                window_bucket_start_ms: row_bucket_ms,
                 dedup_hash,
                 is_late_arrival_backcheck: false,
                 matched_rows: vec![row_val],
@@ -985,8 +1474,12 @@ pub(crate) fn build_non_risk_dataset_alerts(
             });
         }
     } else if rule.alert_mode == AlertMode::PerEvent {
-        for row_val in results {
-            let map = row_to_map(&row_val);
+        for mut row_val in results {
+            let mut map = row_to_map(&row_val);
+            let row_ts_ms = extract_positive_row_ts_ms(&map);
+            map.remove(INTERNAL_MAX_TS_COL);
+            map.remove(INTERNAL_TOP_COUNT_COL);
+            strip_internal_cols(&mut row_val);
             let entity_key = dataset_entity_key(&map);
             let event_id = ["_id", "id", "span_id", "trace_id"]
                 .iter()
@@ -997,6 +1490,9 @@ pub(crate) fn build_non_risk_dataset_alerts(
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 });
+            let row_bucket_ms = row_ts_ms
+                .map(|ts| bucket_floor_ms(ts, eff_lookback_ms))
+                .unwrap_or(bucket_ms);
             let dedup_hash = compute_per_event_alert_dedup_hash(
                 &rule.id.to_string(),
                 Some(tenant_id),
@@ -1012,7 +1508,7 @@ pub(crate) fn build_non_risk_dataset_alerts(
                 match_count: 1,
                 window_start_ms: start_ms,
                 window_end_ms: end_ms,
-                window_bucket_start_ms: bucket_ms,
+                window_bucket_start_ms: row_bucket_ms,
                 dedup_hash,
                 is_late_arrival_backcheck: false,
                 matched_rows: vec![row_val],
@@ -1020,17 +1516,29 @@ pub(crate) fn build_non_risk_dataset_alerts(
             });
         }
     } else {
-        let mut grouped: BTreeMap<String, (u64, Vec<serde_json::Value>)> = BTreeMap::new();
-        for row_val in results {
-            let map = row_to_map(&row_val);
+        // NAN-6223 (Fable P1-1): Key Grouped accumulation by `(entity_key, row_bucket_ms)` so
+        // rows from an overlap bucket (`B0`) NEVER merge into the current bucket (`B1`) and
+        // inflate `B1`'s `match_count` or threshold across a 150s span!
+        let mut grouped: BTreeMap<(String, i64), (u64, Vec<serde_json::Value>)> = BTreeMap::new();
+        for mut row_val in results {
+            let mut map = row_to_map(&row_val);
+            let row_ts_ms = extract_positive_row_ts_ms(&map);
+            map.remove(INTERNAL_MAX_TS_COL);
+            map.remove(INTERNAL_TOP_COUNT_COL);
+            strip_internal_cols(&mut row_val);
             let entity_key = dataset_entity_key(&map);
-            let entry = grouped.entry(entity_key).or_insert_with(|| (0, Vec::new()));
+            let row_bucket_ms = row_ts_ms
+                .map(|ts| bucket_floor_ms(ts, eff_lookback_ms))
+                .unwrap_or(bucket_ms);
+            let entry = grouped
+                .entry((entity_key, row_bucket_ms))
+                .or_insert_with(|| (0, Vec::new()));
             entry.0 = entry.0.saturating_add(1);
             if entry.1.len() < 100 {
                 entry.1.push(row_val);
             }
         }
-        for (entity_key, (count, matched_rows)) in grouped {
+        for ((entity_key, group_bucket_ms), (count, matched_rows)) in grouped {
             if count < min_threshold {
                 continue;
             }
@@ -1038,7 +1546,7 @@ pub(crate) fn build_non_risk_dataset_alerts(
                 &rule.id.to_string(),
                 Some(tenant_id),
                 &entity_key,
-                bucket_ms,
+                group_bucket_ms,
             );
             alerts.push(NanoDetectionAlert {
                 rule_id: rule.id.to_string(),
@@ -1049,7 +1557,7 @@ pub(crate) fn build_non_risk_dataset_alerts(
                 match_count: count,
                 window_start_ms: start_ms,
                 window_end_ms: end_ms,
-                window_bucket_start_ms: bucket_ms,
+                window_bucket_start_ms: group_bucket_ms,
                 dedup_hash,
                 is_late_arrival_backcheck: false,
                 matched_rows,
@@ -1195,6 +1703,8 @@ async fn trigger_detection_nano_ocsf(
             alert_mode: rule.alert_mode,
             risk_entity_field: rule.risk_entity_field.clone(),
             dedup_bucket_secs: None,
+            last_run_at_ms: None,
+            claimed_in_flight: false,
         };
 
         evaluate_nano_trigger_window(
@@ -1854,5 +2364,427 @@ mod matches_page_tests {
         normalize_page_events(&mut events, None);
         assert_eq!(events[0]["_match_entity"], json!("svc-build"));
         assert!(events[0].get("_match_kind").is_some());
+    }
+
+    #[tokio::test]
+    async fn nan_6223_fable_r1_dataset_agg_default_lookback_zero_ts_and_multibucket_grouped() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::models::{AlertMode, DetectionMode, RuleMode, Severity};
+        use nanosiem_search::nano_ocsf::detections::{bucket_floor_ms, INTERNAL_MAX_TS_COL};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        // 1. Query rewriting injects max(event_time_ms) for stats, stats|table, and top.
+        let rw_stats = inject_internal_max_ts_into_dataset_query(
+            "severity_id>=4 | stats count as hits by actor.user.name",
+        );
+        assert!(rw_stats.contains(INTERNAL_MAX_TS_COL), "{rw_stats}");
+        let rw_table = inject_internal_max_ts_into_dataset_query(
+            "severity_id>=4 | stats count as hits by actor.user.name | table actor.user.name, hits",
+        );
+        assert!(
+            rw_table.matches(INTERNAL_MAX_TS_COL).count() == 2,
+            "table stage must also carry internal max ts column: {rw_table}"
+        );
+        let rw_top = inject_internal_max_ts_into_dataset_query("severity_id>=4 | top 5 actor.user.name");
+        assert!(rw_top.contains(INTERNAL_MAX_TS_COL), "{rw_top}");
+
+        // 2. End-to-end aggregated `dataset=deviations` with `lookback_minutes: None` (default 1m):
+        //    Run 1 [T-60s..T] and 90s overlapping Run 2 [T-90s..T+60s] MUST emit byte-identical
+        //    dedup_hash and strip `__nano_max_event_time_ms` from matched_rows!
+        let dir = tempfile::tempdir().unwrap();
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let t_ms: i64 = 1_767_600_000_000 - (1_767_600_000_000 % 60_000);
+        let t_dt = chrono::DateTime::<Utc>::from_timestamp_millis(t_ms).unwrap();
+        let ev_b0_ms = t_ms - 40_000; // bucket B0 = [T - 60s .. T)
+        let ev_b1_ms = t_ms + 15_000; // bucket B1 = [T .. T + 60s)
+        let st_dev = deterministic_source_type_id("nano_behavior");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("dev_agg.seg"),
+            vec![OcsfRecord {
+                id: mint_uuidv8(ev_b0_ms, 2099, st_dev, 11),
+                event_time_ms: ev_b0_ms,
+                ingest_time_ms: ev_b0_ms + 50,
+                class_uid: 2099,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_dev,
+                source_type: "nano_behavior".to_string(),
+                wire_bytes: 160,
+                payload: json!({
+                    "class_uid": 2099,
+                    "severity_id": 4,
+                    "time": ev_b0_ms,
+                    "actor": { "user": { "name": "alice_dev_agg" } }
+                }),
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "dev_agg".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "dev_agg.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(dir.path()).unwrap());
+
+        let mut rule = nanosiem_core::models::DetectionRule {
+            id: uuid::Uuid::now_v7(),
+            name: "Dev Agg 1m None Lookback".to_string(),
+            description: None,
+            query: "severity_id>=4 | stats count as hits by actor.user.name | table actor.user.name, hits".to_string(),
+            severity: Severity::High,
+            mitre_tactics: Vec::new(),
+            mitre_techniques: Vec::new(),
+            schedule_cron: Some("* * * * *".to_string()),
+            mode: RuleMode::Live,
+            narrative: None,
+            reference_url: None,
+            author: None,
+            tags: Vec::new(),
+            ai_generated: false,
+            realtime_enabled: false,
+            detection_mode: DetectionMode::Scheduled,
+            materialized_view_name: None,
+            risk_score: None,
+            risk_entity_field: None,
+            risk_modifiers: sqlx::types::Json(Vec::new()),
+            created_at: t_dt,
+            updated_at: t_dt,
+            last_run_at: Some(t_dt),
+            last_match_at: None,
+            match_count: 0,
+            live_match_count: 0,
+            archived: false,
+            folder: None,
+            ai_triage_hints: sqlx::types::Json(Default::default()),
+            lookback_minutes: None, // Explicitly None -> MUST use default_lookback_minutes (1), NOT end - start!
+            dataset: Some("deviations".to_string()),
+            auto_tuning_enabled: false,
+            auto_tuning_min_confidence: 0.8,
+            auto_tuning_critical: false,
+            auto_tuning_disabled_until: None,
+            case_visibility: "public".to_string(),
+            case_assigned_group: None,
+            alert_mode: AlertMode::Grouped,
+            next_run_at: None,
+            claimed_by: None,
+            claimed_at: None,
+            playbook_selector_mode: "none".to_string(),
+            playbook_id: None,
+            source_path: None,
+            source_repo_url: None,
+            kind: "standard".to_string(),
+            alert_cooldown_minutes: None,
+            baseline_version: None,
+            consecutive_failures: 0,
+            failing_since: None,
+            last_error: None,
+            last_error_at: None,
+        };
+
+        let r1 = evaluate_nano_dataset_rule_with_default_lookback(
+            &nano,
+            &rule,
+            &rule.query,
+            Some("deviations"),
+            t_dt - Duration::minutes(1),
+            t_dt,
+            &ScopeSet::unrestricted(),
+            "default",
+            1,
+        )
+        .await
+        .unwrap();
+        let r2 = evaluate_nano_dataset_rule_with_default_lookback(
+            &nano,
+            &rule,
+            &rule.query,
+            Some("deviations"),
+            t_dt - Duration::seconds(90),
+            t_dt + Duration::minutes(1),
+            &ScopeSet::unrestricted(),
+            "default",
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(
+            r1[0].dedup_hash, r2[0].dedup_hash,
+            "aggregated dataset=deviations with lookback_minutes=None must emit identical dedup_hash across 90s overlap"
+        );
+        assert_eq!(r1[0].window_bucket_start_ms, bucket_floor_ms(ev_b0_ms, 60_000));
+        assert!(
+            r1[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none(),
+            "__nano_max_event_time_ms must be stripped from matched_rows"
+        );
+
+        // 3. `"time": 0` MUST NOT collapse to epoch 0; falls back cleanly to bucket_ms.
+        rule.lookback_minutes = Some(1);
+        let fallback_bkt = bucket_floor_ms(t_ms, 60_000);
+        let zero_ts_alerts = build_non_risk_dataset_alerts_with_lookback(
+            &rule,
+            "severity_id>=4",
+            vec![json!({
+                "time": 0,
+                "actor.user.name": "zero_ts_user"
+            })],
+            t_ms - 60_000,
+            t_ms,
+            fallback_bkt,
+            60_000,
+            "default",
+            "high",
+            1,
+            false,
+        );
+        assert_eq!(zero_ts_alerts.len(), 1);
+        assert_eq!(
+            zero_ts_alerts[0].window_bucket_start_ms, fallback_bkt,
+            "time=0 must fall back to bucket_ms, never collapse to epoch 0"
+        );
+
+        // 4. Multi-bucket `Grouped` isolation: 1 row in B0 + 1 row in B1 across an overlapping
+        //    window MUST NOT merge into count=2 and falsely cross threshold=2!
+        let cross_bucket_rows = vec![
+            json!({ "event_time_ms": ev_b0_ms, "actor.user.name": "bob_overlap" }),
+            json!({ "event_time_ms": ev_b1_ms, "actor.user.name": "bob_overlap" }),
+        ];
+        let thresh2_alerts = build_non_risk_dataset_alerts_with_lookback(
+            &rule,
+            "severity_id>=4",
+            cross_bucket_rows.clone(),
+            t_ms - 90_000,
+            t_ms + 60_000,
+            bucket_floor_ms(t_ms + 60_000, 60_000),
+            60_000,
+            "default",
+            "high",
+            2,
+            false,
+        );
+        assert!(
+            thresh2_alerts.is_empty(),
+            "1 row in overlap bucket B0 + 1 row in current bucket B1 must NOT merge to cross threshold=2"
+        );
+        let thresh1_alerts = build_non_risk_dataset_alerts_with_lookback(
+            &rule,
+            "severity_id>=4",
+            cross_bucket_rows,
+            t_ms - 90_000,
+            t_ms + 60_000,
+            bucket_floor_ms(t_ms + 60_000, 60_000),
+            60_000,
+            "default",
+            "high",
+            1,
+            false,
+        );
+        assert_eq!(thresh1_alerts.len(), 2, "distinct buckets B0 and B1 must stay isolated");
+        assert!(thresh1_alerts.iter().all(|a| a.match_count == 1));
+    }
+
+    #[tokio::test]
+    async fn nan_6223_fable_r2_p2_1_dataset_top_rare_null_empty_filter_and_showcount_false() {
+        use chrono::{Duration, Utc};
+        use nano_spool::storage::otel_store::{OtelSpanRecord, OtelStore};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::models::detection_rule::{AlertMode, DetectionMode, RuleMode, Severity};
+        use nanosiem_search::nano_ocsf::detections::{bucket_floor_ms, INTERNAL_MAX_TS_COL};
+        use nanosiem_search::nano_ocsf::duckdb_pushdown::SearchLane;
+        use std::sync::Arc;
+
+        // 1. Direct query rewrite check: non-empty filter + showcount=false + showperc=false.
+        let rewritten = inject_internal_max_ts_into_dataset_query(
+            "* | top 5 service_name showcount=false showperc=false",
+        );
+        assert!(
+            rewritten.contains("isnotnull(service_name)"),
+            "top rewrite must filter null/empty primary key: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(INTERNAL_TOP_COUNT_COL) && !rewritten.contains(" as count"),
+            "showcount=false must route count through internal hidden column: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("eval percent"),
+            "showperc=false must omit percent calculation: {rewritten}"
+        );
+
+        // 2. End-to-end `dataset=spans` evaluation with empty/whitespace/valid service_name rows,
+        //    `showcount=false`, `threshold=2`, and 30s overlap dedup!
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let t_ms = now_ms - (now_ms % 60_000);
+        let t_dt = chrono::DateTime::from_timestamp_millis(t_ms).unwrap();
+        let ev_b0_ms = t_ms - 12_000;
+        let ev_b0_ns = ev_b0_ms * 1_000_000;
+
+        let mk_span = |id: &str, svc: &str, offset_ms: i64| OtelSpanRecord {
+            trace_id: format!("00112233445566778899aabbccdd{id}"),
+            span_id: format!("112233445566{id}"),
+            parent_span_id: String::new(),
+            service_name: svc.to_string(),
+            span_name: "GET /op".to_string(),
+            span_kind: "SERVER".to_string(),
+            start_time_ns: ev_b0_ns + offset_ms * 1_000_000,
+            end_time_ns: ev_b0_ns + (offset_ms + 25) * 1_000_000,
+            duration_ns: 25_000_000,
+            status_code: "ERROR".to_string(),
+            status_message: String::new(),
+            http_method: Some("GET".to_string()),
+            http_status_code: Some(500),
+            http_route: Some("/op".to_string()),
+            host_name: Some("node-1".to_string()),
+            peer_ip: Some("10.0.0.1".to_string()),
+            attributes: serde_json::Map::new(),
+            resource_attributes: serde_json::Map::new(),
+            events: Vec::new(),
+            tenant_id: "default".to_string(),
+        };
+
+        let otel = OtelStore::open_under_data_dir(dir.path()).unwrap();
+        otel.append_spans(vec![
+            // Empty & whitespace primary keys — MUST be filtered out just like apply_top_rare_stage!
+            mk_span("0001", "", 0),
+            mk_span("0002", "", 10),
+            mk_span("0003", "   ", 20),
+            mk_span("0004", "   ", 30),
+            // Real services: `checkout` (count=2, crosses threshold=2) & `auth` (count=1, below threshold=2).
+            mk_span("0005", "checkout", 40),
+            mk_span("0006", "checkout", 50),
+            mk_span("0007", "auth", 60),
+        ])
+        .unwrap();
+        drop(otel);
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(dir.path()).unwrap());
+        let rule = nanosiem_core::models::DetectionRule {
+            id: uuid::Uuid::now_v7(),
+            name: "Spans Top Showcount False".to_string(),
+            description: None,
+            query: "* | top 5 service_name showcount=false".to_string(),
+            severity: Severity::High,
+            mitre_tactics: Vec::new(),
+            mitre_techniques: Vec::new(),
+            schedule_cron: Some("* * * * *".to_string()),
+            mode: RuleMode::Live,
+            narrative: None,
+            reference_url: None,
+            author: None,
+            tags: Vec::new(),
+            ai_generated: false,
+            realtime_enabled: false,
+            detection_mode: DetectionMode::Scheduled,
+            materialized_view_name: None,
+            risk_score: None,
+            risk_entity_field: None,
+            risk_modifiers: sqlx::types::Json(Vec::new()),
+            created_at: t_dt,
+            updated_at: t_dt,
+            last_run_at: Some(t_dt),
+            last_match_at: None,
+            match_count: 0,
+            live_match_count: 0,
+            archived: false,
+            folder: None,
+            ai_triage_hints: sqlx::types::Json(Default::default()),
+            lookback_minutes: Some(1),
+            dataset: Some("spans".to_string()),
+            auto_tuning_enabled: false,
+            auto_tuning_min_confidence: 0.8,
+            auto_tuning_critical: false,
+            auto_tuning_disabled_until: None,
+            case_visibility: "public".to_string(),
+            case_assigned_group: None,
+            alert_mode: AlertMode::Grouped,
+            next_run_at: None,
+            claimed_by: None,
+            claimed_at: None,
+            playbook_selector_mode: "none".to_string(),
+            playbook_id: None,
+            source_path: None,
+            source_repo_url: None,
+            kind: "standard".to_string(),
+            alert_cooldown_minutes: None,
+            baseline_version: None,
+            consecutive_failures: 0,
+            failing_since: None,
+            last_error: None,
+            last_error_at: None,
+        };
+
+        let r1 = evaluate_nano_dataset_rule_with_threshold_and_lane(
+            &nano,
+            &rule,
+            &rule.query,
+            Some("spans"),
+            t_dt - Duration::minutes(1),
+            t_dt,
+            &ScopeSet::unrestricted(),
+            "default",
+            2,
+            1,
+            SearchLane::Priority0,
+        )
+        .await
+        .unwrap();
+        let r2 = evaluate_nano_dataset_rule_with_threshold_and_lane(
+            &nano,
+            &rule,
+            &rule.query,
+            Some("spans"),
+            t_dt - Duration::seconds(30),
+            t_dt + Duration::minutes(1),
+            &ScopeSet::unrestricted(),
+            "default",
+            2,
+            1,
+            SearchLane::Priority0,
+        )
+        .await
+        .unwrap();
+
+        // Only `checkout` (count=2) survives: empty/whitespace spans filtered out AND `auth` (1) < threshold 2!
+        assert_eq!(r1.len(), 1, "only non-empty checkout>=2 must alert: {r1:?}");
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r1[0].entity_key, "service_name=checkout");
+        assert_eq!(r1[0].match_count, 2);
+        assert_eq!(r1[0].window_bucket_start_ms, bucket_floor_ms(ev_b0_ms, 60_000));
+        assert_eq!(
+            r1[0].dedup_hash, r2[0].dedup_hash,
+            "rewritten spans top rule must deduplicate identically across 30s overlap"
+        );
+        let matched = &r1[0].matched_rows[0];
+        assert!(
+            matched.get("count").is_none(),
+            "showcount=false must NOT emit `count` in matched_rows: {matched}"
+        );
+        assert!(
+            matched.get(INTERNAL_TOP_COUNT_COL).is_none(),
+            "internal hidden count column must be stripped from matched_rows: {matched}"
+        );
+        assert!(
+            matched.get(INTERNAL_MAX_TS_COL).is_none(),
+            "internal max_ts column must be stripped from matched_rows: {matched}"
+        );
+        assert!(
+            matched.get("percent").is_some(),
+            "default showperc=true must still emit `percent`: {matched}"
+        );
     }
 }

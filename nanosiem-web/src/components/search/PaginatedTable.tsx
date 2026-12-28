@@ -5,6 +5,7 @@ import { Table as UITable, TableHeader, TableBody, TableRow, TableHead, TableCel
 import { InfoTip } from '@/components/ui/info-tip';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, BookOpen, ArrowUp, ArrowDown, ArrowUpDown, Copy, Check, Table, Download } from 'lucide-react';
 import { IpIdentityPopover } from './IpIdentityPopover';
 import {
@@ -949,17 +950,31 @@ export function PaginatedTable({
             {onPageSizeChange && (
               <span className="flex items-center gap-2">
                 <span className="text-[11px] font-medium text-muted-foreground">Rows</span>
-                <select
-                  value={pageSize}
-                  onChange={(e) => onPageSizeChange(Number(e.target.value))}
-                  className="bg-background border border-border rounded-sm px-1.5 py-0.5 font-mono tabular-nums text-foreground text-[11px] outline-none hover:border-border/80 cursor-pointer"
+                <Select
+                  value={String(pageSize)}
+                  onValueChange={(v) => onPageSizeChange(Number(v))}
                 >
-                  {PAGE_SIZE_OPTIONS.map((n) => (
-                    <option key={n} value={n}>
-                      {n}
-                    </option>
-                  ))}
-                </select>
+                  <SelectTrigger
+                    aria-label="Rows per page"
+                    className="h-7 w-auto gap-1.5 px-2 text-[11px] font-mono tabular-nums"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="min-w-[5rem]">
+                    {(PAGE_SIZE_OPTIONS.includes(pageSize)
+                      ? PAGE_SIZE_OPTIONS
+                      : [...PAGE_SIZE_OPTIONS, pageSize].sort((a, b) => a - b)
+                    ).map((n) => (
+                      <SelectItem
+                        key={n}
+                        value={String(n)}
+                        className="font-mono tabular-nums text-[12px]"
+                      >
+                        {n}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </span>
             )}
             <span className="flex-1"/>

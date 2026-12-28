@@ -53,22 +53,15 @@ import {
   ChevronRight,
   ChevronDown,
   Terminal,
-  User,
-  Cpu,
-  Tag,
   Wifi,
-  MapPin,
   Filter,
-  Grid as GridIcon,
-  FileText,
-  ShieldCheck,
   Store,
-  Activity,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useArtifactExplorer, useArtifactDetail, useArtifactLookup } from '@/hooks/use-api';
 import { formatUTCCompact, formatRelativeCompact, buildHeatmapDays, expandPackedDaily } from '@/lib/date-utils';
 import { trailingWindowTitle } from '@/lib/time-range';
+import { heatmapCellColor } from '@/components/prevalence/PrevalenceExplorerHeatmap';
 import { PrevalenceExplorerHeatmap } from '@/components/prevalence';
 import {
   PREVALENCE_STATUS_POLL_MS,
@@ -95,6 +88,7 @@ import { cn } from '@/lib/utils';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { SectionLabel } from '@/components/ui/section-label';
 import { Term } from '@/components/ui/term';
+import { Stat, StatStrip } from '@/components/ui/stat-strip';
 
 type TimeWindow = '1h' | '24h' | '7d' | '30d';
 type ArtifactTypeFilter =
@@ -206,76 +200,34 @@ function getArtifactTypeDisplay(type: string): { label: string; icon: typeof Has
   }
 }
 
-function Eyebrow({ icon: Icon, children }: { icon: typeof GridIcon; children: React.ReactNode }) {
-  return (
-    <SectionLabel as="div" className="flex items-center gap-1.5">
-      <Icon className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-      {children}
-    </SectionLabel>
-  );
-}
-
-type KpiTone = 'danger' | 'warn' | 'brand';
-
-function KpiTile({
+/** One count in the strip. `approximate` means the count is a floor, shown as `N+`. */
+function KpiStat({
   label,
   value,
   sub,
-  icon: Icon,
-  tone,
+  valueClassName,
   loading,
   approximate = false,
 }: {
   label: string;
   value: number;
   sub: string;
-  icon: typeof AlertOctagon;
-  tone: KpiTone;
+  valueClassName?: string;
   loading: boolean;
-  /** Count is a floor over a capped fetch buffer — render as `N+`. */
   approximate?: boolean;
 }) {
-  const toneClasses =
-    tone === 'danger'
-      ? { fg: 'text-destructive', bg: 'bg-destructive/10', border: 'border-destructive/30' }
-      : tone === 'warn'
-        ? { fg: 'text-warning', bg: 'bg-warning/10', border: 'border-warning/30' }
-        : { fg: 'text-primary', bg: 'bg-primary/10', border: 'border-primary/30' };
-
   return (
-    <div className="flex items-start gap-3 rounded-md border border-border bg-card px-4 py-3.5 transition-colors hover:border-border/80">
-      <div className="min-w-0 flex-1">
-        <SectionLabel as="div">{label}</SectionLabel>
-        <div
-          className={cn('mt-1.5 font-semibold tabular-nums tracking-tight', toneClasses.fg)}
-          style={{ fontSize: '32px', lineHeight: '1.05' }}
-          title={
-            approximate && !loading
-              ? 'At least this many. There are more than nano can count here, so this is a lower bound.'
-              : undefined
-          }
-        >
-          {loading ? (
-            <span className="text-muted-foreground/40">—</span>
-          ) : (
-            <>
-              {value.toLocaleString()}
-              {approximate && <span className="text-muted-foreground/70">+</span>}
-            </>
-          )}
-        </div>
-        <div className="mt-1 text-[11.5px] text-muted-foreground">{sub}</div>
-      </div>
-      <div
-        className={cn(
-          'flex h-9 w-9 shrink-0 items-center justify-center rounded-md border',
-          toneClasses.border,
-          toneClasses.bg,
-        )}
-      >
-        <Icon className={cn('h-4 w-4', toneClasses.fg)} strokeWidth={1.5} aria-hidden="true" />
-      </div>
-    </div>
+    <Stat
+      label={label}
+      value={loading ? '-' : `${value.toLocaleString()}${approximate ? '+' : ''}`}
+      sub={sub}
+      valueClassName={loading ? 'text-muted-foreground' : value > 0 ? valueClassName : undefined}
+      title={
+        approximate && !loading
+          ? 'At least this many. There are more than nano can count here, so this is a lower bound.'
+          : undefined
+      }
+    />
   );
 }
 
@@ -309,7 +261,7 @@ function FilterPill({
       </SelectTrigger>
       <SelectContent>
         {options.map((opt) => (
-          <SelectItem key={opt.value} value={opt.value} className="text-[12px]">
+          <SelectItem key={opt.value} value={opt.value}>
             {opt.label}
           </SelectItem>
         ))}
@@ -326,7 +278,7 @@ function TagChip({ kind }: { kind: 'rare' | 'new' }) {
   return (
     <span
       className={cn(
-        'inline-flex items-center rounded-sm border px-1.5 py-0.5 text-[10.5px] font-medium leading-none',
+        'inline-flex items-center rounded-sm border px-1.5 py-0.5 text-[11px] font-medium leading-none',
         tone,
       )}
     >
@@ -758,7 +710,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
       {/* Header */}
       {embedded ? (
         <div className="flex items-center justify-between gap-3">
-          <div className="font-mono text-[10.5px] text-muted-foreground">
+          <div className="font-mono text-[11px] text-muted-foreground">
             Fleet-wide artifact rarity across hashes, domains, IPs, and processes
           </div>
           {data && (
@@ -815,41 +767,37 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
       )}
 
       {/* KPI strip */}
-      <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
-        <KpiTile
+      <StatStrip className="mt-4">
+        <KpiStat
           label="Rare artifacts"
           value={rareCount}
           sub="Below rarity threshold"
-          icon={AlertOctagon}
-          tone="danger"
+          valueClassName="text-destructive"
           loading={loading && !data}
           approximate={countsApproximate}
         />
-        <KpiTile
+        <KpiStat
           label="New artifacts (24h)"
           value={newCount}
           sub="First seen in last 24 hours"
-          icon={Activity}
-          tone="brand"
           loading={loading && !data}
           approximate={countsApproximate}
         />
         {/* NAN-5326: `high_risk_asset_count` counts ARTIFACTS (rare + seen in
             24h), not hosts — 4 artifacts on 1 host read "4 assets". */}
-        <KpiTile
+        <KpiStat
           label="High-risk artifacts"
           value={highRiskCount}
-          sub="Rare + active in last 24h"
-          icon={ShieldAlert}
-          tone="warn"
+          sub="Rare and active in the last 24h"
+          valueClassName="text-warning"
           loading={loading && !data}
           approximate={countsApproximate}
         />
-      </div>
+      </StatStrip>
 
       {/* Filter bar */}
       <div className="mt-4 flex items-center gap-2.5">
-        <div className="relative flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md border border-border bg-card/40 px-3 transition-colors focus-within:bg-card/80 hover:bg-card/70">
+        <div className="relative flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-border bg-transparent px-3 transition-colors focus-within:border-primary/50">
           <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           <input
             // NAN-871: in bulk mode the raw paste value contains newlines that
@@ -880,7 +828,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
                   ? 'Looking up artifact…'
                   : `${bulkDetected.length} artifacts pasted. Looking up…`
             }
-            className="flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
+            className="flex-1 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
           />
           {(mode !== 'browse' || searchQuery.length > 0) && (
             <button
@@ -899,7 +847,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
               <button
                 type="button"
                 onClick={() => setModeOverride({ key: modeOverrideKey, mode: 'lookup' })}
-                className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
               >
                 <Search className="h-3.5 w-3.5" />
                 Run direct lookup
@@ -932,18 +880,18 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
               onClick={() => refetch()}
               disabled={loading}
               aria-label="Refresh"
-              className="flex h-9 w-9 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground disabled:opacity-50"
+              className="flex h-8 w-8 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground disabled:opacity-50"
             >
-              {loading ? <LoadingIcon className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              {loading ? <LoadingIcon variant="sweep" className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
             </button>
             {canExport && (
             <button
               type="button"
               onClick={() => void onExport()}
               disabled={exporting}
-              className="flex h-9 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground disabled:opacity-50"
+              className="flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground disabled:opacity-50"
             >
-              {exporting ? <LoadingIcon className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+              {exporting ? <LoadingIcon variant="sweep" className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
               Export
             </button>
             )}
@@ -954,7 +902,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
               <button
                 type="button"
                 onClick={() => setModeOverride({ key: modeOverrideKey, mode: 'browse' })}
-                className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
               >
                 <Filter className="h-3.5 w-3.5" />
                 Filter Explorer table instead
@@ -963,7 +911,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
             <button
               type="button"
               onClick={clearSearch}
-              className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+              className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
               Clear search
@@ -1003,9 +951,9 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
 
       {/* Heatmap card */}
       {mode === 'browse' && heatmapArtifacts.length > 0 && (
-        <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
-          <div className="flex flex-wrap items-center gap-3 border-b border-border px-4 py-3">
-            <Eyebrow icon={GridIcon}>Artifact prevalence (per host)</Eyebrow>
+        <div className="mt-6">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-[12.5px] font-semibold text-foreground">Artifact prevalence (per host)</h2>
             <span className="flex-1" />
             <MetaRow
               className="gap-x-3 text-[11px] tabular-nums"
@@ -1021,31 +969,28 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
                 </span>,
               ]}
             />
-            <div className="ml-2 flex items-center gap-1.5 text-[10.5px] text-muted-foreground">
+            <div className="ml-2 flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <span>Less</span>
               {[0.05, 0.25, 0.5, 0.75, 1].map((v, i) => (
                 <span
                   key={i}
                   className="h-3 w-3 rounded-sm"
                   style={{
-                    background:
-                      v < 0.06
-                        ? 'oklch(0.25 0 0)'
-                        : `oklch(0.6 ${0.06 + v * 0.12} 250 / ${0.2 + v * 0.8})`,
+                    background: heatmapCellColor(v < 0.06 ? 0 : v, false),
                   }}
                 />
               ))}
               <span>More</span>
             </div>
           </div>
-          <div className="px-4 py-3">
+          <div className="py-3">
             <PrevalenceExplorerHeatmap
               artifacts={heatmapArtifacts}
               timeWindow={timeWindow}
               onArtifactClick={handleDrilldown}
             />
           </div>
-          <div className="flex items-center gap-4 border-t border-border bg-card/40 px-4 py-2 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-4 text-[11px] text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-destructive" />
               Rare
@@ -1056,30 +1001,27 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span
-                className="h-2 w-2 rounded-sm border border-border"
-                style={{ background: 'oklch(0.25 0 0)' }}
+                className="h-2 w-2 rounded-sm bg-muted"
               />
               No activity
             </span>
             <span className="flex-1" />
-            <MetaRow className="gap-x-3 text-[10.5px]" items={['Log scale', 'Per-host normalized']} />
+            <MetaRow className="gap-x-3 text-[11px]" items={['Log scale', 'Per-host normalized']} />
           </div>
         </div>
       )}
 
       {/* Artifacts table */}
       {mode === 'browse' && (
-      <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
-        <div className="flex items-center gap-3 border-b border-border px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Eyebrow icon={Hash}>Artifacts</Eyebrow>
-            <span className="text-[11px] tabular-nums text-muted-foreground">{total.toLocaleString()}</span>
-          </div>
+      <div className="mt-6 overflow-x-auto">
+        <div className="min-w-[980px]">
+        <div className="flex items-center gap-3 pb-1">
+          <h2 className="text-[12.5px] font-semibold text-foreground">Artifacts</h2>
           <span className="flex-1" />
           <div className="flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums">
             <span>Page</span>
             <span className="text-foreground">{page + 1}</span>
-            <span>/</span>
+            <span>of</span>
             <span>{totalPages}</span>
             <button
               type="button"
@@ -1104,7 +1046,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
 
         {/* Column header strip */}
         <div
-          className="grid items-center border-b border-border bg-card/40 text-[11px] font-medium text-muted-foreground"
+          className="grid items-center border-b border-border text-[11.5px] font-medium text-muted-foreground"
           style={{ gridTemplateColumns: '20px minmax(0,1fr) 124px 80px 80px 130px 130px 200px' }}
         >
           <div className="px-2 py-2" />
@@ -1125,7 +1067,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
           </div>
         ) : loading && !data ? (
           <div className="px-4 py-12 text-center text-[12px] text-muted-foreground">
-            <LoadingIcon className="mx-auto mb-2 h-5 w-5" />
+            <LoadingIcon variant="sweep" className="mx-auto mb-2 h-5 w-5" />
             <p>Loading artifacts…</p>
           </div>
         ) : artifacts.length === 0 ? (
@@ -1134,7 +1076,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
             <p role={snapshotStatus ? 'status' : undefined}>{snapshotStatus ?? 'No artifacts found'}</p>
           </div>
         ) : (
-          <div className="divide-y divide-border">
+          <div className="divide-y divide-border/60">
             {snapshotStatus && (
               <p role="status" className="px-3 py-2 text-[11px] text-muted-foreground">
                 {snapshotStatus}
@@ -1152,7 +1094,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
                     onDrilldown={handleDrilldown}
                   />
                   {isExpanded && (
-                    <div className="border-t border-border bg-card/40 px-3 pt-3 pb-4">
+                    <div className="px-7 pt-2 pb-5">
                       <ExpandedArtifactDetail
                         artifact={artifact}
                         timeWindow={timeWindow}
@@ -1165,6 +1107,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
             })}
           </div>
         )}
+        </div>
       </div>
       )}
     </div>
@@ -1207,7 +1150,7 @@ function ArtifactRow({
           onToggle();
         }
       }}
-      className="group grid cursor-pointer items-center text-[12px] transition-colors hover:bg-foreground/[0.025]"
+      className="group grid cursor-pointer items-center text-[12px] transition-colors hover:bg-card/50"
       style={{ gridTemplateColumns: '20px minmax(0,1fr) 124px 80px 80px 130px 130px 200px' }}
     >
       <div className="px-2 py-2 text-muted-foreground">
@@ -1239,7 +1182,7 @@ function ArtifactRow({
         </div>
         {subtitleParts.length > 0 && (
           <div
-            className="flex min-w-0 items-center gap-3 overflow-hidden text-[10.5px] text-muted-foreground/80"
+            className="flex min-w-0 items-center gap-3 overflow-hidden text-[11px] text-muted-foreground/80"
             title={subtitleTitle}
           >
             {subtitleParts.map((part, idx) => (
@@ -1287,25 +1230,20 @@ function ArtifactRow({
 }
 
 function FacetCard({
-  icon: Icon,
   title,
   rows,
   mono,
 }: {
-  icon: typeof Server;
   title: string;
   rows: { name: string; meta?: string; value: number }[];
   mono?: boolean;
 }) {
   return (
-    <div className="rounded-md border border-border bg-card">
-      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
-        <Icon className="h-3 w-3 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
-        <SectionLabel as="div">{title}</SectionLabel>
-      </div>
-      <div className="max-h-[200px] overflow-y-auto px-2 py-1.5">
+    <div className="min-w-0">
+      <SectionLabel as="div">{title}</SectionLabel>
+      <div className="mt-1 max-h-[200px] overflow-y-auto">
         {rows.length === 0 ? (
-          <div className="px-1 py-1 text-[11px] text-muted-foreground/60">none</div>
+          <div className="py-1 text-[11px] text-muted-foreground">None</div>
         ) : (
           rows.map((row, i) => (
             <div key={i} className="flex items-center gap-2 py-0.5">
@@ -1319,7 +1257,7 @@ function FacetCard({
                   {row.name}
                 </div>
                 {row.meta && (
-                  <div className="truncate font-mono text-[10px] text-muted-foreground/70">{row.meta}</div>
+                  <div className="truncate font-mono text-[11px] text-muted-foreground/70">{row.meta}</div>
                 )}
               </div>
               <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
@@ -1351,7 +1289,7 @@ function ExpandedArtifactDetail({
   if (loading) {
     return (
       <div className="flex items-center justify-center py-6">
-        <LoadingIcon className="h-4 w-4 text-primary" />
+        <LoadingIcon variant="sweep" className="h-4 w-4 text-primary" />
         <span className="ml-2 text-[11px] text-muted-foreground">Loading context…</span>
       </div>
     );
@@ -1388,7 +1326,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="file-names"
-        icon={FileText}
         title={`File names (${detail.top_file_names.length})`}
         rows={detail.top_file_names.map((f) => ({ name: f.file_name, value: f.count }))}
         mono
@@ -1400,7 +1337,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="hosts"
-        icon={Server}
         title={`Top hosts (${detail.top_hosts.length})`}
         rows={detail.top_hosts.map((h) => ({ name: h.host, value: h.count }))}
         mono
@@ -1412,7 +1348,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="users"
-        icon={User}
         title={`Top users (${detail.top_users.length})`}
         rows={detail.top_users.map((u) => ({ name: u.user, value: u.count }))}
         mono
@@ -1424,7 +1359,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="sources"
-        icon={Tag}
         title="Log sources"
         rows={detail.source_types.map((s) => ({ name: s.source_type, value: s.count }))}
         mono
@@ -1444,7 +1378,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="network"
-        icon={Wifi}
         title={`Network context (${detail.network.length})`}
         rows={detail.network.map((n) => ({
           name: `${n.protocol}/${n.dest_port}`,
@@ -1459,7 +1392,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="geo"
-        icon={MapPin}
         title={`Geo / ASN (${detail.geo.length})`}
         rows={detail.geo.map((g) => ({
           name: g.country,
@@ -1478,7 +1410,6 @@ function ExpandedArtifactDetail({
     cards.push(
       <FacetCard
         key="threat-intel"
-        icon={ShieldCheck}
         title={`Threat intelligence (${detail.threat_intel!.length})`}
         rows={detail.threat_intel!.map((t) => ({
           name: t.verdict,
@@ -1502,7 +1433,7 @@ function ExpandedArtifactDetail({
         <p className="px-1 py-2 text-[11.5px] text-muted-foreground">No detail data found for this artifact</p>
       ) : (
         <div
-          className="grid gap-3"
+          className="grid gap-6"
           style={{ gridTemplateColumns: `repeat(${Math.min(cards.length, 4)}, minmax(0, 1fr))` }}
         >
           {cards}
@@ -1511,7 +1442,7 @@ function ExpandedArtifactDetail({
       {showMarketplacePromo && (
         <a
           href="/marketplace"
-          className="flex items-center gap-2 rounded-md border border-dashed border-border bg-card/40 px-3 py-2 text-[11.5px] text-muted-foreground transition-colors hover:border-border hover:bg-card/70 hover:text-foreground"
+          className="flex w-fit items-center gap-2 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground"
         >
           <Store className="h-3.5 w-3.5 text-muted-foreground/80" />
           <span className="flex-1 truncate">
@@ -1568,18 +1499,15 @@ function ProcessContextCard({ processes }: { processes: ArtifactProcessEntry[] }
   }
 
   return (
-    <div className="rounded-md border border-border bg-card">
-      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
-        <Cpu className="h-3 w-3 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
-        <SectionLabel as="div">Process context ({processes.length})</SectionLabel>
-      </div>
-      <div className="max-h-[260px] overflow-y-auto px-2 py-1.5">
+    <div className="min-w-0">
+      <SectionLabel as="div">Process context ({processes.length})</SectionLabel>
+      <div className="mt-1 max-h-[260px] overflow-y-auto">
         {groups.map((g, i) =>
           g.kind === 'flat' ? (
             <ProcessRow key={`flat-${i}`} row={g.row} />
           ) : (
             <div key={`wrap-${i}`} className="my-1 first:mt-0">
-              <div className="px-1 pb-0.5 text-[10.5px] font-medium text-muted-foreground">
+              <div className="px-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
                 <span className="font-mono">{g.processName}</span>: split by command line ({g.rows.length})
               </div>
               <div className="border-l border-border/60 pl-2">
@@ -1601,7 +1529,7 @@ function ProcessRow({ row }: { row: ArtifactProcessEntry }) {
       <div className="min-w-0 flex-1">
         <div className="truncate font-mono text-[11.5px] text-foreground">{row.process_name}</div>
         {row.command_line && (
-          <div className="truncate font-mono text-[10px] text-muted-foreground/70" title={row.command_line}>
+          <div className="truncate font-mono text-[11px] text-muted-foreground/70" title={row.command_line}>
             {row.command_line}
           </div>
         )}
@@ -1690,12 +1618,12 @@ function ArtifactLookupCard({
   const unknown = lookupData != null && lookupData.host_count == null;
 
   return (
-    <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
+    <div className="mt-5">
       {/* Header strip */}
-      <div className="flex flex-wrap items-center gap-3 border-b border-border px-4 py-3">
+      <div className="flex flex-wrap items-center gap-3 border-b border-border pb-3">
         <TypeChip kind={lookupData?.artifact_type ?? detected.kind} />
         <div className="min-w-0 flex-1">
-          <div className="truncate font-mono text-[13px] text-foreground">{detected.value}</div>
+          <div className="truncate font-mono text-[12.5px] font-medium text-foreground">{detected.value}</div>
           <div className="mt-0.5 text-[11px] text-muted-foreground">
             {lookupLoading ? (
               'Looking up…'
@@ -1751,10 +1679,10 @@ function ArtifactLookupCard({
       </div>
 
       {/* Body: facet grid when seen, empty state when not */}
-      <div className="px-3 pt-3 pb-4">
+      <div className="pt-3 pb-4">
         {lookupLoading ? (
           <div className="flex items-center justify-center py-6">
-            <LoadingIcon className="h-4 w-4 text-primary" />
+            <LoadingIcon variant="sweep" className="h-4 w-4 text-primary" />
             <span className="ml-2 text-[11px] text-muted-foreground">Looking up artifact…</span>
           </div>
         ) : lookupError ? (
@@ -1797,7 +1725,7 @@ function BulkLookupTable({
   detected: DetectedArtifact[];
   lookupData: PrevalenceData[];
   lookupLoading: boolean;
-  /** NAN-6140: a failed lookup is shown as an error, not a column of "—". */
+  /** NAN-6140: a failed lookup is shown as an error, not a column of "-". */
   lookupError?: Error | null;
   onSelectRow: (artifact: string) => void;
 }) {
@@ -1811,9 +1739,10 @@ function BulkLookupTable({
   }, [lookupData]);
 
   return (
-    <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
-      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
-        <Eyebrow icon={Hash}>Bulk lookup</Eyebrow>
+    <div className="mt-6 overflow-x-auto">
+      <div className="min-w-[860px]">
+      <div className="flex items-center gap-2 pb-1">
+        <h2 className="text-[12.5px] font-semibold text-foreground">Bulk lookup</h2>
         <span className="text-[11px] tabular-nums text-muted-foreground">
           {detected.length.toLocaleString()} artifacts
         </span>
@@ -1821,10 +1750,10 @@ function BulkLookupTable({
 
       {/* Column header strip — mirrors the rare-artifacts table grid */}
       <div
-        className="grid items-center border-b border-border bg-card/40 text-[11px] font-medium text-muted-foreground"
+        className="grid items-center border-b border-border text-[11.5px] font-medium text-muted-foreground"
         style={{ gridTemplateColumns: 'minmax(0,1fr) 110px 80px 80px 140px 140px 80px' }}
       >
-        <div className="px-3 py-2"><Term id="artifact">Artifact</Term></div>
+        <div className="px-2 py-2"><Term id="artifact">Artifact</Term></div>
         <div className="px-2 py-2">Type</div>
         <div className="px-2 py-2 text-right"><Term id="prevalence-hosts">Hosts</Term></div>
         <div className="px-2 py-2 text-right">Events</div>
@@ -1835,13 +1764,13 @@ function BulkLookupTable({
 
       {lookupLoading ? (
         <div className="px-4 py-12 text-center text-[12px] text-muted-foreground">
-          <LoadingIcon className="mx-auto mb-2 h-5 w-5" />
+          <LoadingIcon variant="sweep" className="mx-auto mb-2 h-5 w-5" />
           <p>Looking up artifacts…</p>
         </div>
       ) : lookupError ? (
         <PrevalenceErrorState title="Could not look up these artifacts" error={lookupError} />
       ) : (
-        <div className="divide-y divide-border">
+        <div className="divide-y divide-border/60">
           {detected.map((d, i) => {
             const row = byArtifact.get(d.value.toLowerCase());
             const seen = (row?.host_count ?? 0) > 0;
@@ -1852,10 +1781,10 @@ function BulkLookupTable({
                 key={`${d.value}-${i}`}
                 type="button"
                 onClick={() => onSelectRow(d.value)}
-                className="grid w-full items-center text-left transition-colors hover:bg-card/40"
+                className="grid w-full items-center text-left transition-colors hover:bg-card/50"
                 style={{ gridTemplateColumns: 'minmax(0,1fr) 110px 80px 80px 140px 140px 80px' }}
               >
-                <div className="truncate px-3 py-2 font-mono text-[12px] text-foreground" title={d.value}>
+                <div className="truncate px-2 py-2 font-mono text-[12px] text-foreground" title={d.value}>
                   {d.value}
                 </div>
                 <div className="px-2 py-2">
@@ -1869,23 +1798,23 @@ function BulkLookupTable({
                       ?
                     </span>
                   ) : (
-                    <span className="text-muted-foreground/60">—</span>
+                    <span className="text-muted-foreground/60">-</span>
                   )}
                 </div>
                 <div className="px-2 py-2 text-right font-mono text-[11.5px] tabular-nums text-muted-foreground">
-                  {seen ? (row?.total_occurrences ?? 0).toLocaleString() : <span className="text-muted-foreground/60">—</span>}
+                  {seen ? (row?.total_occurrences ?? 0).toLocaleString() : <span className="text-muted-foreground/60">-</span>}
                 </div>
                 <div className="px-2 py-2 font-mono text-[11px] text-muted-foreground">
-                  {seen && row?.first_seen ? formatUTCCompact(row.first_seen) : <span className="text-muted-foreground/60">—</span>}
+                  {seen && row?.first_seen ? formatUTCCompact(row.first_seen) : <span className="text-muted-foreground/60">-</span>}
                 </div>
                 <div className="px-2 py-2 font-mono text-[11px] text-muted-foreground">
-                  {seen && row?.last_seen ? formatRelativeCompact(row.last_seen) : <span className="text-muted-foreground/60">—</span>}
+                  {seen && row?.last_seen ? formatRelativeCompact(row.last_seen) : <span className="text-muted-foreground/60">-</span>}
                 </div>
                 <div className="px-2 py-2 text-right">
                   {row?.is_rare ? (
                     <TagChip kind="rare" />
                   ) : (
-                    <span className="text-[11px] text-muted-foreground/60">—</span>
+                    <span className="text-[11px] text-muted-foreground/60">-</span>
                   )}
                 </div>
               </button>
@@ -1893,6 +1822,7 @@ function BulkLookupTable({
           })}
         </div>
       )}
+      </div>
     </div>
   );
 }

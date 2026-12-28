@@ -7,13 +7,13 @@ nano/spool stack (`scripts/e2e.sh run ui --target existing -- -k ...`) as well
 as deployed environments.
 
 1. `test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui`:
-   - `/ingestion/log-sources/repositories` -> `ocsf-forge-panel`
+   - Verifies legacy `/ingestion/log-sources/repositories?view=forge` redirects to `/ingestion/log-sources?workbench=1` -> `ocsf-forge-panel`
    - Opens `Profiles` drawer (`forge-profiles-trigger`) & tests `Reload Local`
    - Switches workbench to `Offline deterministic`
    - Enters unique source hint + structured auth JSON samples
    - Clicks `Profile` -> `Forge` (5-Gate Pass) -> `Validate` (Validation Passed)
    - Opens `Agent bundle` drawer (`forge-agent-bundle-btn`) and verifies clean render
-   - Clicks `Promote Draft` (`DIRECT PROMOTED` + ArcSwap hot-swap)
+   - Clicks `Promote Draft` (`Direct promoted` + ArcSwap hot-swap)
    - Opens `Revisions` drawer (`forge-revision-row-v1` + `View YAML`)
    - Toggles `Disable` -> `Disabled` -> `Enable` -> `Active`
    - Ships a live event over `:18080/ingest` -> verifies `accepted: 1`,
@@ -26,12 +26,12 @@ as deployed environments.
      in pure offline-only mode)
    - Sends unseen proprietary security events with a unique schema fingerprint
      to `:18080/ingest` and asserts `unknown_quarantined >= 1`
-   - Opens `/ingestion/log-sources/repositories`, clicks `Refresh`, locates
+   - Opens `/ingestion/log-sources?workbench=1`, clicks `Refresh`, locates
      the quarantined fingerprint in `forge-quarantine-table`, and clicks
      1-click `Forge <fingerprint>` with `Active provider` selected
    - Verifies live Claude Haiku 4.5 synthesizes an OCSF 1.10.0 parser passing
      all 5 Gates (`5-Gate Pass`)
-   - Clicks `Promote Draft` (`DIRECT PROMOTED`), re-sends the same unseen log
+   - Clicks `Promote Draft` (`Direct promoted`), re-sends the same unseen log
      format with a fresh user marker, asserts `accepted: 1, unknown_quarantined: 0`,
      and verifies the Haiku-parsed event is searchable in Search UI (`/search`).
 """
@@ -160,7 +160,8 @@ def test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui(
         cred_id, ingest_token = nano.issue_token(sid, name=f"etch-off-{tag}")
         page.driver.register_secret(ingest_token)
 
-        page.goto("/ingestion/log-sources/repositories")
+        # Verify legacy `?view=forge` bookmark redirects cleanly to the fleet Etch workbench on Log Sources (NAN-6185).
+        page.goto("/ingestion/log-sources/repositories?view=forge")
         page.wait_for({"testid": "ocsf-forge-panel"}, timeout_ms=30_000)
         page.wait_for({"testid": "forge-kpi-grid"}, timeout_ms=20_000)
         page.wait_for({"testid": "forge-drift-section"}, timeout_ms=20_000)
@@ -217,7 +218,7 @@ def test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui(
         page.click({"role": "button", "name": "Promote Draft", "exact": True})
         page.wait_for({"testid": "forge-promote-result"}, timeout_ms=45_000)
         promote_text = " ".join(page.texts({"testid": "forge-promote-result"}))
-        assert "DIRECT PROMOTED" in promote_text, promote_text
+        assert "Direct promoted" in promote_text, promote_text
         timeline.step("offline_promoted", parser=promoted_parser_name, promote=promote_text[:160])
 
         # --- Stage 6: Persisted Inventory — Revisions + Disable/Enable ---
@@ -286,7 +287,7 @@ def test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui(
         page.screenshot("etch-offline-promoted-search.png", full_page=False)
 
         # --- Stage 8: Delete forged parser via UI confirmation dialog ---
-        page.goto("/ingestion/log-sources/repositories")
+        page.goto("/ingestion/log-sources?workbench=1")
         page.wait_for(row, timeout_ms=30_000)
         page.click({"role": "button", "name": f"Delete {promoted_parser_name}", "within": row})
         page.click({"role": "button", "name": "Delete Parser", "exact": True})
@@ -370,7 +371,7 @@ def test_etch_haiku_live_synth_and_quarantine_self_heal_ui(
         timeline.step("quarantined_unseen_format", fp=fp, backend=active_backend)
 
         # --- Step 2: Open nano/etch UI -> Quarantine table -> 1-click Forge via Active Provider (Haiku 4.5) ---
-        page.goto("/ingestion/log-sources/repositories")
+        page.goto("/ingestion/log-sources?workbench=1")
         page.wait_for({"testid": "ocsf-forge-panel"}, timeout_ms=30_000)
 
         provider_text = " ".join(page.texts({"testid": "forge-active-provider"}))
@@ -403,7 +404,7 @@ def test_etch_haiku_live_synth_and_quarantine_self_heal_ui(
         page.click({"role": "button", "name": "Promote Draft", "exact": True})
         page.wait_for({"testid": "forge-promote-result"}, timeout_ms=45_000)
         promote_text = " ".join(page.texts({"testid": "forge-promote-result"}))
-        assert "DIRECT PROMOTED" in promote_text, promote_text
+        assert "Direct promoted" in promote_text, promote_text
         page.screenshot("etch-haiku-promoted.png", full_page=False)
 
         # --- Step 4: Re-send exact same proprietary log shape -> zero quarantine + searchable OCSF ---
@@ -498,7 +499,7 @@ def test_etch_schema_drift_repair_and_rollback_ui(
         page.driver.register_secret(ingest_token)
 
         # Step 1: Forge & directly promote v1 parser via UI (Offline deterministic for speed/stability)
-        page.goto("/ingestion/log-sources/repositories")
+        page.goto("/ingestion/log-sources?workbench=1")
         page.wait_for({"testid": "ocsf-forge-panel"}, timeout_ms=30_000)
         page.click({"role": "button", "name": "Offline deterministic", "exact": True})
         page.fill(field({"role": "textbox", "name": "Source hint"}, source_hint))
@@ -513,7 +514,7 @@ def test_etch_schema_drift_repair_and_rollback_ui(
 
         page.click({"role": "button", "name": "Promote Draft", "exact": True})
         page.wait_for({"testid": "forge-promote-result"}, timeout_ms=45_000)
-        assert "DIRECT PROMOTED" in " ".join(page.texts({"testid": "forge-promote-result"}))
+        assert "Direct promoted" in " ".join(page.texts({"testid": "forge-promote-result"}))
         timeline.step("drift_v1_promoted", parser=promoted_parser_name)
 
         # Step 2: Check drift policy (min_events) and ship a single fast NDJSON burst
@@ -598,7 +599,7 @@ def test_etch_schema_drift_repair_and_rollback_ui(
             timeout=45,
             interval=1,
             desc="Repair & Promote completed",
-            ok=lambda t: "v2 PROMOTED" in t or "v1 KEPT LIVE" in t,
+            ok=lambda t: "v2 promoted" in t or "v1 kept live" in t,
         )
         repair_text = " ".join(page.texts({"testid": "forge-repair-result"}))
         page.screenshot("etch-drift-repair-result.png", full_page=False)
@@ -608,11 +609,11 @@ def test_etch_schema_drift_repair_and_rollback_ui(
         # (Even if golden guard kept v1 live, promote a harmless comment v2 so rollback UI is always verified.)
         inv = {"testid": "forge-inventory-section"}
         inv_row = {"role": "row", "has": promoted_parser_name, "within": inv}
-        if "v2 PROMOTED" not in repair_text:
+        if "v2 promoted" not in repair_text:
             page.fill(field({"role": "textbox", "name": "Parser YAML"}, f"# drift e2e rev2 {tag}\n{yaml_val}"))
             page.click({"role": "button", "name": "Promote Draft", "exact": True})
             page.wait_for({"testid": "forge-promote-result"}, timeout_ms=30_000)
-            assert "DIRECT PROMOTED" in " ".join(page.texts({"testid": "forge-promote-result"}))
+            assert "Direct promoted" in " ".join(page.texts({"testid": "forge-promote-result"}))
 
         page.click({"role": "button", "name": "Revisions", "within": inv_row})
         page.wait_for({"testid": "forge-revisions-sheet"}, timeout_ms=20_000)

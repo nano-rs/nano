@@ -1444,3 +1444,71 @@ fn r2_p2_dashboard_template_vars_source_hint_bound_slugs_and_malformed_hunt_pivo
         assert_eq!(ent_malformed.impact_severity, "breaking");
     }
 }
+
+#[test]
+fn nan_6185_proposal_notification_links_route_clean_promotions_to_forge_revisions_and_others_to_proposal_drawer() {
+    use super::repo::proposal_notification_link;
+
+    let prop_id = Uuid::now_v7();
+    let base = EtchChangeProposal {
+        id: prop_id,
+        tenant_id: "default".to_string(),
+        parser_name: "github webhook/v1".to_string(),
+        source_type: "github_webhook".to_string(),
+        trigger_kind: "auto_heal_drift".to_string(),
+        status: "promoted_auto".to_string(),
+        prior_revision: Some(1),
+        promoted_revision: Some(2),
+        prior_yaml: None,
+        candidate_yaml: "name: github_webhook".to_string(),
+        candidate_fingerprints: Vec::new(),
+        source_hint: Some("github_webhook".to_string()),
+        is_builtin_override: false,
+        created_by: None,
+        change_reason: "Drift repair".to_string(),
+        field_diff: EtchFieldDiff::default(),
+        breaking_count: 0,
+        beneficial_count: 1,
+        pivt_summary: None,
+        reviewed_by: None,
+        reviewed_at: None,
+        promoted_at: None,
+        rolled_back_at: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+
+    assert_eq!(
+        proposal_notification_link(&base, "proposal_auto_promoted_clean"),
+        "/ingestion/log-sources?etch_parser=github%20webhook%2Fv1&revision=2"
+    );
+    assert_eq!(
+        proposal_notification_link(&base, "proposal_auto_promoted_beneficial"),
+        "/ingestion/log-sources?etch_parser=github%20webhook%2Fv1&revision=2"
+    );
+
+    let without_rev = EtchChangeProposal {
+        promoted_revision: None,
+        ..base.clone()
+    };
+    assert_eq!(
+        proposal_notification_link(&without_rev, "proposal_auto_promoted_clean"),
+        "/ingestion/log-sources?etch_parser=github%20webhook%2Fv1"
+    );
+
+    for kind in [
+        "proposal_pending_review",
+        "proposal_auto_promoted_with_impact",
+        "proposal_pivt_auto_migrated",
+        "proposal_promoted_after_review",
+        "proposal_rejected",
+        "proposal_rolled_back",
+        "proposal_rollback_incomplete",
+    ] {
+        assert_eq!(
+            proposal_notification_link(&base, kind),
+            format!("/settings/etch?proposal={prop_id}"),
+            "kind `{kind}` must deep-link to the Etch proposal drawer"
+        );
+    }
+}

@@ -64,8 +64,8 @@ pub use versions::*;
 #[cfg(any(test, feature = "enterprise"))]
 pub(crate) fn effective_tuning_scope(
     auth: &crate::middleware::AuthContext,
-) -> nanosiem_core::tuning::scope::TuningScope {
-    nanosiem_core::tuning::scope::TuningScope::from_scope(&auth.effective_viewer_scope())
+) -> nanosiem_rules::tuning::scope::TuningScope {
+    nanosiem_rules::tuning::scope::TuningScope::from_scope(&auth.effective_viewer_scope())
 }
 
 // =============================================================================

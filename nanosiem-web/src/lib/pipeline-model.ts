@@ -8,7 +8,7 @@
 //   # Processing plan compiled by Nano at publication.
 //   nano_pipe_plan_v2()
 //
-// The server compiler (`nanosiem-core/src/parsers/pipe.rs`) is authoritative.
+// The server compiler (`nanosiem-parsers/src/parsers/pipe.rs`) is authoritative.
 // The client compile below is an authoring guard and an inspection aid only.
 
 import { groupBoundSource, PIPE_MAX_DEDUPE_EVENTS, PIPE_MAX_EXPIRE_SECONDS } from './pipe-group-bounds';
@@ -478,12 +478,13 @@ export function draftFingerprint(draft: PipelineDraft): string {
 /** Inventory row for one log source. `activeRevision` comes from draft-status when known. */
 export function summaryFromSource(source: LogSource, activeRevision: number | null = null, hasDraft?: boolean): PipelineSummary {
   const plan = parsePipelinePlan(source.parser_vrl);
+  const effectiveUpdatedAt = source.pipeline_updated_at ?? source.updated_at;
   return {
     id: source.id, sourceId: source.id, name: source.name, description: source.description ?? '',
     sourceName: source.name, sourceType: source.source_type,
     activeRevision,
     draftRevision: plan?.revision ?? 1,
-    hasDraft: hasDraft ?? (!source.deployed || (!!source.deployed_at && Date.parse(source.updated_at) > Date.parse(source.deployed_at))),
+    hasDraft: hasDraft ?? (!source.deployed || (!!source.deployed_at && Date.parse(effectiveUpdatedAt) > Date.parse(source.deployed_at))),
     stepPlan: !!plan,
     stepCount: plan ? plan.steps.length : 1,
     enabled: source.enabled,

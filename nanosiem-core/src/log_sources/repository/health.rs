@@ -1113,6 +1113,7 @@ impl LogSourceRepository {
                     sum(events) AS count \
                  FROM {} \
                  WHERE bucket_start >= now() - INTERVAL {} HOUR \
+                   AND bucket_start <= now() \
                    AND schema_profile = '{}' \
                    AND source_type IN ({}){} \
                  GROUP BY display_source, hour \
@@ -1174,6 +1175,7 @@ impl LogSourceRepository {
                     count(*) as count
                 FROM {logs_table}
                 WHERE timestamp >= now() - INTERVAL {} HOUR
+                  AND timestamp <= now()
                   AND {display_key} IN ({}){}
                 GROUP BY display_source, hour
                 ORDER BY hour ASC

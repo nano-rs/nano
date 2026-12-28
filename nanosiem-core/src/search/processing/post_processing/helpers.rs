@@ -323,7 +323,8 @@ pub(crate) fn resolve_nested_value_from_map<'a>(
 /// - bare vendor fallback into `unmapped.*` / `unmapped.<field>` (including JSON-encoded `unmapped`),
 /// - symmetric `ext.*` <-> `unmapped.*` namespace traversal,
 /// - leaf primitive JSON array strings under `unmapped.*` / `ext.*` / bare fallback (`user_groups = '["a","b"]'`).
-pub(crate) fn resolve_nested_value<'a>(
+#[doc(hidden)]
+pub fn resolve_nested_value<'a>(
     row: &'a serde_json::Value,
     field: &str,
 ) -> Option<Cow<'a, serde_json::Value>> {

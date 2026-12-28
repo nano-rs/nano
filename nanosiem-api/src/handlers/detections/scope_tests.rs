@@ -18,7 +18,7 @@ use super::effective_match_scope;
 use super::can_see_alert_links;
 use crate::handlers::tuning::effective_tuning_scope;
 use crate::middleware::AuthContext;
-use nanosiem_core::detection::match_scope::MatchScope;
+use nanosiem_rules::detection::match_scope::MatchScope;
 
 /// A scope's bind payload minus the NAN-2155 unresolved-provenance sentinel, so
 /// the composition assertions stay about the caller's own denied sources.

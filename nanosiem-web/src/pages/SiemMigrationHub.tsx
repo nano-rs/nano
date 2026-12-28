@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   api,
@@ -23,25 +23,31 @@ import { SIEM_MIGRATION_SESSIONS_QUERY_KEY } from '@/lib/api/siem-migration';
 import {
   allProofGatesPassed,
   buildSourceTelemetryIndex,
-} from '@/components/migration/types';
-import {
+  classifyReviewBucket,
   WIZARD_STEP_ORDER,
-  WizardHeader,
   type WizardStep,
-} from '@/components/migration/WizardHeader';
+} from '@/components/migration/types';
+import { WizardHeader } from '@/components/migration/WizardHeader';
 import { StepVendor } from '@/components/migration/StepVendor';
 import { StepConnect } from '@/components/migration/StepConnect';
 import { StepRules } from '@/components/migration/StepRules';
-import {
-  classifyReviewBucket,
-  StepReview,
-} from '@/components/migration/StepReview';
+import { StepReview } from '@/components/migration/StepReview';
 import {
   MigrationTracker,
   type MigratedRuleTrackerItem,
 } from '@/components/migration/MigrationTracker';
 import { ProofInspectorDrawer } from '@/components/migration/ProofInspectorDrawer';
 import { pluralize } from '@/components/migration/vendor-catalog';
+import type { LiveCoverageSummary } from '@/components/migration/LiveCoverageStrip';
+import { CoveragePlanner } from '@/components/mitre/CoveragePlanner';
+import {
+  buildCoveragePlannerModel,
+  buildTenantFeeds,
+  extractTechniqueIds,
+} from '@/components/mitre/coverage-planner-model';
+import { ALL_RULE_MODES } from '@/components/mitre/types';
+import { mitreQueryKeys } from '@/hooks/mitre-query-keys';
+import { useMitreCoverage } from '@/hooks/useMitreData';
 import { SourceOnboarding } from '@/pages/SourceOnboarding';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -55,6 +61,8 @@ import '@/components/migration/wizard-motion.css';
 
 const WIZARD_SESSION_STORAGE_KEY = 'nano-siem-migration-wizard-v1';
 const TRACKER_DETECTIONS_QUERY_KEY = ['detections', 'siem-migration-tracker'] as const;
+const MIGRATION_LOG_SOURCES_QUERY_KEY = ['log-sources', 'siem-migration-planner'] as const;
+const MIGRATION_MITRE_FILTERS = { severity: [] as string[], mode: [...ALL_RULE_MODES] };
 
 interface PersistedWizardDraft {
   step: WizardStep;
@@ -211,6 +219,7 @@ function storedToConvertedRecord(
 
 export function SiemMigrationHub() {
   useDocumentTitle('SIEM migration');
+  const navigate = useNavigate();
   const { hasPermission, hasAnyPermission } = useAuth();
   const { capabilities } = useCapabilities();
   const canViewDetections = hasPermission('detections:view');
@@ -218,6 +227,7 @@ export function SiemMigrationHub() {
   const canPromoteDetections = hasPermission('detections:promote');
   const canDeleteDetections = hasPermission('detections:delete');
   const canViewSources = hasPermission('log_sources:view');
+  const canCreateSources = hasPermission('log_sources:create');
 
   const [searchParams, setSearchParams] = useSearchParams();
   const { toast } = useToast();
@@ -228,8 +238,9 @@ export function SiemMigrationHub() {
   const urlTabParam = searchParams.get('tab');
 
   const [showingOnboarding, setShowingOnboarding] = useState<boolean>(
-    urlTabParam === 'onboarding' || (!canViewDetections && canViewSources),
+    urlTabParam === 'onboarding' || (!canViewDetections && canViewSources && urlTabParam !== 'coverage'),
   );
+  const [showingCoverage, setShowingCoverage] = useState<boolean>(urlTabParam === 'coverage');
 
   // If URL ?step= or sessionStorage specified a step explicitly, respect it immediately;
   // otherwise wait for server sessions to decide between Tracker (existing migration) vs Step 1 (vendor).
@@ -274,10 +285,14 @@ export function SiemMigrationHub() {
   const lastAutoConvertKeyRef = useRef<string | null>(null);
   const hydratedSessionRef = useRef<string | null>(null);
 
-  // Sync ?tab=onboarding deep links cleanly.
+  // Sync ?tab=onboarding and ?tab=coverage deep links cleanly.
   useEffect(() => {
     if (urlTabParam === 'onboarding') {
       setShowingOnboarding(true);
+      setShowingCoverage(false);
+    } else if (urlTabParam === 'coverage') {
+      setShowingCoverage(true);
+      setShowingOnboarding(false);
     }
   }, [urlTabParam]);
 
@@ -308,6 +323,24 @@ export function SiemMigrationHub() {
     queryFn: () => api.sourceOnboarding.list(),
     enabled: canViewSources,
     refetchInterval: 60_000,
+  });
+
+  const canFetchLogSources = canViewSources && typeof api.listLogSources === 'function';
+  const logSourcesQuery = useQuery({
+    queryKey: MIGRATION_LOG_SOURCES_QUERY_KEY,
+    queryFn: async () => {
+      try {
+        return await api.listLogSources();
+      } catch {
+        return [];
+      }
+    },
+    enabled: canFetchLogSources,
+    staleTime: 60_000,
+  });
+
+  const mitreCoverageQuery = useMitreCoverage(MIGRATION_MITRE_FILTERS, {
+    skip: !canViewDetections,
   });
 
   const vendors = useMemo(() => vendorsQuery.data?.vendors ?? [], [vendorsQuery.data?.vendors]);
@@ -362,6 +395,9 @@ export function SiemMigrationHub() {
           name: liveRule?.name ?? conv.convertedTitle ?? conv.vendorRuleName,
           severity: liveRule?.severity ?? conv.convertedSeverity ?? 'medium',
           requiredLogSources: conv.requiredLogSources ?? [],
+          mitreTechniques: liveRule?.mitre_techniques?.length
+            ? liveRule.mitre_techniques
+            : conv.convertedMitreTechniques ?? [],
           liveRule,
         });
       }
@@ -448,6 +484,7 @@ export function SiemMigrationHub() {
       setMotion(dir);
       setStepState(next);
       setShowingOnboarding(false);
+      setShowingCoverage(false);
       setSearchParams(
         (prev) => {
           const params = new URLSearchParams(prev);
@@ -528,6 +565,77 @@ export function SiemMigrationHub() {
     }
     return { check, ready, failed };
   }, [conversionResults, acceptedIds, nplOverrides]);
+
+  // Live MITRE Coverage Planner wiring: strictly scoped to the tenant's actual
+  // onboarded log sources, onboarding tracker items, required migration feeds,
+  // and existing + migrated/converted detection rules.
+  const migrationFeeds = useMemo(() => {
+    const requiredKeys: string[] = [];
+    for (const item of migratedTrackerItems) {
+      requiredKeys.push(...item.requiredLogSources);
+    }
+    for (const rec of conversionResults) {
+      requiredKeys.push(...(rec.outcome.requiredLogSources ?? []));
+    }
+    return buildTenantFeeds({
+      logSources: logSourcesQuery.data ?? [],
+      onboardingItems: onboardingQuery.data?.items ?? [],
+      extraOnboardingSourceKeys: requiredKeys,
+    });
+  }, [logSourcesQuery.data, onboardingQuery.data?.items, migratedTrackerItems, conversionResults]);
+
+  const { coveredTechniqueIds, migrationTechniqueCount } = useMemo(() => {
+    const existingIds = extractTechniqueIds(
+      (detectionsQuery.data ?? []).flatMap((r) => r.mitre_techniques ?? []),
+    );
+    const migrationRaw: string[] = [];
+    for (const item of migratedTrackerItems) {
+      migrationRaw.push(...(item.mitreTechniques ?? []));
+    }
+    if (conversionResults.length > 0) {
+      for (const rec of [...reviewBuckets.ready, ...reviewBuckets.check]) {
+        migrationRaw.push(...(rec.outcome.mitreTechniques ?? []));
+      }
+    } else {
+      for (const rule of chosenPulledRules) {
+        migrationRaw.push(...(rule.mitreTechniques ?? []));
+      }
+    }
+    const migrationIds = extractTechniqueIds(migrationRaw);
+    const combined = new Set<string>([...existingIds, ...migrationIds]);
+    return {
+      coveredTechniqueIds: combined,
+      migrationTechniqueCount: migrationIds.size,
+    };
+  }, [
+    detectionsQuery.data,
+    migratedTrackerItems,
+    conversionResults.length,
+    reviewBuckets.ready,
+    reviewBuckets.check,
+    chosenPulledRules,
+  ]);
+
+  const liveCoverageSummary: LiveCoverageSummary = useMemo(() => {
+    const model = buildCoveragePlannerModel({
+      coverageTechniques: mitreCoverageQuery.data?.techniques,
+      coverageTactics: mitreCoverageQuery.data?.tactics,
+      feeds: migrationFeeds,
+      coveredTechniqueIds,
+    });
+    return {
+      visibleCount: model.visibleCount,
+      totalTechniques: model.totalTechniques,
+      coveredByRulesCount: model.coveredByRulesCount,
+      migrationTechniqueCount,
+    };
+  }, [
+    mitreCoverageQuery.data?.techniques,
+    mitreCoverageQuery.data?.tactics,
+    migrationFeeds,
+    coveredTechniqueIds,
+    migrationTechniqueCount,
+  ]);
 
   const inspectedRecord = useMemo(
     () =>
@@ -709,6 +817,7 @@ export function SiemMigrationHub() {
         queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: TRACKER_DETECTIONS_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: ['detections'] }),
+        queryClient.invalidateQueries({ queryKey: mitreQueryKeys.all }),
         canViewSources
           ? queryClient.invalidateQueries({ queryKey: SOURCE_ONBOARDING_QUERY_KEY })
           : Promise.resolve(),
@@ -754,7 +863,7 @@ export function SiemMigrationHub() {
   );
 
   useEffect(() => {
-    if (showingOnboarding || effectiveStep !== 'review') return;
+    if (showingOnboarding || showingCoverage || effectiveStep !== 'review') return;
     if (converted || convertMutation.isPending || convertError || byoAiRequired) return;
     if (chosenPulledRules.length === 0) return;
 
@@ -768,6 +877,7 @@ export function SiemMigrationHub() {
     });
   }, [
     showingOnboarding,
+    showingCoverage,
     effectiveStep,
     converted,
     convertMutation,
@@ -912,6 +1022,7 @@ export function SiemMigrationHub() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: TRACKER_DETECTIONS_QUERY_KEY }),
       queryClient.invalidateQueries({ queryKey: ['detections'] }),
+      queryClient.invalidateQueries({ queryKey: mitreQueryKeys.all }),
       queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY }),
       canViewSources
         ? queryClient.invalidateQueries({ queryKey: SOURCE_ONBOARDING_QUERY_KEY })
@@ -1041,6 +1152,7 @@ export function SiemMigrationHub() {
 
   const handleOpenOnboarding = () => {
     setShowingOnboarding(true);
+    setShowingCoverage(false);
     setSearchParams(
       (prev) => {
         const params = new URLSearchParams(prev);
@@ -1066,6 +1178,31 @@ export function SiemMigrationHub() {
     }
   };
 
+  const handleOpenCoverage = () => {
+    setShowingCoverage(true);
+    setShowingOnboarding(false);
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.set('tab', 'coverage');
+        return params;
+      },
+      { replace: true },
+    );
+  };
+
+  const handleCloseCoverage = () => {
+    setShowingCoverage(false);
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.delete('tab');
+        return params;
+      },
+      { replace: true },
+    );
+  };
+
   const handleConnectBack = () => {
     if (pullingUi) {
       pullAbortedRef.current = true;
@@ -1082,6 +1219,7 @@ export function SiemMigrationHub() {
 
   const showFooter =
     !showingOnboarding &&
+    !showingCoverage &&
     canViewDetections &&
     initialStepResolved &&
     !vendorsQuery.isPending &&
@@ -1107,15 +1245,59 @@ export function SiemMigrationHub() {
           busy={isBusy}
           hasMigratedRules={hasMigratedRules}
           showingOnboarding={showingOnboarding}
+          showingCoverage={showingCoverage}
           onJumpToStep={(target) => goToStep(target, { motionOverride: 'bak' })}
           onGoToTracker={() => goToStep('tracker', { motionOverride: 'fwd' })}
           onCloseOnboarding={handleCloseOnboarding}
+          onOpenCoverage={canViewDetections || canViewSources ? handleOpenCoverage : undefined}
+          onCloseCoverage={handleCloseCoverage}
         />
       </div>
 
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div ref={contentScrollRef} className="flex-1 min-h-0 overflow-y-auto flex flex-col">
-        {showingOnboarding ? (
+        {showingCoverage ? (
+          <section
+            className="w-full px-6 pt-5 pb-6 flex-1 space-y-5"
+            data-testid="migration-coverage-panel"
+          >
+            <div>
+              <h1
+                ref={headingRef}
+                tabIndex={-1}
+                className="text-[20px] leading-tight font-semibold tracking-tight text-foreground focus:outline-none"
+              >
+                Coverage impact
+              </h1>
+              <p className="mt-0.5 text-[12px] text-muted-foreground">
+                See how your connected log sources, migration onboarding plan, and converted rules
+                light up MITRE ATT&amp;CK coverage in real time.
+              </p>
+            </div>
+
+            <CoveragePlanner
+              coverageTechniques={mitreCoverageQuery.data?.techniques}
+              coverageTactics={mitreCoverageQuery.data?.tactics}
+              feeds={migrationFeeds}
+              coveredTechniqueIds={coveredTechniqueIds}
+              ruleBreakdownLabel={
+                migrationTechniqueCount > 0
+                  ? `${migrationTechniqueCount} from migrated rules`
+                  : undefined
+              }
+              canOnboard={canCreateSources || canViewSources}
+              onConnectFeed={(feed) => {
+                if (canCreateSources) {
+                  navigate(
+                    `/ingestion/log-sources/new?source=${encodeURIComponent(feed.onboardingSourceKey)}`,
+                  );
+                } else {
+                  handleOpenOnboarding();
+                }
+              }}
+            />
+          </section>
+        ) : showingOnboarding ? (
           <div className="px-6 py-5 flex-1">
             <SourceOnboarding
               embedded
@@ -1126,17 +1308,17 @@ export function SiemMigrationHub() {
             />
           </div>
         ) : !canViewDetections ? (
-          <div className="w-full max-w-[720px] mx-auto px-6 py-12">
+          <div className="w-full px-6 pt-5 pb-6">
             <div
               role="alert"
-              className="border border-border rounded-lg bg-card p-6 text-[13px] text-muted-foreground"
+              className="text-[12.5px] text-muted-foreground"
             >
               Requires <code className="font-mono text-foreground">detections:view</code> permission
               to migrate detection rules.
             </div>
           </div>
         ) : vendorsQuery.isError ? (
-          <div className="w-full max-w-[720px] mx-auto px-6 py-12">
+          <div className="w-full px-6 pt-5 pb-6">
             <LoadErrorBanner
               what="SIEM migration vendors"
               error={vendorsQuery.error}
@@ -1151,7 +1333,7 @@ export function SiemMigrationHub() {
             role="status"
             className="flex-1 flex items-center justify-center gap-2.5 py-16 text-[13px] text-muted-foreground"
           >
-            <LoadingIcon className="w-4 h-4 text-primary" />
+            <LoadingIcon variant="parse" className="w-4 h-4 text-primary" />
             <span>Loading SIEM migration…</span>
           </div>
         ) : effectiveStep === 'tracker' ? (
@@ -1179,6 +1361,8 @@ export function SiemMigrationHub() {
               void handleGoLiveAllReady(targets);
             }}
             onDeleteMigration={(ruleIds) => handleDeleteMigration(ruleIds)}
+            liveCoverage={liveCoverageSummary}
+            onOpenCoveragePlanner={handleOpenCoverage}
           />
         ) : effectiveStep === 'vendor' ? (
           <StepVendor
@@ -1245,6 +1429,8 @@ export function SiemMigrationHub() {
             onAcceptRule={(id) => handleAcceptRule(id)}
             onInspectRule={(id) => setInspectedConversionId(id)}
             onRetryConvert={handleRetryConvert}
+            liveCoverage={liveCoverageSummary}
+            onOpenCoveragePlanner={handleOpenCoverage}
           />
         ) : null}
         </div>

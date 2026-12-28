@@ -168,7 +168,7 @@ describe('Pipelines audit fixes', () => {
       />,
     );
     const label = screen.getByTestId('tap-source-label');
-    expect(label.textContent).toContain('ingested events (nano/spool:okta)');
+    expect(label.textContent).toContain('Ingested events (nano/spool:okta)');
     expect(screen.getByText(/partial capture/i)).toBeTruthy();
     expect(screen.getByText(/2 ingest relay/i)).toBeTruthy();
   });

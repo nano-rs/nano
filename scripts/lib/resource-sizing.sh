@@ -443,7 +443,12 @@ nanostore_pg_pool_plan() {
     client_budget=$(( plan_connections - PG_OPERATOR_SLOTS ))
     (( client_budget < 1 )) && client_budget=1
     per_host_total=$(( client_budget / hosts ))
-    extra_dedicated=$shared_state_pools
+    # Multi-VM (`catalog_pools > 0`) opens +1 dedicated PgListener on each of the 4 query
+    # services (`api`, `jobs`, `search`, `agentlane`) in addition to the shared-state listeners
+    # (`NAN-6223`, Fable P2-1). Single-VM (`catalog_pools == 0`) opens 0 catalog listeners.
+    local catalog_notify_listeners=0
+    (( catalog_pools > 0 )) && catalog_notify_listeners=4
+    extra_dedicated=$(( shared_state_pools + catalog_notify_listeners ))
     pool_slots=$(( per_host_total - PG_APP_DEDICATED_SESSIONS - extra_dedicated ))
 
     ns_extra_pools=$(( catalog_pools + shared_state_pools ))

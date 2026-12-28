@@ -41,13 +41,13 @@ use nano_spool::storage::dremel::StripeBatch;
 use nano_spool::storage::{ColdSegmentRef, LiveStoreSnapshot, SegmentReader};
 use nano_spool::types::{CmpOp, FilterExpr, OcsfVersion, RbacScope};
 use nanosiem_core::auth::ScopeSet;
-use nanosiem_core::detection::service::circuit_breaker::{
+use nanosiem_rules::detection::service::circuit_breaker::{
     BreakerAdmission, BreakerTransition, KeyedBreakerSnapshotEntry, RuleCircuitBreakerConfig,
     StringRuleCircuitBreaker, AUDIT_RULE_BREAKER_RECOVERED, AUDIT_RULE_BREAKER_RESUMED,
     AUDIT_RULE_BREAKER_TRIPPED,
 };
 use nanosiem_core::models::AlertMode;
-use nanosiem_core::query::{Aggregation, Command, RexMode};
+use nanosiem_core::query::{AggFunc as CoreAggFunc, Aggregation, Command, RexMode, TableField};
 use nanosiem_core::schema::{OcsfProfile, SchemaProfile};
 use nanosiem_core::search::DisplayType;
 use nanosiem_core::TimeRangeInput;
@@ -56,8 +56,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::adapter::{
-    compile_core_query, compile_parsed_query_for_scope, is_detection_finding_source_name,
-    preprocess_and_parse_query, query_contains_unresolved_ioc, resolve_ioc_sources_in_query,
+    compile_core_query, compile_core_query_with_dataset, compile_parsed_query_for_scope,
+    is_detection_finding_source_name, preprocess_and_parse_query, query_contains_unresolved_ioc,
+    resolve_ioc_sources_in_query,
 };
 use super::backend::{NanoOcsfBackend, PinnedMultiVmCatalogView};
 use super::duckdb_join::{
@@ -77,6 +78,9 @@ use super::pipes::{
 
 /// OCSF Detection Finding class_uid excluded from normal log-scanning detection rules (P1-8).
 const OCSF_CLASS_DETECTION_FINDING: u32 = 2004;
+/// OCSF Behavioral Deviation class_uid (`dataset=deviations`) excluded from wildcard log rules
+/// and matched explicitly when `class_uid_hint == Some(2099)` (`NAN-6223`).
+pub const OCSF_CLASS_DEVIATION: u32 = super::adapter::DEVIATION_CLASS_UID;
 /// Replay marker field stamped on replayed/migrated events (`W10-P1-6`).
 const NANO_REPLAY_FIELD: &str = "unmapped._nano_replay";
 /// Unmapped JSON spillover column name in hot `.seg` stripes (`W10-P1-6`).
@@ -126,25 +130,37 @@ const MAX_SHARED_RULE_GROUPED_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 /// `_nano_source_types` provenance on a synthetic fallback row.
 const MAX_SHARED_RULE_GROUPED_FIRST_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 const POST_PIPELINE_SCAN_CAP: usize = 50_000;
-const INTERNAL_MAX_TS_COL: &str = "__nano_max_event_time_ms";
+/// Internal column name injected into aggregated detection queries so the runner can anchor
+/// dedup buckets on each group's latest contributing `event_time_ms` before stripping it from
+/// `matched_rows` (`NAN-6223`).
+pub const INTERNAL_MAX_TS_COL: &str = "__nano_max_event_time_ms";
 
 /// Default maximum scheduled rule catch-up horizon (24 hours, matching `NRT_MAX_CATCHUP_MINUTES`).
 pub const DEFAULT_MAX_CATCHUP_SECS: u64 = 24 * 3_600;
-/// 5-second overlap buffer behind `last_run_at` for ingestion lag / clock skew (`A4.1`).
-pub const WATERMARK_OVERLAP_BUFFER_MS: i64 = 5_000;
+/// 30-second overlap buffer behind `last_run_at` for ingestion flush lag / clock skew (`A4.1`, `NAN-6223`).
+///
+/// Covers `AdaptiveFlushTuner`'s `5s`/`10s`/`15s` ingest flush intervals plus PG catalog commit
+/// and search catalog refresh jitter so events still buffered in ingest at Run 1 (`T`) never fall
+/// permanently between Run 1 and Run 2.
+pub const WATERMARK_OVERLAP_BUFFER_MS: i64 = 30_000;
+/// 90-second overlap buffer behind `last_run_at` for scheduled `dataset=deviations`
+/// (`class_uid=2099`) rules (`NAN-6223`). Deviations preserve their original `event_time_ms` while
+/// publishing ~10–50s later via the distributed compactor (`Phase 1e`).
+pub const DEVIATION_WATERMARK_OVERLAP_BUFFER_MS: i64 = 90_000;
 
 /// Compute `(window_start_ms, coverage_gap)` for one scheduled rule at `now_ms` honoring its
-/// `last_run_ms` high-water mark (`A4.1`).
+/// `last_run_ms` high-water mark and an explicit `overlap_ms` (`A4.1`, `NAN-6223`).
 ///
-/// - When `last_run_ms` is `Some(last)` and `last < now_ms`, catches up from `last - 5s`
+/// - When `last_run_ms` is `Some(last)` and `last < now_ms`, catches up from `last - overlap_ms`
 ///   (still covering at least `lookback_ms`), clamped to `now_ms - max(max_catchup_ms, lookback_ms)`.
 /// - Whenever `last < horizon_floor`, returns `Some((last, horizon_floor))` as the unrecoverable
 ///   coverage gap so the caller can persist it in `detection_coverage_gaps`.
-pub fn compute_rule_window_start_ms(
+pub fn compute_rule_window_start_ms_with_overlap(
     now_ms: i64,
     lookback_ms: i64,
     last_run_ms: Option<i64>,
     max_catchup_ms: i64,
+    overlap_ms: i64,
 ) -> (i64, Option<(i64, i64)>) {
     let eff_lookback = lookback_ms.max(1_000);
     let nominal_start = now_ms.saturating_sub(eff_lookback);
@@ -156,7 +172,7 @@ pub fn compute_rule_window_start_ms(
     }
     let eff_max_catchup = max_catchup_ms.max(eff_lookback);
     let horizon_floor = now_ms.saturating_sub(eff_max_catchup);
-    let watermark_start = last.saturating_sub(WATERMARK_OVERLAP_BUFFER_MS);
+    let watermark_start = last.saturating_sub(overlap_ms.max(0));
     let desired_start = watermark_start.min(nominal_start);
     if desired_start < horizon_floor {
         let gap = (last < horizon_floor).then_some((last, horizon_floor));
@@ -164,6 +180,23 @@ pub fn compute_rule_window_start_ms(
     } else {
         (desired_start, None)
     }
+}
+
+/// Compute `(window_start_ms, coverage_gap)` for one scheduled rule at `now_ms` honoring its
+/// `last_run_ms` high-water mark using [`WATERMARK_OVERLAP_BUFFER_MS`] (`30s`, `A4.1`, `NAN-6223`).
+pub fn compute_rule_window_start_ms(
+    now_ms: i64,
+    lookback_ms: i64,
+    last_run_ms: Option<i64>,
+    max_catchup_ms: i64,
+) -> (i64, Option<(i64, i64)>) {
+    compute_rule_window_start_ms_with_overlap(
+        now_ms,
+        lookback_ms,
+        last_run_ms,
+        max_catchup_ms,
+        WATERMARK_OVERLAP_BUFFER_MS,
+    )
 }
 
 /// Declarative rule specification evaluated by [`NanoOcsfDetectionRunner`].
@@ -196,6 +229,16 @@ pub struct NanoOcsfRuleSpec {
     /// sweeps so each `(entity, suppression_bucket)` aligns 1:1 with Tier-0).
     #[serde(default)]
     pub dedup_bucket_secs: Option<u64>,
+    /// Rule's actual persisted `last_run_at` window end in epoch milliseconds (`NAN-6223`).
+    /// Used by the decoupled 72h late-arrival back-check to detect segments committed after the
+    /// rule already evaluated past their event time.
+    #[serde(default)]
+    pub last_run_at_ms: Option<i64>,
+    /// Whether this rule currently has an in-flight scheduled claim (`claimed_at.is_some()`,
+    /// `NAN-6223`). Prevents the decoupled back-check from prematurely marking a newly arrived
+    /// segment seen before the in-flight run advances `last_run_at`.
+    #[serde(default)]
+    pub claimed_in_flight: bool,
 }
 
 impl Default for NanoOcsfRuleSpec {
@@ -214,6 +257,8 @@ impl Default for NanoOcsfRuleSpec {
             alert_mode: AlertMode::Grouped,
             risk_entity_field: None,
             dedup_bucket_secs: None,
+            last_run_at_ms: None,
+            claimed_in_flight: false,
         }
     }
 }
@@ -390,80 +435,7 @@ impl LateArrivalBackcheckConfig {
     }
 }
 
-/// Deduplicated alert emitted by [`NanoOcsfDetectionRunner::tick`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NanoDetectionAlert {
-    pub rule_id: String,
-    pub rule_name: String,
-    pub tenant_id: Option<String>,
-    pub severity: String,
-    pub entity_key: String,
-    pub match_count: u64,
-    pub window_start_ms: i64,
-    pub window_end_ms: i64,
-    pub window_bucket_start_ms: i64,
-    pub dedup_hash: String,
-    pub is_late_arrival_backcheck: bool,
-    pub matched_rows: Vec<Value>,
-    /// `true` when the rule's candidate scan hit `post_pipeline_scan_cap` (e.g. a
-    /// `dataset=risk` `accumulated_risk_threshold_exceeded` run over a very large window): the
-    /// alert is real but the evaluation may have missed candidates. Surfaced loudly on the
-    /// alert's `matched_events` and the OCSF `2004` finding (`unmapped.nano_scan_truncated`).
-    #[serde(default)]
-    pub scan_truncated: bool,
-}
-
-impl NanoDetectionAlert {
-    /// Serialize matched rows into the JSON array shape expected by PostgreSQL `alerts.matched_events`,
-    /// annotating each entry with non-dedup `_nano_*` metadata (including late-arrival back-check flag).
-    pub fn to_matched_events_json(&self) -> Value {
-        let detected_at = Utc::now().to_rfc3339();
-        let rows: Vec<Value> = if self.matched_rows.is_empty() {
-            vec![json!({
-                "entity_key": self.entity_key,
-                "count": self.match_count,
-                "_nano_detection_engine": "nanostore",
-                "_nano_late_arrival_backcheck": self.is_late_arrival_backcheck,
-                "_nano_window_start_ms": self.window_start_ms,
-                "_nano_window_end_ms": self.window_end_ms,
-                "_nano_window_bucket_start_ms": self.window_bucket_start_ms,
-                "_nano_detected_at": detected_at,
-                "_nano_scan_truncated": self.scan_truncated,
-                "_nano_source_types": [nanosiem_core::auth::UNRESOLVED_SOURCE_SENTINEL],
-            })]
-        } else {
-            self.matched_rows
-                .iter()
-                .cloned()
-                .map(|mut row| {
-                    if let Some(obj) = row.as_object_mut() {
-                        obj.insert("_nano_detection_engine".to_string(), json!("nanostore"));
-                        obj.insert(
-                            "_nano_late_arrival_backcheck".to_string(),
-                            json!(self.is_late_arrival_backcheck),
-                        );
-                        obj.insert(
-                            "_nano_window_start_ms".to_string(),
-                            json!(self.window_start_ms),
-                        );
-                        obj.insert("_nano_window_end_ms".to_string(), json!(self.window_end_ms));
-                        obj.insert(
-                            "_nano_window_bucket_start_ms".to_string(),
-                            json!(self.window_bucket_start_ms),
-                        );
-                        obj.insert("_nano_entity_key".to_string(), json!(self.entity_key));
-                        obj.insert("_nano_detected_at".to_string(), json!(detected_at));
-                        if self.scan_truncated {
-                            obj.insert("_nano_scan_truncated".to_string(), json!(true));
-                        }
-                    }
-                    row
-                })
-                .collect()
-        };
-        Value::Array(rows)
-    }
-}
+pub use nanosiem_rules::detection::nano_signals::{bucket_floor_ms, NanoDetectionAlert};
 
 /// Per-rule evaluation error isolated so one broken rule never halts other rules in a tick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,13 +543,6 @@ pub fn compute_per_event_alert_dedup_hash(
     }
     let row_json = serde_json::to_string(row).unwrap_or_default();
     compute_alert_dedup_hash(rule_id, tenant_id, &format!("_event_row={row_json}"), 0)
-}
-
-/// Align `ts_ms` down to its deterministic `lookback_ms` bucket start.
-#[inline]
-pub fn bucket_floor_ms(ts_ms: i64, lookback_ms: i64) -> i64 {
-    let span = lookback_ms.max(1);
-    ts_ms.div_euclid(span).saturating_mul(span)
 }
 
 /// Bounded O(1) FIFO dedup cache preventing unbounded memory growth across long-lived runners.
@@ -1296,9 +1261,11 @@ impl NanoOcsfDetectionRunner {
             let mut group_filters: Vec<CiCompiledFilter> = Vec::with_capacity(rule_indices.len());
             let mut all_compilable = true;
             for &idx in &rule_indices {
-                if let Some(f) =
-                    try_compile_rule_pre_open_filter(&enabled_rules[idx].spec.npl_query, now_ms)
-                {
+                if let Some(f) = try_compile_rule_pre_open_filter(
+                    &enabled_rules[idx].spec.npl_query,
+                    dataset_hint_for_class_uid(enabled_rules[idx].effective_class_uid),
+                    now_ms,
+                ) {
                     group_filters.push(f);
                 } else {
                     all_compilable = false;
@@ -1802,7 +1769,8 @@ impl NanoOcsfDetectionRunner {
                     continue;
                 }
                 if prepared.effective_class_uid.is_none()
-                    && seg.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    && (seg.class_uid == OCSF_CLASS_DETECTION_FINDING
+                        || seg.class_uid == OCSF_CLASS_DEVIATION)
                 {
                     continue;
                 }
@@ -1949,7 +1917,8 @@ impl NanoOcsfDetectionRunner {
                         continue;
                     }
                     if paused.effective_class_uid.is_none()
-                        && seg.class_uid == OCSF_CLASS_DETECTION_FINDING
+                        && (seg.class_uid == OCSF_CLASS_DETECTION_FINDING
+                            || seg.class_uid == OCSF_CLASS_DEVIATION)
                     {
                         continue;
                     }
@@ -2005,8 +1974,11 @@ impl NanoOcsfDetectionRunner {
                             denied_source_type_ids: Vec::new(),
                             segment_row_masks: None,
                         };
-                        let rule_filter =
-                            try_compile_rule_pre_open_filter(&prepared.spec.npl_query, now_ms);
+                        let rule_filter = try_compile_rule_pre_open_filter(
+                            &prepared.spec.npl_query,
+                            dataset_hint_for_class_uid(prepared.effective_class_uid),
+                            now_ms,
+                        );
                         let filter_slice: &[CiCompiledFilter] = rule_filter
                             .as_ref()
                             .map(std::slice::from_ref)
@@ -2082,6 +2054,7 @@ impl NanoOcsfDetectionRunner {
                                 };
                                 let rule_filter = try_compile_rule_pre_open_filter(
                                     &prepared.spec.npl_query,
+                                    dataset_hint_for_class_uid(prepared.effective_class_uid),
                                     now_ms,
                                 );
                                 let filter_slice: &[CiCompiledFilter] = rule_filter
@@ -2507,8 +2480,11 @@ impl NanoOcsfDetectionRunner {
             rule.tenant_id.as_deref(),
         );
 
-        let rule_filter =
-            try_compile_rule_pre_open_filter(&rule.npl_query, window_end_ms);
+        let rule_filter = try_compile_rule_pre_open_filter(
+            &rule.npl_query,
+            dataset_hint_for_class_uid(effective_class_uid),
+            window_end_ms,
+        );
         let filter_slice: &[CiCompiledFilter] = rule_filter
             .as_ref()
             .map(std::slice::from_ref)
@@ -2529,7 +2505,9 @@ impl NanoOcsfDetectionRunner {
                     if meta.class_uid != cls {
                         return false;
                     }
-                } else if meta.class_uid == OCSF_CLASS_DETECTION_FINDING {
+                } else if meta.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    || meta.class_uid == OCSF_CLASS_DEVIATION
+                {
                     return false;
                 }
                 meta.max_event_time_ms >= window_start_ms
@@ -2547,7 +2525,9 @@ impl NanoOcsfDetectionRunner {
                     if cref.class_uid != cls {
                         return false;
                     }
-                } else if cref.class_uid == OCSF_CLASS_DETECTION_FINDING {
+                } else if cref.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    || cref.class_uid == OCSF_CLASS_DEVIATION
+                {
                     return false;
                 }
                 if cref.max_event_time_ms < window_start_ms
@@ -2581,9 +2561,14 @@ impl NanoOcsfDetectionRunner {
             return Ok(Vec::new());
         }
 
-        let lookback_ms = window_end_ms
-            .saturating_sub(window_start_ms)
-            .max((rule.lookback_secs.max(1) as i64).saturating_mul(1_000));
+        // NAN-6223: Anchor bucket width strictly to `rule.lookback_secs` when set (falling back
+        // to the window span only if `lookback_secs == 0`) so overlapping `[T-30s .. T+60s]`
+        // ranges align onto the exact same `lookback_ms` grid as scheduled ticks & back-checks.
+        let lookback_ms = if rule.lookback_secs > 0 {
+            (rule.lookback_secs as i64).saturating_mul(1_000)
+        } else {
+            window_end_ms.saturating_sub(window_start_ms).max(1_000)
+        };
         let prepared = PreparedRule {
             spec: rule,
             lookback_ms,
@@ -2665,6 +2650,7 @@ impl NanoOcsfDetectionRunner {
     fn compile_rule_plan_with_subsearches(
         &self,
         npl_query: &str,
+        dataset: Option<&str>,
         window_start_ms: i64,
         window_end_ms: i64,
         now_ms: i64,
@@ -2678,7 +2664,7 @@ impl NanoOcsfDetectionRunner {
             .ok_or_else(|| anyhow!("invalid window_end_ms: {window_end_ms}"))?;
         let effective_time_range = TimeRangeInput::new(start_dt, end_dt);
 
-        match preprocess_and_parse_query(npl_query, None, now_ms) {
+        match preprocess_and_parse_query(npl_query, dataset, now_ms) {
             Ok((pre_query, _, _, pre_dataset, pre_meta)) => {
                 let lookup_provider = self.backend.lookup_provider();
                 let logs_dataset_eligible = !pre_meta.is_risk_rollup_view
@@ -2818,6 +2804,7 @@ impl NanoOcsfDetectionRunner {
         let rule = prepared.spec;
         let mut compiled = self.compile_rule_plan_with_subsearches(
             &rule.npl_query,
+            dataset_hint_for_class_uid(prepared.effective_class_uid),
             window_start_ms,
             window_end_ms,
             now_ms,
@@ -3246,10 +3233,21 @@ impl NanoOcsfDetectionRunner {
             };
 
             let scan_cap = self.config.post_pipeline_scan_cap.max(1);
+            // Fable R2 P1-2: Track `(event_time_ms, INTERNAL_MAX_TS_COL)` through `duckdb_stages`,
+            // `plan.stages`, and `post_stages` so aggregated rules promoted to DuckDB pushdown or
+            // `pipes.rs` post-stages anchor onto each group's exact event-time bucket across
+            // 30s/90s overlapping windows instead of falling back to `window_end_ms`.
             let (raw_rows, is_aggregated_output, scan_cap_truncated) = if !compiled
                 .duckdb_stages
                 .is_empty()
             {
+                let (enriched_duckdb_stages, duck_out_ts, duck_out_bounds) =
+                    enrich_commands_with_max_ts(&compiled.duckdb_stages, true, false);
+                let (enriched_post_stages, _, _) = enrich_post_stages_with_max_ts(
+                    &compiled.post_stages,
+                    duck_out_ts,
+                    duck_out_bounds,
+                );
                 let (duck_cfg, spill_guard) = self
                     .backend
                     .try_duckdb_config_for_lane(self.lane)
@@ -3260,7 +3258,7 @@ impl NanoOcsfDetectionRunner {
                         .iter()
                         .any(|b| !b.cold_segments.is_empty());
                 let cold_cache_dir = any_cold.then(|| self.backend.cold_cache_dir());
-                let has_post = !compiled.post_stages.is_empty();
+                let has_post = !enriched_post_stages.is_empty();
                 let is_timechart = compiled.display_type == DisplayType::Timechart;
                 let lhs_class_uid_hint = prepared
                     .effective_class_uid
@@ -3273,7 +3271,7 @@ impl NanoOcsfDetectionRunner {
                     branch_inputs.push(DuckDbBranchInput {
                         branch_id: 0,
                         scan_filter: &compiled.plan.scan_filter,
-                        stages: &compiled.duckdb_stages,
+                        stages: &enriched_duckdb_stages,
                         segments: active_segs,
                         cold_segments: active_cold,
                         rbac,
@@ -3313,7 +3311,7 @@ impl NanoOcsfDetectionRunner {
                 } else {
                     execute_duckdb_pushdown_with_cancel_and_lane(
                         &compiled.plan.scan_filter,
-                        &compiled.duckdb_stages,
+                        &enriched_duckdb_stages,
                         active_segs,
                         active_cold,
                         cold_store.as_ref(),
@@ -3354,7 +3352,7 @@ impl NanoOcsfDetectionRunner {
                     }
                     let pp =
                         super::pipes::with_scoped_iqr_stages(&compiled.anomaly_iqr_stages, || {
-                            execute_post_pipeline(push_res.rows, &compiled.post_stages, &pp_ctx)
+                            execute_post_pipeline(push_res.rows, &enriched_post_stages, &pp_ctx)
                         })
                         .map_err(|e| anyhow!("{e}"))?;
                     (
@@ -3389,6 +3387,23 @@ impl NanoOcsfDetectionRunner {
                             ..
                         }))
                     );
+                let (enriched_agg_plan, prefix_out_ts, prefix_out_bounds) = if prefix_is_agg {
+                    let (p, out_ts, out_bounds) =
+                        enrich_native_plan_with_max_ts(compiled.plan.clone());
+                    (Some(p), out_ts, out_bounds)
+                } else {
+                    (
+                        None,
+                        !skip_prefix_scan
+                            && native_stages_preserve_event_time_ms(&compiled.plan.stages),
+                        false,
+                    )
+                };
+                let (enriched_post_stages, _, _) = enrich_post_stages_with_max_ts(
+                    &compiled.post_stages,
+                    prefix_out_ts,
+                    prefix_out_bounds,
+                );
                 let mut hit_scan_cap = false;
                 let input_rows: Vec<Value> = if skip_prefix_scan {
                     Vec::new()
@@ -3399,7 +3414,9 @@ impl NanoOcsfDetectionRunner {
                         .iter()
                         .any(|s| matches!(s, PipeStage::Head(_)));
                     let applied_scan_cap = !prefix_is_agg && !prefix_has_head;
-                    let prefix_plan = if !prefix_is_agg {
+                    let prefix_plan = if let Some(agg_plan) = enriched_agg_plan {
+                        agg_plan
+                    } else {
                         let prefix_has_sort = compiled
                             .plan
                             .stages
@@ -3430,10 +3447,8 @@ impl NanoOcsfDetectionRunner {
                                 exec_plan.pre_join_columns.insert(col.to_string());
                             }
                         }
-                        apply_post_stage_required_columns(&mut exec_plan, &compiled.post_stages);
+                        apply_post_stage_required_columns(&mut exec_plan, &enriched_post_stages);
                         exec_plan
-                    } else {
-                        compiled.plan.clone()
                     };
                     let mut qres = self
                         .backend
@@ -3458,7 +3473,7 @@ impl NanoOcsfDetectionRunner {
                         .collect()
                 };
                 let pp = super::pipes::with_scoped_iqr_stages(&compiled.anomaly_iqr_stages, || {
-                    execute_post_pipeline(input_rows, &compiled.post_stages, &pp_ctx)
+                    execute_post_pipeline(input_rows, &enriched_post_stages, &pp_ctx)
                 })
                 .map_err(|e| anyhow!("{e}"))?;
                 (
@@ -3912,14 +3927,17 @@ fn classify_rule_for_shared_scan(
     scan_cap: usize,
 ) -> SharedRuleClassification {
     let rule = prepared.spec;
+    let dataset = dataset_hint_for_class_uid(effective_class_uid);
     // Rules with `IN [...]` subsearches or unresolved `ioc in lookup/feed(...)` require
     // full resolution + pipeline execution in `evaluate_rule_window_with_rbac`.
-    if let Ok((pre_query, _, _, _, _)) = preprocess_and_parse_query(&rule.npl_query, None, now_ms) {
+    if let Ok((pre_query, _, _, _, _)) = preprocess_and_parse_query(&rule.npl_query, dataset, now_ms)
+    {
         if query_contains_in_subsearch(&pre_query) || query_contains_unresolved_ioc(&pre_query) {
             return SharedRuleClassification::Fallback;
         }
     }
-    let mut compiled = match compile_rule_plan(&rule.npl_query, rule_start_ms, rule_end_ms, now_ms) {
+    let mut compiled =
+        match compile_rule_plan(&rule.npl_query, dataset, rule_start_ms, rule_end_ms, now_ms) {
         Ok(c) => c,
         Err(err) => return SharedRuleClassification::CompileError(err),
     };
@@ -5549,6 +5567,7 @@ fn finalize_shared_rule_alerts(
             .map(|sample| sample.row)
             .collect();
         for mut row in rows {
+            row.remove(INTERNAL_MAX_TS_COL);
             let row_ts = extract_row_timestamp_ms(&row).unwrap_or(window_end_ms);
             let bucket_start_ms = fixed_bucket_start_ms
                 .unwrap_or_else(|| bucket_floor_ms(row_ts, sr.prepared.lookback_ms));
@@ -5707,8 +5726,14 @@ fn compile_native_rule_fallback(
     })
 }
 
+#[inline]
+fn dataset_hint_for_class_uid(effective_class_uid: Option<u32>) -> Option<&'static str> {
+    (effective_class_uid == Some(OCSF_CLASS_DEVIATION)).then_some("deviations")
+}
+
 fn compile_rule_plan(
     npl_query: &str,
+    dataset: Option<&str>,
     window_start_ms: i64,
     window_end_ms: i64,
     now_ms: i64,
@@ -5719,7 +5744,7 @@ fn compile_rule_plan(
         .ok_or_else(|| anyhow!("invalid window_end_ms: {window_end_ms}"))?;
     let time_range = TimeRangeInput::new(start_dt, end_dt);
 
-    match compile_core_query(npl_query, Some(&time_range), now_ms) {
+    match compile_core_query_with_dataset(npl_query, dataset, Some(&time_range), now_ms) {
         Ok(compiled) => Ok(CompiledRulePlan {
             plan: compiled.plan,
             is_aggregation: compiled.is_aggregation,
@@ -5760,6 +5785,9 @@ fn infer_class_uid_hint_from_npl(npl_query: &str) -> Option<u32> {
             .plan
             .class_uid_hint
             .or_else(|| extract_class_uid_hint(&compiled.plan.scan_filter))
+            // Fable P2-2: Never let a `dataset="logs"` query escalate into `class_uid=2099`
+            // (deviations); `2099` is ONLY allowed via explicit `spec.class_uid_hint`.
+            .filter(|&cls| cls != OCSF_CLASS_DEVIATION)
         {
             return Some(cls);
         }
@@ -5768,7 +5796,8 @@ fn infer_class_uid_hint_from_npl(npl_query: &str) -> Option<u32> {
         let plan = optimize_plan(raw);
         return plan
             .class_uid_hint
-            .or_else(|| extract_class_uid_hint(&plan.scan_filter));
+            .or_else(|| extract_class_uid_hint(&plan.scan_filter))
+            .filter(|&cls| cls != OCSF_CLASS_DEVIATION);
     }
     None
 }
@@ -5776,12 +5805,16 @@ fn infer_class_uid_hint_from_npl(npl_query: &str) -> Option<u32> {
 /// Conservatively compile a detection rule's scan filter for pre-open interned schema pruning
 /// (`filter_may_match_live_segment`). Returns `None` whenever the rule uses unresolved subsearches
 /// or dynamic IOC sources so we never false-prune a segment.
-fn try_compile_rule_pre_open_filter(npl_query: &str, now_ms: i64) -> Option<CiCompiledFilter> {
-    if let Ok((parsed, _, _, _, _)) = preprocess_and_parse_query(npl_query, None, now_ms) {
+fn try_compile_rule_pre_open_filter(
+    npl_query: &str,
+    dataset: Option<&str>,
+    now_ms: i64,
+) -> Option<CiCompiledFilter> {
+    if let Ok((parsed, _, _, _, _)) = preprocess_and_parse_query(npl_query, dataset, now_ms) {
         if query_contains_in_subsearch(&parsed) || query_contains_unresolved_ioc(&parsed) {
             return None;
         }
-        if let Ok(compiled) = compile_core_query(npl_query, None, now_ms) {
+        if let Ok(compiled) = compile_core_query_with_dataset(npl_query, dataset, None, now_ms) {
             if let Ok(cf) = CiCompiledFilter::compile(&compiled.plan.scan_filter) {
                 return Some(cf);
             }
@@ -5971,7 +6004,9 @@ fn filter_cold_segments(
                 if cref.class_uid != cls {
                     return false;
                 }
-            } else if cref.class_uid == OCSF_CLASS_DETECTION_FINDING {
+            } else if cref.class_uid == OCSF_CLASS_DETECTION_FINDING
+                || cref.class_uid == OCSF_CLASS_DEVIATION
+            {
                 return false;
             }
             cref.max_event_time_ms >= start_ms && cref.min_event_time_ms <= end_ms
@@ -6000,14 +6035,524 @@ fn filter_segments(
                 if meta.class_uid != cls {
                     return false;
                 }
-            } else if meta.class_uid == OCSF_CLASS_DETECTION_FINDING {
-                // P1-8: Never feed emitted 2004 findings back into wildcard log detection rules!
+            } else if meta.class_uid == OCSF_CLASS_DETECTION_FINDING
+                || meta.class_uid == OCSF_CLASS_DEVIATION
+            {
+                // P1-8 + NAN-6223: Never feed emitted 2004 findings or 2099 deviations into wildcard log rules!
                 return false;
             }
             meta.max_event_time_ms >= start_ms && meta.min_event_time_ms <= end_ms
         })
         .cloned()
         .collect()
+}
+
+/// Returns `true` if `stages` preserve the raw `event_time_ms` column in their output stream
+/// (`NAN-6223`, Fable R2 P1-2, mirroring `nanosiem-core/src/detection/query_enrichment.rs`).
+fn native_stages_preserve_event_time_ms(stages: &[PipeStage]) -> bool {
+    let mut has_ts = true;
+    for stage in stages {
+        match stage {
+            PipeStage::Stats { .. }
+            | PipeStage::Timechart { .. }
+            | PipeStage::Top { .. }
+            | PipeStage::Rare { .. } => return false,
+            PipeStage::Table(cols) => {
+                has_ts = has_ts && cols.iter().any(|c| c == "event_time_ms" || c == "*");
+            }
+            PipeStage::DropColumns(cols) => {
+                if cols.iter().any(|c| c == "event_time_ms") {
+                    has_ts = false;
+                }
+            }
+            PipeStage::Rename(mappings) => {
+                if mappings
+                    .iter()
+                    .any(|(from, to)| from == "event_time_ms" && to != "event_time_ms")
+                {
+                    has_ts = false;
+                }
+            }
+            PipeStage::Where(_)
+            | PipeStage::Eval { .. }
+            | PipeStage::FillNull { .. }
+            | PipeStage::Bin { .. }
+            | PipeStage::Rex { .. }
+            | PipeStage::Eventstats { .. }
+            | PipeStage::Dedup { .. }
+            | PipeStage::Prevalence { .. }
+            | PipeStage::Sort(_)
+            | PipeStage::Head(_)
+            | PipeStage::Join { .. }
+            | PipeStage::AsofJoin { .. } => {}
+        }
+    }
+    has_ts
+}
+
+/// Stream-tracked injection of `max(event_time_ms) as __nano_max_event_time_ms` across a native
+/// `OptimizedNplPlan` (`PipeStage` prefix), returning `(enriched_plan, out_has_ts, out_has_bounds)`
+/// (`NAN-6223`, Fable R2 P1-2).
+fn enrich_native_plan_with_max_ts(plan: OptimizedNplPlan) -> (OptimizedNplPlan, bool, bool) {
+    let mut stages = plan.stages;
+    let mut modified = false;
+    let mut has_ts = true;
+    let mut has_bounds = false;
+    let mut idx = 0usize;
+
+    while idx < stages.len() {
+        match &mut stages[idx] {
+            PipeStage::Stats { aggs, .. } if has_ts => {
+                if !aggs.iter().any(|a| a.alias == INTERNAL_MAX_TS_COL) {
+                    aggs.push(AggSpec {
+                        func: AggFunc::Max("event_time_ms".to_string()),
+                        alias: INTERNAL_MAX_TS_COL.to_string(),
+                    });
+                    modified = true;
+                }
+                has_ts = false;
+                has_bounds = true;
+            }
+            PipeStage::Top { .. } | PipeStage::Rare { .. } if has_ts => {
+                let (is_top, limit, fields_owned, show_percent) = match &stages[idx] {
+                    PipeStage::Top {
+                        limit,
+                        fields,
+                        show_percent,
+                    } => (true, *limit, fields.clone(), *show_percent),
+                    PipeStage::Rare { limit, fields } => (false, *limit, fields.clone(), true),
+                    _ => unreachable!(),
+                };
+                if !fields_owned.is_empty()
+                    && !fields_owned.iter().any(|f| f == INTERNAL_MAX_TS_COL)
+                {
+                    let mut repl = vec![PipeStage::Stats {
+                        aggs: vec![
+                            AggSpec {
+                                func: AggFunc::Count,
+                                alias: "count".to_string(),
+                            },
+                            AggSpec {
+                                func: AggFunc::Max("event_time_ms".to_string()),
+                                alias: INTERNAL_MAX_TS_COL.to_string(),
+                            },
+                        ],
+                        by: fields_owned,
+                    }];
+                    if show_percent {
+                        use nano_spool::query::{BinOp, EvalExpr};
+                        repl.push(PipeStage::Eventstats {
+                            aggs: vec![AggSpec {
+                                func: AggFunc::Sum("count".to_string()),
+                                alias: "__nano_top_total".to_string(),
+                            }],
+                            by: Vec::new(),
+                        });
+                        repl.push(PipeStage::Eval {
+                            target: "percent".to_string(),
+                            expr: EvalExpr::Binary {
+                                op: BinOp::Div,
+                                left: Box::new(EvalExpr::Binary {
+                                    op: BinOp::Mul,
+                                    left: Box::new(EvalExpr::Field("count".to_string())),
+                                    right: Box::new(EvalExpr::NumLit(100.0)),
+                                }),
+                                right: Box::new(EvalExpr::Field("__nano_top_total".to_string())),
+                            },
+                        });
+                        repl.push(PipeStage::DropColumns(vec![
+                            "__nano_top_total".to_string(),
+                        ]));
+                    }
+                    repl.push(PipeStage::Sort(vec![SortKey {
+                        field: "count".to_string(),
+                        descending: is_top,
+                    }]));
+                    repl.push(PipeStage::Head(limit));
+                    let repl_len = repl.len();
+                    stages.splice(idx..=idx, repl);
+                    modified = true;
+                    idx += repl_len;
+                    has_ts = false;
+                    has_bounds = true;
+                    continue;
+                }
+                has_ts = false;
+                has_bounds = false;
+            }
+            PipeStage::Stats { .. }
+            | PipeStage::Timechart { .. }
+            | PipeStage::Top { .. }
+            | PipeStage::Rare { .. } => {
+                has_ts = false;
+                has_bounds = false;
+            }
+            PipeStage::Table(cols) => {
+                if has_bounds
+                    && !cols
+                        .iter()
+                        .any(|c| c == INTERNAL_MAX_TS_COL || c == "*")
+                {
+                    cols.push(INTERNAL_MAX_TS_COL.to_string());
+                    modified = true;
+                }
+                has_ts = has_ts && cols.iter().any(|c| c == "event_time_ms" || c == "*");
+            }
+            PipeStage::DropColumns(cols) => {
+                if cols.iter().any(|c| c == "event_time_ms") {
+                    has_ts = false;
+                }
+                if cols.iter().any(|c| c == INTERNAL_MAX_TS_COL) {
+                    has_bounds = false;
+                }
+            }
+            PipeStage::Rename(mappings) => {
+                if mappings
+                    .iter()
+                    .any(|(from, to)| from == "event_time_ms" && to != "event_time_ms")
+                {
+                    has_ts = false;
+                }
+                if mappings
+                    .iter()
+                    .any(|(from, to)| from == INTERNAL_MAX_TS_COL && to != INTERNAL_MAX_TS_COL)
+                {
+                    has_bounds = false;
+                }
+            }
+            PipeStage::Where(_)
+            | PipeStage::Eval { .. }
+            | PipeStage::FillNull { .. }
+            | PipeStage::Bin { .. }
+            | PipeStage::Rex { .. }
+            | PipeStage::Eventstats { .. }
+            | PipeStage::Dedup { .. }
+            | PipeStage::Prevalence { .. }
+            | PipeStage::Sort(_)
+            | PipeStage::Head(_)
+            | PipeStage::Join { .. }
+            | PipeStage::AsofJoin { .. } => {}
+        }
+        idx += 1;
+    }
+
+    let final_plan = if modified {
+        optimize_plan(NplPlan {
+            search: plan.scan_filter,
+            stages,
+        })
+    } else {
+        OptimizedNplPlan { stages, ..plan }
+    };
+    (final_plan, has_ts, has_bounds)
+}
+
+fn field_pattern_matches_exact(pattern: &str, name: &str) -> bool {
+    if pattern == name || pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') {
+        return false;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = name;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx + 1 == parts.len() {
+            return rest.ends_with(part);
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Safe-direction stream tracking for `Command`: defaults to `false` on unknown commands so
+/// `INTERNAL_MAX_TS_COL` is never injected after a stage that dropped `event_time_ms`.
+fn command_preserves_raw_event_time_ms(cmd: &Command) -> bool {
+    match cmd {
+        Command::Where { .. }
+        | Command::Sort { .. }
+        | Command::Head { .. }
+        | Command::Tail { .. }
+        | Command::Reverse
+        | Command::Sample { .. }
+        | Command::Eval { .. }
+        | Command::Dedup { .. }
+        | Command::Rex { .. }
+        | Command::Lookup { .. }
+        | Command::Fillnull { .. }
+        | Command::Mvexpand { .. }
+        | Command::Spath { .. }
+        | Command::StreamStats { .. }
+        | Command::EventStats { .. }
+        | Command::Join { .. }
+        | Command::Append { .. }
+        | Command::Bin { .. }
+        | Command::Risk { .. } => true,
+        Command::Rename { mappings } => !mappings.iter().any(|m| {
+            matches!(m.from.trim(), "event_time_ms" | "timestamp" | "_time")
+                && m.to.trim() != "event_time_ms"
+        }),
+        Command::Fields { fields, keep: false } => !fields
+            .iter()
+            .any(|f| field_pattern_matches_exact(f.trim(), "event_time_ms")),
+        Command::Fields { fields, keep: true } => fields
+            .iter()
+            .any(|f| field_pattern_matches_exact(f.trim(), "event_time_ms")),
+        Command::Table { fields } => fields.iter().any(|tf| {
+            let out = tf.alias.as_deref().unwrap_or(tf.name.as_str()).trim();
+            out == "*" || out == "event_time_ms"
+        }),
+        _ => false,
+    }
+}
+
+/// Safe-direction stream tracking for `INTERNAL_MAX_TS_COL` survival across downstream commands.
+fn command_keeps_internal_max_ts(cmd: &Command) -> bool {
+    match cmd {
+        Command::Where { .. }
+        | Command::Sort { .. }
+        | Command::Head { .. }
+        | Command::Tail { .. }
+        | Command::Reverse
+        | Command::Sample { .. }
+        | Command::Eval { .. }
+        | Command::Dedup { .. }
+        | Command::Rex { .. }
+        | Command::Lookup { .. }
+        | Command::Fillnull { .. }
+        | Command::Mvexpand { .. }
+        | Command::Spath { .. }
+        | Command::StreamStats { .. }
+        | Command::EventStats { .. }
+        | Command::Join { .. }
+        | Command::Append { .. }
+        | Command::Bin { .. }
+        | Command::Anomaly { .. }
+        | Command::Risk { .. } => true,
+        Command::Rename { mappings } => !mappings
+            .iter()
+            .any(|m| m.from.trim() == INTERNAL_MAX_TS_COL && m.to.trim() != INTERNAL_MAX_TS_COL),
+        Command::Fields { fields, keep: false } => !fields
+            .iter()
+            .any(|f| field_pattern_matches_exact(f.trim(), INTERNAL_MAX_TS_COL)),
+        _ => false,
+    }
+}
+
+fn enrich_single_command_with_max_ts(
+    cmd: &Command,
+    source_ts: bool,
+    source_bounds: bool,
+) -> (Command, bool, bool) {
+    match cmd {
+        Command::Stats {
+            aggregations,
+            group_by,
+        } if source_ts => {
+            let mut next_aggs = aggregations.clone();
+            let already = next_aggs
+                .iter()
+                .any(|a| a.alias.as_deref() == Some(INTERNAL_MAX_TS_COL))
+                || group_by
+                    .as_deref()
+                    .is_some_and(|gb| gb.iter().any(|g| g == INTERNAL_MAX_TS_COL));
+            if !already {
+                next_aggs.push(Aggregation::with_alias(
+                    CoreAggFunc::Max,
+                    Some("event_time_ms".to_string()),
+                    INTERNAL_MAX_TS_COL.to_string(),
+                ));
+            }
+            (
+                Command::Stats {
+                    aggregations: next_aggs,
+                    group_by: group_by.clone(),
+                },
+                false,
+                true,
+            )
+        }
+        Command::Chart {
+            aggregations,
+            group_by,
+        } if source_ts => {
+            let mut next_aggs = aggregations.clone();
+            let already = next_aggs
+                .iter()
+                .any(|a| a.alias.as_deref() == Some(INTERNAL_MAX_TS_COL))
+                || group_by
+                    .as_deref()
+                    .is_some_and(|gb| gb.iter().any(|g| g == INTERNAL_MAX_TS_COL));
+            if !already {
+                next_aggs.push(Aggregation::with_alias(
+                    CoreAggFunc::Max,
+                    Some("event_time_ms".to_string()),
+                    INTERNAL_MAX_TS_COL.to_string(),
+                ));
+            }
+            (
+                Command::Chart {
+                    aggregations: next_aggs,
+                    group_by: group_by.clone(),
+                },
+                false,
+                true,
+            )
+        }
+        Command::Top {
+            field,
+            limit,
+            by_fields,
+            show_count,
+            show_percent,
+            ..
+        } if source_ts => {
+            let collide = field == INTERNAL_MAX_TS_COL
+                || by_fields.iter().any(|b| b == INTERNAL_MAX_TS_COL);
+            let inject = !collide;
+            (
+                Command::Top {
+                    field: field.clone(),
+                    limit: *limit,
+                    by_fields: by_fields.clone(),
+                    show_count: *show_count,
+                    show_percent: *show_percent,
+                    inject_bounds: inject,
+                },
+                false,
+                inject,
+            )
+        }
+        Command::Rare {
+            field,
+            limit,
+            by_fields,
+            show_count,
+            show_percent,
+            ..
+        } if source_ts => {
+            let collide = field == INTERNAL_MAX_TS_COL
+                || by_fields.iter().any(|b| b == INTERNAL_MAX_TS_COL);
+            let inject = !collide;
+            (
+                Command::Rare {
+                    field: field.clone(),
+                    limit: *limit,
+                    by_fields: by_fields.clone(),
+                    show_count: *show_count,
+                    show_percent: *show_percent,
+                    inject_bounds: inject,
+                },
+                false,
+                inject,
+            )
+        }
+        Command::Table { fields } if source_bounds => {
+            let mut next_fields = fields.clone();
+            let already = next_fields.iter().any(|tf| {
+                let out = tf.alias.as_deref().unwrap_or(tf.name.as_str()).trim();
+                out == "*" || out == INTERNAL_MAX_TS_COL
+            });
+            if !already {
+                next_fields.push(TableField {
+                    name: INTERNAL_MAX_TS_COL.to_string(),
+                    alias: None,
+                });
+            }
+            (
+                Command::Table {
+                    fields: next_fields,
+                },
+                false,
+                true,
+            )
+        }
+        Command::Fields { fields, keep: true } if source_bounds => {
+            let mut next_fields = fields.clone();
+            if !next_fields
+                .iter()
+                .any(|f| f.trim() == "*" || f.trim() == INTERNAL_MAX_TS_COL)
+            {
+                next_fields.push(INTERNAL_MAX_TS_COL.to_string());
+            }
+            (
+                Command::Fields {
+                    fields: next_fields,
+                    keep: true,
+                },
+                false,
+                true,
+            )
+        }
+        other => (
+            other.clone(),
+            source_ts && command_preserves_raw_event_time_ms(other),
+            source_bounds && command_keeps_internal_max_ts(other),
+        ),
+    }
+}
+
+/// Stream-tracked injection across `compiled.duckdb_stages` (`Vec<Command>`), returning
+/// `(enriched_commands, out_has_ts, out_has_bounds)` (`NAN-6223`, Fable R2 P1-2).
+fn enrich_commands_with_max_ts(
+    cmds: &[Command],
+    start_ts: bool,
+    start_bounds: bool,
+) -> (Vec<Command>, bool, bool) {
+    let mut out = Vec::with_capacity(cmds.len());
+    let mut has_ts = start_ts;
+    let mut has_bounds = start_bounds;
+    for cmd in cmds {
+        let (next_cmd, next_ts, next_bounds) =
+            enrich_single_command_with_max_ts(cmd, has_ts, has_bounds);
+        out.push(next_cmd);
+        has_ts = next_ts;
+        has_bounds = next_bounds;
+    }
+    (out, has_ts, has_bounds)
+}
+
+/// Stream-tracked injection across `compiled.post_stages` (`Vec<PostPipeStage>`), returning
+/// `(enriched_stages, out_has_ts, out_has_bounds)` (`NAN-6223`, Fable R2 P1-2).
+fn enrich_post_stages_with_max_ts(
+    stages: &[PostPipeStage],
+    start_ts: bool,
+    start_bounds: bool,
+) -> (Vec<PostPipeStage>, bool, bool) {
+    let mut out = Vec::with_capacity(stages.len());
+    let mut has_ts = start_ts;
+    let mut has_bounds = start_bounds;
+    for stage in stages {
+        match stage {
+            PostPipeStage::Command(cmd) => {
+                let (next_cmd, next_ts, next_bounds) =
+                    enrich_single_command_with_max_ts(cmd, has_ts, has_bounds);
+                out.push(PostPipeStage::Command(next_cmd));
+                has_ts = next_ts;
+                has_bounds = next_bounds;
+            }
+            PostPipeStage::Rex { .. } | PostPipeStage::Prevalence { .. } => {
+                out.push(stage.clone());
+            }
+            PostPipeStage::Transaction { .. } => {
+                out.push(stage.clone());
+                has_ts = false;
+                has_bounds = false;
+            }
+        }
+    }
+    (out, has_ts, has_bounds)
 }
 
 /// Prepare the final execution plan, inferring group keys and injecting `max(event_time_ms)`
@@ -6025,51 +6570,22 @@ fn prepare_execution_plan(
 ) -> (OptimizedNplPlan, Vec<String>, bool) {
     if is_aggregation {
         let mut inferred_group_keys: Vec<String> = explicit_group_by.to_vec();
-        let mut stages = plan.stages;
-        let has_table_projection = stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
-
-        let mut modified = false;
-        for stage in &mut stages {
-            match stage {
-                PipeStage::Stats { aggs, by } => {
-                    if inferred_group_keys.is_empty() {
+        if inferred_group_keys.is_empty() {
+            for stage in &plan.stages {
+                match stage {
+                    PipeStage::Stats { by, .. } | PipeStage::Timechart { by, .. } => {
                         inferred_group_keys = by.clone();
+                        break;
                     }
-                    if !has_table_projection
-                        && !aggs.iter().any(|a| a.alias == INTERNAL_MAX_TS_COL)
-                    {
-                        aggs.push(AggSpec {
-                            func: AggFunc::Max("event_time_ms".to_string()),
-                            alias: INTERNAL_MAX_TS_COL.to_string(),
-                        });
-                        modified = true;
-                    }
-                    break;
-                }
-                PipeStage::Timechart { by, .. } => {
-                    if inferred_group_keys.is_empty() {
-                        inferred_group_keys = by.clone();
-                    }
-                    break;
-                }
-                PipeStage::Top { fields, .. } | PipeStage::Rare { fields, .. } => {
-                    if inferred_group_keys.is_empty() {
+                    PipeStage::Top { fields, .. } | PipeStage::Rare { fields, .. } => {
                         inferred_group_keys = fields.clone();
+                        break;
                     }
-                    break;
+                    _ => {}
                 }
-                _ => {}
             }
         }
-
-        let final_plan = if modified {
-            optimize_plan(NplPlan {
-                search: plan.scan_filter,
-                stages,
-            })
-        } else {
-            OptimizedNplPlan { stages, ..plan }
-        };
+        let (final_plan, _, _) = enrich_native_plan_with_max_ts(plan);
         return (final_plan, inferred_group_keys, true);
     }
 
@@ -6807,6 +7323,7 @@ fn build_alerts_from_rows(
                 .then_with(|| extract_row_event_id(a).cmp(&extract_row_event_id(b)))
         });
         for mut row in rows {
+            row.remove(INTERNAL_MAX_TS_COL);
             let row_ts = extract_row_timestamp_ms(&row).unwrap_or(window_end_ms);
             let bucket_start_ms = fixed_bucket_start_ms
                 .unwrap_or_else(|| bucket_floor_ms(row_ts, lookback_ms));
@@ -7111,15 +7628,33 @@ fn extract_row_timestamp_ms(row: &BTreeMap<String, Value>) -> Option<i64> {
 
 fn json_to_ts_ms(v: &Value) -> Option<i64> {
     if let Some(n) = json_to_i64(v) {
-        return Some(if n.abs() < 100_000_000_000 {
+        if n <= 0 {
+            return None;
+        }
+        return Some(if n < 100_000_000_000 {
             n.saturating_mul(1_000)
         } else {
             n
         });
     }
+    if let Value::Number(num) = v {
+        if let Some(f) = num.as_f64() {
+            if f.is_finite() && f > 0.0 {
+                let n = f as i64;
+                if n > 0 {
+                    return Some(if n < 100_000_000_000 {
+                        n.saturating_mul(1_000)
+                    } else {
+                        n
+                    });
+                }
+            }
+        }
+    }
     if let Value::String(s) = v {
         if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
-            return Some(dt.timestamp_millis());
+            let ms = dt.timestamp_millis();
+            return (ms > 0).then_some(ms);
         }
     }
     None
@@ -9397,8 +9932,13 @@ mod tests {
         );
     }
 
+    /// Held by tests that must not run while another one reads [`shared_scan_telemetry`], which
+    /// counts for the whole process.
+    static SHARED_SCAN_COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn fp8_union_window_shared_scan_and_lazy_unmapped_tail_replay_skip() {
+        let _counters = SHARED_SCAN_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDirGuard::new("nano_det_fp8_union_replay");
         let coord = ManifestCoordinator::open(&tmp.0).unwrap();
         let now_ms = 1_760_700_000_000i64;
@@ -10527,6 +11067,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    /// NAN-6179: rules on fields kept in `unmapped_tail` fire when the writer stored that column
+    /// as CLP, on the shared scan and on the full query path.
+    #[test]
+    fn rules_on_unmapped_fields_fire_when_the_tail_is_clp_coded() {
+        use nano_spool::storage::writer::ColumnCodec;
+        use nano_spool::storage::{
+            ManifestCoordinator, ManifestSegmentEntry, SegmentReader, SegmentWriter, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let _counters = SHARED_SCAN_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("clp_tail_rules_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms: i64 = 1_767_400_000_000;
+        let records: Vec<OcsfRecord> = (0..2_048u64)
+            .map(|i| {
+                let ts = now_ms - 60_000 + i as i64;
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 1007, 1, i + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 5,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "edr_proc".to_string(),
+                    wire_bytes: 256,
+                    payload: serde_json::json!({
+                        "class_uid": 1007,
+                        "device": { "hostname": format!("wkst-{}", i % 4) },
+                        // Dotted keys always stay in the tail.
+                        "unmapped": {
+                            "vendor.session": format!("sess-{:08}", i * 7_919),
+                            "vendor.image": format!("C:\\Windows\\Temp\\drop{i}.exe"),
+                            "vendor.note": format!("ran {} ms on core {}", i % 977, i % 61),
+                        },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let path = dir.join("seg_clp_tail.seg");
+        let meta = SegmentWriter::write_to_file(
+            &path,
+            records,
+            WriterConfig {
+                segment_id: "seg_clp_tail".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reader = SegmentReader::open_local(&path).unwrap();
+        let tail = &reader.footer().stripes[0].columns[UNMAPPED_TAIL_COL];
+        assert!(
+            tail.codec == ColumnCodec::ClpZstd
+                && tail.mini_chunks.iter().all(|m| m.codec == ColumnCodec::ClpZstd),
+            "fixture must store the tail as CLP, got {:?}",
+            tail.codec
+        );
+        ManifestCoordinator::open(&dir)
+            .unwrap()
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_clp_tail.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+        let runner =
+            NanoOcsfDetectionRunner::new(Arc::new(NanoOcsfBackend::open(&dir).unwrap()));
+        runner.seed_seen_segments().unwrap();
+
+        // Event 10 is `sess-00079190` / `drop10.exe` on `wkst-2`.
+        let fires = [
+            r#"class_uid=1007 unmapped.vendor.session="sess-00079190""#,
+            r#"class_uid=1007 "C:\\Windows\\Temp\\drop10.exe""#,
+            r#"class_uid=1007 unmapped.vendor.session="sess-00079190" | stats count by device.hostname"#,
+            r#"class_uid=1007 | where unmapped.vendor.session = "sess-00079190" | stats count by device.hostname"#,
+        ];
+        let silent = [r#"class_uid=1007 "vendor.session""#];
+        let rules: Vec<NanoOcsfRuleSpec> = fires
+            .iter()
+            .chain(&silent)
+            .enumerate()
+            .map(|(i, query)| NanoOcsfRuleSpec {
+                id: format!("clp-tail-{i}"),
+                name: format!("clp_tail_{i}"),
+                npl_query: query.to_string(),
+                class_uid_hint: Some(1007),
+                lookback_secs: 300,
+                threshold: 1,
+                severity: "high".to_string(),
+                group_by_fields: vec!["device.hostname".to_string()],
+                enabled: true,
+                ..Default::default()
+            })
+            .collect();
+        let report = runner.tick(&rules, now_ms).unwrap();
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let mut fired: Vec<(&str, &str)> = report
+            .alerts
+            .iter()
+            .map(|a| (a.rule_id.as_str(), a.entity_key.as_str()))
+            .collect();
+        fired.sort_unstable();
+        let host = "device.hostname=wkst-2";
+        assert_eq!(
+            fired,
+            [("clp-tail-0", host), ("clp-tail-1", host), ("clp-tail-2", host), ("clp-tail-3", host)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pillar2_priority0_detection_rule_over_10k_cross_family_join_with_merged_provenance() {
         use nano_spool::storage::{
@@ -11487,6 +12138,438 @@ mod tests {
             "P1-7 shared stripe scan must separate distinct JSON-string risk_entity_field principals instead of collapsing: {:?}",
             rep.alerts
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn nan_6223_fable_r1_stats_table_top_bucket_anchor_zero_ts_and_2099_dataset_isolation() {
+        use nano_spool::storage::SegmentWriter;
+        // P1-1: json_to_ts_ms rejects <= 0 and accepts positive finite floats.
+        assert_eq!(json_to_ts_ms(&json!(0)), None);
+        assert_eq!(json_to_ts_ms(&json!(-500)), None);
+        assert_eq!(json_to_ts_ms(&json!(1_767_000_000_000.0)), Some(1_767_000_000_000));
+
+        // P2-2: infer_class_uid_hint_from_npl NEVER escalates logs queries into 2099.
+        assert_eq!(infer_class_uid_hint_from_npl("class_uid=2099 severity_id>=4"), None);
+        assert_eq!(infer_class_uid_hint_from_npl("class_uid=3002 status_id=2"), Some(3002));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nan6223_fable_r1_det_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let coord = ManifestCoordinator::open(&tmp_dir).unwrap();
+
+        // Pin exact minute boundary T; place event at T - 12s (bucket B0 = [T - 60s .. T)).
+        let t_ms: i64 = 1_767_500_000_000 - (1_767_500_000_000 % 60_000);
+        let ev_ms = t_ms - 12_000;
+        let b0 = bucket_floor_ms(ev_ms, 60_000);
+
+        let seg_auth = tmp_dir.join("seg_auth.seg");
+        let meta_auth = SegmentWriter::write_to_file(
+            &seg_auth,
+            vec![OcsfRecord {
+                id: mint_uuidv8(ev_ms, 3002, 1, 1),
+                event_time_ms: ev_ms,
+                ingest_time_ms: ev_ms + 50,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "okta".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 3002,
+                    "status_id": 2,
+                    "user": { "name": "alice_stats_table" }
+                }),
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "seg_auth".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_auth, "seg_auth.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let seg_dev = tmp_dir.join("seg_dev_2099.seg");
+        let meta_dev = SegmentWriter::write_to_file(
+            &seg_dev,
+            vec![OcsfRecord {
+                id: mint_uuidv8(ev_ms, 2099, 2, 2),
+                event_time_ms: ev_ms,
+                ingest_time_ms: ev_ms + 50,
+                class_uid: 2099,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 2,
+                source_type: "nano_behavior".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 2099,
+                    "severity_id": 4,
+                    "actor": { "user": { "name": "carol_dev" } }
+                }),
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "seg_dev_2099".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_dev, "seg_dev_2099.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp_dir).unwrap());
+        let runner = NanoOcsfDetectionRunner::new(Arc::clone(&backend));
+
+        // 1. `| stats count by user.name | table user.name, count` on an overlapping window
+        //    [T - 30s .. T + 60s] MUST anchor to bucket B0 (NOT T + 60s!) and strip internal col.
+        let stats_table_rule = NanoOcsfRuleSpec {
+            id: "r-stats-table".to_string(),
+            name: "Stats Table Anchor".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: "class_uid=3002 status_id=2 | stats count as hits by user.name | table user.name, hits".to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let st_alerts = runner
+            .evaluate_single_rule_range(
+                &stats_table_rule,
+                t_ms - 30_000,
+                t_ms + 60_000,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(st_alerts.len(), 1);
+        assert_eq!(
+            st_alerts[0].window_bucket_start_ms, b0,
+            "`| stats ... | table ...` must anchor dedup bucket to event_time_ms bucket B0"
+        );
+        assert!(
+            st_alerts[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none(),
+            "internal __nano_max_event_time_ms must be stripped from matched_rows"
+        );
+
+        // 2. `| top 5 user.name` on overlapping window MUST anchor to B0 AND keep `percent`!
+        let top_rule = NanoOcsfRuleSpec {
+            id: "r-top-anchor".to_string(),
+            name: "Top Anchor".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: "class_uid=3002 status_id=2 | top 5 user.name".to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let top_alerts = runner
+            .evaluate_single_rule_range(
+                &top_rule,
+                t_ms - 30_000,
+                t_ms + 60_000,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(top_alerts.len(), 1);
+        assert_eq!(
+            top_alerts[0].window_bucket_start_ms, b0,
+            "`| top` must anchor dedup bucket to event_time_ms bucket B0"
+        );
+        assert!(
+            top_alerts[0].matched_rows[0].get("percent").is_some(),
+            "`| top` default showperc=true must preserve `percent` column"
+        );
+        assert!(top_alerts[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none());
+
+        // 3. P2-2: `dataset="logs"` rule explicitly querying `class_uid=2099` MUST NOT match!
+        let logs_2099_rule = NanoOcsfRuleSpec {
+            id: "r-logs-2099-blocked".to_string(),
+            name: "Logs 2099 Blocked".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: "class_uid=2099 severity_id>=4".to_string(),
+            class_uid_hint: None,
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let blocked_alerts = runner
+            .evaluate_single_rule_range(
+                &logs_2099_rule,
+                t_ms - 60_000,
+                t_ms,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert!(
+            blocked_alerts.is_empty(),
+            "dataset='logs' rule with explicit class_uid=2099 must NOT match 2099 deviation segments"
+        );
+
+        // 4. P2-2: `dataset="deviations"` rule (`class_uid_hint: Some(2099)`) explicitly mentioning
+        //    `class_uid=2099` MUST compile cleanly and fire!
+        let dev_2099_rule = NanoOcsfRuleSpec {
+            id: "r-dev-2099-ok".to_string(),
+            name: "Deviations 2099 Explicit".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: "class_uid=2099 severity_id>=4".to_string(),
+            class_uid_hint: Some(OCSF_CLASS_DEVIATION),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let dev_alerts = runner
+            .evaluate_single_rule_range(
+                &dev_2099_rule,
+                t_ms - 60_000,
+                t_ms,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(
+            dev_alerts.len(),
+            1,
+            "dataset='deviations' rule explicitly querying class_uid=2099 must compile & match"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn nan_6223_fable_r2_p1_2_duckdb_and_post_stages_inject_max_ts_across_overlap() {
+        use nano_spool::storage::SegmentWriter;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nan6223_fable_r2_p1_2_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let coord = ManifestCoordinator::open(&tmp_dir).unwrap();
+
+        // Pin exact minute boundary T; place event at T - 12s (bucket B0 = [T - 60s .. T)).
+        let t_ms: i64 = 1_767_600_000_000 - (1_767_600_000_000 % 60_000);
+        let ev_ms = t_ms - 12_000;
+        let b0 = bucket_floor_ms(ev_ms, 60_000);
+
+        let seg_path = tmp_dir.join("seg_auth.seg");
+        let meta = SegmentWriter::write_to_file(
+            &seg_path,
+            vec![
+                OcsfRecord {
+                    id: mint_uuidv8(ev_ms, 3002, 1, 10),
+                    event_time_ms: ev_ms,
+                    ingest_time_ms: ev_ms + 40,
+                    class_uid: 3002,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "okta".to_string(),
+                    wire_bytes: 160,
+                    payload: json!({
+                        "class_uid": 3002,
+                        "status_id": 2,
+                        "src_endpoint": { "ip": "203.0.113.10" },
+                        "user": { "name": "alice_duck_post" },
+                        "message": "auth_fail tag=alpha_tag"
+                    }),
+                    matched_rule_ids: Vec::new(),
+                },
+                OcsfRecord {
+                    id: mint_uuidv8(ev_ms + 500, 3002, 1, 11),
+                    event_time_ms: ev_ms + 500,
+                    ingest_time_ms: ev_ms + 540,
+                    class_uid: 3002,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "okta".to_string(),
+                    wire_bytes: 160,
+                    payload: json!({
+                        "class_uid": 3002,
+                        "status_id": 2,
+                        "src_endpoint": { "ip": "203.0.113.10" },
+                        "user": { "name": "alice_duck_post" },
+                        "message": "auth_fail tag=alpha_tag"
+                    }),
+                    matched_rule_ids: Vec::new(),
+                },
+            ],
+            WriterConfig {
+                segment_id: "seg_auth".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_auth.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp_dir).unwrap());
+        let runner = NanoOcsfDetectionRunner::new(Arc::clone(&backend));
+
+        // 1. DuckDB-promoted aggregation (`| stats mode(...)` -> `compiled.duckdb_stages` non-empty).
+        let duck_query = "class_uid=3002 status_id=2 | stats mode(user.name) as top_user, count as hits by src_endpoint.ip";
+        let duck_compiled = compile_core_query(duck_query, None, t_ms).unwrap();
+        assert!(
+            !duck_compiled.duckdb_stages.is_empty(),
+            "stats mode(...) must promote into duckdb_stages so this test exercises the DuckDB path"
+        );
+        let duck_rule = NanoOcsfRuleSpec {
+            id: "r-duck-mode".to_string(),
+            name: "DuckDB Stats Mode".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: duck_query.to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let d_run1 = runner
+            .evaluate_single_rule_range(&duck_rule, t_ms - 60_000, t_ms, &ScopeSet::unrestricted())
+            .unwrap();
+        let d_run2 = runner
+            .evaluate_single_rule_range(
+                &duck_rule,
+                t_ms - 30_000,
+                t_ms + 60_000,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(d_run1.len(), 1);
+        assert_eq!(d_run2.len(), 1);
+        assert_eq!(
+            d_run2[0].window_bucket_start_ms, b0,
+            "DuckDB-promoted stats must anchor onto event bucket B0, NOT window_end_ms (T+60s)"
+        );
+        assert_eq!(
+            d_run1[0].dedup_hash, d_run2[0].dedup_hash,
+            "DuckDB-promoted stats must emit identical dedup_hash across 30s overlap"
+        );
+        assert!(
+            d_run2[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none(),
+            "INTERNAL_MAX_TS_COL must be stripped from DuckDB-promoted matched_rows"
+        );
+
+        // 2. Post-stages projection (`| stats ... | fields user*, hits` -> `compiled.post_stages` non-empty).
+        let post_fields_query = "class_uid=3002 status_id=2 | stats count as hits by user.name | fields user*, hits";
+        let post_compiled = compile_core_query(post_fields_query, None, t_ms).unwrap();
+        assert!(
+            !post_compiled.post_stages.is_empty(),
+            "wildcard `| fields user*, hits` must route through post_stages"
+        );
+        let post_rule = NanoOcsfRuleSpec {
+            id: "r-post-fields".to_string(),
+            name: "Post Stages Wildcard Fields".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: post_fields_query.to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let p_run1 = runner
+            .evaluate_single_rule_range(&post_rule, t_ms - 60_000, t_ms, &ScopeSet::unrestricted())
+            .unwrap();
+        let p_run2 = runner
+            .evaluate_single_rule_range(
+                &post_rule,
+                t_ms - 30_000,
+                t_ms + 60_000,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(p_run1.len(), 1);
+        assert_eq!(p_run2.len(), 1);
+        assert_eq!(
+            p_run2[0].window_bucket_start_ms, b0,
+            "stats | fields user*, hits must anchor onto B0 across 30s overlap"
+        );
+        assert_eq!(
+            p_run1[0].dedup_hash, p_run2[0].dedup_hash,
+            "stats | fields user*, hits must emit identical dedup_hash across 30s overlap"
+        );
+        assert!(
+            p_run2[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none(),
+            "INTERNAL_MAX_TS_COL must be stripped from post_stages matched_rows"
+        );
+
+        // 3. DuckDB-promoted `| top` + `| where` AND post-stage aggregation (`| rex ... | stats ...`).
+        let top_where_query = "class_uid=3002 status_id=2 | top 5 user.name | where count >= 1";
+        let top_where_rule = NanoOcsfRuleSpec {
+            id: "r-duck-top-where".to_string(),
+            name: "DuckDB Top Where".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: top_where_query.to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let tw_run2 = runner
+            .evaluate_single_rule_range(
+                &top_where_rule,
+                t_ms - 30_000,
+                t_ms + 60_000,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(tw_run2.len(), 1);
+        assert_eq!(tw_run2[0].window_bucket_start_ms, b0);
+        assert!(tw_run2[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none());
+
+        let rex_stats_query =
+            r#"class_uid=3002 status_id=2 | rex field=message "tag=(?<tag_name>\w+)" | stats count as hits by tag_name"#;
+        let rex_stats_rule = NanoOcsfRuleSpec {
+            id: "r-post-rex-stats".to_string(),
+            name: "Post Rex Stats".to_string(),
+            tenant_id: Some("default".to_string()),
+            npl_query: rex_stats_query.to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 60,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let rs_run2 = runner
+            .evaluate_single_rule_range(
+                &rex_stats_rule,
+                t_ms - 30_000,
+                t_ms + 60_000,
+                &ScopeSet::unrestricted(),
+            )
+            .unwrap();
+        assert_eq!(rs_run2.len(), 1);
+        assert_eq!(rs_run2[0].window_bucket_start_ms, b0);
+        assert!(rs_run2[0].matched_rows[0].get(INTERNAL_MAX_TS_COL).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

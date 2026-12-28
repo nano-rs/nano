@@ -46,7 +46,7 @@ This repository is **nano Open**, the free open-core edition, licensed under AGP
 
 ## nano/spool and nano/etch
 
-Starting in v2.6 (`v2.6.2` recommended), nano ships a unified Rust data plane designed to replace ClickHouse, ClickHouse Keeper and Vector with a single engine built natively for OCSF 1.10.0 and high-concurrency agentic hunting:
+Starting in v2.6 (`v2.7.3` recommended), nano ships a unified Rust data plane designed to replace ClickHouse, ClickHouse Keeper and Vector with a single engine built natively for OCSF 1.10.0 and high-concurrency agentic hunting:
 
 - **[nano/spool](https://github.com/nano-rs/spool)** ([docs](https://nano.rs/docs/concepts/nano-spool/)): Single Rust binary handling multi-protocol ingest (HTTP JSON, Splunk HEC, OTLP/HTTP, Direct OCSF, Vector mTLS, Syslog), crash-safe WAL, Zstd-compressed columnar `.seg` v3 segments (`84% to 86%` compression), verified object-store tiering (S3, R2, GCS, Azure Blob or local disk, with opt-in Parquet), 8-kind `.prev` SSTable prevalence, a zero-PostgreSQL time-versioned Entity Directory, and a two-gear nPL query engine (pure-Rust SIMD Gear 1 + cgroup-bounded DuckDB Gear 2) across three isolated concurrency lanes. Validated on Kubernetes up to **34.78 TB/day (407,829 EPS)** with **100/100 concurrent agents** completing in **1.27 s** on a 30-day lake.
 - **[nano/etch](https://github.com/nano-rs/etch)** ([docs](https://nano.rs/docs/concepts/nano-etch/)): Closed-loop OCSF 1.10.0 to VRL 0.38 parser compiler and drift auto-healer. Unmatched or drifted feeds route to zero-drop Unknown Quarantine (`class_uid=0` with full `raw_data`). `nano/etch` synthesizes or repairs parsers deterministically offline at `$0` API cost (or with opt-in `pivt` AI), verifies every candidate against 5 OCSF 1.10.0 gates plus golden regression, swaps live in under `1 ms` with 1-click rollback, and tracks downstream impact across rules, hunts, dashboards, saved searches and reports.
@@ -61,7 +61,7 @@ Starting in v2.6 (`v2.6.2` recommended), nano ships a unified Rust data plane de
   <em>60-second walkthrough: nano/spool + nano/etch in action. <a href="https://youtu.be/L5-RQF7_JtA">Watch on YouTube</a></em>
 </p>
 
-Already running ClickHouse + Vector? Upgrading to v2.6.2 does not force a switch. Cut over in place whenever you are ready with a read-only 9-check preflight, newest-first background backfill and one-command rollback. See [Getting started with nano/spool and nano/etch](https://nano.rs/docs/getting-started/spool-and-etch/) and [Cut over from ClickHouse to nano/spool](https://nano.rs/docs/releases/spool-cutover/).
+Already running ClickHouse + Vector? Upgrading to v2.7.3 does not force a switch. Cut over in place whenever you are ready with a read-only 9-check preflight, newest-first background backfill and one-command rollback. See [Getting started with nano/spool and nano/etch](https://nano.rs/docs/getting-started/spool-and-etch/) and [Cut over from ClickHouse to nano/spool](https://nano.rs/docs/releases/spool-cutover/).
 
 ## Quick start
 
@@ -330,7 +330,7 @@ Use the [Quick start](#quick-start) if you just want to run nano. To work on the
 - [Getting started with nano/spool and nano/etch](https://nano.rs/docs/getting-started/spool-and-etch/) (fresh installs and ClickHouse migration)
 - [How nano/spool works](https://nano.rs/docs/concepts/nano-spool/) · [How nano/etch works](https://nano.rs/docs/concepts/nano-etch/)
 - [Scale architecture and verified benchmarks](https://nano.rs/docs/concepts/scale-architecture/)
-- [Release notes (v2.6.2)](https://nano.rs/docs/releases/v2-6-2/) · [ClickHouse cutover runbook](https://nano.rs/docs/releases/spool-cutover/)
+- [Release notes (v2.7.3)](https://nano.rs/docs/releases/v2-7-3/) · [ClickHouse cutover runbook](https://nano.rs/docs/releases/spool-cutover/)
 - [Set up your first feed](https://nano.rs/docs/getting-started/first-feed/) · [Install with Docker Compose](https://nano.rs/docs/getting-started/install-compose/)
 - [Integrations](https://nano.rs/docs/integrations/): every way to send logs in
 - [Search commands (nPL)](https://nano.rs/docs/search-commands/) · [Detections](https://nano.rs/docs/user-guide/detections/) · [OCSF fields](https://nano.rs/docs/reference/ocsf-fields/)

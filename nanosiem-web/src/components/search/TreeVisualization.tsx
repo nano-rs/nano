@@ -29,6 +29,8 @@ import { formatVendorField } from '@/lib/vendor-fields';
 import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
+import { Kbd } from '@/components/ui/kbd';
 
 // ─────────────────────────── public types ───────────────────────────
 
@@ -1171,15 +1173,14 @@ export function TreeVisualization({
 
       {/* Toolbar */}
       <div className="flex items-center gap-2 px-3 py-1.5 border-b border-border bg-muted/30">
-        <div className="relative">
-          <SearchIcon className="w-[11px] h-[11px] absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
+        <InputGroup icon={SearchIcon} size="sm">
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={serverPaged ? "Filter loaded nodes (name or cmdline)…" : "Filter in tree (name or cmdline)…"}
-            className="pl-7 pr-2 h-6 w-[280px] rounded-md border border-border bg-card text-[11px] text-foreground font-mono outline-none focus:border-primary/40 placeholder:text-muted-foreground"
+            className="pr-2 h-6 w-[280px] rounded-md border border-border bg-card text-[11px] text-foreground font-mono outline-none focus:border-primary/40 placeholder:text-muted-foreground"
           />
-        </div>
+        </InputGroup>
         <button
           type="button"
           onClick={() => setShowSuspOnly((v) => !v)}
@@ -1229,9 +1230,9 @@ export function TreeVisualization({
         )}
         <span className="flex-1" aria-hidden />
         <span className="text-[10px] text-muted-foreground font-mono">
-          <kbd className="px-1 rounded border border-border bg-foreground/3">→</kbd>{' '}
+          <Kbd>→</Kbd>{' '}
           expand ·{' '}
-          <kbd className="px-1 rounded border border-border bg-foreground/3">←</kbd>{' '}
+          <Kbd>←</Kbd>{' '}
           collapse
         </span>
       </div>

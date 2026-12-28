@@ -118,6 +118,16 @@ impl AppState {
     /// pass so standby nodes never publish duplicate health alerts.
     pub fn start_freshness_monitor(&self) -> tokio::task::JoinHandle<()> {
         let pool = self.pool.clone();
+        let dual_pool = self.dual_pool.clone();
+        let nano_ocsf = self.nano_ocsf.clone();
+        let log_source_service = self.log_source_service.clone();
+        #[cfg(feature = "enterprise")]
+        let enclave_tenant_id = self
+            .mssp_enclave
+            .as_ref()
+            .map(|rt| rt.config.enclave_id.to_string());
+        #[cfg(not(feature = "enterprise"))]
+        let enclave_tenant_id: Option<String> = None;
         let fence = self.leader_fence.clone();
         let shutdown = self.shutdown_token();
         let egress_jobs_enabled = self.config.egress_jobs_enabled();
@@ -153,14 +163,37 @@ impl AppState {
                     continue;
                 }
 
+                let now = Utc::now();
                 run_freshness_monitor_pass(
                     &pool,
                     egress_jobs_enabled,
                     &sla_config,
                     &expiry_config,
-                    Utc::now(),
+                    now,
                 )
                 .await;
+
+                // NAN-6187 P1-2 / P3: bound the entire per-source health alert detection
+                // pass with a 45s deadline (two 20s telemetry reads + headroom; webhook
+                // deliveries run detached) so it never stalls freshness/expiry/circuit ticks.
+                if tokio::time::timeout(
+                    Duration::from_secs(HEALTH_ALERT_PASS_TIMEOUT_SECS),
+                    run_log_source_health_alert_pass(
+                        &pool,
+                        &dual_pool,
+                        nano_ocsf.as_ref(),
+                        &log_source_service,
+                        enclave_tenant_id.as_deref(),
+                        now,
+                    ),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        "Log source health alert pass exceeded 30s deadline; continuing freshness monitor loop"
+                    );
+                }
             }
         })
     }
@@ -1498,6 +1531,723 @@ fn max_timestamp(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<D
         (None, Some(y)) => Some(y),
         (None, None) => None,
     }
+}
+
+/// Process-wide concurrency and queue bounds for detached per-source health
+/// alert webhook deliveries (NAN-6187 P1-1 / P1-2).
+static HEALTH_ALERT_DELIVERY_CONCURRENCY: once_cell::sync::Lazy<std::sync::Arc<tokio::sync::Semaphore>> =
+    once_cell::sync::Lazy::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+static HEALTH_ALERT_DELIVERY_QUEUE: once_cell::sync::Lazy<std::sync::Arc<tokio::sync::Semaphore>> =
+    once_cell::sync::Lazy::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(64)));
+
+/// Per-delivery timeout covering `WebhookService::deliver`'s worst-case 3 attempts
+/// + exponential backoff (~31.5s) so retries are never cancelled mid-flight and
+/// delivery logs + auth circuit breakers always update cleanly (NAN-6187 P1-1).
+const HEALTH_ALERT_WEBHOOK_TIMEOUT_SECS: u64 = 45;
+/// Timeout for telemetry reads inside a single health-alert detection pass (NAN-6187 P1-2).
+const HEALTH_ALERT_TELEMETRY_TIMEOUT_SECS: u64 = 20;
+/// Outer deadline for one health-alert detection pass (two 20s reads + headroom; NAN-6187 P3).
+const HEALTH_ALERT_PASS_TIMEOUT_SECS: u64 = 45;
+
+/// Build a normalized `"resolved"` webhook payload for a per-source health alert
+/// episode (normal recovery OR orphan cleanup on pause/undeploy/toggle-off; NAN-6187 P1-3/P3).
+#[allow(clippy::too_many_arguments)]
+fn build_resolved_health_alert_payload(
+    source_id: Uuid,
+    source_name: &str,
+    kind: nanosiem_core::log_sources::health_alerts::LogSourceHealthAlertKind,
+    incident_id: Uuid,
+    base_url: Option<&str>,
+    now: DateTime<Utc>,
+) -> (String, nanosiem_core::webhooks::WebhookPayload) {
+    use nanosiem_core::webhooks::{WebhookPayload, WebhookService};
+
+    let lsrc_typeid = nanosiem_core::typeid::encode(
+        nanosiem_core::typeid::log_source::PREFIX,
+        &source_id,
+    );
+    let link_path = format!("ingestion/log-sources/{lsrc_typeid}");
+    let event_type = format!("log_source_health.{}.resolved", kind.as_str());
+    let title = kind.resolved_title(source_name);
+    let summary = kind.resolved_message(source_name);
+    let payload = WebhookPayload {
+        event_type: event_type.clone(),
+        kind: Some(nanosiem_core::system_health::SYSTEM_HEALTH_EVENT_TYPE.to_string()),
+        alert_id: None,
+        rule_id: None,
+        rule_name: Some(title),
+        severity: Some("informational".to_string()),
+        entity: Some(source_name.to_string()),
+        link_url: WebhookService::ui_link_public(base_url, &link_path),
+        matched_event_count: None,
+        matched_events: None,
+        created_at: now,
+        health_event_id: Some(incident_id),
+        health_status: Some("resolved".to_string()),
+        health_category: Some("log_source".to_string()),
+        health_resource_type: Some("log_source".to_string()),
+        health_resource_id: Some(lsrc_typeid.clone()),
+        health_summary: Some(summary.clone()),
+        health_diagnostic_context: Some(serde_json::json!({
+            "log_source_id": lsrc_typeid,
+            "log_source_name": source_name,
+            "alert_kind": kind.as_str(),
+            "status": "resolved",
+        })),
+        health_remediation: None,
+        idempotency_key: Some(format!("log_source_health:{incident_id}:resolved")),
+        summary: Some(summary),
+        details: None,
+    };
+    (event_type, payload)
+}
+
+/// Spawn a bounded detached webhook delivery for one per-source health alert
+/// (trigger or recovery). On trigger delivery failure (`!res.success`, error, or
+/// timeout), rewinds the cooldown to a 5-minute retry backoff so transient
+/// receiver outages retry promptly without holding a 60m dead cooldown (NAN-6187 P1-1).
+#[allow(clippy::too_many_arguments)]
+fn spawn_detached_channel_delivery(
+    pool: PgPool,
+    webhook_service: nanosiem_core::webhooks::WebhookService,
+    source_id: Uuid,
+    kind: nanosiem_core::log_sources::health_alerts::LogSourceHealthAlertKind,
+    channel_id: Uuid,
+    payload: nanosiem_core::webhooks::WebhookPayload,
+    event_type: String,
+    is_trigger: bool,
+) {
+    use nanosiem_core::log_sources::health_alerts::{
+        LogSourceHealthAlertRepository, DEFAULT_ALERT_COOLDOWN_MINUTES,
+        FAILED_DELIVERY_RETRY_BACKOFF_MINUTES,
+    };
+
+    let Ok(queue_permit) = HEALTH_ALERT_DELIVERY_QUEUE.clone().try_acquire_owned() else {
+        tracing::warn!(
+            log_source_id = %source_id,
+            channel_id = %channel_id,
+            kind = %kind.as_str(),
+            "Detached log source health alert delivery queue full; deferring retry"
+        );
+        if is_trigger {
+            tokio::spawn(async move {
+                let repo = LogSourceHealthAlertRepository::new(pool);
+                let _ = repo
+                    .backoff_alert_cooldown(
+                        source_id,
+                        kind,
+                        Utc::now(),
+                        DEFAULT_ALERT_COOLDOWN_MINUTES,
+                        FAILED_DELIVERY_RETRY_BACKOFF_MINUTES,
+                    )
+                    .await;
+            });
+        }
+        return;
+    };
+
+    tokio::spawn(async move {
+        let _queue_guard = queue_permit;
+        let Ok(_conc_permit) = HEALTH_ALERT_DELIVERY_CONCURRENCY.clone().acquire_owned().await
+        else {
+            return;
+        };
+
+        let failed_reason = match tokio::time::timeout(
+            Duration::from_secs(HEALTH_ALERT_WEBHOOK_TIMEOUT_SECS),
+            webhook_service.deliver_to_channel(channel_id, &payload, &event_type),
+        )
+        .await
+        {
+            Ok(Ok(result)) if result.success => None,
+            Ok(Ok(result)) => Some(
+                result
+                    .error
+                    .unwrap_or_else(|| format!("HTTP {:?}", result.status_code)),
+            ),
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(format!(
+                "timed out after {HEALTH_ALERT_WEBHOOK_TIMEOUT_SECS}s"
+            )),
+        };
+
+        if let Some(reason) = failed_reason {
+            tracing::warn!(
+                log_source_id = %source_id,
+                channel_id = %channel_id,
+                kind = %kind.as_str(),
+                is_trigger,
+                error = %reason,
+                "Log source health alert channel delivery failed"
+            );
+            if is_trigger {
+                let repo = LogSourceHealthAlertRepository::new(pool);
+                if let Err(err) = repo
+                    .backoff_alert_cooldown(
+                        source_id,
+                        kind,
+                        Utc::now(),
+                        DEFAULT_ALERT_COOLDOWN_MINUTES,
+                        FAILED_DELIVERY_RETRY_BACKOFF_MINUTES,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        log_source_id = %source_id,
+                        kind = %kind.as_str(),
+                        error = %err,
+                        "Failed to apply retry backoff after channel delivery failure"
+                    );
+                }
+            }
+        } else if is_trigger {
+            // NAN-6187 P2-1: ONLY record delivery confirmation after `result.success == true`
+            // so retries continue past 60m during extended outages and recovery never emits
+            // a phantom "resolved" event when the trigger never delivered.
+            let repo = LogSourceHealthAlertRepository::new(pool);
+            if let Err(err) = repo.mark_alert_delivered(source_id, kind).await {
+                tracing::warn!(
+                    log_source_id = %source_id,
+                    kind = %kind.as_str(),
+                    error = %err,
+                    "Failed to record successful health alert delivery timestamp"
+                );
+            }
+        }
+    });
+}
+
+/// Evaluate per-source health alert rules (`log_source_health_alerts`, NAN-6187)
+/// on the leader node:
+/// - Honors global `feed_monitoring_enabled` (P1-3).
+/// - Uses `health_issue_tracker` episodes (`notify_issue_once_for_tenant` +
+///   `resolve_issue`) so alerts fire once per outage episode (never hourly forever)
+///   and send matching `health_event_id` + `resolved` events for PagerDuty
+///   auto-resolution (P1-3, P2-9).
+/// - Runs webhook deliveries detached with bounded concurrency and 45s timeout
+///   so slow receivers never stall the freshness monitor loop (P1-1, P1-2).
+pub(crate) async fn run_log_source_health_alert_pass(
+    pool: &PgPool,
+    dual_pool: &nanosiem_core::db::DualPool,
+    nano_ocsf: Option<&std::sync::Arc<nanosiem_search::NanoOcsfBackend>>,
+    log_source_service: &nanosiem_parsers::log_sources::LogSourceService,
+    enclave_tenant_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> usize {
+    use std::collections::{HashMap, HashSet};
+
+    use nanosiem_core::auth::ScopeSet;
+    use nanosiem_core::health::repository::HealthNotification;
+    use nanosiem_core::health::{HealthIssue, HealthRepository};
+    use nanosiem_core::log_sources::cadence::effective_stale_threshold_minutes;
+    use nanosiem_core::log_sources::health_alerts::{
+        decide_episode_resolution, episode_incident_id, episode_was_delivered,
+        evaluate_active_health_conditions, EpisodeResolutionDecision, LogSourceHealthAlertKind,
+        LogSourceHealthAlertRepository, DEFAULT_ALERT_COOLDOWN_MINUTES, HEALTH_ALERT_ISSUE_TYPE,
+        RECENT_PARSE_WINDOW_HOURS,
+    };
+    use nanosiem_core::log_sources::health_series::{
+        collect_hourly_series, evaluate_source_volume_health, hour_floor, read_hours,
+        source_route_keys, HealthPolicy, HealthSeriesReader, ParseRateSample, SmartHealthContext,
+        SourceHistoricalSummary, DEFAULT_SERIES_HOURS,
+    };
+    use nanosiem_core::webhooks::{WebhookPayload, WebhookRepository, WebhookService};
+
+    let health_repo = HealthRepository::new(pool.clone());
+    // NAN-6187 P1-3: honor the global feed monitoring kill switch.
+    if !health_repo.is_feed_monitoring_enabled().await.unwrap_or(true) {
+        return 0;
+    }
+
+    let alert_repo = LogSourceHealthAlertRepository::new(pool.clone());
+    let enabled_rules = match alert_repo.list_enabled().await {
+        Ok(rules) => rules,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to load enabled log_source_health_alerts");
+            return 0;
+        }
+    };
+
+    // Load open per-source health alert episodes once so we can deduplicate active
+    // triggers, send PagerDuty resolutions on recovery, and close orphaned episodes.
+    let active_episodes: HashMap<String, HealthIssue> = match health_repo.list_active_issues().await {
+        Ok(issues) => issues
+            .into_iter()
+            .filter(|i| i.issue_type == HEALTH_ALERT_ISSUE_TYPE)
+            .map(|i| (i.issue_key.clone(), i))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to load active health_issue_tracker episodes; skipping alert pass");
+            return 0;
+        }
+    };
+
+    if enabled_rules.is_empty() && active_episodes.is_empty() {
+        return 0;
+    }
+
+    let all_sources = match log_source_service.list(None).await {
+        Ok(sources) => sources,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to list log sources for health alert evaluation");
+            return 0;
+        }
+    };
+    let source_by_id: HashMap<Uuid, nanosiem_parsers::log_sources::LogSource> =
+        all_sources.into_iter().map(|s| (s.id, s)).collect();
+
+    let mut evaluated_keys: HashSet<String> = HashSet::new();
+    let mut target_sources = Vec::with_capacity(enabled_rules.len());
+    for rule in &enabled_rules {
+        if let Some(src) = source_by_id.get(&rule.log_source_id) {
+            if src.kind != "enrichment" && src.deployed && src.enabled {
+                target_sources.push(src.clone());
+            }
+        }
+    }
+
+    // Fetch 7-day hourly counts + recent parse samples in a single bounded pass.
+    // Fail safe on any store outage/timeout so transient read errors never spam or
+    // spuriously resolve active alerts.
+    let (
+        counts,
+        data_start,
+        parse_rates_24h,
+        recent_parse_samples,
+        parse_telemetry_ok,
+        historical_by_key,
+        history_bounded_to_7d,
+    ) = if target_sources.is_empty() {
+        (
+            Vec::new(),
+            hour_floor(now),
+            HashMap::new(),
+            HashMap::new(),
+            true,
+            HashMap::new(),
+            nano_ocsf.is_none(),
+        )
+    } else {
+        let mut keys: Vec<String> = target_sources.iter().flat_map(source_route_keys).collect();
+        keys.sort();
+        keys.dedup();
+        let hours = read_hours(DEFAULT_SERIES_HOURS);
+        let scope = ScopeSet::unrestricted();
+        let read_timeout = Duration::from_secs(HEALTH_ALERT_TELEMETRY_TIMEOUT_SECS);
+
+        if let Some(nano) = nano_ocsf {
+            let scoped_nano = nano.for_tenant(enclave_tenant_id.map(str::to_string));
+            let counts_res = tokio::time::timeout(
+                read_timeout,
+                scoped_nano.hourly_source_counts(Some(keys), hours, now, &scope),
+            )
+            .await;
+            let (counts, data_start) = match counts_res {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "NanoStore hourly_source_counts failed; skipping source health alert pass");
+                    return 0;
+                }
+                Err(_) => {
+                    tracing::warn!("NanoStore hourly_source_counts timed out; skipping source health alert pass");
+                    return 0;
+                }
+            };
+            let nano_ov = std::sync::Arc::clone(&scoped_nano);
+            let scope_ov = scope.clone();
+            let overview_res = tokio::time::timeout(
+                read_timeout,
+                tokio::task::spawn_blocking(move || nano_ov.telemetry_overview(&scope_ov, now)),
+            )
+            .await;
+            let overview = match overview_res {
+                Ok(Ok(ov)) => ov,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "NanoStore telemetry_overview failed; skipping source health alert pass");
+                    return 0;
+                }
+                Err(_) => {
+                    tracing::warn!("NanoStore telemetry_overview timed out; skipping source health alert pass");
+                    return 0;
+                }
+            };
+            let (rates_24h, hist) =
+                crate::handlers::log_source_health_series::overview_parse_and_history(
+                    &overview,
+                    &target_sources,
+                );
+            let recent_parse =
+                crate::handlers::log_source_health_series::overview_recent_parse_samples(
+                    &overview,
+                    &target_sources,
+                );
+            (counts, data_start, rates_24h, recent_parse, true, hist, false)
+        } else {
+            let reader =
+                HealthSeriesReader::new(dual_pool.clickhouse().clone(), dual_pool.table_names());
+            let counts = match tokio::time::timeout(
+                read_timeout,
+                reader.read_counts(&keys, hours, &scope),
+            )
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "ClickHouse rollup read failed; skipping source health alert pass");
+                    return 0;
+                }
+                Err(_) => {
+                    tracing::warn!("ClickHouse rollup read timed out; skipping source health alert pass");
+                    return 0;
+                }
+            };
+            let source_ids: Vec<Uuid> = target_sources.iter().map(|s| s.id).collect();
+            let (recent_parse, parse_ok) = match tokio::time::timeout(
+                read_timeout,
+                reader.try_read_parse_rate_samples(&source_ids, RECENT_PARSE_WINDOW_HOURS, &scope),
+            )
+            .await
+            {
+                Ok(Ok(samples)) => (samples, true),
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "ClickHouse parser_health_5m read failed; skipping parse-failure alert transitions");
+                    (HashMap::new(), false)
+                }
+                Err(_) => {
+                    tracing::warn!("ClickHouse parser_health_5m read timed out; skipping parse-failure alert transitions");
+                    (HashMap::new(), false)
+                }
+            };
+            let rates_24h: HashMap<Uuid, f64> = recent_parse
+                .iter()
+                .map(|(&id, s)| (id, s.parsed_pct))
+                .collect();
+            let data_start = hour_floor(now) - chrono::Duration::hours(hours);
+            (
+                counts,
+                data_start,
+                rates_24h,
+                recent_parse,
+                parse_ok,
+                HashMap::<String, SourceHistoricalSummary>::new(),
+                true,
+            )
+        }
+    };
+
+    let policy = HealthPolicy::default();
+    let webhook_service = WebhookService::new(WebhookRepository::new(pool.clone()));
+    // NAN-6187 P3: resolve base URL ONCE per pass instead of per trigger.
+    let base_url = webhook_service.resolve_base_url().await;
+    let mut dispatched = 0usize;
+
+    for rule in &enabled_rules {
+        let Some(source) = source_by_id.get(&rule.log_source_id) else {
+            continue;
+        };
+        if source.kind == "enrichment" || !source.deployed || !source.enabled {
+            continue;
+        }
+        let src_keys = source_route_keys(source);
+        let (series, last_in_counts) = collect_hourly_series(&src_keys, &counts, data_start, now);
+        let current = hour_floor(now);
+        let events_24h: u64 = (0..DEFAULT_SERIES_HOURS)
+            .map(|back| series.at(current - chrono::Duration::hours(back)).unwrap_or(0).max(0) as u64)
+            .fold(0u64, u64::saturating_add);
+
+        let hist_last = src_keys
+            .iter()
+            .filter_map(|k| historical_by_key.get(k).and_then(|h| h.last_seen))
+            .max();
+        let hist_total = {
+            let mut found = false;
+            let mut sum = 0u64;
+            for k in &src_keys {
+                if let Some(h) = historical_by_key.get(k) {
+                    found = true;
+                    sum = sum.saturating_add(h.total_events);
+                }
+            }
+            found.then_some(sum)
+        };
+        let live_since = source.first_live_at();
+        let has_live_parser =
+            nanosiem_parsers::log_sources::health_series::is_live_non_passthrough_parser(source);
+        let recently_published_within_24h = has_live_parser
+            && nanosiem_parsers::log_sources::health_series::active_parser_published_at(source)
+                .is_some_and(|t| {
+                    let age = now.signed_duration_since(t);
+                    age >= chrono::Duration::zero() && age <= chrono::Duration::hours(24)
+                });
+        let ctx = SmartHealthContext {
+            deployed: source.deployed,
+            enabled: source.enabled,
+            stale_threshold_minutes: effective_stale_threshold_minutes(
+                source.stale_threshold_minutes,
+                &src_keys,
+            ),
+            historical_last_seen: hist_last,
+            historical_total_events: hist_total,
+            token_last_used_at: None,
+            token_request_count: 0,
+            parsed_pct: parse_rates_24h.get(&source.id).copied(),
+            history_bounded_to_7d,
+            source_age_days: Some(now.signed_duration_since(live_since).num_days().max(0)),
+            has_live_non_passthrough_parser: has_live_parser,
+            recently_published_within_24h,
+            post_publish_events_observed: false,
+        };
+        let volume =
+            evaluate_source_volume_health(&series, events_24h, last_in_counts, now, &policy, ctx);
+        let recent_parse: Option<ParseRateSample> = recent_parse_samples.get(&source.id).copied();
+        let active_triggers =
+            evaluate_active_health_conditions(source, rule, &volume, recent_parse, now);
+
+        let lsrc_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &source.id,
+        );
+        let link_path = format!("/ingestion/log-sources/{lsrc_typeid}");
+
+        for kind in LogSourceHealthAlertKind::ALL {
+            if !rule.is_kind_enabled(kind) {
+                continue;
+            }
+            let issue_key = kind.issue_key(source.id);
+            evaluated_keys.insert(issue_key.clone());
+            // Do not trigger or spuriously resolve parse-failure episodes when
+            // parser_health_5m telemetry failed/timed out on this tick.
+            if kind == LogSourceHealthAlertKind::ParseFailure && !parse_telemetry_ok {
+                continue;
+            }
+            let existing_episode = active_episodes.get(&issue_key);
+
+            if let Some(trigger) = active_triggers.iter().find(|t| t.kind == kind) {
+                // Open episode & notify eligible admins once per episode (P1-3, P2-9).
+                let notification = HealthNotification {
+                    notification_type: trigger.notification_type,
+                    title: trigger.title.clone(),
+                    message: Some(trigger.message.clone()),
+                    link: Some(link_path.clone()),
+                    metadata: trigger.metadata.clone(),
+                };
+                let (tracker_id, episode_started, newly_opened) = match health_repo
+                    .notify_issue_once_for_tenant(
+                        enclave_tenant_id,
+                        HEALTH_ALERT_ISSUE_TYPE,
+                        &issue_key,
+                        &notification,
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        tracing::warn!(
+                            log_source_id = %source.id,
+                            kind = %kind.as_str(),
+                            error = %err,
+                            "Failed to claim episode for log source health alert"
+                        );
+                        continue;
+                    }
+                };
+                let incident_id = episode_incident_id(tracker_id, episode_started);
+
+                // Dispatch to configured notification channel until delivery actually
+                // succeeds (`last_*_delivered_at >= episode_started - 30s`; P2-1),
+                // retrying every ~5m on transient receiver failures even past 60m.
+                if let Some(channel_id) = trigger.notification_channel_id {
+                    let already_delivered = !newly_opened
+                        && episode_was_delivered(rule.last_delivered_at(kind), episode_started);
+
+                    if !already_delivered {
+                        let claimed = match alert_repo
+                            .claim_alert_cooldown(
+                                source.id,
+                                kind,
+                                now,
+                                DEFAULT_ALERT_COOLDOWN_MINUTES,
+                            )
+                            .await
+                        {
+                            Ok(c) => c,
+                            Err(err) => {
+                                tracing::warn!(
+                                    log_source_id = %source.id,
+                                    kind = %kind.as_str(),
+                                    error = %err,
+                                    "Failed to claim cooldown for log source health alert"
+                                );
+                                false
+                            }
+                        };
+                        if claimed {
+                            let event_type = format!("log_source_health.{}", kind.as_str());
+                            let payload = WebhookPayload {
+                                event_type: event_type.clone(),
+                                kind: Some(
+                                    nanosiem_core::system_health::SYSTEM_HEALTH_EVENT_TYPE
+                                        .to_string(),
+                                ),
+                                alert_id: None,
+                                rule_id: None,
+                                rule_name: Some(trigger.title.clone()),
+                                severity: Some(trigger.severity.to_string()),
+                                entity: Some(source.name.clone()),
+                                link_url: WebhookService::ui_link_public(
+                                    base_url.as_deref(),
+                                    link_path.trim_start_matches('/'),
+                                ),
+                                matched_event_count: trigger.matched_event_count,
+                                matched_events: None,
+                                created_at: now,
+                                health_event_id: Some(incident_id),
+                                health_status: Some("active".to_string()),
+                                health_category: Some("log_source".to_string()),
+                                health_resource_type: Some("log_source".to_string()),
+                                health_resource_id: Some(lsrc_typeid.clone()),
+                                health_summary: Some(trigger.message.clone()),
+                                health_diagnostic_context: Some(trigger.metadata.clone()),
+                                health_remediation: None,
+                                idempotency_key: Some(format!(
+                                    "log_source_health:{incident_id}:active"
+                                )),
+                                summary: Some(trigger.message.clone()),
+                                details: None,
+                            };
+                            spawn_detached_channel_delivery(
+                                pool.clone(),
+                                webhook_service.clone(),
+                                source.id,
+                                kind,
+                                channel_id,
+                                payload,
+                                event_type,
+                                true,
+                            );
+                            dispatched += 1;
+                        }
+                    }
+                } else if newly_opened {
+                    let _ = alert_repo
+                        .claim_alert_cooldown(
+                            source.id,
+                            kind,
+                            now,
+                            DEFAULT_ALERT_COOLDOWN_MINUTES,
+                        )
+                        .await;
+                    dispatched += 1;
+                }
+            } else if let Some(episode) = existing_episode {
+                // NAN-6187 P2-2: hold open ParseFailure episodes when recent volume dropped
+                // below MIN_PARSE_FAILURE_SAMPLE_EVENTS (20) rather than falsely resolving.
+                if decide_episode_resolution(kind, parse_telemetry_ok, recent_parse)
+                    == EpisodeResolutionDecision::HoldInsufficientEvidence
+                {
+                    continue;
+                }
+                // Condition genuinely recovered: close episode and emit PagerDuty/channel
+                // resolution ONLY if the trigger actually delivered (P1-3, P2-1).
+                if let Err(err) = health_repo
+                    .resolve_issue(HEALTH_ALERT_ISSUE_TYPE, &issue_key)
+                    .await
+                {
+                    tracing::warn!(
+                        log_source_id = %source.id,
+                        kind = %kind.as_str(),
+                        error = %err,
+                        "Failed to resolve recovered log source health alert episode"
+                    );
+                    continue;
+                }
+                if let Some(channel_id) = rule.notification_channel_id {
+                    if episode_was_delivered(rule.last_delivered_at(kind), episode.first_detected_at)
+                    {
+                        let incident_id =
+                            episode_incident_id(episode.id, episode.first_detected_at);
+                        let (event_type, payload) = build_resolved_health_alert_payload(
+                            source.id,
+                            &source.name,
+                            kind,
+                            incident_id,
+                            base_url.as_deref(),
+                            now,
+                        );
+                        spawn_detached_channel_delivery(
+                            pool.clone(),
+                            webhook_service.clone(),
+                            source.id,
+                            kind,
+                            channel_id,
+                            payload,
+                            event_type,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Close any orphaned active episodes whose source was deleted/disabled/undeployed
+    // or whose alert rule toggle was turned off. When a delivered channel exists, send
+    // a best-effort `"resolved"` event so PagerDuty does not leave an orphaned incident (P3).
+    for (issue_key, episode) in &active_episodes {
+        if !evaluated_keys.contains(issue_key) {
+            let _ = health_repo
+                .resolve_issue(HEALTH_ALERT_ISSUE_TYPE, issue_key)
+                .await;
+            if let Some((source_id, kind)) = LogSourceHealthAlertKind::parse_issue_key(issue_key) {
+                if let Ok(rule) = alert_repo.get(source_id).await {
+                    if let Some(channel_id) = rule.notification_channel_id {
+                        if episode_was_delivered(
+                            rule.last_delivered_at(kind),
+                            episode.first_detected_at,
+                        ) {
+                            let fallback_name = nanosiem_core::typeid::encode(
+                                nanosiem_core::typeid::log_source::PREFIX,
+                                &source_id,
+                            );
+                            let source_name = source_by_id
+                                .get(&source_id)
+                                .map(|s| s.name.as_str())
+                                .unwrap_or(fallback_name.as_str());
+                            let incident_id =
+                                episode_incident_id(episode.id, episode.first_detected_at);
+                            let (event_type, payload) = build_resolved_health_alert_payload(
+                                source_id,
+                                source_name,
+                                kind,
+                                incident_id,
+                                base_url.as_deref(),
+                                now,
+                            );
+                            spawn_detached_channel_delivery(
+                                pool.clone(),
+                                webhook_service.clone(),
+                                source_id,
+                                kind,
+                                channel_id,
+                                payload,
+                                event_type,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if dispatched > 0 {
+        tracing::info!(
+            dispatched,
+            rules_checked = enabled_rules.len(),
+            "Log source health alert monitor pass dispatched alerts"
+        );
+    }
+    dispatched
 }
 
 #[cfg(test)]

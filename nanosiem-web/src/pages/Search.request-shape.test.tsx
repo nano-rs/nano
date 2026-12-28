@@ -141,12 +141,17 @@ beforeEach(() => {
 describe('Search page rows requests (NAN-5486)', () => {
   it('a drilldown asks for the table view and fetches field stats in the background', async () => {
     renderSearch();
+    // Run an initial search so SearchResults (and its drilldown affordance) are mounted.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Type and run' })); });
+    await waitFor(() => expect(net.stream).toHaveBeenCalled());
+    net.fieldStats.mockClear();
+
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Drill' })); });
     await waitFor(() => expect(net.search).toHaveBeenCalled());
 
     const [request] = net.search.mock.calls[0];
     expect(request).toMatchObject({
-      query: 'device.hostname="ws-legal-062.corp.local"',
+      query: 'source_type=windows_sysmon device.hostname="ws-legal-062.corp.local"',
       offset: 0,
       table_view: true,
       skip_field_stats: true,

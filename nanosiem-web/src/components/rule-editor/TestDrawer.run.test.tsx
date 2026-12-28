@@ -147,7 +147,7 @@ describe('TestDrawer rows', () => {
     expect(text).not.toContain('_match_entity');
   });
 
-  it('expands unmapped vendor fields with FieldName raw badges, formats preview keys, and hides empty unmapped: "{}"', async () => {
+  it('expands unmapped vendor fields in their own section, supports Grouped and Events views, and hides empty unmapped: "{}"', async () => {
     const run = vi.fn().mockResolvedValue(
       result([
         {
@@ -174,10 +174,21 @@ describe('TestDrawer rows', () => {
     await clickRun();
 
     const drawer = screen.getByRole('dialog', { name: 'Test rule drawer' });
+    // Default Grouped view puts the newest entity group (`alice`) first and expands it.
+    expect(screen.getByTestId('test-view-grouped').getAttribute('aria-pressed')).toBe('true');
+    const groupButtons = screen.getAllByTestId('test-event-group');
+    expect(groupButtons).toHaveLength(2);
+
+    // Switch to Events (flat) view and select event #1 to verify vendor field expansion.
+    fireEvent.click(screen.getByTestId('test-view-events'));
+    expect(screen.getByTestId('test-view-events').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByText('#1').closest('button') as HTMLElement);
+
     // EventRow preview strips `unmapped.` via FieldName and renders raw badge.
     expect(screen.getByText('gcp_resource_type:')).toBeTruthy();
 
-    // Selected event #1 detail expands unmapped object + multi-element array without [0]/[1].
+    // Selected event #1 detail places vendor fields in the dedicated Unmapped section (expanded when <= 6).
+    expect(screen.getByTestId('test-detail-unmapped-section')).toBeTruthy();
     expect(screen.getByText('authorization_info.permission')).toBeTruthy();
     expect(screen.getByText('compute.firewalls.delete, compute.networks.updatePolicy')).toBeTruthy();
     // Colliding vendor key stays prefixed.
@@ -188,9 +199,206 @@ describe('TestDrawer rows', () => {
     expect(screen.queryByText(/^ext$/)).toBeNull();
     expect(screen.getAllByTestId('vendor-field-badge').length).toBeGreaterThanOrEqual(4);
 
-    // Selecting event #2 verifies empty `unmapped: "{}"` never shows in detail or Nested.
+    // Selecting event #2 verifies empty `unmapped: "{}"` never shows an Unmapped or Nested section.
     fireEvent.click(screen.getByText('#2').closest('button') as HTMLElement);
+    expect(screen.queryByTestId('test-detail-unmapped-section')).toBeNull();
     expect(screen.queryByText(/^unmapped$/)).toBeNull();
     expect(screen.queryByText('Nested')).toBeNull();
+  });
+
+  it('groups events by entity sorted by count desc and auto-collapses large unmapped.* sections when OCSF fields exist', async () => {
+    const run = vi.fn().mockResolvedValue(
+      result([
+        {
+          time: 1764892800000,
+          'actor.user.name': 'bob@corp.io',
+          'metadata.log_source': 'cf_audit',
+          activity_name: 'zone_delete',
+        },
+        {
+          time: 1764892860000,
+          'actor.user.name': 'alice@corp.io',
+          'metadata.log_source': 'cf_audit',
+          class_uid: 6003,
+          activity_name: 'dns_record_delete',
+          unmapped: {
+            newValue: {
+              a: '1',
+              b: '2',
+              c: '3',
+              d: '4',
+            },
+            oldValue: {
+              a: '0',
+              b: '0',
+              c: '0',
+            },
+          },
+        },
+        {
+          time: 1764892920000,
+          'actor.user.name': 'alice@corp.io',
+          'metadata.log_source': 'cf_audit',
+          class_uid: 6003,
+          activity_name: 'token_revoke',
+        },
+      ]),
+    );
+    renderDrawer(run);
+    await clickRun();
+
+    const groups = screen.getAllByTestId('test-event-group');
+    expect(groups).toHaveLength(2);
+    // alice has 2 events -> sorted first and expanded by default.
+    expect(groups[0].textContent).toContain('alice@corp.io');
+    expect(groups[0].textContent).toContain('2 events');
+    expect(groups[0].getAttribute('aria-expanded')).toBe('true');
+    // bob has 1 event -> collapsed by default.
+    expect(groups[1].textContent).toContain('bob@corp.io');
+    expect(groups[1].textContent).toContain('1 event');
+    expect(groups[1].getAttribute('aria-expanded')).toBe('false');
+
+    // Selected event (alice's first event) has 7 unmapped.* leaves + OCSF fields:
+    // OCSF fields are visible immediately; unmapped.* starts collapsed until toggled open.
+    expect(screen.getByTestId('test-detail-ocsf-section')).toBeTruthy();
+    const unmappedToggle = screen.getByTestId('test-unmapped-toggle');
+    expect(unmappedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('newValue.a')).toBeNull();
+
+    fireEvent.click(unmappedToggle);
+    expect(unmappedToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('newValue.a')).toBeTruthy();
+
+    // Clicking bob's group expands it and switches detail to bob's event.
+    fireEvent.click(groups[1]);
+    expect(groups[1].getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByTestId('test-detail-ocsf-section').textContent).toContain('bob@corp.io');
+
+    // Fable R1 P2-7: collapsing alice's group while bob's event is selected
+    // MUST NOT jump the detail pane back to alice's now-hidden row.
+    fireEvent.click(groups[0]);
+    expect(groups[0].getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByTestId('test-detail-ocsf-section').textContent).toContain('bob@corp.io');
+  });
+
+  it('preserves expanded groups, anchored event identity, and detail toggles across unchanged live polls, and resets when scope changes during live mode', async () => {
+    vi.useFakeTimers();
+    try {
+      const initialSample = [
+        {
+          id: 'evt-alice-1',
+          time: 1764892860000,
+          'actor.user.name': 'alice@corp.io',
+          'api.operation': 'dns_record_delete',
+          'metadata.log_source': 'cf_audit',
+          unmapped: {
+            newValue: { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 },
+          },
+        },
+        {
+          id: 'evt-alice-2',
+          time: 1764892920000,
+          'actor.user.name': 'alice@corp.io',
+          'api.operation': 'token_revoke',
+          'metadata.log_source': 'cf_audit',
+        },
+        {
+          id: 'evt-bob-1',
+          time: 1764892980000,
+          'actor.user.name': 'bob@corp.io',
+          'api.operation': 'zone_delete',
+          'metadata.log_source': 'cf_audit',
+          unmapped: {
+            newValue: { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 },
+          },
+        },
+      ];
+      // Live poll #1 prepends a brand-new event at index 0, shifting `evt-bob-1`
+      // from index 2 -> index 3.
+      const shiftedSample = [
+        {
+          id: 'evt-alice-0',
+          time: 1764893040000,
+          'actor.user.name': 'alice@corp.io',
+          'api.operation': 'policy_delete',
+          'metadata.log_source': 'cf_audit',
+        },
+        ...initialSample,
+      ];
+      // Live poll #2 runs after the analyst edits the query (scope change).
+      const editedQuerySample = [
+        {
+          id: 'evt-carol-1',
+          time: 1764893100000,
+          'actor.user.name': 'carol@corp.io',
+          'api.operation': 'key_revoke',
+          'metadata.log_source': 'cf_audit',
+          unmapped: {
+            newValue: { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 },
+          },
+        },
+        {
+          id: 'evt-bob-1',
+          time: 1764892980000,
+          'actor.user.name': 'bob@corp.io',
+          'api.operation': 'zone_delete',
+          'metadata.log_source': 'cf_audit',
+          unmapped: {
+            newValue: { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 },
+          },
+        },
+      ];
+      const run = vi
+        .fn()
+        .mockResolvedValueOnce(result(initialSample))
+        .mockResolvedValueOnce(result(shiftedSample))
+        .mockResolvedValueOnce(result(editedQuerySample));
+      renderDrawer(run);
+      await clickRun();
+
+      // Expand bob's group (selecting evt-bob-1), open Unmapped & Raw JSON toggles.
+      const groupsBefore = screen.getAllByTestId('test-event-group');
+      fireEvent.click(groupsBefore[1]);
+      expect(groupsBefore[1].getAttribute('aria-expanded')).toBe('true');
+
+      fireEvent.click(screen.getByTestId('test-unmapped-toggle'));
+      fireEvent.click(screen.getByTestId('test-raw-json-toggle'));
+      expect(screen.getByTestId('test-unmapped-toggle').getAttribute('aria-expanded')).toBe('true');
+      expect(screen.getByTestId('test-raw-json-toggle').getAttribute('aria-expanded')).toBe('true');
+
+      // Enable Live polling and advance 20s: unchanged scope keeps bob's group
+      // expanded, keeps selection anchored to evt-bob-1 despite index shift (2->3),
+      // and keeps Unmapped + Raw JSON toggles open.
+      fireEvent.click(screen.getByRole('button', { name: 'Live' }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      expect(run).toHaveBeenCalledTimes(2);
+      const groupsAfterShift = screen.getAllByTestId('test-event-group');
+      expect(groupsAfterShift[1].getAttribute('aria-expanded')).toBe('true');
+      expect(screen.getByTestId('test-detail-ocsf-section').textContent).toContain('bob@corp.io');
+      expect(screen.getByTestId('test-unmapped-toggle').getAttribute('aria-expanded')).toBe('true');
+      expect(screen.getByTestId('test-raw-json-toggle').getAttribute('aria-expanded')).toBe('true');
+
+      // Fable R2 P2-B: editing the test query while Live is on MUST reset
+      // groups, selection, and detail toggles on the next 20s poll.
+      fireEvent.change(screen.getByLabelText('test query'), {
+        target: { value: 'metadata.log_source="cf_audit" actor.user.name="carol@corp.io"' },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      expect(run).toHaveBeenCalledTimes(3);
+      const groupsAfterScopeChange = screen.getAllByTestId('test-event-group');
+      expect(groupsAfterScopeChange[0].getAttribute('aria-expanded')).toBe('true');
+      expect(groupsAfterScopeChange[1].getAttribute('aria-expanded')).toBe('false');
+      expect(screen.getByTestId('test-detail-ocsf-section').textContent).toContain('carol@corp.io');
+      expect(screen.getByTestId('test-unmapped-toggle').getAttribute('aria-expanded')).toBe('false');
+      expect(screen.getByTestId('test-raw-json-toggle').getAttribute('aria-expanded')).toBe('false');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -25,6 +25,7 @@ pub mod vrl_exec;
 pub mod engine;
 pub mod identity;
 pub mod preview;
+pub mod live_test;
 pub mod loopback;
 pub mod parse_check;
 pub mod sandbox;

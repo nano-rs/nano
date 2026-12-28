@@ -25,12 +25,12 @@ const UNRESTRICTED_ALLOWED: &[(&str, usize, &str)] = &[
         2,
         "the service's template; every use re-scopes it through `sql_generator`",
     ),
-    ("nanosiem-core/src/detection/materialized_view.rs", 1, "real-time detection rules run as the system"),
-    ("nanosiem-core/src/query/sql_to_npl/canon.rs", 1, "a conversion probe compiled for comparison"),
+    ("nanosiem-rules/src/detection/materialized_view.rs", 1, "real-time detection rules run as the system"),
+    ("nanosiem-query/src/query/sql_to_npl/canon.rs", 1, "a conversion probe compiled for comparison"),
     ("nanosiem-core/src/bin/ocsf_rule_check.rs", 1, "an offline rule-compile check"),
     ("nanosiem-core/fuzz/fuzz_targets/fuzz_npl_to_sql.rs", 1, "the fuzzer"),
     (
-        "nanosiem-enterprise/src/melod/query_response/mod.rs",
+        "nanosiem-melod/src/melod/query_response/mod.rs",
         1,
         "display SQL; the nPL runs through the search service under the viewer's scope",
     ),
@@ -40,21 +40,69 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
+const OPEN_REQUIRED_MEMBERS: &[&str] = &[
+    "nanosiem-query",
+    "nanosiem-core",
+    "nanosiem-behavior",
+    "nanosiem-rules",
+    "nanosiem-parsers",
+    "nanosiem-api-lib",
+    "nanosiem-search",
+    "nanosiem-api",
+    "nano-connector",
+];
+
+/// Enterprise-only crates removed together by `tools/sync-to-nano-mirror.sh`.
+const STRIPPED_ENTERPRISE_MEMBERS: &[&str] = &[
+    "nanosiem-enterprise",
+    "nanosiem-cases",
+    "nanosiem-hunts",
+    "nanosiem-soar",
+    "nanosiem-risk",
+    "nanosiem-melod",
+];
+
+/// True ONLY in a stripped open-core mirror produced by `tools/sync-to-nano-mirror.sh`
+/// (which deletes `tools/sync-to-nano-mirror.sh`, `nanosiem-enterprise`, and `nanosiem-cases`
+/// and drops those crates from root `Cargo.toml`). Never returns true in the private
+/// enterprise repository, so accidentally dropping an enterprise member there still fails.
+fn is_stripped_open_mirror(root: &Path, members: &[String]) -> bool {
+    !root.join("tools/sync-to-nano-mirror.sh").exists()
+        && STRIPPED_ENTERPRISE_MEMBERS
+            .iter()
+            .all(|m| !members.iter().any(|x| x == m) && !root.join(m).exists())
+}
+
 /// Every workspace member (from the root manifest), so a new crate is
 /// scanned without editing this file.
-fn members() -> Vec<String> {
+fn members_in(root: &Path) -> Result<Vec<String>, String> {
+    let manifest_text = std::fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|e| format!("read Cargo.toml: {e}"))?;
     let manifest: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root().join("Cargo.toml")).unwrap()).unwrap();
+        toml::from_str(&manifest_text).map_err(|e| format!("parse Cargo.toml: {e}"))?;
     let members: Vec<String> = manifest["workspace"]["members"]
         .as_array()
-        .expect("workspace members")
+        .ok_or_else(|| "workspace members missing".to_string())?
         .iter()
         .map(|m| m.as_str().unwrap().to_string())
         .collect();
-    for known in ["nanosiem-core", "nanosiem-api", "nanosiem-enterprise", "nano-connector"] {
-        assert!(members.iter().any(|m| m == known), "workspace member {known} missing");
+    for known in OPEN_REQUIRED_MEMBERS {
+        if !members.iter().any(|m| m == known) {
+            return Err(format!("open workspace member {known} missing"));
+        }
     }
-    members
+    if !is_stripped_open_mirror(root, &members) {
+        for known in STRIPPED_ENTERPRISE_MEMBERS {
+            if !members.iter().any(|m| m == known) {
+                return Err(format!("enterprise workspace member {known} missing"));
+            }
+        }
+    }
+    Ok(members)
+}
+
+fn members() -> Vec<String> {
+    members_in(&root()).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
@@ -151,8 +199,12 @@ fn is_test_path(rel: &str) -> bool {
 /// enables `test-support`.
 fn test_support_enablers(name: &str, manifest: &toml::Value) -> Vec<String> {
     let mut found = Vec::new();
-    let is_core = |key: &str, spec: &toml::Value| {
-        key == "nanosiem-core" || spec.get("package").and_then(|p| p.as_str()) == Some("nanosiem-core")
+    let is_guarded = |key: &str, spec: &toml::Value| {
+        matches!(key, "nanosiem-core" | "nanosiem-query")
+            || matches!(
+                spec.get("package").and_then(|p| p.as_str()),
+                Some("nanosiem-core" | "nanosiem-query")
+            )
     };
     let enables = |spec: &toml::Value| {
         spec.get("features")
@@ -177,11 +229,11 @@ fn test_support_enablers(name: &str, manifest: &toml::Value) -> Vec<String> {
             }
         }
     }
-    let mut core_aliases = vec!["nanosiem-core".to_string()];
+    let mut guarded_aliases = vec!["nanosiem-core".to_string(), "nanosiem-query".to_string()];
     for (section, deps) in &tables {
         for (key, spec) in deps.as_table().into_iter().flatten() {
-            if is_core(key, spec) {
-                core_aliases.push(key.clone());
+            if is_guarded(key, spec) {
+                guarded_aliases.push(key.clone());
                 if enables(spec) {
                     found.push(format!("{name}: [{section}] {key} enables test-support"));
                 }
@@ -191,10 +243,21 @@ fn test_support_enablers(name: &str, manifest: &toml::Value) -> Vec<String> {
     if let Some(features) = manifest.get("features").and_then(|f| f.as_table()) {
         for (feature, list) in features {
             for entry in list.as_array().into_iter().flatten().filter_map(|e| e.as_str()) {
-                let via_dep = core_aliases.iter().any(|alias| {
+                // `nanosiem-core`'s own dev-only `test-support` feature is allowed
+                // to forward `nanosiem-query/test-support` (because `nanosiem-core/test-support`
+                // is itself prohibited in every non-dev dependency and non-`test-support` feature).
+                if name == "nanosiem-core"
+                    && feature == "test-support"
+                    && entry == "nanosiem-query/test-support"
+                {
+                    continue;
+                }
+                let via_dep = guarded_aliases.iter().any(|alias| {
                     entry == format!("{alias}/test-support") || entry == format!("{alias}?/test-support")
                 });
-                let own = name == "nanosiem-core" && entry == "test-support" && feature != "test-support";
+                let own = matches!(name, "nanosiem-core" | "nanosiem-query")
+                    && entry == "test-support"
+                    && feature != "test-support";
                 if via_dep || own {
                     found.push(format!("{name}: [features] {feature} = {entry}"));
                 }
@@ -259,15 +322,19 @@ fn the_manifest_check_catches_every_enabling_form() {
             "[target.'cfg(unix)'.dependencies]\nnanosiem-core = { path = \"x\", features = [\"test-support\"] }",
         ),
         ("build dependency", "[build-dependencies]\nnanosiem-core = { path = \"x\", features = [\"test-support\"] }"),
+        ("query inline", "[dependencies]\nnanosiem-query = { path = \"x\", features = [\"test-support\"] }"),
+        ("query renamed", "[dependencies]\nq = { package = \"nanosiem-query\" }\n[features]\ndefault = [\"q/test-support\"]"),
     ] {
         assert!(!check("consumer", text).is_empty(), "{case} was not caught");
     }
     assert!(!check("nanosiem-core", "[features]\ndefault = [\"test-support\"]\ntest-support = []").is_empty());
     assert!(!check("nanosiem-core", "[features]\nextra = [\"test-support\"]\ntest-support = []").is_empty());
-    // Allowed: dev-dependencies, and the feature's own definition.
+    assert!(!check("nanosiem-core", "[features]\nextra = [\"nanosiem-query/test-support\"]").is_empty());
+    assert!(!check("nanosiem-query", "[features]\ndefault = [\"test-support\"]\ntest-support = []").is_empty());
+    // Allowed: dev-dependencies, core's test-support forwarding query's, and the feature's own definition.
     assert!(check(
         "nanosiem-core",
-        "[features]\ntest-support = []\n[dev-dependencies]\nnanosiem-core = { path = \".\", features = [\"test-support\"] }",
+        "[features]\ntest-support = [\"nanosiem-query/test-support\"]\n[dev-dependencies]\nnanosiem-core = { path = \".\", features = [\"test-support\"] }",
     )
     .is_empty());
 }
@@ -381,8 +448,8 @@ fn nothing_outside_the_generator_rescopes_one() {
         .into_iter()
         .filter(|(rel, _)| !is_test_path(rel))
         .filter(|(rel, _)| {
-            rel != "nanosiem-core/src/query/clickhouse_sql_gen.rs"
-                && rel != "nanosiem-core/src/query/clickhouse_sql_gen/identity.rs"
+            rel != "nanosiem-query/src/query/clickhouse_sql_gen.rs"
+                && rel != "nanosiem-query/src/query/clickhouse_sql_gen/identity.rs"
         })
         .filter_map(|(rel, text)| {
             let prod = without_test_modules(&text);
@@ -408,7 +475,7 @@ fn only_the_service_accessor_applies_a_scope() {
         let n = re.find_iter(&without_test_modules(&text)).count();
         let allowed = match rel.as_str() {
             // the definition and the two `scoped*` constructors
-            "nanosiem-core/src/query/clickhouse_sql_gen.rs" => 3,
+            "nanosiem-query/src/query/clickhouse_sql_gen.rs" => 3,
             // `sql_generator`
             "nanosiem-core/src/search/service/mod.rs" => 1,
             _ => 0,
@@ -428,4 +495,54 @@ fn test_module_stripping_ignores_braces_in_literals() {
     let out = without_test_modules(src);
     assert!(out.contains("fn prod() { X::new() }"), "{out}");
     assert!(!out.contains("fn t()"), "{out}");
+}
+
+#[test]
+fn workspace_member_check_supports_stripped_mirror_without_weakening_full_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Stripped open-core mirror (all open crates, no enterprise crates, no mirror sync script) passes.
+    let open_mirror = tmp.path().join("open_mirror");
+    std::fs::create_dir_all(&open_mirror).unwrap();
+    std::fs::write(
+        open_mirror.join("Cargo.toml"),
+        format!("[workspace]\nmembers = {:?}\n", OPEN_REQUIRED_MEMBERS),
+    )
+    .unwrap();
+    assert_eq!(
+        members_in(&open_mirror).unwrap(),
+        OPEN_REQUIRED_MEMBERS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+    );
+
+    // 2. Stripped mirror missing an open crate fails loudly.
+    let missing_open = tmp.path().join("missing_open");
+    std::fs::create_dir_all(&missing_open).unwrap();
+    let without_query: Vec<&str> = OPEN_REQUIRED_MEMBERS
+        .iter()
+        .copied()
+        .filter(|m| *m != "nanosiem-query")
+        .collect();
+    std::fs::write(
+        missing_open.join("Cargo.toml"),
+        format!("[workspace]\nmembers = {:?}\n", without_query),
+    )
+    .unwrap();
+    assert!(
+        members_in(&missing_open).unwrap_err().contains("nanosiem-query"),
+        "missing open crate must fail even in a stripped mirror"
+    );
+
+    // 3. Full private repo (tools/sync-to-nano-mirror.sh present) missing enterprise crates fails loudly.
+    let broken_private = tmp.path().join("broken_private");
+    std::fs::create_dir_all(broken_private.join("tools")).unwrap();
+    std::fs::write(broken_private.join("tools/sync-to-nano-mirror.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        broken_private.join("Cargo.toml"),
+        format!("[workspace]\nmembers = {:?}\n", OPEN_REQUIRED_MEMBERS),
+    )
+    .unwrap();
+    assert!(
+        members_in(&broken_private).unwrap_err().contains("nanosiem-enterprise"),
+        "missing enterprise crate in full repo must fail loudly"
+    );
 }

@@ -2,7 +2,7 @@
 //! NAN-4919: the real `nanosiem-api --pipe-preview-worker` process runs a
 //! draft pipeline end to end, and a runaway program is stopped by the bounds.
 
-use nanosiem_core::parsers::pipe::{
+use nanosiem_parsers::parsers::pipe::{
     preview::PipePreviewRequest,
     sandbox::{preview_with_executable, PreviewSandboxError, WORKER_ARGUMENT},
     Plan, Step,

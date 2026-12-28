@@ -164,35 +164,35 @@ export function ScopeSelector({ permissions, initialScopes, defaultPresetId = 'c
             className={cn(
               'text-left px-2.5 py-2 rounded-md border transition-colors',
               presetId === p.id
-                ? 'border-primary/50 bg-primary/5'
+                ? 'border-foreground/25 bg-muted'
                 : 'border-border bg-card hover:border-foreground/20',
             )}
           >
-            <div className={cn('text-[11.5px] font-medium', presetId === p.id ? 'text-primary' : 'text-foreground')}>
+            <div className={cn('text-[11.5px] font-medium', 'text-foreground')}>
               {p.label}
             </div>
-            <div className="text-[10.5px] text-muted-foreground leading-tight mt-0.5">
-              {p.id === 'custom' ? p.desc : `${(presetScopes[p.id] || []).length} scopes · ${p.desc}`}
+            <div className="text-[11px] text-muted-foreground leading-tight mt-0.5">
+              {p.id === 'custom' ? p.desc : `${(presetScopes[p.id] || []).length} scopes, ${p.desc}`}
             </div>
           </button>
         ))}
       </div>
 
       {presetId === 'custom' && (
-        <div className="rounded-md border border-border overflow-hidden">
-          <div className="h-7 px-2.5 flex items-center gap-2 border-b border-border bg-card/50">
+        <div className="border-y border-border">
+          <div className="h-8 px-2.5 flex items-center gap-2 border-b border-border">
             <SearchIcon className="w-[11px] h-[11px] text-muted-foreground" />
             <input
               value={scopeQuery}
               onChange={e => setScopeQuery(e.target.value)}
               aria-label="Filter scopes"
               placeholder="Filter scopes…"
-              className="flex-1 bg-transparent outline-none text-[11px] text-foreground placeholder:text-muted-foreground/70"
+              className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
             />
           </div>
-          <div className="h-6 px-2.5 flex items-center gap-2 border-b border-border text-[10.5px]">
-            <span className="font-mono text-muted-foreground tabular-nums" data-testid="scope-count">
-              {shownIds.length} of {totalCount} shown · {customScopes.size} selected
+          <div className="h-7 px-2.5 flex items-center gap-4 border-b border-border text-[11.5px]">
+            <span className="text-muted-foreground tabular-nums" data-testid="scope-count">
+              {shownIds.length} of {totalCount} shown, {customScopes.size} selected
             </span>
             <span className="flex-1" />
             <button
@@ -203,7 +203,6 @@ export function ScopeSelector({ permissions, initialScopes, defaultPresetId = 'c
             >
               {filterActive ? 'Select matches I can grant' : 'Select all I can grant'}
             </button>
-            <span className="text-border" aria-hidden="true">|</span>
             <button
               type="button"
               onClick={clearShown}
@@ -217,13 +216,13 @@ export function ScopeSelector({ permissions, initialScopes, defaultPresetId = 'c
             {groups.map(g => (
               <div key={g.key} role="group" aria-label={g.label}>
                 <div className="sticky top-0 z-[1] h-5 px-2.5 flex items-center gap-2 border-b border-border/50 bg-card">
-                  <span className={cn('text-[10px]', g.note ? 'text-yellow-500' : 'font-mono text-muted-foreground')}>{g.label}</span>
-                  <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">
+                  <span className={cn('text-[11px]', g.note ? 'text-warning' : 'font-mono text-muted-foreground')}>{g.label}</span>
+                  <span className="text-[11px] text-muted-foreground tabular-nums">
                     {g.items.filter(p => customScopes.has(p.id)).length}/{g.items.length}
                   </span>
                 </div>
                 {g.note && (
-                  <div className="px-2.5 py-1 border-b border-border/50 text-[10.5px] text-muted-foreground leading-snug">{g.note}</div>
+                  <div className="px-2.5 py-1 border-b border-border/50 text-[11px] text-muted-foreground leading-snug">{g.note}</div>
                 )}
                 {g.items.map(p => {
                   const on = customScopes.has(p.id);
@@ -241,7 +240,7 @@ export function ScopeSelector({ permissions, initialScopes, defaultPresetId = 'c
                       onClick={() => toggleScope(p.id)}
                       className={cn(
                         'w-full flex items-center gap-2 px-2.5 h-7 border-b border-border/50 last:border-b-0 transition-colors text-left',
-                        on ? 'bg-primary/8' : blocked ? 'opacity-45 cursor-not-allowed' : 'hover:bg-foreground/[0.025]',
+                        on ? 'bg-muted' : blocked ? 'opacity-45 cursor-not-allowed' : 'hover:bg-card/50',
                       )}
                     >
                       <div className={cn(
@@ -252,7 +251,7 @@ export function ScopeSelector({ permissions, initialScopes, defaultPresetId = 'c
                       </div>
                       <div className="min-w-0 flex-1 flex items-baseline gap-2">
                         <span className="font-mono text-[11px] text-foreground shrink-0 max-w-[60%] truncate">{p.id}</span>
-                        <span className="text-[10.5px] text-muted-foreground truncate">{p.description}</span>
+                        <span className="text-[11px] text-muted-foreground truncate">{p.description}</span>
                       </div>
                     </button>
                   );

@@ -8,6 +8,12 @@
 import { SEMANTIC_FIELDS, type SemanticField } from '@/lib/schema-fields';
 import { isClickHouseDefault } from '@/lib/utils';
 import {
+  extractAction,
+  extractEntity,
+  extractEventTime,
+  type MatchEntity,
+} from '@/components/matches/helpers';
+import {
   flattenVendorValue,
   formatVendorField,
   isEmptyJsonContainerString,
@@ -261,18 +267,30 @@ function unwrapOcsfEventInto(
   }
 }
 
+/** Partitioned detail entries returned by [`expandTestDetailEntries`]. */
+export interface ExpandedTestDetailEntries {
+  /** All flat scalar entries (`ocsfFlat` followed by `unmappedFlat`). */
+  flat: [string, unknown][];
+  /** Core / OCSF flat entries (excludes `unmapped.*` and OCSF `ext.*`). */
+  ocsfFlat: [string, unknown][];
+  /** Vendor-specific unmapped flat entries (`unmapped.*` and OCSF `ext.*`). */
+  unmappedFlat: [string, unknown][];
+  /** Remaining non-scalar nested objects / object arrays. */
+  nested: [string, unknown][];
+}
+
 /**
  * Expand `unmapped` (and `ext` / raw `event` under OCSF) containers and dotted
  * vendor entries for the rule TestDrawer detail pane, drop empty containers
  * (`{}`, `[]`, `"{}"`, `"[]"`) and internal bookkeeping keys, canonically
  * deduplicate OCSF vendor keys (`ext.foo` vs `unmapped.foo`), and partition
- * into flat vs nested lists. Scalar arrays format inline via `formatTestValue`,
- * so they stay in `flat`.
+ * into OCSF flat, unmapped vendor flat, and nested lists. Scalar arrays format
+ * inline via `formatTestValue`, so they stay in the flat partitions.
  */
 export function expandTestDetailEntries(
   entries: [string, unknown][],
   isOcsf: boolean,
-): { flat: [string, unknown][]; nested: [string, unknown][] } {
+): ExpandedTestDetailEntries {
   const expanded: [string, unknown][] = [];
   const seen = new Set<string>();
   let deferredUnmapped: unknown;
@@ -368,15 +386,231 @@ export function expandTestDetailEntries(
     return canonicalDetailKey(a, isOcsf).localeCompare(canonicalDetailKey(b, isOcsf));
   });
 
-  const flat: [string, unknown][] = [];
+  const ocsfFlat: [string, unknown][] = [];
+  const unmappedFlat: [string, unknown][] = [];
   const nested: [string, unknown][] = [];
   for (const entry of expanded) {
-    const [, v] = entry;
+    const [k, v] = entry;
     if (v === null || typeof v !== 'object' || v instanceof Date || isScalarArray(v)) {
-      flat.push(entry);
+      if (isVendorPrefixedKey(k, isOcsf) || isVendorContainerKey(k, isOcsf)) {
+        unmappedFlat.push(entry);
+      } else {
+        ocsfFlat.push(entry);
+      }
     } else {
       nested.push(entry);
     }
   }
-  return { flat, nested };
+  const flat: [string, unknown][] = [...ocsfFlat, ...unmappedFlat];
+  return { flat, ocsfFlat, unmappedFlat, nested };
+}
+
+export interface TestEventGroupItem {
+  event: Record<string, unknown>;
+  index: number;
+  time?: Date;
+  action?: string;
+}
+
+export interface TestEventGroup {
+  key: string;
+  entity: MatchEntity;
+  /** Group-by column name when an aggregate row has no standard entity field. */
+  groupField?: string;
+  items: TestEventGroupItem[];
+  count: number;
+  earliestTime?: Date;
+  latestTime?: Date;
+  /** Compact summary of distinct operations/actions seen in this group. */
+  actionSummary?: string;
+}
+
+const AGG_MEASURE_KEY_SET = new Set(['count', 'dc', 'sum', 'avg', 'max', 'min', 'score_24h', 'score_7d']);
+const AGG_NON_GROUP_KEYS = new Set([
+  ...AGG_MEASURE_KEY_SET,
+  ...TIME_FIELDS,
+  'id',
+  'source_type',
+  'class_uid',
+  'message',
+  'raw_data',
+  'unmapped',
+  'ext',
+  'event',
+]);
+
+const RAW_EVENT_GUARD_KEYS = ['class_uid', 'id', 'raw_data'];
+
+function isNumericScalar(v: unknown): boolean {
+  return (
+    (typeof v === 'number' && Number.isFinite(v)) ||
+    (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v.trim()))
+  );
+}
+
+function extractAggregateGroupKey(event: Record<string, unknown>): { field: string; value: string } | null {
+  if (RAW_EVENT_GUARD_KEYS.some((k) => Object.prototype.hasOwnProperty.call(event, k))) {
+    return null;
+  }
+  const entries = Object.entries(event);
+  const hasNamedMeasure = entries.some(
+    ([k, v]) => AGG_MEASURE_KEY_SET.has(k) && isNumericScalar(v),
+  );
+  // Also recognize aliased aggregates (e.g. `| stats count as failures by api.operation`)
+  // where a non-time numeric column accompanies a string group-by column.
+  const hasAliasedNumericMeasure = entries.some(
+    ([k, v]) =>
+      !k.startsWith('_') &&
+      !AGG_NON_GROUP_KEYS.has(k) &&
+      !TIME_KEY.test(k) &&
+      isNumericScalar(v),
+  );
+  if (!hasNamedMeasure && !hasAliasedNumericMeasure) {
+    return null;
+  }
+
+  // Prefer the first non-numeric string column so numeric measure aliases (or
+  // ClickHouse UInt64 counts serialized as digit strings) are never picked as
+  // the group-by key.
+  for (const [k, v] of entries) {
+    if (k.startsWith('_') || AGG_NON_GROUP_KEYS.has(k) || TIME_KEY.test(k)) continue;
+    if (
+      typeof v === 'string' &&
+      v.trim().length > 0 &&
+      !isEmptyJsonContainerString(v) &&
+      !/^-?\d+(\.\d+)?$/.test(v.trim())
+    ) {
+      return { field: k, value: v.trim() };
+    }
+  }
+  if (hasNamedMeasure) {
+    for (const [k, v] of entries) {
+      if (k.startsWith('_') || AGG_NON_GROUP_KEYS.has(k) || TIME_KEY.test(k)) continue;
+      if (typeof v === 'string' && v.trim().length > 0 && !isEmptyJsonContainerString(v)) {
+        return { field: k, value: v.trim() };
+      }
+      if (typeof v === 'number' && Number.isFinite(v) && !isClickHouseDefault(v, k)) {
+        return { field: k, value: String(v) };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Group matched test events by primary entity (Google SecOps style) for the
+ * rule TestDrawer. Groups sort by match count descending, ties broken by latest
+ * timestamp descending and then entity label ascending for deterministic order.
+ */
+export function groupTestEvents(
+  events: Record<string, unknown>[],
+  resolveEntityType?: (fieldName: string) => string | undefined,
+): TestEventGroup[] {
+  const byKey = new Map<
+    string,
+    {
+      entity: MatchEntity;
+      groupField?: string;
+      items: TestEventGroupItem[];
+      earliestTime?: Date;
+      latestTime?: Date;
+      actions: string[];
+      actionSet: Set<string>;
+    }
+  >();
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    let entity = extractEntity([event], resolveEntityType);
+    let groupField: string | undefined;
+
+    if (entity.type === 'other' && entity.label === 'unknown') {
+      const aggGroup = extractAggregateGroupKey(event);
+      if (aggGroup) {
+        entity = { id: aggGroup.value, label: aggGroup.value, type: 'other', raw: aggGroup.value };
+        groupField = aggGroup.field;
+      }
+    }
+
+    const key = groupField
+      ? `agg:${groupField}\0${entity.label}`
+      : `${entity.type}\0${entity.label}`;
+
+    const time = extractTestEventTime(event) ?? extractEventTime(event);
+    const action = extractAction(event);
+
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = {
+        entity,
+        groupField,
+        items: [],
+        actions: [],
+        actionSet: new Set<string>(),
+      };
+      byKey.set(key, bucket);
+    }
+
+    bucket.items.push({ event, index: i, time, action });
+    if (time) {
+      if (!bucket.earliestTime || time.getTime() < bucket.earliestTime.getTime()) {
+        bucket.earliestTime = time;
+      }
+      if (!bucket.latestTime || time.getTime() > bucket.latestTime.getTime()) {
+        bucket.latestTime = time;
+      }
+    }
+    if (action && !bucket.actionSet.has(action)) {
+      bucket.actionSet.add(action);
+      bucket.actions.push(action);
+    }
+  }
+
+  const groups: TestEventGroup[] = Array.from(byKey.entries()).map(([key, bucket]) => {
+    let actionSummary: string | undefined;
+    if (bucket.actions.length === 1) {
+      actionSummary = bucket.actions[0];
+    } else if (bucket.actions.length === 2) {
+      actionSummary = `${bucket.actions[0]}, ${bucket.actions[1]}`;
+    } else if (bucket.actions.length > 2) {
+      actionSummary = `${bucket.actions[0]}, ${bucket.actions[1]} (+${bucket.actions.length - 2})`;
+    }
+    return {
+      key,
+      entity: bucket.entity,
+      groupField: bucket.groupField,
+      items: bucket.items,
+      count: bucket.items.length,
+      earliestTime: bucket.earliestTime,
+      latestTime: bucket.latestTime,
+      actionSummary,
+    };
+  });
+
+  groups.sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    const bt = b.latestTime?.getTime() ?? Number.NEGATIVE_INFINITY;
+    const at = a.latestTime?.getTime() ?? Number.NEGATIVE_INFINITY;
+    if (bt !== at) return bt - at;
+    return a.entity.label.localeCompare(b.entity.label);
+  });
+
+  return groups;
+}
+
+/** Format an inclusive UTC time span concisely for a group header. */
+export function formatUtcRange(earliest?: Date, latest?: Date): string {
+  const first = earliest ?? latest;
+  const last = latest ?? earliest;
+  if (!first || !last) return '';
+  const firstStr = formatUtc(first);
+  const lastStr = formatUtc(last);
+  if (!firstStr) return lastStr;
+  if (!lastStr || firstStr === lastStr) return firstStr;
+  const firstDay = firstStr.slice(0, 10);
+  const lastDay = lastStr.slice(0, 10);
+  if (firstDay === lastDay) {
+    return `${firstDay} ${firstStr.slice(11, 19)} – ${lastStr.slice(11, 19)} UTC`;
+  }
+  return `${firstStr.slice(5, 16)} – ${lastStr.slice(5, 16)} UTC`;
 }

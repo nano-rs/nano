@@ -50,8 +50,10 @@ parser_vrl: |
   # Optional `node=<host>` prefix (auditd name_format=hostname), then the
   # `type=X msg=audit(EPOCH.MS:SERIAL): <body>` header.
   node_name = ""
-  node_match, node_err = parse_regex(raw_log, r'^node=(?P<n>\S+)\s+')
-  if node_err == null { node_name = downcase(string(node_match.n) ?? "") }
+  if starts_with(raw_log, "node=") {
+      node_match, node_err = parse_regex(raw_log, r'^node=(?P<n>\S+)\s+')
+      if node_err == null { node_name = downcase(string(node_match.n) ?? "") }
+  }
 
   header_match, h_err = parse_regex(raw_log, r'type=(?P<audit_type>\w+)\s+msg=audit\((?P<epoch>\d+)\.(?P<ms>\d+):(?P<serial>\d+)\):\s*(?P<body>.*)')
 
@@ -100,14 +102,16 @@ parser_vrl: |
       # ---- scalar helpers -------------------------------------------------
       comm = replace(to_string(kv.comm) ?? "", "\"", "")
       exe = replace(to_string(kv.exe) ?? "", "\"", "")
-      if exe == "" {
+      if exe == "" && contains(body, "exe=\"") {
           # exe="..." inside a PAM msg='...' blob is missed by parse_key_value
           exm, exerr = parse_regex(body, r'exe="(?P<v>[^"]*)"')
           if exerr == null { exe = string(exm.v) ?? "" }
       }
       exe_name = ""
-      enm, enmerr = parse_regex(exe, r'(?P<b>[^/]+)$')
-      if enmerr == null { exe_name = string(enm.b) ?? "" }
+      if exe != "" {
+          enm, enmerr = parse_regex(exe, r'(?P<b>[^/]+)$')
+          if enmerr == null { exe_name = string(enm.b) ?? "" }
+      }
 
       proc_name = comm
       if proc_name == "" { proc_name = exe_name }
@@ -126,35 +130,54 @@ parser_vrl: |
       audit_key = replace(to_string(kv.key) ?? "", "\"", "")
       if audit_key == "(null)" { audit_key = "" }
 
+      is_auth = audit_type == "USER_AUTH" || audit_type == "USER_LOGIN" || audit_type == "USER_LOGOUT" || audit_type == "USER_START" || audit_type == "USER_END" || audit_type == "CRED_ACQ" || audit_type == "CRED_DISP"
+      is_user_mgmt = audit_type == "ADD_USER" || audit_type == "DEL_USER" || audit_type == "USER_MGMT" || audit_type == "USER_ACCT" || audit_type == "ROLE_ASSIGN" || audit_type == "ROLE_REMOVE"
+      is_group_mgmt = audit_type == "ADD_GROUP" || audit_type == "DEL_GROUP" || audit_type == "GRP_MGMT"
+      is_pam_or_iam = is_auth || is_user_mgmt || is_group_mgmt
+
       # acct="name" — the account a PAM/user-management record is about
       acct = ""
-      acm, acerr = parse_regex(body, r'acct="?(?P<v>[^"\s]*)"?')
-      if acerr == null { acct = string(acm.v) ?? "" }
+      if contains(body, "acct=") {
+          acm, acerr = parse_regex(body, r'acct="?(?P<v>[^"\s]*)"?')
+          if acerr == null { acct = string(acm.v) ?? "" }
+      }
       # id=<uid/gid> inside msg='...' on USER_LOGIN / ADD_USER / ADD_GROUP
       msg_id_num = ""
-      idm, iderr = parse_regex(body, r'\bid=(?P<v>\d+)')
-      if iderr == null { msg_id_num = string(idm.v) ?? "" }
+      if is_pam_or_iam && contains(body, "id=") {
+          idm, iderr = parse_regex(body, r'\bid=(?P<v>\d+)')
+          if iderr == null { msg_id_num = string(idm.v) ?? "" }
+      }
       # res=success|failed
       res = ""
-      rsm, rserr = parse_regex(body, r'\bres=(?P<v>\w+)')
-      if rserr == null { res = downcase(string(rsm.v) ?? "") }
+      if is_pam_or_iam && contains(body, "res=") {
+          rsm, rserr = parse_regex(body, r'\bres=(?P<v>\w+)')
+          if rserr == null { res = downcase(string(rsm.v) ?? "") }
+      }
       # op=PAM:authentication / op=add-user ...
       op = ""
-      opm, operr = parse_regex(body, r'\bop=(?P<v>\S+)')
-      if operr == null { op = replace(string(opm.v) ?? "", "\"", "") }
+      if is_pam_or_iam && contains(body, "op=") {
+          opm, operr = parse_regex(body, r'\bop=(?P<v>\S+)')
+          if operr == null { op = replace(string(opm.v) ?? "", "\"", "") }
+      }
       # hostname= / addr= / terminal= on PAM records ("?" means "not supplied")
       remote_host = ""
-      hnm, hnerr = parse_regex(body, r'\bhostname=(?P<v>[^\s,]+)')
-      if hnerr == null { remote_host = string(hnm.v) ?? "" }
-      if remote_host == "?" { remote_host = "" }
+      if is_auth && contains(body, "hostname=") {
+          hnm, hnerr = parse_regex(body, r'\bhostname=(?P<v>[^\s,]+)')
+          if hnerr == null { remote_host = string(hnm.v) ?? "" }
+          if remote_host == "?" { remote_host = "" }
+      }
       remote_addr = ""
-      adm, aderr = parse_regex(body, r'\baddr=(?P<v>[^\s,]+)')
-      if aderr == null { remote_addr = downcase(string(adm.v) ?? "") }
-      if remote_addr == "?" { remote_addr = "" }
+      if is_auth && contains(body, "addr=") {
+          adm, aderr = parse_regex(body, r'\baddr=(?P<v>[^\s,]+)')
+          if aderr == null { remote_addr = downcase(string(adm.v) ?? "") }
+          if remote_addr == "?" { remote_addr = "" }
+      }
       terminal = ""
-      tmm, tmerr = parse_regex(body, r'\bterminal=(?P<v>[^\s,]+)')
-      if tmerr == null { terminal = string(tmm.v) ?? "" }
-      if terminal == "?" { terminal = "" }
+      if is_auth && contains(body, "terminal=") {
+          tmm, tmerr = parse_regex(body, r'\bterminal=(?P<v>[^\s,]+)')
+          if tmerr == null { terminal = string(tmm.v) ?? "" }
+          if terminal == "?" { terminal = "" }
+      }
 
       # ---- shared objects -------------------------------------------------
       device = { "hostname": node_name, "type_id": 0 }
@@ -181,10 +204,6 @@ parser_vrl: |
       profiles = ["host"]
 
       ocsf = {}
-
-      is_auth = audit_type == "USER_AUTH" || audit_type == "USER_LOGIN" || audit_type == "USER_LOGOUT" || audit_type == "USER_START" || audit_type == "USER_END" || audit_type == "CRED_ACQ" || audit_type == "CRED_DISP"
-      is_user_mgmt = audit_type == "ADD_USER" || audit_type == "DEL_USER" || audit_type == "USER_MGMT" || audit_type == "USER_ACCT" || audit_type == "ROLE_ASSIGN" || audit_type == "ROLE_REMOVE"
-      is_group_mgmt = audit_type == "ADD_GROUP" || audit_type == "DEL_GROUP" || audit_type == "GRP_MGMT"
 
       if audit_type == "SYSCALL" || audit_type == "EXECVE" || audit_type == "PROCTITLE" || audit_type == "CWD" || audit_type == "AVC" {
           # ---- Process Activity 1007 ----------------------------------
@@ -356,8 +375,10 @@ parser_vrl: |
           }
           fpath = replace(to_string(kv.name) ?? "", "\"", "")
           fname = ""
-          fnm, fnmerr = parse_regex(fpath, r'(?P<b>[^/]+)$')
-          if fnmerr == null { fname = string(fnm.b) ?? "" }
+          if fpath != "" {
+              fnm, fnmerr = parse_regex(fpath, r'(?P<b>[^/]+)$')
+              if fnmerr == null { fname = string(fnm.b) ?? "" }
+          }
           ocsf.file = { "name": fname, "path": fpath, "type_id": 1 }
           # PATH is a companion record: no pid, no comm of its own.
           actor = { "process": { "pid": pid } }
@@ -470,8 +491,10 @@ parser_vrl: |
               activity_id = 9; activity_name = "Update"
           }
           grp = ""
-          gm, gmerr = parse_regex(body, r'\bgrp="?(?P<v>[^"\s]+)"?')
-          if gmerr == null { grp = string(gm.v) ?? "" }
+          if contains(body, "grp=") {
+              gm, gmerr = parse_regex(body, r'\bgrp="?(?P<v>[^"\s]+)"?')
+              if gmerr == null { grp = string(gm.v) ?? "" }
+          }
           if grp == "" { grp = acct }
           group_obj = { "name": downcase(grp) }
           grp_id = to_string(kv.id) ?? ""

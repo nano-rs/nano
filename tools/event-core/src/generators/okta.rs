@@ -14,7 +14,7 @@ use rand::Rng;
 
 use crate::entity::Entity;
 use crate::event::Event;
-use crate::generators::stable_hash;
+use crate::generators::{format_uuid_v4, stable_hash};
 
 const HOME_NETWORKS: &[(u32, &str, &str, &str)] = &[
     (7922, "US", "73.162.10", "Comcast Cable"),
@@ -326,6 +326,241 @@ impl OktaGenerator {
             timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             source_type: "okta".to_string(),
             display_label: format!("[okta] {email} {event_type} {outcome}"),
+        }
+    }
+
+    /// Generate an enterprise-weight Okta `/api/v1/logs` System Log JSON event (~1.5–2.0 KB)
+    /// for `--payload-profile enterprise`.
+    ///
+    /// Includes realistic `debugContext.debugData` (OAuth/SAML claims, `requestUri`,
+    /// device token hash, risk & behavior evaluation signals), full `client.geographicalContext`
+    /// with lat/lon/state/postalCode, `transaction`, and multi-entry `target[]`.
+    pub fn generate_enterprise(
+        &self,
+        ts: DateTime<Utc>,
+        entity: &Entity,
+        oom_stress_rate: f64,
+        rng: &mut impl Rng,
+    ) -> Event {
+        let is_spray = rng.random::<f64>() < oom_stress_rate.clamp(0.0, 0.85);
+        let user_base = entity
+            .user
+            .split('\\')
+            .next_back()
+            .unwrap_or(&entity.user)
+            .to_ascii_lowercase();
+        let (email, actor_id, display_name, client_ip, asn, isp, country, state, city, postal, lat, lon, browser, os, raw_ua, outcome, event_type, display_msg, legacy_type, cred_type, request_uri) =
+            if is_spray {
+                let rand_u: u64 = rng.random();
+                let bogus = format!("spray_{rand_u:012x}@invalid.example");
+                let bot_ip = format!(
+                    "185.220.{}.{}",
+                    rng.random_range(100u8..105),
+                    rng.random_range(1u8..254)
+                );
+                (
+                    bogus.clone(),
+                    "unknown".to_string(),
+                    bogus,
+                    bot_ip,
+                    205100u32,
+                    "TOR-EXIT",
+                    "Netherlands",
+                    "North Holland",
+                    "Amsterdam",
+                    "1012",
+                    52.3676,
+                    4.9041,
+                    "UNKNOWN",
+                    "Linux",
+                    "python-requests/2.32.3",
+                    "FAILURE",
+                    "user.session.start",
+                    "User login to Okta failed",
+                    "core.user_auth.login_failed",
+                    "PASSWORD",
+                    "/api/v1/authn",
+                )
+            } else {
+                let email = format!("{user_base}@corp.example");
+                let h = stable_hash(&email);
+                let (asn, _cc, ip_prefix, isp) = HOME_NETWORKS[h % HOME_NETWORKS.len()];
+                let (country, state, city, postal, lat, lon) = match h % 6 {
+                    0 => ("United States", "Massachusetts", "Boston", "02110", 42.3601, -71.0589),
+                    1 => ("United States", "Texas", "Austin", "78701", 30.2672, -97.7431),
+                    2 => ("United States", "Colorado", "Denver", "80202", 39.7392, -104.9903),
+                    3 => ("Canada", "Ontario", "Toronto", "M5J 2N8", 43.6532, -79.3832),
+                    4 => ("United Kingdom", "England", "London", "EC2N 1HQ", 51.5074, -0.1278),
+                    _ => ("Germany", "Hesse", "Frankfurt", "60311", 50.1109, 8.6821),
+                };
+                let (browser, os, raw_ua) = USER_AGENTS[(h / 7) % USER_AGENTS.len()];
+                let client_ip = format!("{ip_prefix}.{}", (h % 200) + 10);
+                let (ev_type, disp, leg, cred, uri) = match rng.random_range(0u8..10) {
+                    0..=4 => (
+                        "user.authentication.sso",
+                        "User single sign on to app",
+                        "app.auth.sso",
+                        "SAML",
+                        "/app/servicenow/exk49a8b7c6d5e4f/sso/saml",
+                    ),
+                    5..=7 => (
+                        "user.authentication.auth_via_mfa",
+                        "Authentication of user via MFA",
+                        "core.user.factor.attempt_success",
+                        "WEBAUTHN",
+                        "/idp/idx/challenge/answer",
+                    ),
+                    8 => (
+                        "user.session.start",
+                        "User login to Okta",
+                        "core.user_auth.login_success",
+                        "OIDC",
+                        "/oauth2/default/v1/authorize",
+                    ),
+                    _ => (
+                        "group.user_membership.add",
+                        "Add user to group membership",
+                        "group.user_membership.add",
+                        "OIDC",
+                        "/api/v1/groups/00g9corpadmin/users",
+                    ),
+                };
+                (
+                    email.clone(),
+                    format!("00u{:012x}", h as u64),
+                    format!("{user_base} (Corp)"),
+                    client_ip,
+                    asn,
+                    isp,
+                    country,
+                    state,
+                    city,
+                    postal,
+                    lat,
+                    lon,
+                    browser,
+                    os,
+                    raw_ua,
+                    "SUCCESS",
+                    ev_type,
+                    disp,
+                    leg,
+                    cred,
+                    uri,
+                )
+            };
+
+        let h = stable_hash(&email);
+        let (app_id, app_name) = HABITUAL_APPS[(h + rng.random_range(0..3)) % HABITUAL_APPS.len()];
+        let uuid_str = format_uuid_v4(rng);
+        let tx_id = format!("tx{:016x}{:08x}", rng.random::<u64>(), rng.random::<u32>());
+        let sess_id = format!("idx{:016x}", rng.random::<u64>());
+        let dt_hash = format!("{:016x}{:016x}", rng.random::<u64>(), rng.random::<u64>());
+
+        let target = if event_type == "group.user_membership.add" {
+            serde_json::json!([
+                {
+                    "id": format!("00u{:012x}", rng.random::<u64>() & 0xffff_ffff_ffff),
+                    "type": "User",
+                    "alternateId": email,
+                    "displayName": display_name
+                },
+                {
+                    "id": "00g9corpplatform01",
+                    "type": "UserGroup",
+                    "alternateId": "unknown",
+                    "displayName": "Platform-Engineering-SSO"
+                }
+            ])
+        } else {
+            serde_json::json!([
+                {
+                    "id": app_id,
+                    "type": "AppInstance",
+                    "alternateId": app_name,
+                    "displayName": app_name,
+                    "detailEntry": { "signOnModeType": cred_type }
+                },
+                {
+                    "id": format!("0ua{:012x}", h as u64),
+                    "type": "AppUser",
+                    "alternateId": email,
+                    "displayName": display_name
+                }
+            ])
+        };
+
+        let payload = serde_json::json!({
+            "uuid": uuid_str,
+            "published": ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            "eventType": event_type,
+            "legacyEventType": legacy_type,
+            "version": "0",
+            "severity": if outcome == "FAILURE" { "WARN" } else { "INFO" },
+            "displayMessage": display_msg,
+            "actor": {
+                "id": actor_id,
+                "type": "User",
+                "alternateId": email,
+                "displayName": display_name,
+            },
+            "client": {
+                "ipAddress": client_ip,
+                "id": format!("dt{:016x}", h as u64),
+                "zone": if is_spray { "null" } else { "Corporate-Trusted-Egress" },
+                "device": "Computer",
+                "userAgent": {
+                    "rawUserAgent": raw_ua,
+                    "os": os,
+                    "browser": browser,
+                },
+                "geographicalContext": {
+                    "city": city,
+                    "state": state,
+                    "country": country,
+                    "postalCode": postal,
+                    "geolocation": { "lat": lat, "lon": lon }
+                }
+            },
+            "securityContext": {
+                "asNumber": asn,
+                "asOrg": isp,
+                "isp": isp,
+                "isProxy": is_spray,
+            },
+            "authenticationContext": {
+                "credentialType": cred_type,
+                "externalSessionId": sess_id,
+            },
+            "debugContext": {
+                "debugData": {
+                    "requestId": tx_id,
+                    "requestUri": request_uri,
+                    "dtHash": dt_hash,
+                    "factor": if is_spray { "PASSWORD" } else { "OKTA_VERIFY_FASTPASS" },
+                    "factorResult": outcome,
+                    "grantType": if cred_type == "SAML" { "saml2_assertion" } else { "authorization_code" },
+                    "scopes": "openid profile email groups",
+                    "risk": if is_spray { "{level=HIGH}" } else { "{level=LOW}" },
+                    "threatSuspected": if is_spray { "true" } else { "false" },
+                }
+            },
+            "transaction": {
+                "type": "WEB",
+                "id": tx_id
+            },
+            "outcome": {
+                "result": outcome,
+                "reason": if outcome == "FAILURE" { "INVALID_CREDENTIALS" } else { "" },
+            },
+            "target": target,
+        });
+
+        Event {
+            message: serde_json::to_string(&payload).unwrap(),
+            timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            source_type: "okta".to_string(),
+            display_label: format!("[okta:ent] {email} {event_type} {outcome}"),
         }
     }
 }

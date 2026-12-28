@@ -36,8 +36,8 @@ export type ConfirmDialogVariant = 'default' | 'danger' | 'warning';
 
 const CONFIRM_VARIANT_CLS: Record<ConfirmDialogVariant, string> = {
   default: '',
-  danger: 'bg-red-600 text-white hover:bg-red-700',
-  warning: 'bg-yellow-600 text-white hover:bg-yellow-700',
+  danger: 'bg-destructive text-destructive-foreground hover:bg-destructive/90',
+  warning: 'bg-warning text-warning-foreground hover:bg-warning/90',
 };
 
 export interface ConfirmDialogProps {

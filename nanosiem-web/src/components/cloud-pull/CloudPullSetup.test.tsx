@@ -89,6 +89,9 @@ describe('CloudPullSetup', () => {
 
     const { onComplete, onSamplesPulled } = renderSetup({ initialProvider: 'aws_sqs' });
 
+    // Cross-account IAM Role is the default AWS auth posture; switch to Access keys for this test.
+    fireEvent.click(screen.getByRole('button', { name: 'Access keys' }));
+
     fireEvent.change(screen.getByLabelText(/SQS Queue URL/i), {
       target: { value: 'https://sqs.us-west-2.amazonaws.com/123456789012/sec-queue' },
     });
@@ -264,5 +267,72 @@ describe('CloudPullSetup', () => {
       }),
     );
     expect(mocks.deploySourceConfig).toHaveBeenCalledWith('sc_pubsub_1');
+  });
+
+  it('defaults AWS inline auth to Cross-account IAM Role with optional editable External ID omitted when blank (NAN-6188)', async () => {
+    mocks.testPullSource.mockResolvedValue({
+      ok: true,
+      latency_ms: 42,
+      provider: 'aws_s3',
+      summary: 'Connected',
+      samples: [],
+      messages_inspected: 0,
+    });
+
+    renderSetup({ initialProvider: 'aws_s3' });
+
+    // Default posture is Cross-account IAM Role, with blank editable External ID on self-hosted.
+    const roleInput = screen.getByLabelText(/IAM Role ARN/i) as HTMLInputElement;
+    const extInput = screen.getByTestId('aws-external-id-input') as HTMLInputElement;
+    expect(extInput.readOnly).toBe(false);
+    expect(extInput.value).toBe('');
+    expect(screen.queryByTestId('aws-external-id-copy')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/SQS Queue URL/i), {
+      target: { value: 'https://sqs.us-east-1.amazonaws.com/123456789012/trail-q' },
+    });
+    fireEvent.change(roleInput, {
+      target: { value: 'arn:aws:iam::123456789012:role/nano-puller' },
+    });
+
+    // Blank External ID must be omitted from inline_credential payload.
+    fireEvent.click(screen.getByTestId('test-pull-button'));
+    await waitFor(() => expect(mocks.testPullSource).toHaveBeenCalledTimes(1));
+    const firstPayload = mocks.testPullSource.mock.calls[0][0].inline_credential as Record<string, unknown>;
+    expect(firstPayload).toEqual({ assume_role_arn: 'arn:aws:iam::123456789012:role/nano-puller' });
+    expect('external_id' in firstPayload).toBe(false);
+
+    // Generate mints a nano-* External ID, reveals Copy, and includes it in the payload.
+    fireEvent.click(screen.getByTestId('aws-external-id-generate'));
+    expect(extInput.value).toMatch(/^nano-/);
+    expect(screen.getByTestId('aws-external-id-copy')).toBeTruthy();
+
+    // Operator can also edit External ID freely.
+    fireEvent.change(extInput, { target: { value: 'custom-org-ext-42' } });
+    fireEvent.click(screen.getByTestId('test-pull-button'));
+    await waitFor(() => expect(mocks.testPullSource).toHaveBeenCalledTimes(2));
+    expect(mocks.testPullSource.mock.calls[1][0].inline_credential).toEqual({
+      assume_role_arn: 'arn:aws:iam::123456789012:role/nano-puller',
+      external_id: 'custom-org-ext-42',
+    });
+
+    // Switching from Role to Access keys must NOT leak stale assume_role_arn into payload (P2-8)
+    fireEvent.click(screen.getByRole('button', { name: 'Access keys' }));
+    fireEvent.change(screen.getByLabelText(/Access Key ID/i), { target: { value: 'AKIAKEYSONLY' } });
+    fireEvent.change(screen.getByLabelText(/Secret Access Key/i), { target: { value: 'secret-only' } });
+    fireEvent.click(screen.getByTestId('test-pull-button'));
+    await waitFor(() => expect(mocks.testPullSource).toHaveBeenCalledTimes(3));
+    const keysPayload = mocks.testPullSource.mock.calls[2][0].inline_credential as Record<string, unknown>;
+    expect(keysPayload).toEqual({
+      access_key_id: 'AKIAKEYSONLY',
+      secret_access_key: 'secret-only',
+    });
+    expect('assume_role_arn' in keysPayload).toBe(false);
+  });
+
+  it('defaults CrowdStrike FDR inline auth to Access keys instead of IAM Role (P1-3)', () => {
+    renderSetup({ initialProvider: 'crowdstrike_fdr' });
+    expect(screen.getByLabelText(/Access Key ID/i)).toBeTruthy();
+    expect(screen.queryByLabelText(/IAM Role ARN/i)).toBeNull();
   });
 });

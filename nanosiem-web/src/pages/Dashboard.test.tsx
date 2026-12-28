@@ -191,4 +191,66 @@ describe('Dashboard Home (Wave 2A deslop)', () => {
     expect(mockHooks.useMelodStatus).toHaveBeenCalledWith({ skip: true });
     expect(screen.getByTestId('quick-pivot-intake')).toBeTruthy();
   });
+
+  it('links parser_forge_* Recent Activity rows to Log Sources revisions only when caller has parsers:view (NAN-6185)', () => {
+    mockHooks.useRecentAuditChanges.mockReturnValue({
+      data: {
+        logs: [
+          {
+            id: 'a-forge',
+            timestamp: new Date().toISOString(),
+            user_name: 'system',
+            action: 'parser_forge_auto_promote',
+            resource_name: 'github_webhook_ocsf',
+            source: 'etch',
+            success: true,
+          },
+        ],
+      },
+    });
+
+    // Without parsers:view -> not a clickable link
+    mockEnv.permissions.delete('parsers:view');
+    const { unmount } = render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('github_webhook_ocsf')).toBeTruthy();
+    expect(screen.getByText('github_webhook_ocsf').closest('a')).toBeNull();
+    unmount();
+
+    // With parsers:view -> clickable link to Log Sources revisions sheet
+    mockEnv.permissions.add('parsers:view');
+    render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>,
+    );
+    const link = screen.getByText('github_webhook_ocsf').closest('a');
+    expect(link).not.toBeNull();
+    expect(link?.getAttribute('href')).toBe(
+      '/ingestion/log-sources?etch_parser=github_webhook_ocsf',
+    );
+  });
+
+  it('requests MITRE coverage with view=summary and derives uncovered count from summary totals (NAN-6182 / NAN-6188)', () => {
+    mockHooks.useMitreCoverage.mockReturnValue({
+      data: {
+        tactics: [{ tactic_name: 'Initial Access', covered_techniques: 2, total_techniques: 5 }],
+        techniques: [],
+        summary: { covered_techniques: 12, total_techniques: 20 },
+      },
+    });
+    render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>,
+    );
+    expect(mockHooks.useMitreCoverage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ skip: false, view: 'summary' }),
+    );
+    expect(screen.getByText('8 techniques with no live rule')).toBeTruthy();
+  });
 });

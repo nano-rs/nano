@@ -17,20 +17,11 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/components/ui/page-header';
-import { SectionLabel } from '@/components/ui/section-label';
 import { SeverityBadge, StatusText } from '@/components/ui/status-text';
 import { Switch } from '@/components/ui/switch';
-import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { DetailSheet, FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import {
   Bell,
   Plus,
@@ -41,7 +32,6 @@ import {
   List,
   FileText,
   AlertTriangle,
-  Link2,
   Pencil,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -80,7 +70,6 @@ const CHANNEL_TYPES: ChannelTypeMeta[] = [
   { value: 'teams', label: 'Teams', blurb: 'Incoming webhook, Adaptive Card' },
   { value: 'pagerduty', label: 'PagerDuty', blurb: 'Events API v2, routing key' },
   { value: 'generic', label: 'Generic', blurb: 'HMAC-signed JSON POST' },
-  { value: 'email', label: 'Email', blurb: 'SMTP, coming soon', disabled: true },
 ];
 const CHANNEL_LABEL: Record<ChannelType, string> = {
   slack: 'Slack',
@@ -103,7 +92,7 @@ let nextHeaderId = 0;
 function destinationLabel(w: WebhookConfig): string {
   if (w.channel_type === 'pagerduty') return 'PagerDuty Events API';
   if (w.url_host) return w.url_host;
-  if (usesUrl(w.channel_type)) return w.has_url ? 'configured' : '—';
+  if (usesUrl(w.channel_type)) return w.has_url ? 'configured' : '-';
   return CHANNEL_LABEL[w.channel_type];
 }
 
@@ -484,7 +473,7 @@ function NotificationSettings() {
   const secretRequired = formType === 'pagerduty' && !editing;
 
   return (
-    <div className="px-6 py-5 space-y-5">
+    <div className="w-full px-6 pt-5 pb-6 space-y-5">
       {/* Page header */}
       <PageHeader
         title="Notifications"
@@ -495,7 +484,7 @@ function NotificationSettings() {
         }
         actions={
           channels.length > 0 ? (
-            <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 gap-1.5" data-testid="add-channel">
+            <Button type="button" onClick={openCreate} size="sm" className="h-8 text-[12px] px-2.5 gap-1.5" data-testid="add-channel">
               <Plus className="w-3 h-3" />
               Add channel
             </Button>
@@ -504,23 +493,20 @@ function NotificationSettings() {
       />
 
       {/* Deep-link base URL */}
-      <div className="rounded-md border border-border bg-card/40 px-3 py-2.5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 min-w-0">
-            <Link2 className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+      <div className="border-y border-border py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <div className="text-[11.5px] font-medium text-foreground"><Term id="deep-link-base-url">Deep link base URL</Term></div>
-              <div className="text-[10.5px] text-muted-foreground mt-0.5">
+              <div className="text-[12.5px] font-medium text-foreground"><Term id="deep-link-base-url">Deep link base URL</Term></div>
+              <div className="text-[11px] text-muted-foreground mt-0.5">
                 The address of nano. Alert links in every notification start with it.
               </div>
             </div>
-          </div>
           {!editingBaseUrl && (
             <div className="flex items-center gap-2 shrink-0">
-              <span className="font-mono text-[10.5px] text-muted-foreground truncate max-w-[280px]" title={config?.resolved_base_url ?? undefined}>
-                {config?.resolved_base_url ?? 'not configured — links omitted'}
+              <span className={cn('text-[11.5px] text-muted-foreground truncate max-w-[360px]', config?.resolved_base_url && 'font-mono')} title={config?.resolved_base_url ?? undefined}>
+                {config?.resolved_base_url ?? 'Not configured, links omitted'}
               </span>
-              <Button variant="ghost" size="sm" onClick={startEditBaseUrl} className="h-6 text-[10.5px] px-1.5 gap-1">
+              <Button type="button" variant="ghost" size="sm" onClick={startEditBaseUrl} className="h-8 text-[12px] px-2 gap-1">
                 <Pencil className="w-3 h-3" />
                 Edit
               </Button>
@@ -533,13 +519,13 @@ function NotificationSettings() {
               value={baseUrlDraft}
               onChange={e => setBaseUrlDraft(e.target.value)}
               placeholder="https://nano.example.com"
-              className="h-7 text-[11.5px] font-mono flex-1"
+              className="h-8 text-[12px] font-mono flex-1"
             />
-            <Button onClick={saveBaseUrl} disabled={savingBaseUrl} size="sm" className="h-7 text-[11px] px-2.5">
+            <Button type="button" onClick={saveBaseUrl} disabled={savingBaseUrl} size="sm" className="h-8 text-[12px] px-2.5">
               {savingBaseUrl && <LoadingIcon className="w-3 h-3" />}
               Save
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setEditingBaseUrl(false)} className="h-7 text-[11px] px-2.5">
+            <Button type="button" variant="ghost" size="sm" onClick={() => setEditingBaseUrl(false)} className="h-8 text-[12px] px-2.5">
               Cancel
             </Button>
           </div>
@@ -548,34 +534,33 @@ function NotificationSettings() {
 
       {/* Channel list */}
       {channels.length === 0 ? (
-        <div className="rounded-md border border-border bg-card/40 px-4 py-10 text-center">
+        <div className="px-4 py-10 text-center">
           <Bell className="w-8 h-8 text-muted-foreground/40 mx-auto mb-3" />
           <p className="text-[12.5px] text-foreground font-medium">No notification channels</p>
-          <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 mt-4 gap-1.5" data-testid="add-channel">
+          <Button type="button" onClick={openCreate} size="sm" className="h-8 text-[12px] px-2.5 mt-4 gap-1.5" data-testid="add-channel">
             <Plus className="w-3 h-3" />
             Add channel
           </Button>
         </div>
       ) : (
-        <div className="rounded-md border border-border overflow-hidden">
           <div className="overflow-x-auto">
           <table className="w-full">
             <thead>
-              <tr className="border-b border-border bg-card/50">
-                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Name</th>
-                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground w-24">Type</th>
-                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Destination</th>
-                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Severity</th>
-                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Events</th>
-                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground w-24">Status</th>
-                <th className="text-right px-3 py-2 text-[11px] font-medium text-muted-foreground w-32">Actions</th>
+              <tr className="border-b border-border">
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Name</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Type</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Destination</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Severity</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Events</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Status</th>
+                <th className="text-right px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-32">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
               {channels.map(c => (
                 <tr
                   key={c.id}
-                  className="hover:bg-foreground/[0.025] cursor-pointer transition-colors group"
+                  className="hover:bg-card/50 cursor-pointer transition-colors group"
                   onClick={() => openEdit(c)}
                 >
                   <td className="px-3 py-2">
@@ -585,7 +570,7 @@ function NotificationSettings() {
                       )}
                       <span className="text-[12.5px] font-medium text-foreground">{c.name}</span>
                       {c.rule_filter && c.rule_filter.length > 0 && (
-                        <span className="text-[10.5px] text-muted-foreground" title={`Scoped to ${c.rule_filter.length} rule(s)`}>
+                        <span className="text-[11px] text-muted-foreground" title={`Scoped to ${c.rule_filter.length} rule(s)`}>
                           {c.rule_filter.length} rule{c.rule_filter.length > 1 ? 's' : ''}
                         </span>
                       )}
@@ -597,7 +582,7 @@ function NotificationSettings() {
                     </span>
                   </td>
                   <td className="px-3 py-2">
-                    <span className="font-mono text-[10.5px] text-muted-foreground truncate max-w-[220px] block" title={destinationLabel(c)}>
+                    <span className="font-mono text-[11px] text-muted-foreground truncate max-w-[220px] block" title={destinationLabel(c)}>
                       {destinationLabel(c)}
                     </span>
                   </td>
@@ -622,7 +607,7 @@ function NotificationSettings() {
                         ))}
                       </div>
                     ) : (
-                      <span className="text-[11px] text-muted-foreground">—</span>
+                      <span className="text-[11px] text-muted-foreground">-</span>
                     )}
                   </td>
                   <td className="px-3 py-2">
@@ -633,6 +618,7 @@ function NotificationSettings() {
                   <td className="px-3 py-2">
                     <div className="flex items-center justify-end gap-1" onClick={e => e.stopPropagation()}>
                       <Button
+                        type="button"
                         variant="ghost"
                         size="sm"
                         className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
@@ -643,6 +629,7 @@ function NotificationSettings() {
                         {testingId === c.id ? <LoadingIcon className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
                       </Button>
                       <Button
+                        type="button"
                         variant="ghost"
                         size="sm"
                         className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
@@ -658,6 +645,7 @@ function NotificationSettings() {
                         aria-label={c.enabled ? 'Disable channel' : 'Enable channel'}
                       />
                       <Button
+                        type="button"
                         variant="ghost"
                         size="sm"
                         className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
@@ -673,27 +661,25 @@ function NotificationSettings() {
             </tbody>
           </table>
           </div>
-        </div>
       )}
 
       {/* Create/Edit Sheet */}
-      <Sheet open={dialogOpen} onOpenChange={setDialogOpen}>
-        <SheetContent className="w-[520px] overflow-y-auto border-l border-border bg-card px-0 sm:w-[560px]">
-          <SheetHeader className="border-b border-border px-5 pb-3 pt-4 space-y-0">
-            <SectionLabel className="mb-1">Notification channel</SectionLabel>
-            <SheetTitle className="text-[14px] font-semibold text-foreground flex items-center gap-2">
-              <Bell className="w-[14px] h-[14px] text-primary" />
-              {editing ? 'Edit channel' : 'New channel'}
-            </SheetTitle>
-            <SheetDescription className="text-[11px] text-muted-foreground mt-1">
-              nano formats each message for the service, retries failed sends and logs every attempt.
-            </SheetDescription>
-          </SheetHeader>
-
-          <div className="px-5 py-4 flex flex-col gap-4">
+      <FormSheet
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        size="md"
+        breadcrumb={['Settings', 'Notifications']}
+        title={editing ? 'Edit channel' : 'New channel'}
+        description="nano formats each message for the service, retries failed sends and logs every attempt."
+        onSubmit={() => void handleSave()}
+        submitOnEnter={false}
+        pending={saving}
+        submitLabel={editing ? 'Save changes' : 'Create channel'}
+      >
+          <div className="flex flex-col gap-4">
             {/* Channel type */}
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Channel type</label>
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">Channel type</label>
               <div className="grid grid-cols-2 gap-1.5">
                 {CHANNEL_TYPES.map(({ value, label, blurb, disabled }) => (
                   <button
@@ -710,19 +696,19 @@ function NotificationSettings() {
                     )}
                   >
                     <span className="text-[12px] font-medium text-foreground">{label}</span>
-                    <span className="text-[10px] text-muted-foreground">{blurb}</span>
+                    <span className="text-[11px] text-muted-foreground">{blurb}</span>
                   </button>
                 ))}
               </div>
               {editing && (
-                <p className="text-[10.5px] text-muted-foreground mt-1.5">
+                <p className="text-[11px] text-muted-foreground mt-1.5">
                   Channel type can't be changed after creation.
                 </p>
               )}
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Name</label>
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">Name</label>
               <Input
                 value={formName}
                 onChange={e => setFormName(e.target.value)}
@@ -733,7 +719,7 @@ function NotificationSettings() {
 
             {showUrlField && (
               <div>
-                <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">{urlLabel(formType)}</label>
+                <label className="block text-[12px] font-medium text-foreground mb-1.5">{urlLabel(formType)}</label>
                 <Input
                   value={formUrl}
                   onChange={e => setFormUrl(e.target.value)}
@@ -741,7 +727,7 @@ function NotificationSettings() {
                   className="h-8 text-[12px] font-mono"
                 />
                 {editing && (
-                  <p className="text-[10.5px] text-muted-foreground mt-1">
+                  <p className="text-[11px] text-muted-foreground mt-1">
                     Leave blank to keep the current destination{editing.url_host ? ` (${editing.url_host})` : ''}.
                   </p>
                 )}
@@ -749,7 +735,7 @@ function NotificationSettings() {
             )}
 
             {formType === 'pagerduty' && (
-              <p className="text-[10.5px] text-muted-foreground -mt-1">
+              <p className="text-[11px] text-muted-foreground -mt-1">
                 Sent to <span className="font-mono">events.pagerduty.com</span>. Repeats of the same alert are grouped into one incident.
               </p>
             )}
@@ -757,10 +743,10 @@ function NotificationSettings() {
             {formType === 'generic' && (
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-[11px] font-medium text-foreground/80">
+                  <label className="text-[12px] font-medium text-foreground">
                     Custom headers <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>
                   </label>
-                  <Button variant="ghost" size="sm" onClick={addHeaderRow} className="h-6 text-[10.5px] px-2">
+                  <Button type="button" variant="ghost" size="sm" onClick={addHeaderRow} className="h-6 text-[11px] px-2">
                     <Plus className="w-[11px] h-[11px]" />
                     Add
                   </Button>
@@ -769,9 +755,9 @@ function NotificationSettings() {
                   <div className="flex flex-col gap-1.5">
                     {formHeaders.map((row, i) => (
                       <div key={row.id} className="flex items-center gap-2">
-                        <Input value={row.key} onChange={e => updateHeaderRow(i, 'key', e.target.value)} placeholder="Header" className="h-7 text-[11.5px] font-mono flex-1" />
-                        <Input value={row.value} onChange={e => updateHeaderRow(i, 'value', e.target.value)} placeholder="Value" className="h-7 text-[11.5px] font-mono flex-1" />
-                        <Button variant="ghost" size="icon" onClick={() => removeHeaderRow(i)} className="h-7 w-7 shrink-0">
+                        <Input value={row.key} onChange={e => updateHeaderRow(i, 'key', e.target.value)} placeholder="Header" className="h-8 text-[12px] font-mono flex-1" />
+                        <Input value={row.value} onChange={e => updateHeaderRow(i, 'value', e.target.value)} placeholder="Value" className="h-8 text-[12px] font-mono flex-1" />
+                        <Button type="button" variant="ghost" size="icon" onClick={() => removeHeaderRow(i)} className="h-7 w-7 shrink-0">
                           <Trash2 className="w-[12px] h-[12px]" />
                         </Button>
                       </div>
@@ -780,7 +766,7 @@ function NotificationSettings() {
                 )}
                 {editing?.has_headers && formHeaders.length === 0 && (
                   <div className="mt-1.5 space-y-1">
-                    <p className="text-[10.5px] text-muted-foreground">
+                    <p className="text-[11px] text-muted-foreground">
                       Custom headers are configured. Add rows to replace them, or clear them when changing the URL host.
                     </p>
                     <div className="inline-flex items-center gap-1.5">
@@ -801,7 +787,7 @@ function NotificationSettings() {
 
             {showSecretField && (
               <div>
-                <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+                <label className="block text-[12px] font-medium text-foreground mb-1.5">
                   {secretLabel} {secretRequired ? <span className="text-destructive font-normal ml-1">(required)</span> : <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>}
                 </label>
                 <Input
@@ -828,7 +814,7 @@ function NotificationSettings() {
                   </div>
                 )}
                 {formType === 'generic' && (
-                  <p className="text-[10.5px] text-muted-foreground mt-1">
+                  <p className="text-[11px] text-muted-foreground mt-1">
                     A <Term id="signing-secret">signing secret</Term> lets the receiver check each message came from nano. It goes in the <span className="font-mono">X-NanoSIEM-Signature</span> header.
                   </p>
                 )}
@@ -838,7 +824,7 @@ function NotificationSettings() {
             {/* Routing */}
             <div className="pt-1 border-t border-border/60" />
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">
                 Event types <span className="text-muted-foreground/70 font-normal ml-1">(at least one)</span>
               </label>
               <div className="flex flex-wrap gap-1.5">
@@ -863,9 +849,9 @@ function NotificationSettings() {
             </div>
 
             {formEventTypes.includes('system_health') && (
-              <div className="space-y-3 rounded-md border border-border bg-card/40 p-3">
+              <div className="space-y-3">
                 <div>
-                  <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+                  <label className="block text-[12px] font-medium text-foreground mb-1.5">
                     Health categories <span className="text-muted-foreground/70 font-normal ml-1">(empty = all)</span>
                   </label>
                   <div className="flex flex-wrap gap-1.5">
@@ -875,7 +861,7 @@ function NotificationSettings() {
                         type="button"
                         onClick={() => toggleHealthCategory(category)}
                         className={cn(
-                          'h-6 rounded-sm border px-2 font-mono text-[10px] transition-colors',
+                          'h-6 rounded-sm border px-2 font-mono text-[11px] transition-colors',
                           formHealthCategories.includes(category)
                             ? 'border-primary bg-primary/15 text-primary'
                             : 'border-border bg-card text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
@@ -887,7 +873,7 @@ function NotificationSettings() {
                   </div>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+                  <label className="block text-[12px] font-medium text-foreground mb-1.5">
                     Health resource types <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>
                   </label>
                   <Input
@@ -896,7 +882,7 @@ function NotificationSettings() {
                     placeholder="integration, enrichment, log_source"
                     className="h-8 text-[11.5px] font-mono"
                   />
-                  <p className="text-[10.5px] text-muted-foreground mt-1">
+                  <p className="text-[11px] text-muted-foreground mt-1">
                     Leave empty to get every selected health category.
                   </p>
                 </div>
@@ -904,7 +890,7 @@ function NotificationSettings() {
             )}
 
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">
                 Severity filter <span className="text-muted-foreground/70 font-normal ml-1">(empty = all)</span>
               </label>
               <div className="flex flex-wrap gap-1.5">
@@ -931,7 +917,7 @@ function NotificationSettings() {
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">
                 Detection rule filter <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>
               </label>
               <Input
@@ -945,59 +931,50 @@ function NotificationSettings() {
             <div className="flex items-center justify-between gap-3 pt-1">
               <div>
                 <label className="text-[11.5px] font-medium text-foreground">Enabled</label>
-                <p className="text-[10.5px] text-muted-foreground mt-0.5">Disabled channels don't fire but their config is kept.</p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">Disabled channels don't fire but their config is kept.</p>
               </div>
               <Switch checked={formEnabled} onCheckedChange={setFormEnabled} className="h-4 w-7" />
             </div>
           </div>
 
-          <SheetFooter className="border-t border-border px-5 py-3 flex sm:justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)} className="h-7 text-[11.5px] px-2.5">Cancel</Button>
-            <Button onClick={handleSave} disabled={saving} size="sm" className="h-7 text-[11.5px] px-2.5">
-              {saving && <LoadingIcon className="w-3 h-3" />}
-              {editing ? 'Save changes' : 'Create channel'}
-            </Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
+      </FormSheet>
 
       {/* Deliveries Sheet */}
-      <Sheet open={!!deliveriesId} onOpenChange={() => setDeliveriesId(null)}>
-        <SheetContent className="w-[520px] overflow-y-auto border-l border-border bg-card px-0 sm:w-[600px]">
-          <SheetHeader className="border-b border-border px-5 pb-3 pt-4 space-y-0">
-            <SectionLabel className="mb-1">Channel</SectionLabel>
-            <SheetTitle className="text-[14px] font-semibold text-foreground tracking-tight flex items-center gap-2">
-              <FileText className="w-[14px] h-[14px] text-primary" />
-              Delivery log
-            </SheetTitle>
-            <SheetDescription className="text-[11px] text-muted-foreground mt-1">The last 20 send attempts, newest first.</SheetDescription>
-          </SheetHeader>
+      <DetailSheet
+        open={!!deliveriesId}
+        onOpenChange={() => setDeliveriesId(null)}
+        size="md"
+        breadcrumb={['Settings', 'Notifications']}
+        title="Delivery log"
+        description="The last 20 send attempts, newest first."
+        bodyClassName="p-0"
+      >
           {loadingDeliveries ? (
             <div className="flex items-center justify-center py-12">
               <LoadingIcon className="w-5 h-5 text-muted-foreground" />
             </div>
           ) : deliveriesError ? (
-            <div role="alert" className="mx-5 my-6 rounded-md border border-destructive/40 bg-destructive/10 p-4 space-y-2">
-              <p className="text-[12px] font-medium text-destructive">Could not load delivery log</p>
-              <p className="text-[11.5px] text-muted-foreground">{deliveriesError}</p>
+            <Notice role="alert" tone="danger" className="mx-6 my-4">
+              <p className="font-medium text-destructive">Could not load delivery log</p>
+              <p className="mb-2 text-muted-foreground">{deliveriesError}</p>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 text-[11.5px]"
+                className="h-8 text-[12px]"
                 onClick={() => deliveriesId && void loadDeliveries(deliveriesId)}
               >
                 Retry
               </Button>
-            </div>
+            </Notice>
           ) : deliveries.length === 0 ? (
-            <div className="px-5 py-12 text-center">
+            <div className="px-6 py-12 text-center">
               <FileText className="w-8 h-8 text-muted-foreground/40 mx-auto mb-3" />
               <p className="text-[12.5px] text-foreground font-medium">No deliveries yet</p>
             </div>
           ) : (
             <div className="flex flex-col">
-              <div className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 px-5 py-1.5 border-b border-border bg-card/50 text-[11px] text-muted-foreground font-medium">
+              <div className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 px-6 py-1.5 border-b border-border text-[11px] text-muted-foreground font-medium">
                 <div></div>
                 <div>Event</div>
                 <div className="text-right">Status</div>
@@ -1005,43 +982,37 @@ function NotificationSettings() {
                 <div className="text-right">Time</div>
               </div>
               {deliveries.map((d) => (
-                <div key={d.id} className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 items-center px-5 py-2 border-b border-border/60 hover:bg-foreground/[0.025] transition-colors">
+                <div key={d.id} className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 items-center px-6 py-2 border-b border-border/60 hover:bg-card/50 transition-colors">
                   {d.success ? (
                     <CircleCheck className="w-3.5 h-3.5 text-success" aria-label="Delivered successfully" />
                   ) : (
                     <XCircle className="w-3.5 h-3.5 text-destructive" aria-label="Delivery failed" />
                   )}
                   <div className="min-w-0">
-                    <div className="font-mono text-[10.5px] text-foreground truncate">{d.event_type}</div>
+                    <div className="font-mono text-[11px] text-foreground truncate">{d.event_type}</div>
                     {d.error_message && (
-                      <div className="text-[10.5px] text-destructive truncate mt-0.5" title={d.error_message}>{d.error_message}</div>
+                      <div className="text-[11px] text-destructive truncate mt-0.5" title={d.error_message}>{d.error_message}</div>
                     )}
                   </div>
-                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums text-right">{d.status_code ?? '—'}</span>
-                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums text-right">{d.duration_ms != null ? `${d.duration_ms}ms` : '—'}</span>
-                  <span className="font-mono text-[10.5px] text-muted-foreground text-right">{formatUTC(d.delivered_at)}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums text-right">{d.status_code ?? '-'}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums text-right">{d.duration_ms != null ? `${d.duration_ms}ms` : '-'}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground text-right">{formatUTC(d.delivered_at)}</span>
                 </div>
               ))}
             </div>
           )}
-        </SheetContent>
-      </Sheet>
+      </DetailSheet>
 
       {/* Delete Confirmation */}
-      <AlertDialog open={!!deleteId} onOpenChange={() => setDeleteId(null)}>
-        <AlertDialogContent className="bg-card border-border gap-0 p-0 max-w-md">
-          <AlertDialogHeader className="border-b border-border px-5 py-4">
-            <AlertDialogTitle className="text-[14px] font-semibold text-foreground tracking-tight">Delete channel</AlertDialogTitle>
-            <AlertDialogDescription className="text-[11.5px] text-muted-foreground mt-1">
-              Delete this channel? This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter className="border-t border-border px-5 py-3">
-            <AlertDialogCancel className="h-7 text-[11.5px] px-2.5 border-border">Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete} className="h-7 text-[11.5px] px-2.5 bg-destructive hover:bg-destructive/90 text-destructive-foreground">Delete</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={!!deleteId}
+        onOpenChange={() => setDeleteId(null)}
+        variant="danger"
+        title="Delete channel"
+        description="Delete this channel? This cannot be undone."
+        confirmLabel="Delete"
+        onConfirm={handleDelete}
+      />
     </div>
   );
 }

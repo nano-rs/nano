@@ -384,7 +384,7 @@ pub fn sign_aws_request_with_options(
 }
 
 /// Sanitize a source configuration name into an AWS STS `RoleSessionName`
-/// matching `nanosiem-core/src/source_configs/service.rs::role_session_name`
+/// matching `nanosiem-parsers/src/source_configs/service.rs::role_session_name`
 /// (`nano-` prefix, max 64 chars, allowed `[A-Za-z0-9_+=,.@-]`).
 pub fn role_session_name(source_name: &str) -> String {
     const PREFIX: &str = "nano-";

@@ -14,6 +14,13 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
+// The create sheet is a <form>, where Radix Checkbox measures itself; jsdom has no ResizeObserver.
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+} as unknown as typeof ResizeObserver;
+
 const perms = vi.hoisted(() => ({ granted: null as Set<string> | null }));
 const calls = vi.hoisted(() => ({ listFeeds: vi.fn(), listSpecs: vi.fn(), create: vi.fn(), plan: vi.fn(), setEnabled: vi.fn(), adoptSpec: vi.fn(), checkpoints: vi.fn() }));
 vi.mock('@/contexts/AuthContext', () => ({

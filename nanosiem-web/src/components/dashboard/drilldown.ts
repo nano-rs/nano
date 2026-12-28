@@ -10,8 +10,15 @@
  */
 
 import type { TimeRangeValue } from '@/hooks/use-api';
-import { nplExactEquals, nplExactNotEquals, nplLiteral, nplQuotedBody } from '@/lib/npl-quote';
-import { appendBaseSearchFilter, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { nplExactEquals, nplExactNotEquals, nplLiteral, nplQuoted, nplQuotedBody } from '@/lib/npl-quote';
+import {
+  appendBaseSearchFilter,
+  endsWithLineComment,
+  findFirstPipePosition,
+  getBaseSearch,
+  getPipeCommands,
+  nplFilterFieldRef,
+} from '@/lib/npl-pipeline';
 import { vendorFieldQueryName, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 
 // Drilldown filter interface - represents a single field filter
@@ -43,12 +50,24 @@ export interface BuildSearchUrlOptions {
   startTime?: string;
   /** Absolute ISO end of the anchored window. */
   endTime?: string;
-  /** Custom drilldown template (`drilldownTemplate`); `$value`/`$field` substituted. */
+  /** Custom drilldown template (`drilldownTemplate`); `$value`/`$field` and dashboard `$vars` substituted in one pass. */
   template?: string;
+  /** Dashboard variable values substituted alongside `$value`/`$field` in `template` (never double-expanded). */
+  variables?: Record<string, string>;
+  /** Defined dashboard variable names (excluding `value`/`field`). Defaults to keys of `variables`. */
+  definedVariableNames?: string[];
   /** Active schema is OCSF (default `true`); controls `unmapped.*` bare drilldown normalization. */
   isOcsf?: boolean;
   /** Active schema's known promoted columns for dynamic bare vendor collision checks. */
   knownSchemaFields?: ReadonlySet<string>;
+}
+
+/** Options for {@link applyDrilldownTemplate}. */
+export interface ApplyDrilldownTemplateOptions extends FormatVendorFieldOptions {
+  /** Dashboard variable values for single-pass expansion alongside `$value`/`$field`. */
+  variables?: Record<string, string>;
+  /** Defined dashboard variable names (`value` and `field` are always reserved for the clicked datum). */
+  definedVariableNames?: string[];
 }
 
 // Extended drilldown context with all data from clicked element
@@ -170,24 +189,215 @@ export function constructFilterQuery(
 }
 
 /**
- * Apply a custom drilldown template, substituting `$value`/`$field` with the
- * primary (first) clicked filter. `$value` is sanitized for an nPL string
- * literal; `$field` is normalized for safe bare vendor / nPL LHS syntax. Only
- * whole `$value`/`$field` tokens are replaced (a following identifier char
- * blocks the match, so `$value_x` is left alone).
+ * Split a piped query tail (`| stage1 | stage2 ...`) into individual stage
+ * strings using the quote-, regex-, comment-, and `||`-aware splitter from
+ * `@/lib/npl-pipeline`.
+ */
+function splitPipelineStages(pipeTail: string): string[] {
+  const stages: string[] = [];
+  let rest = pipeTail.trim();
+  while (rest.startsWith('|')) {
+    const afterPipe = rest.slice(1);
+    const nextPipe = findFirstPipePosition(afterPipe);
+    if (nextPipe === -1) {
+      const stage = afterPipe.trim();
+      if (stage) stages.push(stage);
+      break;
+    }
+    const stage = afterPipe.slice(0, nextPipe).trim();
+    if (stage) stages.push(stage);
+    rest = afterPipe.slice(nextPipe).trim();
+  }
+  return stages;
+}
+
+/**
+ * Join non-empty nPL query segments, inserting a newline instead of a space
+ * whenever the accumulated text ends inside an unterminated `//` line comment
+ * so the comment never swallows subsequent `| where` or template stages.
+ */
+function joinNplSegments(parts: string[]): string {
+  let acc = '';
+  for (const raw of parts) {
+    const part = raw.trim();
+    if (!part) continue;
+    if (!acc) {
+      acc = part;
+    } else {
+      acc += (endsWithLineComment(acc) ? '\n' : ' ') + part;
+    }
+  }
+  return acc;
+}
+
+/**
+ * Extract the panel's event-filtering base query for drilldown navigation.
+ *
+ * Uses the shared regex-/quote-/comment-aware {@link getBaseSearch} so regex
+ * alternations (`user.name=/admin|root/ | stats ...`) are never split mid-regex,
+ * and preserves consecutive leading `| where <predicate>` stages that immediately
+ * follow the base search (before any `eval`/`stats`/`timechart`/etc.) so panel
+ * predicates like `class_uid=3002 | where status_id = 2 | stats ...` stay scoped
+ * on drilldown.
+ */
+export function extractDrilldownBaseQuery(resolvedQuery: string): string {
+  const base = getBaseSearch(resolvedQuery);
+  const tail = getPipeCommands(resolvedQuery);
+  if (!tail) return base;
+
+  const leadingWheres: string[] = [];
+  for (const stage of splitPipelineStages(tail)) {
+    const match = /^where\s+([\s\S]+)$/i.exec(stage);
+    if (!match) break;
+    const expr = match[1].trim();
+    if (!expr) break;
+    leadingWheres.push(`| where ${expr}`);
+  }
+
+  if (leadingWheres.length === 0) return base;
+  return joinNplSegments([base, ...leadingWheres]);
+}
+
+/**
+ * Sanitize a value for inclusion inside a single-quoted nPL string literal
+ * (`'...'`), doubling backslashes and stripping single quotes / newlines.
+ */
+function escapeSingleQuotedValue(value: string): string {
+  let out = '';
+  for (const ch of value.replace(/\\/g, '\\\\')) {
+    if (ch === "'" || ch === '\n' || ch === '\r') continue;
+    out += ch;
+  }
+  return out;
+}
+
+function sanitizeRelationalTemplateVar(value: string): string {
+  return value.replace(/["'|]/g, '').replace(/\s+/g, '');
+}
+
+const TEMPLATE_VAR_CLAUSE_RE =
+  /^([A-Za-z_][\w.]*)(\s*(?:!=|>=|<=|=|>|<)\s*)\$([A-Za-z_]\w*)(?!\w)/;
+const TEMPLATE_BARE_VAR_RE = /^\$([A-Za-z_]\w*)(?!\w)/;
+
+/**
+ * Apply a custom drilldown template, expanding `$value`, `$field`, AND defined
+ * dashboard `$variables` in a **single left-to-right pass** over the original
+ * template so substituted values are never re-scanned (e.g. a dashboard variable
+ * whose value is `"$value"` stays literal `"$value"` instead of being expanded
+ * into the clicked cell value).
+ *
+ * - Inside `"..."` or `'...'`: `$value` is sanitized for that quote delimiter
+ *   (preserving `$field="$value"` templates); dashboard `$variables` stay
+ *   literal (matching `variable-substitution.ts` CONTRACT 5 / DSH3).
+ * - Outside quotes: `$value` is wrapped with {@link nplQuoted}; defined dashboard
+ *   variables follow CONTRACT 5 semantics (`field <op> $var` with empty value
+ *   removes the clause; bare empty `$var` becomes `*`; equality values use
+ *   {@link nplQuoted}).
+ * - `$field` is normalized for safe bare vendor / nPL LHS syntax.
+ * - `value` and `field` are always reserved for the clicked datum even if a
+ *   dashboard defines variables with those names.
  */
 export function applyDrilldownTemplate(
   template: string,
   primary: { field: string; value: string } | undefined,
-  opts: FormatVendorFieldOptions = {},
+  opts: ApplyDrilldownTemplateOptions = {},
 ): string {
   const field = primary?.field
     ? nplFilterFieldRef(vendorFieldQueryName(primary.field, opts))
     : '';
-  const escapedValue = escapeFilterValue(primary?.value ?? '');
-  return template.replace(/\$(value|field)\b/g, (_, token: string) =>
-    token === 'value' ? escapedValue : field,
+  const rawValue = primary?.value ?? '';
+  const escapedDouble = escapeFilterValue(rawValue);
+  const escapedSingle = escapeSingleQuotedValue(rawValue);
+  const quotedValue = nplQuoted(rawValue);
+
+  const rawDefinedNames = opts.definedVariableNames ?? Object.keys(opts.variables ?? {});
+  const definedVars = new Set(
+    rawDefinedNames.filter((name) => name !== 'value' && name !== 'field'),
   );
+  const varValues = opts.variables ?? {};
+
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  let i = 0;
+
+  while (i < template.length) {
+    const ch = template[i];
+
+    if (ch === '"' || ch === "'") {
+      if (quote === ch) quote = null;
+      else if (quote === null) quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Outside quotes: match `field <op> $var` for defined dashboard variables
+    // (excluding reserved `$value` / `$field`) at a clean token boundary.
+    if (
+      quote === null &&
+      definedVars.size > 0 &&
+      (i === 0 || !/[A-Za-z0-9_.]/.test(template[i - 1]))
+    ) {
+      const clauseMatch = TEMPLATE_VAR_CLAUSE_RE.exec(template.slice(i));
+      if (clauseMatch && definedVars.has(clauseMatch[3])) {
+        const [, fieldStr, opStr, varName] = clauseMatch;
+        const val = varValues[varName] ?? '';
+        const nextIdx = i + clauseMatch[0].length;
+        if (val === '') {
+          // Empty dashboard variable drops the clause cleanly without leaving
+          // double horizontal spaces.
+          if (out.endsWith(' ') && template[nextIdx] === ' ') {
+            i = nextIdx + 1;
+          } else {
+            i = nextIdx;
+          }
+          continue;
+        }
+        const trimmedOp = opStr.trim();
+        out +=
+          trimmedOp === '=' || trimmedOp === '!='
+            ? `${fieldStr}${opStr}${nplQuoted(val)}`
+            : `${fieldStr}${opStr}${sanitizeRelationalTemplateVar(val)}`;
+        i = nextIdx;
+        continue;
+      }
+    }
+
+    if (ch === '$') {
+      if (
+        template.startsWith('$value', i) &&
+        (i + 6 >= template.length || !/\w/.test(template[i + 6]))
+      ) {
+        if (quote === '"') out += escapedDouble;
+        else if (quote === "'") out += escapedSingle;
+        else out += quotedValue;
+        i += 6;
+        continue;
+      }
+      if (
+        template.startsWith('$field', i) &&
+        (i + 6 >= template.length || !/\w/.test(template[i + 6]))
+      ) {
+        out += field;
+        i += 6;
+        continue;
+      }
+      if (quote === null && definedVars.size > 0) {
+        const bareMatch = TEMPLATE_BARE_VAR_RE.exec(template.slice(i));
+        if (bareMatch && definedVars.has(bareMatch[1])) {
+          const val = varValues[bareMatch[1]] ?? '';
+          out += val === '' ? '*' : nplQuoted(val);
+          i += bareMatch[0].length;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out.trim();
 }
 
 /**
@@ -257,15 +467,31 @@ export function buildSearchUrl(
     knownSchemaFields: opts.knownSchemaFields,
   };
 
+  // Split any leading `| where ...` stages carried in `opts.baseQuery` so
+  // clicked filters are always appended to the pre-pipe base search, and the
+  // `| where` stages stay cleanly after the base search (valid nPL syntax).
+  const baseSearchPart = opts.baseQuery ? getBaseSearch(opts.baseQuery) : '';
+  const basePipePart = opts.baseQuery ? getPipeCommands(opts.baseQuery) : '';
+
   let query: string;
   if (opts.template && opts.template.trim()) {
-    const templated = applyDrilldownTemplate(opts.template, filters[0], vendorOpts);
-    query = opts.baseQuery ? appendBaseSearchFilter(opts.baseQuery, templated) : templated;
+    const templated = applyDrilldownTemplate(opts.template, filters[0], {
+      ...vendorOpts,
+      variables: opts.variables,
+      definedVariableNames: opts.definedVariableNames,
+    });
+    const templateBase = getBaseSearch(templated);
+    const templatePipes = getPipeCommands(templated);
+    const combinedBase = baseSearchPart
+      ? appendBaseSearchFilter(baseSearchPart, templateBase)
+      : templateBase;
+    query = joinNplSegments([combinedBase, basePipePart, templatePipes]);
   } else {
     const filterQuery = constructFilterQuery(filters, vendorOpts);
-    query = opts.baseQuery
-      ? appendBaseSearchFilter(opts.baseQuery, filterQuery)
+    const combinedBase = baseSearchPart
+      ? appendBaseSearchFilter(baseSearchPart, filterQuery)
       : filterQuery;
+    query = joinNplSegments([combinedBase, basePipePart]);
   }
 
   if (query) {
@@ -288,6 +514,7 @@ export function buildSearchUrl(
 export default {
   extractGroupingFields,
   buildDrilldownContext,
+  extractDrilldownBaseQuery,
   escapeFilterValue,
   constructFilterQuery,
   applyDrilldownTemplate,

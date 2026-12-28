@@ -6,9 +6,10 @@
  * `AuditDrawer`.
  */
 
-import { useEffect, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Clock, X, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
+import { DetailSheet } from '@/components/ui/detail-sheet';
 import { cn } from '@/lib/utils';
 import { useRecentAuditChanges } from '@/hooks/use-api';
 import { useAuth } from '@/contexts/AuthContext';
@@ -103,18 +104,6 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
   const { data, loading, error } = useRecentAuditChanges(query, { skip: !open || !canReadAudit });
   const entries = data?.logs ?? [];
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   const resolveClickableTarget = (entry: AuditLogEntry): string | null => {
     const target = targetForEntry(entry);
     if (!target) return null;
@@ -128,40 +117,33 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
     return target.href;
   };
 
-  if (!open) return null;
-
   return (
-    <>
-      {/* Scrim — sits over the body grid cell only, not the rail */}
-      <div className="absolute inset-0 z-40 bg-black/30" onClick={onClose} />
-
-      {/* Drawer */}
-      <aside
-        className="absolute top-[42px] right-0 bottom-[22px] w-full max-w-[380px] z-50 border-l border-border flex flex-col"
-        style={{ background: 'var(--panel)' }}
-        aria-label="Recent configuration changes"
-      >
-        <div className="h-10 px-3 flex items-center gap-2 border-b border-border shrink-0">
-          <Clock className="w-[13px] h-[13px] text-muted-foreground" />
-          <span className="text-[12px] font-medium text-foreground">Recent configuration changes</span>
-          <span className="ml-auto text-[10.5px] text-muted-foreground">last 50</span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            title="Close"
-            className="ml-1 w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-          >
-            <X className="w-[12px] h-[12px]" />
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto scrollbar-thin">
+    <DetailSheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      size="sm"
+      title="Recent configuration changes"
+      meta="Last 50"
+      metaFont="sans"
+      data-testid="recent-changes-drawer"
+      bodyClassName="p-0"
+      footer={
+        <button
+          type="button"
+          onClick={() => { navigate('/settings/audit'); onClose(); }}
+          className="mr-auto flex items-center gap-1 text-[12px] text-muted-foreground hover:text-foreground"
+        >
+          View full audit log <ChevronRight className="h-3 w-3" strokeWidth={1.5} />
+        </button>
+      }
+    >
           {loading && entries.length === 0 && (
-            <div className="px-3 py-6 text-center text-[11.5px] text-muted-foreground">Loading…</div>
+            <div className="px-6 py-6 text-center text-[11.5px] text-muted-foreground">Loading…</div>
           )}
           {error && (
-            <div role="alert" className="px-3 py-6 text-center text-[11.5px] text-destructive">
+            <div role="alert" className="px-6 py-6 text-center text-[11.5px] text-destructive">
               Couldn't load audit log.{' '}
               {error instanceof Error
                 ? error.message
@@ -171,7 +153,7 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
             </div>
           )}
           {!loading && !error && entries.length === 0 && (
-            <div className="px-3 py-6 text-center text-[11.5px] text-muted-foreground">
+            <div className="px-6 py-6 text-center text-[11.5px] text-muted-foreground">
               No recent changes.
             </div>
           )}
@@ -180,7 +162,7 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
             const target = resolveClickableTarget(ev);
             const tone = toneFor(ev);
             const detail = ev.message
-              || (ev.resource_name ? `${ev.action || 'changed'} · ${ev.resource_name}` : ev.action || '');
+              || (ev.resource_name ? `${ev.action || 'changed'}: ${ev.resource_name}` : ev.action || '');
             return (
               <button
                 key={ev.id}
@@ -188,20 +170,20 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
                 onClick={() => { if (target) { navigate(target); onClose(); } }}
                 data-testid={isBlockedSummary ? 'drawer-blocked-summary' : undefined}
                 className={cn(
-                  'w-full text-left px-3 py-2.5 border-b border-border transition-colors',
-                  target ? 'hover:bg-foreground/[0.03] cursor-pointer' : 'cursor-default opacity-90',
+                  'w-full text-left px-6 py-2.5 border-b border-border/60 transition-colors',
+                  target ? 'hover:bg-card/50 cursor-pointer' : 'cursor-default opacity-90',
                 )}
               >
                 <div className="flex items-center gap-2">
                   <span className={cn(
                     'w-1.5 h-1.5 rounded-full shrink-0',
-                    tone === 'good' && 'bg-emerald-600 dark:bg-emerald-500',
-                    tone === 'warn' && 'bg-amber-600 dark:bg-amber-500',
-                    tone === 'danger' && 'bg-red-600 dark:bg-red-500',
+                    tone === 'good' && 'bg-success',
+                    tone === 'warn' && 'bg-warning',
+                    tone === 'danger' && 'bg-destructive',
                     tone === 'neutral' && 'bg-muted-foreground',
                   )} />
                   <span
-                    className="font-mono text-[10px] text-muted-foreground/80 tabular-nums shrink-0"
+                    className="font-mono text-[11px] text-muted-foreground/80 tabular-nums shrink-0"
                     title={formatUTC(ev.timestamp)}
                   >
                     {relativeAge(ev.timestamp)}
@@ -211,20 +193,20 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
                       <span className="text-[11px] font-medium text-foreground truncate">
                         {detail}
                       </span>
-                      <span className="ml-auto text-[10.5px] text-muted-foreground uppercase tracking-wider shrink-0">
+                      <span className="ml-auto text-[11px] text-muted-foreground shrink-0">
                         Audit log
                       </span>
                     </>
                   ) : (
                     <>
-                      <span className="font-mono text-[10.5px] text-foreground/80 truncate">
+                      <span className="font-mono text-[11px] text-foreground/80 truncate">
                         {ev.api_key_name || ev.api_key_id ? auditActorLabel(ev) : ev.user_name || (ev.user_id ? ev.user_id.replace(/^user_/, '').slice(0, 8) : 'system')}
                       </span>
-                      <span className="text-[10.5px] text-muted-foreground shrink-0">
+                      <span className="text-[11px] text-muted-foreground shrink-0">
                         {ev.action || ''}
                       </span>
                       {ev.resource_type && (
-                        <span className="ml-auto text-[10.5px] text-foreground uppercase tracking-wider shrink-0">
+                        <span className="ml-auto text-[11px] text-foreground shrink-0">
                           {ev.resource_type.replace(/_/g, ' ')}
                         </span>
                       )}
@@ -237,17 +219,6 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
               </button>
             );
           })}
-        </div>
-
-        <div className="shrink-0 h-8 px-3 border-t border-border flex items-center">
-          <button
-            onClick={() => { navigate('/settings/audit'); onClose(); }}
-            className="text-[11px] text-muted-foreground hover:text-foreground flex items-center gap-1"
-          >
-            View full audit log <ChevronRight className="w-[10px] h-[10px]" />
-          </button>
-        </div>
-      </aside>
-    </>
+    </DetailSheet>
   );
 }

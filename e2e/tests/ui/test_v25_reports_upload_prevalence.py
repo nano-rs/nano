@@ -254,8 +254,8 @@ def test_v25_retro_hunt_new_author_and_cleanup(
             uilib.field({"testid": "retro-hunt-lookback"}, "14"),
             uilib.field({"testid": "retro-hunt-max-indicators"}, "100"),
         )
-        page.select_native({"testid": "retro-hunt-severity"}, "medium")
-        page.select_native({"testid": "retro-hunt-mode"}, "live")
+        page.choose({"testid": "retro-hunt-severity"}, "Medium")
+        page.choose({"testid": "retro-hunt-mode"}, "Live (no alerts)")
 
         page.click({"role": "button", "name": "Create rule"})
         page.wait_url(r"/rules/retro-hunt/[0-9a-f-]+$", timeout_ms=20_000)

@@ -6,8 +6,10 @@ pub mod auto_sort;
 pub mod command_extraction;
 pub mod lookup_boundary;
 pub mod ocsf_action_note;
-pub mod oom_admission;
+pub use nanosiem_query::query_helpers::oom_admission;
 pub mod query_manipulation;
+#[cfg(test)]
+mod lookup_output_tests;
 
 // Re-export commonly used items
 pub use command_extraction::{

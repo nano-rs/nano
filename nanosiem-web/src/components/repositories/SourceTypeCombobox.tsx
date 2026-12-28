@@ -4,18 +4,9 @@
 // a "suggested" badge for the recommended target. Reused by the per-rule
 // preview pane and the bulk-import drawer.
 
-import { useState } from 'react';
-import { Check, ChevronsUpDown } from 'lucide-react';
+import { ChevronsUpDown } from 'lucide-react';
+import { Combobox } from '@/components/ui/combobox';
 import { cn } from '@/lib/utils';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from '@/components/ui/command';
 
 interface Props {
   value: string;
@@ -45,103 +36,66 @@ export function SourceTypeCombobox({
   size = 'md',
   overridden,
 }: Props) {
-  const [open, setOpen] = useState(false);
   const display = value === '__skip__' ? 'Skip (keep original)' : value;
-  const heightCls = size === 'sm' ? 'h-[22px]' : 'h-[26px]';
+  const heightCls = size === 'sm' ? 'h-7 text-[12px]' : 'h-8 text-[12.5px]';
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
+    <Combobox
+      value={value}
+      onSelect={onSelect}
+      label="Source types"
+      searchPlaceholder="Search source types..."
+      empty="No source types found."
+      contentClassName="w-[260px]"
+      groups={[
+        {
+          options: [
+            ...(allowSkip
+              ? [
+                  {
+                    value: '__skip__',
+                    label: <span className="text-muted-foreground">Skip (keep original)</span>,
+                  },
+                ]
+              : []),
+            ...sourceTypes.map((s) => ({
+              value: s,
+              label: (
+                <>
+                  <span className="truncate font-mono">{s}</span>
+                  {suggestedType === s && (
+                    <span className="ml-auto text-[11px] text-success">Suggested</span>
+                  )}
+                </>
+              ),
+            })),
+          ],
+        },
+      ]}
+      trigger={() => (
         <button
           type="button"
-          role="combobox"
-          aria-expanded={open}
           className={cn(
-            'inline-flex items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] font-mono focus:outline-none focus:border-primary',
+            'inline-flex items-center justify-between gap-1.5 rounded-md border px-2.5 font-mono transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             heightCls,
             overridden
-              ? 'border-warning/50 bg-warning/10 text-warning ring-1 ring-warning/20 hover:bg-warning/15'
-              : 'border-border bg-card text-foreground/80 hover:border-border/80 hover:bg-muted/40',
-            !value && 'text-muted-foreground',
+              ? 'border-warning/50 bg-warning/10 text-warning hover:bg-warning/15'
+              : 'border-input-border bg-background text-foreground hover:bg-card/60',
+            !value && 'text-muted-foreground font-sans',
             className,
           )}
         >
           <span className="truncate flex items-center gap-1.5">
             {value ? display : placeholder}
             {overridden && (
-              <span
-                className={cn(
-                  'shrink-0 rounded font-mono uppercase tracking-wider border',
-                  size === 'sm'
-                    ? 'text-[8.5px] px-1 leading-[10px] py-px'
-                    : 'text-[9px] px-1 leading-[12px] py-px',
-                  'border-warning/50 text-warning bg-warning/10',
-                )}
-              >
-                custom
+              <span className="shrink-0 font-sans text-[11px] font-medium text-warning">
+                (custom)
               </span>
             )}
           </span>
-          <ChevronsUpDown className="w-[11px] h-[11px] shrink-0 opacity-50" strokeWidth={1.5} />
+          <ChevronsUpDown className="w-3.5 h-3.5 shrink-0 opacity-60" strokeWidth={1.5} aria-hidden="true" />
         </button>
-      </PopoverTrigger>
-      <PopoverContent className="w-[260px] p-0" align="start">
-        <Command>
-          <CommandInput
-            placeholder="Search source types…"
-            className="h-8 text-[11.5px]"
-          />
-          <CommandList>
-            <CommandEmpty className="py-3 text-[11.5px] text-muted-foreground">
-              No source types found.
-            </CommandEmpty>
-            <CommandGroup>
-              {allowSkip && (
-                <CommandItem
-                  value="__skip__"
-                  onSelect={() => {
-                    onSelect('__skip__');
-                    setOpen(false);
-                  }}
-                  className="text-[11.5px] text-muted-foreground"
-                >
-                  <Check
-                    className={cn(
-                      'mr-1.5 h-3 w-3',
-                      value === '__skip__' ? 'opacity-100' : 'opacity-0',
-                    )}
-                  />
-                  Skip (keep original)
-                </CommandItem>
-              )}
-              {sourceTypes.map((s) => (
-                <CommandItem
-                  key={s}
-                  value={s}
-                  onSelect={() => {
-                    onSelect(s);
-                    setOpen(false);
-                  }}
-                  className="text-[11.5px] font-mono"
-                >
-                  <Check
-                    className={cn(
-                      'mr-1.5 h-3 w-3',
-                      value === s ? 'opacity-100' : 'opacity-0',
-                    )}
-                  />
-                  {s}
-                  {suggestedType === s && (
-                    <span className="ml-auto text-[9.5px] text-success/80 font-mono uppercase tracking-wider">
-                      suggested
-                    </span>
-                  )}
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
+      )}
+    />
   );
 }

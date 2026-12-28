@@ -55,13 +55,8 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/rules/retro-hunt/new', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'New retro-hunt' }] },
   { path: '/rules/retro-hunt/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'Retro-hunt' }] },
   { path: '/rules/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'Repositories' }] },
-  // Playbooks (unified under Automation)
-  { path: '/playbooks', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks' }], capability: 'playbooks' },
-  { path: '/automation/playbooks', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks' }], capability: 'playbooks' },
-  { path: '/playbooks/new', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'New playbook' }], capability: 'playbooks' },
-  { path: '/playbooks/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'Repositories' }], capability: 'playbooks' },
-  { path: '/rules/tuning', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'AI Tuning' }], capability: 'aiTuning' },
-  { path: '/rules/tuning/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'AI Tuning', href: '/rules/tuning' }, { label: ':dynamic' }], capability: 'aiTuning' },
+  { path: '/rules/tuning', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'pivt Tuning' }], capability: 'aiTuning' },
+  { path: '/rules/tuning/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'pivt Tuning', href: '/rules/tuning' }, { label: ':dynamic' }], capability: 'aiTuning' },
   // NAN-5850: hunt-proposed rules, under Detections beside AI Tuning.
   { path: '/rules/ideas', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'Rule ideas' }], capability: 'hunts' },
 
@@ -128,6 +123,7 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
 
   // Ingestion
   { path: '/ingestion/log-sources', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources' }] },
+  { path: '/ingestion/log-sources/connect', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Connect a source' }] },
   { path: '/ingestion/log-sources/new', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Add source' }] },
   { path: '/ingestion/log-sources/wizard', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Add source' }] },
   { path: '/ingestion/log-sources/credentials', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Credentials' }] },

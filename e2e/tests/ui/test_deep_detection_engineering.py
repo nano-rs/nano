@@ -192,6 +192,18 @@ def test_author_validate_test_lifecycle_mitre_and_matches(
         )
         api_test = expect(client.api.post("/api/rules/test", json={"query": query, "time_range": time_range(60)}), 200)
         assert int(shown[1][0].replace(",", "")) == api_test["total_matches"] == 3, (shown, api_test.get("total_matches"))
+        # NAN-6189: Grouped matches view is default, OCSF detail section renders cleanly,
+        # and toggling Grouped <-> Events + Raw JSON works without breaking selection.
+        assert page.attr({"testid": "test-view-grouped"}, "aria-pressed") == "true"
+        page.wait_for({"testid": "test-event-group"})
+        assert page.count({"testid": "test-event-group"}) >= 1
+        page.wait_for({"testid": "test-detail-ocsf-section"})
+        page.click({"testid": "test-raw-json-toggle"})
+        page.wait_attr({"testid": "test-raw-json-toggle"}, "aria-expanded", "true")
+        page.click({"testid": "test-view-events"})
+        page.wait_attr({"testid": "test-view-events"}, "aria-pressed", "true")
+        page.click({"testid": "test-view-grouped"})
+        page.wait_attr({"testid": "test-view-grouped"}, "aria-pressed", "true")
         page.screenshot("deep-rule-test-drawer.png", full_page=False)
         page.click({"role": "button", "name": "Close test drawer", "exact": True})
         timeline.step("tested", ui=shown[1][0], api=api_test["total_matches"])
@@ -337,7 +349,7 @@ def test_automated_folder_convention_and_move(
         page.goto(f"/rules/editor/{rule_id}")
         page.wait_text(name, exact=False, timeout_ms=30_000)
         rail = {"testid": "rule-editor-rail"}
-        page.fill(uilib.field({"placeholder": "filter rules…", "within": rail}, name))
+        page.fill(uilib.field({"placeholder": "Filter rules…", "within": rail}, name))
         page.wait_text("Automated", exact=False)
         assert page.count({"text": name, "exact": False, "within": rail}) >= 1
         page.screenshot("deep-folder-automated.png", full_page=False)
@@ -415,7 +427,7 @@ def test_mitre_coverage_shows_staging_rules_in_review(
     stack: Stack, nano: Nano, mark: str, ui: uilib.Driver, artifact_dir, timeline, rule_cleanup
 ) -> None:
     """The coverage panel groups rules by mode (Alerting / Live / Staging /
-    Paused); a staging rule mapped to a technique shows "Staging · 1" there,
+    Paused); a staging rule mapped to a technique shows "Staging 1" there,
     its cell reads D = review, and it is not live coverage."""
     # A fresh stack installs the ATT&CK catalog after boot; until then the
     # coverage API lists no techniques at all (this failed as `{}` when the
@@ -435,9 +447,9 @@ def test_mitre_coverage_shows_staging_rules_in_review(
         text = " ".join(persona.page.texts({"role": "dialog", "name": f"Technique {technique}", "exact": True}))
         persona.page.screenshot("mitre-review-staging.png", full_page=False)
         timeline.step("staging rule on the coverage page", sheet=text[:200])
-        # The panel groups rules by mode (NAN-5850): "Staging · 1", and the
+        # The panel groups rules by mode (NAN-5850): "Staging 1", and the
         # staging rule does not count as live.
-        review = re.search(r"(?i)staging · (\d+)", text)
+        review = re.search(r"(?i)staging (\d+)", text)
         assert review, f"the technique panel has no Staging group: {text[:300]}"
         assert name in text and review.group(1) == "1", \
             f"technique panel: rule listed={name in text}, {review.group(0)}"

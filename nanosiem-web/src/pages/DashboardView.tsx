@@ -19,6 +19,7 @@ import { ScheduleReportDialog } from '@/components/reports/ScheduleReportDialog'
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { GridLayout, Panel, VisualizationRenderer, DashboardEditor, buildSearchUrl, VariableControls, DashboardShareDialog, ObsMetricWidget, metricSeriesToRows } from '@/components/dashboard';
+import { extractDrilldownBaseQuery } from '@/components/dashboard/drilldown';
 import type { PanelDataState, DrilldownPayload } from '@/components/dashboard/Panel';
 import { substituteVariables as substituteQueryVariables } from '@/components/dashboard/variable-substitution';
 import {
@@ -26,7 +27,6 @@ import {
   CircleAlert,
   Clock,
   Download,
-  LayoutDashboard,
   MoreHorizontal,
   Pencil,
   RefreshCw,
@@ -35,13 +35,6 @@ import {
   Shield,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -71,6 +64,8 @@ import { usePivtPage } from '@/contexts/pivt-page';
 import { dashboardEditActions, dashboardSummary, dashboardViewActions, summarizeRows as summarizeRowsForPivt } from './dashboards/dashboardsPivt';
 import { searchPivotAction } from './alerts/alertsPivt';
 import { isDashboardConflictError } from '@/lib/api/dashboards';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 
 type AutoRefreshInterval = '30s' | '1m' | '5m' | '15m' | 'off';
 
@@ -102,27 +97,6 @@ function resolvePanelCustomRange(
     return toApiTimeRange(hydrateDashboardTimeRange(cr));
   }
   return cr;
-}
-
-// DSH27: the panel's pre-aggregation search stages — everything before the first
-// top-level pipe (the aggregation command). Quote-aware so a literal '|' inside a
-// quoted value isn't treated as a stage boundary. Preserves the panel's own scope
-// (e.g. `source_type="firewall" error`) when drilling down.
-function extractBaseQuery(resolvedQuery: string): string {
-  let inQuote: string | null = null;
-  for (let i = 0; i < resolvedQuery.length; i++) {
-    const ch = resolvedQuery[i];
-    if (inQuote) {
-      if (ch === inQuote) inQuote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      continue;
-    }
-    if (ch === '|') return resolvedQuery.slice(0, i).trim();
-  }
-  return resolvedQuery.trim();
 }
 
 const AUTO_REFRESH_OPTIONS: { value: AutoRefreshInterval; label: string; ms: number | null }[] = [
@@ -369,18 +343,62 @@ export function DashboardView() {
     }
   }, [id, dashboard?.name, exportDashboard, toast]);
 
-  // Substitute variables via the SHARED module (CONTRACT 5) — quote-aware, only
-  // touches DEFINED names, quotes/escapes per nPL, unified empty-value semantics.
-  const substituteVariables = useCallback((query: string): string => {
+  // Build the resolved variable map (`values[name] ?? defaultValue ?? ''`).
+  const resolveVariableValuesMap = useCallback((): Record<string, string> | undefined => {
     const variables = dashboard?.layout?.variables;
-    if (!Array.isArray(variables) || variables.length === 0) return query;
-
-    const definedNames = variables.map(v => v.name);
+    if (!Array.isArray(variables) || variables.length === 0) return undefined;
     const values: Record<string, string> = {};
     for (const variable of variables) {
       values[variable.name] = variableValues[variable.name] ?? variable.defaultValue ?? '';
     }
-    return substituteQueryVariables(query, values, definedNames);
+    return values;
+  }, [dashboard?.layout?.variables, variableValues]);
+  const resolveVariableValuesMapRef = useRef(resolveVariableValuesMap);
+  useEffect(() => {
+    resolveVariableValuesMapRef.current = resolveVariableValuesMap;
+  }, [resolveVariableValuesMap]);
+
+  // Substitute variables via the SHARED module (CONTRACT 5) — quote-aware, only
+  // touches DEFINED names, quotes/escapes per target query mode (nPL vs SQL)
+  // and SQL dialect (`duckdb` on nano/spool vs `clickhouse`), and applies
+  // boolean-safe empty-value semantics for nPL.
+  const substituteVariables = useCallback((query: string, queryMode: 'piped' | 'sql' = 'piped'): string => {
+    const values = resolveVariableValuesMap();
+    if (!values) return query;
+    const sqlDialect = storageEngineRef.current === 'nanostore' ? 'duckdb' : 'clickhouse';
+    return substituteQueryVariables(query, values, Object.keys(values), queryMode, sqlDialect);
+  }, [resolveVariableValuesMap]);
+
+  // P0-5: memoize the resolved API time range passed to VariableControls so
+  // unrelated DashboardView re-renders (e.g. panels finishing load) don't mint
+  // a fresh `new Date()` object and re-trigger every query variable.
+  const timeRangeStartMs = timeRange.start?.getTime();
+  const timeRangeEndMs = timeRange.end?.getTime();
+  const variableTimeRange = useMemo(
+    () => toApiTimeRange(timeRange),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [timeRange.type, timeRange.preset, timeRangeStartMs, timeRangeEndMs, timeRange.refreshedAt],
+  );
+
+  // Resolved dashboard variable values & defined names (excluding reserved
+  // `$value`/`$field`) for single-pass drilldown template expansion.
+  const drilldownVariables = useMemo(() => {
+    const vars = dashboard?.layout?.variables;
+    if (!Array.isArray(vars) || vars.length === 0) {
+      return { values: undefined, definedNames: undefined };
+    }
+    const definedNames = vars
+      .map(v => v.name)
+      .filter(name => name !== 'value' && name !== 'field');
+    if (definedNames.length === 0) {
+      return { values: undefined, definedNames: undefined };
+    }
+    const values: Record<string, string> = {};
+    for (const variable of vars) {
+      if (variable.name === 'value' || variable.name === 'field') continue;
+      values[variable.name] = variableValues[variable.name] ?? variable.defaultValue ?? '';
+    }
+    return { values, definedNames };
   }, [dashboard?.layout?.variables, variableValues]);
 
   // DSH5: keep the latest time range + substitution fn in refs so a fetch that
@@ -462,13 +480,24 @@ export function DashboardView() {
       }
 
       // Substitute variables client-side (CONTRACT 5) with the CURRENT values
-      // (via ref, so a post-change reload uses current selections).
-      const substitutedQuery = substituteVariablesRef.current(panel.query);
+      // (via ref, so a post-change reload uses current selections), respecting
+      // panel queryMode (`piped` nPL vs `sql`) and active SQL dialect. If SQL
+      // mode fires before deployment flags hydrate (`storageEngine === undefined`),
+      // defer SQL substitution to the server (which always knows its engine).
+      const deferSqlToServer =
+        panel.queryMode === 'sql' && storageEngineRef.current === undefined;
+      const deferredVariables = deferSqlToServer
+        ? resolveVariableValuesMapRef.current()
+        : undefined;
+      const substitutedQuery = deferSqlToServer
+        ? panel.query
+        : substituteVariablesRef.current(panel.query, panel.queryMode);
 
       const response = await executePanelQuery({
         query: substitutedQuery,
         query_mode: panel.queryMode,
         time_range: effectiveTimeRange,
+        variables: deferredVariables,
         bypass_cache: bypassCache,
       });
       if (isStale()) return; // DSH5: superseded — discard this response
@@ -599,7 +628,7 @@ export function DashboardView() {
     const resolvedQueries = new Map<string, string>();
     for (const panel of eligible) {
       inFlightPanels.current.add(panel.id);
-      resolvedQueries.set(panel.id, substituteVariablesRef.current(panel.query));
+      resolvedQueries.set(panel.id, substituteVariablesRef.current(panel.query, panel.queryMode));
     }
 
     setPanelData(prev => {
@@ -823,10 +852,20 @@ export function DashboardView() {
     setVariableValues(defaults);
 
     if (!dashboard?.panels) return;
-    // NAN-1183: reset lazy-load tracking when switching dashboards in place
-    // (same component instance, new id) so stale visibility / epoch state from
-    // the previous dashboard can't suppress or stale-gate the new one's panels.
-    visiblePanelIds.current.clear();
+    // Clear stale panelData across dashboard switches so previous dashboard
+    // results never leak into `lastUpdated`, shared panel IDs, or the IO safety net.
+    panelDataRef.current = new Map();
+    setPanelData(new Map());
+
+    // NAN-1183: prune visibility tracking to panels belonging to THIS dashboard
+    // (never wiping already-reported visible panels of the current dashboard,
+    // which used to make `autoRun` a no-op until the 1.5s fallback timer).
+    const currentPanelIds = new Set(dashboard.panels.map(p => p.id));
+    for (const pid of visiblePanelIds.current) {
+      if (!currentPanelIds.has(pid)) {
+        visiblePanelIds.current.delete(pid);
+      }
+    }
     inFlightPanels.current.clear();
     pendingReload.current.clear();
     loadedEpoch.current.clear();
@@ -836,22 +875,32 @@ export function DashboardView() {
     bypassCacheEpochRef.current = null;
     setIsRefreshing(false);
     const shouldAutoRun = dashboard?.layout?.autoRun === true;
-    setHasRunOnce(shouldAutoRun);
-    if (shouldAutoRun) {
-      refreshAllPanels();
+    // Sync ref downward immediately when moving to a non-autoRun dashboard so
+    // the refresh effect below never fires stale queries on the same commit.
+    // For autoRun=true, let `hasRunOnce` commit so Effect 2 runs the full
+    // KPI-first batch once without bypassing batching via individual IO callbacks.
+    if (!shouldAutoRun) {
+      hasRunOnceRef.current = false;
     }
+    setHasRunOnce(shouldAutoRun);
+    // Deliberately keyed only on dashboard id + edit mode so metadata refetches
+    // of the same dashboard never clear panel state or reset user variable picks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dashboard?.id, isEditMode]);
 
-  // Refresh when time range or variables change — but only AFTER the user has
-  // already triggered an initial run (or autoRun is on). Without this guard,
-  // hydrating the time range or seeding variable defaults would fire panels
-  // before the user clicks Run, defeating NAN-711.
+  // Refresh when dashboard, time range, variables, or `hasRunOnce` change —
+  // only AFTER the user has triggered an initial run (or autoRun is enabled).
+  // Without this guard, hydrating the time range or seeding variable defaults
+  // would fire panels before the user clicks Run, defeating NAN-711.
   useEffect(() => {
-    if (!hasRunOnce) return;
+    if (!hasRunOnce || !hasRunOnceRef.current) return;
     if (dashboard?.panels && dashboard.panels.length > 0 && !isEditMode) {
       refreshAllPanels();
     }
-  }, [timeRange, substituteVariables, isEditMode, hasRunOnce]);
+    // `refreshAllPanels` and `dashboard.panels` intentionally omitted so panel
+    // identity churn from metadata refetches doesn't trigger extra full reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboard?.id, timeRange, substituteVariables, isEditMode, hasRunOnce]);
 
   // Auto-refresh setup
   useEffect(() => {
@@ -973,12 +1022,15 @@ export function DashboardView() {
   }, [editorDirty, handleExitEditMode]);
 
   // Handle drilldown navigation → Search. DSH26/DSH27 (CONTRACT 3): carry the
-  // panel's pre-aggregation scope as baseQuery, ALL clicked group-by filters, an
-  // anchored absolute window (the clicked bucket for timecharts, else the panel's
-  // effective window), and the panel's custom drilldown template if set.
+  // panel's pre-aggregation scope (plus leading `| where` filters) as baseQuery,
+  // ALL clicked group-by filters, an anchored absolute window (the clicked bucket
+  // for timecharts, else the panel's effective window), and the panel's custom
+  // drilldown template (with dashboard `$variables` substituted) if set.
+  // Disabled on raw SQL and `obs_metric` panels where piped nPL drilldown is invalid.
   const handleDrilldown = useCallback((panel: PanelConfig, payload: DrilldownPayload) => {
-    const baseQuery =
-      panel.queryMode === 'piped' ? extractBaseQuery(substituteVariables(panel.query)) : undefined;
+    if (panel.queryMode === 'sql' || panel.visualizationType === 'obs_metric') return;
+
+    const baseQuery = extractDrilldownBaseQuery(substituteVariables(panel.query));
 
     const effectiveAbs = panel.timeRangeMode === 'custom' && panel.customTimeRange
       ? resolvePanelCustomRange(panel.customTimeRange, toApiTimeRange(timeRange))
@@ -992,11 +1044,13 @@ export function DashboardView() {
       startTime,
       endTime,
       template: panel.drilldownTemplate,
+      variables: drilldownVariables.values,
+      definedVariableNames: drilldownVariables.definedNames,
       isOcsf,
       knownSchemaFields,
     });
     navigate(searchUrl);
-  }, [navigate, timeRange, substituteVariables, isOcsf, knownSchemaFields]);
+  }, [navigate, timeRange, substituteVariables, drilldownVariables, isOcsf, knownSchemaFields]);
 
   // NAN-5595: pivt knows this dashboard and what its panels show now (query
   // output: fenced server-side), can set the window / variables, and can add
@@ -1091,29 +1145,25 @@ export function DashboardView() {
   if (loading) {
     return (
       <div className="p-8 flex items-center justify-center min-h-[400px]">
-        <LoadingIcon className="w-6 h-6 text-primary" />
+        <LoadingIcon variant="stripes" className="w-6 h-6 text-primary" />
       </div>
     );
   }
 
   if (error || !dashboard) {
     return (
-      <div className="p-4">
-        <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4">
-          <div className="flex items-center gap-2.5">
-            <CircleAlert className="w-[14px] h-[14px] text-destructive" strokeWidth={1.5} />
-            <p className="text-[12.5px] text-destructive">
-              {error?.message || 'Dashboard not found'}
-            </p>
-          </div>
-          <Button
-            size="sm"
-            className="h-[28px] mt-3"
-            onClick={() => navigate('/dashboards')}
-          >
-            Back to Dashboards
-          </Button>
-        </div>
+      <div className="w-full px-6 pt-5 pb-6">
+        <Notice
+          tone="danger"
+          icon={<CircleAlert className="w-[14px] h-[14px]" strokeWidth={1.5} />}
+          actions={
+            <Button variant="outline" size="sm" className="h-8" onClick={() => navigate('/dashboards')}>
+              Back to dashboards
+            </Button>
+          }
+        >
+          {error?.message || 'Dashboard not found'}
+        </Notice>
       </div>
     );
   }
@@ -1122,12 +1172,12 @@ export function DashboardView() {
   // back button at redesign density.
   if (isEditMode && canSaveDashboard) {
     return (
-      <div className="p-4">
+      <div className="w-full px-6 pt-5 pb-6">
         <div className="mb-3">
           <Button
             variant="ghost"
             size="sm"
-            className="h-[26px] text-muted-foreground hover:text-primary"
+            className="h-8 text-muted-foreground hover:text-primary"
             onClick={handleEditBack}
           >
             <ArrowLeft className="w-[12px] h-[12px]" />
@@ -1162,22 +1212,22 @@ export function DashboardView() {
   // View mode — NOC layout per design-ref/noc-dash.html (header → toolbar → grid)
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      {/* Board header (46px) — back, name + folder + panel count + live, share/edit */}
-      <div className="h-[46px] shrink-0 border-b border-border px-4 flex items-center gap-3 bg-card/40">
+      {/* Board header — wraps cleanly on narrower viewports so actions never clip */}
+      <div className="min-h-[46px] py-1.5 shrink-0 border-b border-border px-4 flex flex-wrap items-center gap-x-3 gap-y-1.5 bg-card/40">
         <button
           type="button"
           onClick={() => navigate('/dashboards')}
-          className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/[0.05]"
+          className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/[0.05] shrink-0"
           aria-label="Back to dashboards"
         >
           <ArrowLeft className="w-[13px] h-[13px]" />
         </button>
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-[13.5px] font-semibold text-foreground truncate max-w-[400px]">
+        <div className="flex min-w-[180px] flex-1 items-center gap-3">
+          <h1 className="min-w-0 truncate text-[13.5px] font-semibold text-foreground" title={dashboard.name}>
             {dashboard.name}
-          </span>
+          </h1>
           <MetaRow
-            className="gap-x-3 text-[11px] tabular-nums"
+            className="shrink-0 gap-x-3 text-[11px] tabular-nums"
             items={[
               `${dashboard.panels.length} ${dashboard.panels.length === 1 ? 'panel' : 'panels'}`,
               autoRefresh !== 'off' && (
@@ -1189,9 +1239,7 @@ export function DashboardView() {
           />
         </div>
 
-        <span className="flex-1" />
-
-        <div className="[&_button]:h-[28px] [&_button]:text-[12px]">
+        <div className="shrink-0 [&_button]:h-8 [&_button]:text-[12px]">
           <DateTimeRangePicker value={timeRange} onChange={setTimeRange} />
         </div>
 
@@ -1199,13 +1247,13 @@ export function DashboardView() {
           value={autoRefresh}
           onValueChange={v => setAutoRefresh(v as AutoRefreshInterval)}
         >
-          <SelectTrigger data-testid="dashboard-autorefresh" aria-label="Auto-refresh" className="h-[28px] w-[124px] text-[12px] gap-1.5">
+          <SelectTrigger data-testid="dashboard-autorefresh" aria-label="Auto-refresh" className="h-8 w-[124px] text-[12px] gap-1.5">
             <Clock className="w-[12px] h-[12px] text-muted-foreground" />
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             {AUTO_REFRESH_OPTIONS.map(option => (
-              <SelectItem key={option.value} value={option.value} className="text-[12px]">
+              <SelectItem key={option.value} value={option.value}>
                 {option.label}
               </SelectItem>
             ))}
@@ -1219,7 +1267,7 @@ export function DashboardView() {
           data-testid="dashboard-run"
           variant={hasRunOnce ? 'outline' : 'default'}
           size="sm"
-          className="h-[28px] gap-1.5"
+          className="h-8 gap-1.5"
           onClick={() => {
             if (!hasRunOnce) {
               // Transitioning `hasRunOnce` false -> true triggers the effect above
@@ -1236,13 +1284,13 @@ export function DashboardView() {
           {hasRunOnce ? 'Refresh' : 'Run'}
         </Button>
 
-        <Button variant="outline" size="sm" className="h-[28px] gap-1.5" onClick={handleShare}>
+        <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={handleShare}>
           <Share2 className="w-[12px] h-[12px]" />
           Share
         </Button>
 
         {canSaveDashboard && (
-          <Button variant="outline" size="sm" className="h-[28px] gap-1.5" onClick={handleEnterEditMode}>
+          <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={handleEnterEditMode}>
             <Pencil className="w-[12px] h-[12px]" />
             Edit
           </Button>
@@ -1253,7 +1301,7 @@ export function DashboardView() {
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] w-[28px] p-0"
+              className="h-8 w-8 p-0"
               aria-label="More actions"
             >
               <MoreHorizontal className="w-[14px] h-[14px]" />
@@ -1262,8 +1310,7 @@ export function DashboardView() {
           <DropdownMenuContent align="end" className="bg-popover border-border">
             {canSaveDashboard && (
               <DropdownMenuItem
-                onClick={handleOpenSettings}
-                className="text-[12px] cursor-pointer"
+                onClick={handleOpenSettings} className="cursor-pointer"
               >
                 <Settings className="w-[12px] h-[12px] mr-2" />
                 Settings
@@ -1271,24 +1318,21 @@ export function DashboardView() {
             )}
             {(dashboard.is_owner || hasPermission('settings:system')) && (
               <DropdownMenuItem
-                onClick={() => setShareDialogOpen(true)}
-                className="text-[12px] cursor-pointer"
+                onClick={() => setShareDialogOpen(true)} className="cursor-pointer"
               >
                 <Shield className="w-[12px] h-[12px] mr-2" />
                 Permissions
               </DropdownMenuItem>
             )}
             <DropdownMenuItem
-              onClick={handleExport}
-              className="text-[12px] cursor-pointer"
+              onClick={handleExport} className="cursor-pointer"
             >
               <Download className="w-[12px] h-[12px] mr-2" />
               Export as JSON
             </DropdownMenuItem>
             {canScheduleReport && (
             <DropdownMenuItem
-              onClick={() => setScheduleOpen(true)}
-              className="text-[12px] cursor-pointer"
+              onClick={() => setScheduleOpen(true)} className="cursor-pointer"
             >
               <Clock className="w-[12px] h-[12px] mr-2" />
               Schedule report
@@ -1298,8 +1342,7 @@ export function DashboardView() {
               <>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
-                  onClick={handleEnterEditMode}
-                  className="text-[12px] cursor-pointer"
+                  onClick={handleEnterEditMode} className="cursor-pointer"
                 >
                   <Pencil className="w-[12px] h-[12px] mr-2" />
                   Edit dashboard
@@ -1314,13 +1357,11 @@ export function DashboardView() {
       {Array.isArray(dashboard.layout.variables) && dashboard.layout.variables.length > 0 && (
         <div className="shrink-0 border-b border-border bg-card/30 px-4 py-2">
           <VariableControls
+            key={dashboard.id}
             variables={dashboard.layout.variables}
             values={variableValues}
-            onChange={(next) => {
-              setVariableValues(next);
-              if (!hasRunOnce) setHasRunOnce(true);
-            }}
-            timeRange={toApiTimeRange(timeRange)}
+            onChange={setVariableValues}
+            timeRange={variableTimeRange}
             hasRunOnce={hasRunOnce}
           />
         </div>
@@ -1330,10 +1371,9 @@ export function DashboardView() {
       <div ref={setScrollRoot} className="flex-1 min-h-0 overflow-auto">
         {dashboard.panels.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center gap-3 p-10 text-center">
-            <LayoutDashboard className="w-10 h-10 text-muted-foreground/40" />
-            <div className="text-[13px] font-medium text-foreground">No panels yet</div>
+            <div className="text-[12.5px] font-medium text-foreground">No panels yet</div>
             {canSaveDashboard ? (
-              <Button size="sm" className="h-[28px] mt-1" onClick={handleEnterEditMode}>
+              <Button size="sm" className="h-8 mt-1" onClick={handleEnterEditMode}>
                 <Pencil className="w-[12px] h-[12px]" />
                 Edit dashboard
               </Button>
@@ -1348,17 +1388,17 @@ export function DashboardView() {
             {/* panel is empty without making them squint at the toolbar to */}
             {/* find the highlighted Run button. */}
             {!hasRunOnce && (
-              <div className="mb-3 px-3 py-2.5 rounded-md border border-border bg-foreground/[0.02] flex items-center gap-2.5">
-                <RefreshCw className="w-[12px] h-[12px] text-muted-foreground" />
+              <div className="mb-2 px-2 py-1.5">
                 <span className="text-[12px] text-muted-foreground">
                   {/* NAN-5328: only mention variables when the dashboard has some. */}
                   {dashboardHasVariables(dashboard.layout?.variables) ? 'Set your variables and click ' : 'Click '}
-                  <span className="font-mono text-foreground">Run</span> to load
+                  <span className="font-medium text-foreground">Run</span> to load
                   panel data.
                 </span>
               </div>
             )}
             <DashboardGrid
+              key={dashboard.id}
               dashboard={dashboard}
               panelData={panelData}
               onRefreshPanel={loadPanel}
@@ -1373,53 +1413,42 @@ export function DashboardView() {
       </div>
 
       {/* Status bar — compact footer with last-updated stamp */}
-      <div className="shrink-0 h-[24px] border-t border-border px-4 flex items-center gap-4 text-[10.5px] text-muted-foreground bg-card/40">
-        <span className="tabular-nums">
-          {dashboard.panels.length} {dashboard.panels.length === 1 ? 'panel' : 'panels'}
-        </span>
+      <div className="shrink-0 h-[24px] border-t border-border px-4 flex items-center gap-4 text-[11px] text-muted-foreground bg-card/40">
         {lastUpdated && (
           <span className="tabular-nums">Updated {formatRelativeUTC(lastUpdated)}</span>
         )}
-        <span className="flex-1" />
         {dashboard.description && (
-          <span className="truncate max-w-[60%] text-muted-foreground/80">{dashboard.description}</span>
+          <span className="ml-auto min-w-0 truncate" title={dashboard.description}>{dashboard.description}</span>
         )}
       </div>
 
       {/* Settings — right flyout */}
-      <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
-        <SheetContent
-          side="right"
-          className="w-[480px] max-w-[min(480px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
-        >
-          <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-            <Settings className="w-[13px] h-[13px] text-primary" strokeWidth={1.5} />
-            <div className="flex-1 min-w-0">
-              <SectionLabel as="div" className="text-foreground">
-                Dashboard settings
-              </SectionLabel>
-              <div className="text-[11px] text-muted-foreground mt-0.5">
-                Update the name and description.
-              </div>
-            </div>
-          </div>
-          <SheetHeader className="hidden">
-            <SheetTitle>Dashboard settings</SheetTitle>
-            <SheetDescription>Update the dashboard name and description.</SheetDescription>
-          </SheetHeader>
-          <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3">
+      <FormSheet
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        size="sm"
+        title="Dashboard settings"
+        description="Update the name and description."
+        onSubmit={() => void handleSaveSettings()}
+        submitOnEnter={false}
+        submitDisabled={!settingsForm.name.trim()}
+        pending={updatingSettings}
+      >
+          <div className="flex flex-col gap-3">
             <div className="flex flex-col gap-1.5">
-              <SectionLabel as="label">Name</SectionLabel>
+              <SectionLabel as="label" htmlFor="dashboard-settings-name">Name</SectionLabel>
               <Input
+                id="dashboard-settings-name"
                 value={settingsForm.name}
                 onChange={e => setSettingsForm({ ...settingsForm, name: e.target.value })}
                 placeholder="Dashboard name"
-                className="h-[30px] text-[12.5px]"
+                className="h-8 text-[12.5px]"
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <SectionLabel as="label">Description (optional)</SectionLabel>
+              <SectionLabel as="label" htmlFor="dashboard-settings-description">Description (optional)</SectionLabel>
               <Textarea
+                id="dashboard-settings-description"
                 value={settingsForm.description}
                 onChange={e => setSettingsForm({ ...settingsForm, description: e.target.value })}
                 placeholder="Describe this dashboard…"
@@ -1428,22 +1457,7 @@ export function DashboardView() {
               />
             </div>
           </div>
-          <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2 shrink-0">
-            <Button variant="ghost" size="sm" className="h-[28px]" onClick={() => setSettingsOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              className="h-[28px] gap-1.5"
-              onClick={handleSaveSettings}
-              disabled={updatingSettings || !settingsForm.name.trim()}
-            >
-              {updatingSettings && <LoadingIcon className="w-[12px] h-[12px]" />}
-              Save
-            </Button>
-          </div>
-        </SheetContent>
-      </Sheet>
+      </FormSheet>
 
       {/* Share Dialog (component owns its own visuals; left as-is for now) */}
       <DashboardShareDialog
@@ -1519,8 +1533,12 @@ function DashboardGrid({
   const renderPanel = useCallback((panel: PanelConfig) => {
     const data = panelData.get(panel.id);
 
-    // Check if drilldown is enabled for this panel (default to true if not specified)
-    const drilldownEnabled = panel.drilldownEnabled !== false;
+    // Check if drilldown is enabled for this panel (default to true for piped nPL;
+    // disabled for raw SQL and obs_metric where piped nPL drilldown is invalid).
+    const drilldownEnabled =
+      panel.drilldownEnabled !== false &&
+      panel.queryMode !== 'sql' &&
+      panel.visualizationType !== 'obs_metric';
     // CONTRACT 3: bind the panel into the drilldown callback so DashboardView can
     // derive baseQuery / template / anchored window from it.
     const drilldownHandler =
@@ -1555,6 +1573,7 @@ function DashboardGrid({
               config={panel.visualizationConfig}
               data={data.data}
               columnOrder={data.columnOrder}
+              query={data.resolvedQuery ?? panel.query}
               onDrilldown={drilldownHandler}
             />
           )

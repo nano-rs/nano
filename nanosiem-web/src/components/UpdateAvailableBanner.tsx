@@ -42,11 +42,11 @@ export function UpdateAvailableBanner() {
     <div
       role="status"
       className={`mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12px] ${security
-        ? 'border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10'
+        ? 'border-warning/30 bg-warning/10'
         : 'border-border bg-muted/40'}`}
     >
       <div className="flex min-w-0 items-center gap-2.5">
-        <Icon className={`h-4 w-4 shrink-0 ${security ? 'text-amber-600 dark:text-amber-400' : 'text-primary'}`} strokeWidth={1.5} />
+        <Icon className={`h-4 w-4 shrink-0 ${security ? 'text-warning' : 'text-primary'}`} strokeWidth={1.5} />
         <span className="font-medium">
           Update available: <span className="font-mono">v{version}</span>
         </span>

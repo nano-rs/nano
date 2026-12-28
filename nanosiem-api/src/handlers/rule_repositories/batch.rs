@@ -11,9 +11,9 @@ use std::collections::HashSet;
 
 use futures::StreamExt;
 use nanosiem_core::auth::{permissions, TargetEffect};
-use nanosiem_core::rule_repository::RuleImportAction;
+use nanosiem_rules::rule_repository::RuleImportAction;
 use nanosiem_core::typeid::TypeIdParam;
-use nanosiem_core::{ImportOutcome, ImportRequest, RuleRepositoryError};
+use nanosiem_rules::{ImportOutcome, ImportRequest, RuleRepositoryError};
 
 use super::{
     get_rule_repo_service,
@@ -81,7 +81,7 @@ pub async fn batch_import_rules(
                 ImportRequest {
                     // NAN-5716: linked, like the row Import (API default).
                     // Every rule import takes upstream updates either way.
-                    import_type: nanosiem_core::ImportType::Linked,
+                    import_type: nanosiem_rules::ImportType::Linked,
                     folder: None,
                     name: None,
                     severity: item.severity,

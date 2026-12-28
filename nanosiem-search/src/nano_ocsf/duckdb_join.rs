@@ -377,12 +377,16 @@ struct CompiledSubBranch {
     rel: String,
     st: SqlCompileState,
     has_prior_order: bool,
+    explicit_id_projection: bool,
 }
 
-fn is_stripped_rhs_internal_col(col: &str) -> bool {
+fn is_stripped_rhs_internal_col(col: &str, preserve_id: bool) -> bool {
+    if col == "_id" {
+        return !preserve_id;
+    }
     matches!(
         col,
-        "_id" | "_json_meta" | "unmapped_tail" | "_all_text_leaves" | "_row_addr"
+        "_json_meta" | "unmapped_tail" | "_all_text_leaves" | "_row_addr"
     ) || col.starts_with("__nano_")
 }
 
@@ -661,10 +665,28 @@ fn compile_branch_pipeline(
             next_branch_id.set(child_id + 1);
             let (rhs_rel, rhs_st, _rhs_agg, rhs_has_order) =
                 compile_branch_pipeline(child_id, branches, now_ms, next_branch_id, ctes_ref, None)?;
+            let rhs_explicit_narrowing = branches.get(child_id).is_some_and(|b| {
+                b.stages.iter().any(|c| {
+                    matches!(
+                        c,
+                        Command::Stats { .. }
+                            | Command::Chart { .. }
+                            | Command::Timechart { .. }
+                            | Command::Top { .. }
+                            | Command::Rare { .. }
+                            | Command::Fields { keep: true, .. }
+                    ) || matches!(
+                        c,
+                        Command::Table { fields } if !(fields.len() == 1 && fields[0].name == "*")
+                    )
+                })
+            });
+            let explicit_id_projection = rhs_explicit_narrowing && rhs_st.has_col("_id");
             let rhs = CompiledSubBranch {
                 rel: rhs_rel,
                 st: rhs_st,
                 has_prior_order: rhs_has_order,
+                explicit_id_projection,
             };
             compile_join_cte(
                 cur_st,
@@ -791,12 +813,26 @@ fn compile_in_subsearch_sql(
         });
         // Fallback for projected subsearches (`| fields`, `| table`, `| stats`): pick the single
         // (or first) non-system column, matching `pipes::extract_in_subsearch_values`.
+        // When the subsearch explicitly projected a single `id`/`_id` column (e.g. `| table id`),
+        // preserve it instead of stripping it as envelope metadata (NAN-6241).
         cand_match.or_else(|| {
             rhs_st
                 .cur_cols
                 .iter()
                 .find(|c| !is_system_in_subsearch_col(c))
                 .cloned()
+                .or_else(|| {
+                    let visible: Vec<&String> = rhs_st
+                        .cur_cols
+                        .iter()
+                        .filter(|c| !c.starts_with("__nano_") && c.as_str() != "_row_addr")
+                        .collect();
+                    if visible.len() == 1 && matches!(visible[0].as_str(), "_id" | "id") {
+                        Some(visible[0].clone())
+                    } else {
+                        None
+                    }
+                })
         })
     };
 
@@ -948,11 +984,13 @@ fn compile_join_cte(
         .filter(|k| lhs_st.logical_name(&k.l_col) == rhs.st.logical_name(&k.r_col))
         .map(|k| k.l_col.as_str())
         .collect();
+    let lhs_has_id = lhs_st.has_col("_id");
+    let preserve_rhs_id = rhs.explicit_id_projection || !lhs_has_id;
     let rhs_visible_cols: Vec<String> = rhs
         .st
         .cur_cols
         .iter()
-        .filter(|c| !is_stripped_rhs_internal_col(c))
+        .filter(|c| !is_stripped_rhs_internal_col(c, preserve_rhs_id))
         .cloned()
         .collect();
     let rhs_by_logical: HashMap<String, String> = rhs_visible_cols
@@ -983,20 +1021,41 @@ fn compile_join_cte(
         let l_arr_leaf = lhs_st.array_leaf_cols.contains(c);
         used_out_lower.insert(c.to_ascii_lowercase());
         if c == "_id" {
-            let expr = if join_type == JoinType::Outer && rhs.st.has_col("_id") {
-                if use_array_path {
-                    format!(
-                        "(CASE WHEN l.\"__nano_lrid\" IS NOT NULL THEN l.{q} ELSE r.{q} END) AS {q}"
-                    )
+            if preserve_rhs_id && rhs.st.has_col("_id") {
+                consumed_rhs_cols.insert("_id".to_string());
+            }
+            let r_has_id = rhs.st.has_col("_id");
+            let coalesce_rhs = r_has_id
+                && (join_type == JoinType::Outer || (rhs.explicit_id_projection && overwrite));
+            let expr = if coalesce_rhs {
+                let r_ty = rhs.st.col_type("_id");
+                let r_arr_leaf = rhs.st.array_leaf_cols.contains("_id");
+                let l_id_expr =
+                    coerce_join_col_expr(format!("l.{q}"), l_ty, SqlValType::Str, l_arr_leaf);
+                let r_id_expr =
+                    coerce_join_col_expr(format!("r.{q}"), r_ty, SqlValType::Str, r_arr_leaf);
+                if join_type == JoinType::Outer {
+                    if use_array_path {
+                        format!(
+                            "(CASE WHEN l.\"__nano_lrid\" IS NOT NULL THEN ({l_id_expr}) ELSE ({r_id_expr}) END) AS {q}"
+                        )
+                    } else {
+                        format!(
+                            "(CASE WHEN l.{q} IS NOT NULL THEN ({l_id_expr}) ELSE ({r_id_expr}) END) AS {q}"
+                        )
+                    }
                 } else {
-                    format!("(CASE WHEN l.{q} IS NOT NULL THEN l.{q} ELSE r.{q} END) AS {q}")
+                    format!("COALESCE(NULLIF(({r_id_expr}), ''), ({l_id_expr})) AS {q}")
                 }
             } else {
                 format!("l.{q} AS {q}")
             };
             proj_exprs.push(expr);
             next_cols.push(c.clone());
-            next_types.insert(c.clone(), l_ty);
+            next_types.insert(
+                c.clone(),
+                if coalesce_rhs { SqlValType::Str } else { l_ty },
+            );
             continue;
         }
         let l_logical = lhs_st.logical_name(c);
@@ -2593,8 +2652,24 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
             any_byte_stop,
         )
     } else {
-        let is_raw = branches[0].is_raw_output && !is_aggregated;
-        let (_, dropped_cols) = if is_raw && !lhs_has_join {
+        let has_explicit_projection = branches[0].stages.iter().any(|c| {
+            matches!(c, Command::Fields { keep: true, .. })
+                || matches!(
+                    c,
+                    Command::Table { fields } if !(fields.len() == 1 && fields[0].name == "*")
+                )
+        });
+        let format_as_raw_events = lhs_prep.select_all_fields && !is_aggregated;
+        let is_explicit_projection =
+            branches[0].is_raw_output && has_explicit_projection && !is_aggregated;
+        let has_explicit_timestamp_col = compiled_output_cols.iter().any(|c| {
+            output_duckdb_to_logical
+                .get(c)
+                .map(String::as_str)
+                .unwrap_or(c.as_str())
+                == "timestamp"
+        });
+        let (_, mut dropped_cols) = if format_as_raw_events && !lhs_has_join {
             compute_wide_output_columns_and_drops(
                 &lhs_prep.wide_logical_cols,
                 branches[0].stages,
@@ -2603,6 +2678,16 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
         } else {
             (Vec::new(), HashSet::new())
         };
+        if format_as_raw_events && lhs_has_join {
+            let (_, join_drops) = compute_wide_output_columns_and_drops(
+                &[],
+                branches[0].stages,
+                branches[0].class_uid_hint,
+            );
+            if join_drops.contains("_id") || join_drops.contains("id") {
+                dropped_cols.insert("_id".to_string());
+            }
+        }
         let restored_raw_cols =
             restore_duckdb_col_names(raw_cols.clone(), &output_duckdb_to_logical);
         let restored_array_leaf_cols: HashSet<String> = if output_duckdb_to_logical.is_empty() {
@@ -2624,21 +2709,42 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
             }
             mapped
         };
-        let (cols_out, rows_out, json_budget_hit) = value_rows_to_ui_json_rows(
+        let (cols_out, mut rows_out, json_budget_hit) = value_rows_to_ui_json_rows(
             restored_raw_cols,
             raw_rows,
             result_limit,
-            is_raw,
+            format_as_raw_events,
             is_timechart,
             &restored_array_leaf_cols,
             &dropped_cols,
             effective_byte_budget,
         );
-        let cols = if cols_out.is_empty() {
-            restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical)
+        if is_explicit_projection && !has_explicit_timestamp_col {
+            for v in &mut rows_out {
+                if let Some(obj) = v.as_object_mut() {
+                    if !obj.contains_key("timestamp") {
+                        if let Some(ms) = obj.get("event_time_ms").and_then(val_to_i64) {
+                            obj.remove("event_time_ms");
+                            obj.insert(
+                                "timestamp".to_string(),
+                                Value::String(format_epoch_ms_rfc3339(ms)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut cols = if cols_out.is_empty() {
+            result_column_names(
+                restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical),
+                format_as_raw_events,
+            )
         } else {
             cols_out
         };
+        if is_explicit_projection {
+            cols = super::fields::normalize_ui_column_order(cols);
+        }
         let any_byte_stop = result_bytes_capped || json_budget_hit;
         (
             cols,
@@ -2714,6 +2820,8 @@ fn value_rows_to_ui_json_rows(
         .map(String::as_str)
         .filter(|n| !is_internal_storage_column(n))
         .collect();
+    let has_explicit_id = col_names.iter().any(|c| c == "id");
+    let id_dropped = dropped_cols.contains("_id") || dropped_cols.contains("id");
     let num_cols = col_names.len();
     let mut out = Vec::with_capacity(raw_rows.len().min(max_rows).min(65_536));
     let mut row_bytes = 0usize;
@@ -2790,10 +2898,11 @@ fn value_rows_to_ui_json_rows(
                     Some(&present_non_internal),
                 );
             }
-            obj.insert(
-                "id".to_string(),
-                Value::String(raw_id.or(meta_uid).unwrap_or_default()),
-            );
+            if let Some(id_val) = raw_id.or_else(|| (!id_dropped).then_some(meta_uid).flatten()) {
+                obj.insert("id".to_string(), Value::String(id_val));
+            } else if !id_dropped {
+                obj.insert("id".to_string(), Value::String(String::new()));
+            }
             obj.insert(
                 "timestamp".to_string(),
                 Value::String(format_epoch_ms_rfc3339(event_ms.unwrap_or(0))),
@@ -2820,6 +2929,10 @@ fn value_rows_to_ui_json_rows(
                 let val = decode_array_leaf_json_value(raw_val, array_leaf_cols.contains(name));
                 if name == "_time_bucket_ms" {
                     bucket_ms = val_to_i64(&val);
+                    continue;
+                }
+                if !has_explicit_id && name == "_id" {
+                    obj.insert("id".to_string(), val);
                     continue;
                 }
                 obj.insert(name.clone(), val);
@@ -3146,10 +3259,15 @@ fn hydrate_winning_value_rows_from_segments(
                         );
                     }
 
-                    obj.insert(
-                        "id".to_string(),
-                        Value::String(raw_id.or(meta_uid).unwrap_or_default()),
-                    );
+                    let id_dropped =
+                        dropped_orig_cols.contains("_id") || dropped_orig_cols.contains("id");
+                    if let Some(id_val) =
+                        raw_id.or_else(|| (!id_dropped).then_some(meta_uid).flatten())
+                    {
+                        obj.insert("id".to_string(), Value::String(id_val));
+                    } else if !id_dropped {
+                        obj.insert("id".to_string(), Value::String(String::new()));
+                    }
                     obj.insert(
                         "timestamp".to_string(),
                         Value::String(format_epoch_ms_rfc3339(event_ms.unwrap_or(0))),

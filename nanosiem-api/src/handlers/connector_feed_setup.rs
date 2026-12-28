@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! NAN-5903: the API side of pull-feed lane setup. The planning and the
-//! writes are `nanosiem_core::log_sources::feed_lane_setup`; this module
+//! writes are `nanosiem_parsers::log_sources::feed_lane_setup`; this module
 //! deploys through the normal log-source deploy path (OCSF sample gate
 //! included) and writes the audit trail.
 
@@ -12,12 +12,12 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, LOG_SOURCE_CREATED, LOG_SOURCE_DEPLOYED, LOG_SOURCE_UPDATED,
     PARSER_IMPORTED, ROUTING_RULE_CREATED,
 };
-use nanosiem_core::log_sources::feed_lane_setup::{
+use nanosiem_parsers::log_sources::feed_lane_setup::{
     FeedConnector, FeedLaneSetup, LaneSetupOutcome, LaneSourceAction, LaneSourceDeployer, LaneSourceOrigin,
     SetupLease,
 };
-use nanosiem_core::log_sources::{OcsfGateInput, OcsfGateOutcome};
-use nanosiem_core::parser_repository::ParserRepositoryService;
+use nanosiem_parsers::log_sources::{OcsfGateInput, OcsfGateOutcome};
+use nanosiem_parsers::parser_repository::ParserRepositoryService;
 use uuid::Uuid;
 
 use super::repository_target_authz::held_target_grants;

@@ -11,15 +11,8 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { CalendarClock } from 'lucide-react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -199,29 +192,27 @@ export function ScheduleReportDialog({
   };
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex w-[520px] flex-col gap-0 border-l border-border bg-card p-0 sm:w-[560px]">
-        <SheetHeader className="border-b border-border px-5 py-4 space-y-0">
-          <SheetTitle className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
-            <CalendarClock className="w-4 h-4 text-primary" />
-            {editing ? 'Edit scheduled report' : 'Schedule report'}
-          </SheetTitle>
-        </SheetHeader>
-
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {/* Source summary */}
-          <div className="rounded-md border border-border bg-foreground/[0.02] px-3 py-2 flex items-center gap-2">
-            <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground/80">
-              Source
-            </span>
-            <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border border-primary/20 bg-primary/10 text-primary">
-              {sourceType}
-            </span>
-            {sourceType === 'dashboard' && dashboardName && (
-              <span className="text-[11.5px] text-foreground truncate">{dashboardName}</span>
-            )}
-          </div>
-
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title={editing ? 'Edit scheduled report' : 'Schedule report'}
+      onSubmit={() => void handleSubmit()}
+      submitOnEnter={false}
+      submitLabel={editing ? 'Save changes' : 'Schedule report'}
+      submitDisabled={!canSubmit}
+      pending={saving}
+      metaFont="sans"
+      meta={
+        <>
+          <span>Source: {sourceType}</span>
+          {sourceType === 'dashboard' && dashboardName && (
+            <span className="truncate text-foreground">{dashboardName}</span>
+          )}
+        </>
+      }
+    >
+        <div className="space-y-4">
           {/* Name */}
           <div className="space-y-1.5">
             <label className="text-[11px] text-muted-foreground">Name</label>
@@ -266,7 +257,7 @@ export function ScheduleReportDialog({
               </SelectTrigger>
               <SelectContent>
                 {timeRangeOptions.map((p) => (
-                  <SelectItem key={p.seconds} value={String(p.seconds)} className="text-[12px]">
+                  <SelectItem key={p.seconds} value={String(p.seconds)}>
                     {p.label}
                   </SelectItem>
                 ))}
@@ -290,18 +281,18 @@ export function ScheduleReportDialog({
                   type="button"
                   onClick={() => setCron(p.expr)}
                   className={cn(
-                    'px-2 py-1 rounded border text-[10.5px] transition-colors',
+                    'px-2 py-1 rounded-md border text-[11px] transition-colors',
                     cron.trim() === p.expr
                       ? 'border-primary/40 bg-primary/10 text-primary'
                       : 'border-border text-muted-foreground hover:text-foreground hover:bg-foreground/5',
                   )}
                 >
                   {p.label}
-                  <span className="ml-1.5 font-mono text-[9.5px] text-muted-foreground/70">{p.expr}</span>
+                  <span className="ml-1.5 font-mono text-[11px] text-muted-foreground/70">{p.expr}</span>
                 </button>
               ))}
             </div>
-            <p className="text-[10.5px] text-muted-foreground/70">
+            <p className="text-[11px] text-muted-foreground/70">
               Standard 5-field or 6-field cron.
             </p>
           </div>
@@ -328,34 +319,8 @@ export function ScheduleReportDialog({
             </label>
           </div>
 
-          {error && (
-            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11.5px] text-destructive">
-              {error}
-            </div>
-          )}
+          {error && <Notice tone="danger" role="alert">{error}</Notice>}
         </div>
-
-        <div className="border-t border-border px-5 py-3 flex items-center justify-end gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={saving}
-          >
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 gap-1.5 text-[11.5px]"
-            onClick={handleSubmit}
-            disabled={!canSubmit || saving}
-          >
-            {saving && <LoadingIcon className="w-[11px] h-[11px]" />}
-            {editing ? 'Save changes' : 'Schedule report'}
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }

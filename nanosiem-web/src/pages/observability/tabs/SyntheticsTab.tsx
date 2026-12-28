@@ -13,8 +13,8 @@
 // degraded · else down). The enabled toggle pauses/resumes probing via
 // updateSynthetic.
 
-import { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, AlertTriangle, Radar } from 'lucide-react';
+import { useCallback, useEffect, useState, type FC } from 'react';
+import { Plus, Pencil, Trash2 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { api, ApiClientError } from '@/lib/api';
@@ -28,15 +28,22 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
 import type { ObservabilityTabProps } from '../types';
 import { Term } from '@/components/ui/term';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import { Notice } from '@/components/ui/notice';
+import { Stat, StatStrip } from '@/components/ui/stat-strip';
+import { Empty } from '@/components/ui/empty';
 
 type SynStatus = 'up' | 'degraded' | 'down' | 'nodata';
 
-const STATUS_TONE: Record<SynStatus, { dot: string; text: string; label: string }> = {
-  up: { dot: 'bg-good', text: 'text-good', label: 'Up' },
-  degraded: { dot: 'bg-warn', text: 'text-warn', label: 'Degraded' },
-  down: { dot: 'bg-danger', text: 'text-danger', label: 'Down' },
-  nodata: { dot: 'bg-border-2', text: 'text-fg-4', label: 'No data' },
+const STATUS_TONE: Record<SynStatus, { tone: StatusTone; label: string }> = {
+  up: { tone: 'success', label: 'Up' },
+  degraded: { tone: 'warning', label: 'Degraded' },
+  down: { tone: 'danger', label: 'Down' },
+  nodata: { tone: 'neutral', label: 'No data' },
 };
+
+const SYN_COLS =
+  'grid grid-cols-[minmax(220px,1.4fr)_90px_minmax(200px,1.6fr)_70px_70px_100px] gap-4 items-center';
 
 // O33 (NAN-1721): the backend flags checks with zero recorded runs via
 // `has_runs`. A brand-new check must NOT report 0% uptime rendered as a red
@@ -62,7 +69,7 @@ const fmtMs = (v: number | null): string =>
 
 const fmtUptime = (v: number | null): string => (v == null ? '–' : `${v.toFixed(2)}%`);
 
-export function SyntheticsTab(_props: ObservabilityTabProps) {
+export const SyntheticsTab: FC<ObservabilityTabProps> = () => {
   const { hasPermission } = useAuth();
   const canManage = hasPermission('settings:system');
   const [checks, setChecks] = useState<SyntheticCheck[]>([]);
@@ -167,17 +174,15 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
   });
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className="flex flex-col gap-4">
       {/* header / meta row */}
       <div className="flex items-center gap-2">
-        <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-fg-3">
-          {checks.length} {checks.length === 1 ? 'check' : 'checks'}
+        <span className="text-[11.5px] text-muted-foreground">
+          {checks.length} {checks.length === 1 ? 'check' : 'checks'}, sorted by uptime
         </span>
-        {down > 0 && <span className="font-mono text-[11px] text-danger">{down} down</span>}
-        <span className="text-[11px] text-fg-4">· sorted by uptime</span>
         <div className="flex-1" />
         {canManage && (
-          <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+          <Button size="sm" className="h-8 gap-1.5 text-[12px]" onClick={openCreate}>
             <Plus className="h-[13px] w-[13px]" />
             New check
           </Button>
@@ -185,128 +190,99 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
       </div>
 
       {error != null && (
-        <div className="flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/[0.06] px-3.5 py-2.5 text-[12px] text-danger">
-          <AlertTriangle className="h-[14px] w-[14px] shrink-0" />
-          <span className="flex-1">{error}</span>
-          <button onClick={() => void load()} className="text-[11px] underline hover:no-underline">
-            retry
-          </button>
-        </div>
+        <Notice
+          tone="danger"
+          role="alert"
+          actions={
+            <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={() => void load()}>
+              Retry
+            </Button>
+          }
+        >
+          {error}
+        </Notice>
       )}
 
       {/* summary cards */}
       {checks.length > 0 && (
-        <div className="grid grid-cols-4 gap-2.5">
-          <SummaryCard label="Up" value={up} dot="bg-good" tone="text-fg" />
-          <SummaryCard
-            label="Degraded"
-            value={degraded}
-            dot="bg-warn"
-            tone={degraded > 0 ? 'text-warn' : 'text-fg'}
-          />
-          <SummaryCard
-            label="Down"
-            value={down}
-            dot="bg-danger"
-            tone={down > 0 ? 'text-danger' : 'text-fg'}
-            pulse={down > 0}
-          />
-          <SummaryCard
-            label="Overall uptime"
-            value={overall == null ? '–' : `${overall}%`}
-            dot="bg-good"
-            tone="text-fg"
-          />
-        </div>
+        <StatStrip>
+          <Stat label="Up" value={up} />
+          <Stat label="Degraded" value={degraded} valueClassName={degraded > 0 ? 'text-warning' : undefined} />
+          <Stat label="Down" value={down} valueClassName={down > 0 ? 'text-destructive' : undefined} />
+          <Stat label="Overall uptime" value={overall == null ? '–' : `${overall}%`} />
+        </StatStrip>
       )}
 
       {loading ? (
-        <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
-          <LoadingIcon className="h-[14px] w-[14px]" />
+        <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-muted-foreground">
+          <LoadingIcon variant="stripes" className="h-[14px] w-[14px]" />
           Loading checks…
         </div>
       ) : sorted.length === 0 && error == null ? (
-        <div className="flex flex-col items-center gap-3 py-12 text-center">
-          <Radar className="h-6 w-6 text-fg-4" />
-          <span className="text-[12.5px] text-fg-3">
-            No <Term id="synthetic-check">synthetic checks</Term> defined yet.
-          </span>
+        <Empty title={<>No <Term id="synthetic-check">synthetic checks</Term> defined yet.</>}>
           {canManage && (
-            <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+            <Button size="sm" className="h-8 gap-1.5 text-[12px]" onClick={openCreate}>
               <Plus className="h-[13px] w-[13px]" />
               Create your first check
             </Button>
           )}
-        </div>
+        </Empty>
       ) : sorted.length > 0 ? (
-        <div className="rounded-lg border border-border bg-card overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-border font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold flex items-center gap-2">
-            <Radar className="w-[12px] h-[12px] text-brand" /> Checks
-            <span className="ml-auto normal-case tracking-normal text-[10px] text-fg-4">
-              last 90 runs →
-            </span>
+        <div className="overflow-x-auto">
+        <div className="min-w-[860px]">
+          <div className={cn(SYN_COLS, 'h-8 border-b border-border text-[11.5px] font-medium text-muted-foreground')}>
+            <span>Check</span>
+            <span>Status</span>
+            <span>Last 90 runs, newest on the right</span>
+            <span className="text-right">Uptime</span>
+            <span className="text-right">p50</span>
+            <span />
           </div>
           {sorted.map((c) => {
             const status = statusOf(c);
             const st = STATUS_TONE[status];
             return (
-              <div
-                key={c.id}
-                className="px-3.5 py-2.5 border-b border-border/50 hover:bg-fg/[0.03] grid grid-cols-[minmax(220px,1.4fr)_1.6fr_auto] gap-4 items-center"
-              >
+              <div key={c.id} className={cn(SYN_COLS, 'border-b border-border/60 py-2 hover:bg-card/50')}>
                 {/* name + target */}
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={cn(
-                        'w-2 h-2 rounded-full shrink-0',
-                        st.dot,
-                        status === 'down' && 'animate-pulse',
-                      )}
-                      title={st.label}
-                    />
-                    <span className="font-mono text-[12px] text-fg truncate">{c.name}</span>
-                    {!c.enabled && (
-                      <span className="text-[9px] uppercase tracking-wider text-fg-4 border border-border rounded px-1 py-0.5">
-                        paused
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[10px] text-fg-4 mt-0.5 font-mono truncate">
-                    {c.target_url} · {c.interval_secs}s · expect {c.expected_status}
+                  <div className="text-[12.5px] font-medium text-foreground truncate">{c.name}</div>
+                  <div className="mt-0.5 flex gap-3 text-[11px] text-muted-foreground">
+                    <span className="truncate font-mono" title={c.target_url}>{c.target_url}</span>
+                    <span className="shrink-0">every {c.interval_secs}s</span>
+                    <span className="shrink-0">expects {c.expected_status}</span>
                   </div>
                 </div>
+
+                {/* A paused check says so; its uptime still shows the recorded runs. */}
+                <span title={st.label}>
+                  <StatusText tone={c.enabled ? st.tone : 'neutral'} className="text-[12px]">
+                    {c.enabled ? st.label : 'Paused'}
+                  </StatusText>
+                </span>
 
                 {/* uptime history bar */}
                 <div className="flex flex-col gap-1">
                   <UptimeBar history={c.history} />
                 </div>
 
-                {/* metrics + actions */}
-                <div className="flex items-center gap-5 shrink-0">
-                  <div className="text-right">
-                    <div className="text-[9px] uppercase tracking-wider text-fg-4">uptime</div>
-                    <div
-                      className={cn(
-                        'font-mono text-[13px] tabular-nums',
-                        !hasRuns(c)
-                          ? 'text-fg-4'
-                          : (c.uptime_pct ?? 0) >= 99.9
-                            ? 'text-good'
-                            : (c.uptime_pct ?? 0) >= 99
-                              ? 'text-warn'
-                              : 'text-danger',
-                      )}
-                    >
-                      {hasRuns(c) ? fmtUptime(c.uptime_pct) : '–'}
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-[9px] uppercase tracking-wider text-fg-4">p50</div>
-                    <div className="font-mono text-[13px] text-fg-2 tabular-nums">
-                      {fmtMs(c.p50_latency_ms)}
-                    </div>
-                  </div>
+                <span
+                  className={cn(
+                    'text-right text-[12px] tabular-nums',
+                    !hasRuns(c)
+                      ? 'text-muted-foreground'
+                      : (c.uptime_pct ?? 0) >= 99.9
+                        ? 'text-foreground'
+                        : (c.uptime_pct ?? 0) >= 99
+                          ? 'text-warning'
+                          : 'text-destructive',
+                  )}
+                >
+                  {hasRuns(c) ? fmtUptime(c.uptime_pct) : '–'}
+                </span>
+                <span className="text-right text-[12px] tabular-nums text-foreground">{fmtMs(c.p50_latency_ms)}</span>
+
+                {/* actions */}
+                <div className="flex items-center justify-end gap-2">
                   {canManage && (
                     <>
                       <Switch
@@ -320,15 +296,17 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => openEdit(c)}
-                          className="inline-flex items-center rounded p-1 text-fg-3 hover:bg-fg/5 hover:text-fg"
+                          className="inline-flex items-center rounded p-1 text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
                           title="Edit check"
+                          aria-label="Edit check"
                         >
                           <Pencil className="h-[12px] w-[12px]" />
                         </button>
                         <button
                           onClick={() => setDeleting(c)}
-                          className="inline-flex items-center rounded p-1 text-fg-3 hover:bg-danger/10 hover:text-danger"
+                          className="inline-flex items-center rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                           title="Delete check"
+                          aria-label="Delete check"
                         >
                           <Trash2 className="h-[12px] w-[12px]" />
                         </button>
@@ -339,6 +317,7 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
               </div>
             );
           })}
+        </div>
         </div>
       ) : null}
 
@@ -372,32 +351,6 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
       />
     </div>
   );
-}
-
-function SummaryCard({
-  label,
-  value,
-  dot,
-  tone,
-  pulse,
-}: {
-  label: string;
-  value: number | string;
-  dot: string;
-  tone: string;
-  pulse?: boolean;
-}) {
-  return (
-    <div className="rounded-lg border border-border bg-card px-3.5 py-3 flex flex-col gap-1.5">
-      <div className="flex items-center gap-2">
-        <span className={cn('w-1.5 h-1.5 rounded-full', dot, pulse && 'animate-pulse')} />
-        <span className="text-[10px] uppercase tracking-[0.1em] text-fg-3 font-medium">{label}</span>
-      </div>
-      <span className={cn('text-[24px] font-mono font-semibold leading-none tabular-nums', tone)}>
-        {value}
-      </span>
-    </div>
-  );
-}
+};
 
 export default SyntheticsTab;

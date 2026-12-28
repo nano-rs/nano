@@ -16,26 +16,39 @@
 //! data it ingested, so a denied source reads as idle and a denied key is never
 //! listed as unassigned.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Path, State},
     Extension, Json,
 };
+use chrono::{DateTime, Duration, Utc};
 use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, INGEST_TOKEN_BOUND, LOG_SOURCE_CREATED,
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::ingest_tokens::{IngestToken, InstallTokenMode};
-use nanosiem_core::log_sources::connect::{
-    claimed_route_keys, connect_statuses, convert_unassigned, removed_unassigned_keys, set_aside_removed,
-    unassigned_sources, ConvertError, ConnectState, ConvertUnassignedRequest, ConvertUnassignedResponse,
-    LogSourceConnectStatus, RemovedUnassignedSource, SourceActivity, SourceActivityReader, UnassignedSource,
-    ACTIVITY_WINDOW_HOURS,
+use nanosiem_parsers::log_sources::connect::{
+    claimed_route_keys_for_log_sources, connect_statuses_enriched_with_post_publish,
+    convert_unassigned, removed_unassigned_keys, set_aside_removed, unassigned_sources,
+    ConnectState, ConvertError, ConvertUnassignedRequest, ConvertUnassignedResponse,
+    LogSourceConnectStatus, RemovedUnassignedSource, SourceActivity, SourceActivityReader,
+    UnassignedSource, ACTIVITY_WINDOW_HOURS,
+};
+use nanosiem_parsers::log_sources::health_series::{
+    active_parser_published_at, hour_floor, read_hours, source_route_keys, HealthPolicy,
+    HealthSeriesReader, HourlyCount, SmartSourceHealthState, SourceHistoricalSummary,
+    SourceHourlyBucket, DEFAULT_SERIES_HOURS,
 };
 use nanosiem_core::typeid::TypeIdParam;
 use serde::Serialize;
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use super::ingest_tokens::service_error;
+use super::log_source_health_series::{
+    bound_source_cache_keys, overview_parse_and_history, SourceHealthCacheKey,
+};
 use super::AuditExt;
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
@@ -101,16 +114,19 @@ async fn inventory_activity(state: &AppState, auth: &AuthContext) -> Result<Vec<
 async fn known_activity(
     state: &AppState,
     auth: &AuthContext,
-    sources: &[nanosiem_core::log_sources::LogSource],
+    sources: &[nanosiem_parsers::log_sources::LogSource],
 ) -> Result<Vec<SourceActivity>, ApiError> {
-    let keys: Vec<String> = claimed_route_keys(sources).into_iter().collect();
+    let keys: Vec<String> = claimed_route_keys_for_log_sources(sources)
+        .into_iter()
+        .collect();
     if let Some(ref nano) = state.nano_ocsf {
-        return Ok(nano.for_tenant(auth.explicit_tenant_id()).source_activity(
-            Some(&keys),
-            ACTIVITY_WINDOW_HOURS,
-            &auth.effective_viewer_scope(),
-            chrono::Utc::now(),
-        ));
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let scope = auth.effective_viewer_scope();
+        return tokio::task::spawn_blocking(move || {
+            scoped_nano.source_activity(Some(&keys), ACTIVITY_WINDOW_HOURS, &scope, Utc::now())
+        })
+        .await
+        .map_err(|e| activity_unavailable(format!("source_activity worker failed: {e}")));
     }
     reader(state)
         .activity_for(&keys, ACTIVITY_WINDOW_HOURS, &auth.effective_viewer_scope())
@@ -132,15 +148,184 @@ pub(crate) fn ensure_unassigned_access(auth: &AuthContext) -> Result<(), ApiErro
     nanosiem_api_lib::ensure_source_inventory_access(auth)
 }
 
+fn health_series_reader(state: &AppState) -> HealthSeriesReader {
+    let pool = state.dual_pool();
+    HealthSeriesReader::new(pool.clickhouse().clone(), pool.table_names())
+}
+
+/// Load 7-day hourly counts, 24h parse rates, and historical summaries for `sources`
+/// under the caller's source scope, powering 24h sparklines, normal volume bands,
+/// and smart health states on `connect-status` (NAN-6187).
+///
+/// NAN-6187 P1-4: surfaces core rollup/overview read failures as `503` instead
+/// of falling back to empty counts (which would render false all-clear / zeroed
+/// sparklines). Optional parse-rate telemetry (`parser_health_5m`) still fails
+/// open to empty so pre-rollup schemas keep working.
+async fn load_volume_enrichment(
+    state: &AppState,
+    auth: &AuthContext,
+    sources: &[nanosiem_parsers::log_sources::LogSource],
+    now: DateTime<Utc>,
+) -> Result<
+    (
+        Vec<HourlyCount>,
+        DateTime<Utc>,
+        HashMap<Uuid, f64>,
+        HashMap<Uuid, (f64, u64)>,
+        HashMap<String, SourceHistoricalSummary>,
+        bool,
+    ),
+    ApiError,
+> {
+    let scope = auth.effective_viewer_scope();
+    let hours = read_hours(DEFAULT_SERIES_HOURS);
+    let default_start = hour_floor(now) - Duration::hours(hours);
+    let keys: Vec<String> = claimed_route_keys_for_log_sources(sources)
+        .into_iter()
+        .collect();
+    if keys.is_empty() {
+        return Ok((
+            Vec::new(),
+            default_start,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            state.nano_ocsf.is_none(),
+        ));
+    }
+
+    // NAN-6222: Collect per-source post-publish cutoffs `max(now - 24h, parser_published_at)`
+    // for every live non-passthrough parser deployed within the last 24h.
+    let window_floor = now - Duration::hours(ACTIVITY_WINDOW_HOURS);
+    let recent_cutoffs_by_source: HashMap<Uuid, DateTime<Utc>> = sources
+        .iter()
+        .filter(|s| s.kind != "enrichment")
+        .filter_map(|s| {
+            let published_at = active_parser_published_at(s)?;
+            if now.signed_duration_since(published_at) <= Duration::hours(ACTIVITY_WINDOW_HOURS) {
+                Some((s.id, published_at.max(window_floor)))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let (counts, data_start) = scoped_nano
+            .hourly_source_counts(Some(keys), hours, now, &scope)
+            .await
+            .map_err(|e| activity_unavailable(format!("nano hourly_source_counts failed: {e:#}")))?;
+
+        let mut cutoffs_by_key_ms: HashMap<String, i64> = HashMap::new();
+        for s in sources.iter().filter(|s| s.kind != "enrichment") {
+            if let Some(cutoff) = recent_cutoffs_by_source.get(&s.id) {
+                let ms = cutoff.timestamp_millis();
+                for key in source_route_keys(s) {
+                    cutoffs_by_key_ms
+                        .entry(key)
+                        .and_modify(|cur| *cur = (*cur).max(ms))
+                        .or_insert(ms);
+                }
+            }
+        }
+
+        let nano_ov = std::sync::Arc::clone(&scoped_nano);
+        let scope_ov = scope.clone();
+        let (overview, post_publish_by_key) = tokio::task::spawn_blocking(move || {
+            let ov = nano_ov.telemetry_overview(&scope_ov, now);
+            let post_pub = if cutoffs_by_key_ms.is_empty() {
+                HashMap::new()
+            } else {
+                nano_ov.post_publish_parse_counts(&cutoffs_by_key_ms, &scope_ov, now)
+            };
+            (ov, post_pub)
+        })
+        .await
+        .map_err(|e| {
+            activity_unavailable(format!("nano telemetry_overview join failed: {e:#}"))
+        })?;
+        let (parse_rates, historical) = overview_parse_and_history(&overview, sources);
+        let mut post_publish_parse_rates: HashMap<Uuid, (f64, u64)> = HashMap::new();
+        for s in sources.iter().filter(|s| s.kind != "enrichment") {
+            if !recent_cutoffs_by_source.contains_key(&s.id) {
+                continue;
+            }
+            let mut typed = 0u64;
+            let mut unclassified = 0u64;
+            for key in source_route_keys(s) {
+                if let Some(&(t, u)) = post_publish_by_key.get(&key) {
+                    typed = typed.saturating_add(t);
+                    unclassified = unclassified.saturating_add(u);
+                }
+            }
+            let attempts = typed.saturating_add(unclassified);
+            if attempts > 0 {
+                let pct = ((typed as f64 / attempts as f64) * 100.0).clamp(0.0, 100.0);
+                post_publish_parse_rates.insert(s.id, (pct, attempts));
+            }
+        }
+        return Ok((
+            counts,
+            data_start,
+            parse_rates,
+            post_publish_parse_rates,
+            historical,
+            false,
+        ));
+    }
+
+    let reader = health_series_reader(state);
+    let counts = reader
+        .read_counts(&keys, hours, &scope)
+        .await
+        .map_err(activity_unavailable)?;
+    let source_ids: Vec<Uuid> = sources
+        .iter()
+        .filter(|s| s.kind != "enrichment" && s.deployed)
+        .map(|s| s.id)
+        .collect();
+    let parse_rates = reader.read_parse_rates_24h(&source_ids, &scope).await;
+    let post_publish_parse_rates = reader
+        .read_parse_rates_post_publish(&recent_cutoffs_by_source, &scope)
+        .await;
+    Ok((
+        counts,
+        default_start,
+        parse_rates,
+        post_publish_parse_rates,
+        HashMap::new(),
+        true,
+    ))
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectStatusTelemetry {
+    activity: Vec<SourceActivity>,
+    counts: Vec<HourlyCount>,
+    data_start: DateTime<Utc>,
+    parse_rates: HashMap<Uuid, f64>,
+    post_publish_parse_rates: HashMap<Uuid, (f64, u64)>,
+    historical: HashMap<String, SourceHistoricalSummary>,
+    history_bounded_to_7d: bool,
+}
+
+fn api_error_to_cached_msg(err: ApiError) -> String {
+    match err {
+        ApiError::ServiceUnavailable(msg) => msg,
+        other => format!("{other:?}"),
+    }
+}
+
 /// Per-source connect state for every log source.
 #[utoipa::path(
     get,
     path = "/api/log-sources/connect-status",
     tag = "log_sources",
     responses(
-        (status = 200, description = "Connect state per log source", body = Vec<LogSourceConnectStatus>),
+        (status = 200, description = "Connect state, 24h sparkline, 7-day normal volume band, and smart health state per log source", body = Vec<LogSourceConnectStatus>),
         (status = 403, description = "Forbidden"),
-        (status = 503, description = "ClickHouse unavailable"),
+        (status = 503, description = "Source telemetry store unavailable"),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
 )]
@@ -151,8 +336,57 @@ pub async fn list_connect_status(
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let sources = state.log_source_service.list(None).await?;
     let tokens = state.ingest_token_service.list().await.map_err(service_error)?;
-    let activity = known_activity(&state, &auth, &sources).await?;
-    Ok(Json(connect_statuses(&sources, &activity, &tokens)))
+    let scope = auth.effective_viewer_scope();
+    let now = Utc::now();
+    let cache_key = SourceHealthCacheKey::from_auth_and_scope(
+        &auth,
+        &scope,
+        read_hours(DEFAULT_SERIES_HOURS),
+        hour_floor(now).timestamp(),
+        bound_source_cache_keys(&sources, true),
+    );
+    let telemetry = state
+        .connect_status_cache
+        .get_or_try_compute(cache_key, || async {
+            let activity = known_activity(&state, &auth, &sources)
+                .await
+                .map_err(api_error_to_cached_msg)?;
+            let (
+                counts,
+                data_start,
+                parse_rates,
+                post_publish_parse_rates,
+                historical,
+                history_bounded_to_7d,
+            ) = load_volume_enrichment(&state, &auth, &sources, now)
+                .await
+                .map_err(api_error_to_cached_msg)?;
+            Ok::<_, String>(ConnectStatusTelemetry {
+                activity,
+                counts,
+                data_start,
+                parse_rates,
+                post_publish_parse_rates,
+                historical,
+                history_bounded_to_7d,
+            })
+        })
+        .await
+        .map_err(ApiError::ServiceUnavailable)?;
+    Ok(Json(connect_statuses_enriched_with_post_publish(
+        &sources,
+        &telemetry.activity,
+        &tokens,
+        &telemetry.counts,
+        telemetry.data_start,
+        &telemetry.parse_rates,
+        &telemetry.post_publish_parse_rates,
+        &telemetry.historical,
+        &scope,
+        now,
+        &HealthPolicy::default(),
+        telemetry.history_bounded_to_7d,
+    )))
 }
 
 /// One log source's connect state and the tokens bound to it.
@@ -162,10 +396,10 @@ pub async fn list_connect_status(
     tag = "log_sources",
     params(("id" = String, Path, description = "Log source ID")),
     responses(
-        (status = 200, description = "Connect state and bound tokens", body = LogSourceConnectDetail),
+        (status = 200, description = "Connect state, 24h sparkline, 7-day normal volume band, smart health state, and bound tokens", body = LogSourceConnectDetail),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
-        (status = 503, description = "ClickHouse unavailable"),
+        (status = 503, description = "Source telemetry store unavailable"),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
 )]
@@ -184,10 +418,34 @@ pub async fn get_connect_status(
         .into_iter()
         .filter(|t| t.source_id == Some(source.id) && t.state != "revoked")
         .collect();
-    let activity = known_activity(&state, &auth, std::slice::from_ref(&source)).await?;
-    let status = connect_statuses(std::slice::from_ref(&source), &activity, &tokens)
-        .pop()
-        .ok_or_else(|| ApiError::NotFound("Enrichment sources have no connect state".into()))?;
+    let slice = std::slice::from_ref(&source);
+    let activity = known_activity(&state, &auth, slice).await?;
+    let now = Utc::now();
+    let (
+        counts,
+        data_start,
+        parse_rates,
+        post_publish_parse_rates,
+        historical,
+        history_bounded_to_7d,
+    ) = load_volume_enrichment(&state, &auth, slice, now).await?;
+    let scope = auth.effective_viewer_scope();
+    let status = connect_statuses_enriched_with_post_publish(
+        slice,
+        &activity,
+        &tokens,
+        &counts,
+        data_start,
+        &parse_rates,
+        &post_publish_parse_rates,
+        &historical,
+        &scope,
+        now,
+        &HealthPolicy::default(),
+        history_bounded_to_7d,
+    )
+    .pop()
+    .ok_or_else(|| ApiError::NotFound("Enrichment sources have no connect state".into()))?;
     Ok(Json(LogSourceConnectDetail { status, tokens }))
 }
 
@@ -328,6 +586,8 @@ pub async fn convert_unassigned_source(
         LogSourceConnectStatus,
         LogSourceConnectDetail,
         ConnectState,
+        SourceHourlyBucket,
+        SmartSourceHealthState,
         UnassignedSource,
         RemovedUnassignedSource,
         UnassignedSourcesResponse,

@@ -12,7 +12,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::detection::match_scope::DetectionMatchRepository;
+use nanosiem_rules::detection::match_scope::DetectionMatchRepository;
 use nanosiem_core::typeid::TypeIdParam;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};

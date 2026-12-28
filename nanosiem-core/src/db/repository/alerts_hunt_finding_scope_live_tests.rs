@@ -100,7 +100,7 @@ async fn a_reader_denied_the_findings_sources_cannot_read_its_alert_anywhere() {
     // counts: the two restricted readers differ by exactly the complete alert
     // (both are denied the sentinel-tagged one).
     let total = |v: Vec<(AlertStatus, i64)>| v.into_iter().map(|(_, n)| n).sum::<i64>();
-    let seen_by_other = total(repo.count_by_status(Some(kinds.as_slice()), &denied_other).await.unwrap());
-    let seen_by_src = total(repo.count_by_status(Some(kinds.as_slice()), &denied_src).await.unwrap());
+    let seen_by_other = total(repo.count_totals(Some(kinds.as_slice()), &[], &denied_other).await.unwrap().by_status);
+    let seen_by_src = total(repo.count_totals(Some(kinds.as_slice()), &[], &denied_src).await.unwrap().by_status);
     assert_eq!(seen_by_other - seen_by_src, 1);
 }

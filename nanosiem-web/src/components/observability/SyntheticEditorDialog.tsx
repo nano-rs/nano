@@ -14,16 +14,9 @@
  */
 
 import { useEffect, useState } from 'react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import type { SyntheticCheck, SyntheticCheckInput } from '@/lib/api/observability';
@@ -67,7 +60,7 @@ function fromCheck(c: SyntheticCheck): FormState {
   };
 }
 
-const FIELD_LABEL = 'text-[10px] uppercase tracking-[0.1em] text-fg-3 font-medium';
+const FIELD_LABEL = 'text-[11.5px] font-medium text-muted-foreground';
 
 function isHttpUrl(value: string): boolean {
   try {
@@ -134,16 +127,19 @@ export function SyntheticEditorDialog({
   };
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-[460px] flex flex-col overflow-y-auto gap-0 p-0 bg-card border-border text-foreground">
-        <SheetHeader className="space-y-1.5 border-b border-border px-5 py-4 text-left">
-          <SheetTitle>{editing ? 'Edit check' : 'New synthetic check'}</SheetTitle>
-          <SheetDescription>
-            An HTTP GET probe run on a schedule.
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="flex flex-col gap-3.5 px-5 py-4">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title={editing ? 'Edit check' : 'New synthetic check'}
+      description="An HTTP GET probe run on a schedule."
+      onSubmit={() => void handleSubmit()}
+      submitLabel={editing ? 'Save changes' : 'Create check'}
+      pending={submitting}
+      submitDisabled={!valid}
+      submitOnEnter={false}
+    >
+      <div className="flex flex-col gap-3.5">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="syn-name" className={FIELD_LABEL}>
               Name
@@ -169,7 +165,7 @@ export function SyntheticEditorDialog({
               className="font-mono"
             />
             {form.target_url.trim().length > 0 && !urlValid && (
-              <span className="text-[10px] text-danger">Must be an http(s) URL.</span>
+              <span className="text-[11px] text-destructive">Must be an http(s) URL.</span>
             )}
           </div>
 
@@ -190,7 +186,7 @@ export function SyntheticEditorDialog({
                 className="font-mono tabular-nums"
               />
               {form.intervalSecs.length > 0 && !intervalValid && (
-                <span className="text-[10px] text-danger">30–3600 seconds.</span>
+                <span className="text-[11px] text-destructive">30–3600 seconds.</span>
               )}
             </div>
             <div className="flex flex-col gap-1.5">
@@ -209,7 +205,7 @@ export function SyntheticEditorDialog({
                 className="font-mono tabular-nums"
               />
               {form.timeoutSecs.length > 0 && !timeoutValid && (
-                <span className="text-[10px] text-danger">1–120 seconds.</span>
+                <span className="text-[11px] text-destructive">1–120 seconds.</span>
               )}
             </div>
             <div className="flex flex-col gap-1.5">
@@ -228,38 +224,16 @@ export function SyntheticEditorDialog({
                 className="font-mono tabular-nums"
               />
               {form.expectedStatus.length > 0 && !statusValid && (
-                <span className="text-[10px] text-danger">100–599.</span>
+                <span className="text-[11px] text-destructive">100–599.</span>
               )}
             </div>
           </div>
 
           {error != null && (
-            <div className="rounded-md border border-danger/30 bg-danger/[0.06] px-3 py-2 text-[11px] text-danger">
-              {error}
-            </div>
+            <Notice tone="danger" role="alert">{error}</Notice>
           )}
         </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
-          <Button
-            variant="outline"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={submitting}
-          >
-            Cancel
-          </Button>
-          <Button
-            className="h-8 gap-1.5 text-[11.5px]"
-            onClick={handleSubmit}
-            disabled={!valid || submitting}
-          >
-            {submitting && <LoadingIcon className="h-[11px] w-[11px]" />}
-            {editing ? 'Save changes' : 'Create check'}
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 

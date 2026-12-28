@@ -14,10 +14,10 @@ import { CatalogCard, MetaBadge } from './InventoryCard';
 const CLOUD_PULL_NAME = 'Cloud pull (AWS S3 + SQS, GCP Pub/Sub, Azure Event Hubs, Kafka)';
 
 function health(sources: Pick<SourceConfiguration, 'enabled' | 'deployed'>[]): string {
-  if (sources.length === 0) return 'not set up';
+  if (sources.length === 0) return 'Not set up';
   const states = sources.map(pullState);
-  if (states.includes('pending')) return 'pending';
-  return states.includes('active') ? 'healthy' : 'paused';
+  if (states.includes('pending')) return 'Pending';
+  return states.includes('active') ? 'Healthy' : 'Paused';
 }
 
 export function CloudPullCard({ sources }: { sources: Pick<SourceConfiguration, 'enabled' | 'deployed'>[] }) {
@@ -26,10 +26,10 @@ export function CloudPullCard({ sources }: { sources: Pick<SourceConfiguration, 
     <CatalogCard
       id="cloud-pull"
       name={CLOUD_PULL_NAME}
-      meta={<><MetaBadge>pull</MetaBadge> · {health(sources)}</>}
+      meta={<><MetaBadge>Pull</MetaBadge><span>{health(sources)}</span></>}
       body="nano pulls from your cloud queues and topics with a credential you grant."
-      footerLabel="sqs · pub/sub · event hubs · kafka → nano/spool"
-      footerAction={<span className="text-primary">{sources.length > 0 ? `${sources.length} source${sources.length === 1 ? '' : 's'} · Manage` : 'Set up'}</span>}
+      footerLabel="SQS, Pub/Sub, Event Hubs, Kafka → nano/spool"
+      footerAction={<span className="text-primary">{sources.length > 0 ? `Manage ${sources.length} source${sources.length === 1 ? '' : 's'}` : 'Set up'}</span>}
       onOpen={() => navigate(CLOUD_PULL_PATH)}
     />
   );

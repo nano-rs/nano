@@ -19,9 +19,9 @@ import { parseUTCTimestamp } from '@/lib/date-utils';
 const CELLS = 90;
 
 const TONE = {
-  up: 'var(--color-good)',
-  down: 'var(--color-danger)',
-  nodata: 'var(--color-border-2)',
+  up: 'var(--success)',
+  down: 'var(--destructive)',
+  nodata: 'var(--border)',
 } as const;
 
 type Tone = keyof typeof TONE;
@@ -31,7 +31,7 @@ function titleFor(r: SyntheticResult): string {
   // parse it as UTC, not browser-local, before rendering the hover stamp.
   const when = parseUTCTimestamp(r.ts);
   const stamp = Number.isNaN(when.getTime()) ? r.ts : when.toLocaleString();
-  return `${r.success ? 'up' : 'down'} · ${Math.round(r.latency_ms)}ms · ${stamp}`;
+  return `${r.success ? 'up' : 'down'}, ${Math.round(r.latency_ms)}ms, ${stamp}`;
 }
 
 export interface UptimeBarProps {

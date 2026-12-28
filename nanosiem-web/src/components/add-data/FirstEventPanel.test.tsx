@@ -12,6 +12,7 @@ const calls = vi.hoisted(() => ({
   search: vi.fn(),
   testPullSource: vi.fn(),
   forgeStatus: vi.fn(),
+  forgeSamples: vi.fn(),
   forgeSynth: vi.fn(),
   forgePromote: vi.fn(),
   backparseGetStatus: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock('@/lib/api', () => ({
     testPullSource: calls.testPullSource,
     parsersForge: {
       status: calls.forgeStatus,
+      samples: calls.forgeSamples,
       synth: calls.forgeSynth,
       promote: calls.forgePromote,
     },
@@ -181,6 +183,7 @@ it('auto-previews incoming raw logs, runs ocsf-forge automatically, and wires Re
         promote: false,
         provider: 'offline',
       }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     ),
   );
   expect(await screen.findByTestId('first-event-verification-strip')).toBeTruthy();
@@ -328,7 +331,7 @@ it('shows instant deterministic 5-Gate + coverage + Parsed OCSF preview first, t
   const strip = await screen.findByTestId('first-event-verification-strip');
   expect(strip.textContent).toContain('5-Gate Pass');
   expect(strip.textContent).toContain('72.0%');
-  expect(screen.getByTestId('first-event-ai-upgrading-badge').textContent).toContain('Instant preview — upgrading with pivt');
+  expect(screen.getByTestId('first-event-ai-upgrading-badge').textContent).toContain('Instant preview, upgrading with pivt');
   expect(screen.getByTestId('sample-preview-parsed-list').textContent).toContain('src_endpoint.ip=45.141.84.201');
   expect(screen.getByTestId('sample-preview-source-label').textContent).toContain('deterministic preview');
   expect(calls.forgePromote).not.toHaveBeenCalled();
@@ -478,7 +481,7 @@ it('keeps the instant offline draft cleanly when pivt synthesis times out in sta
 
   const notice = await screen.findByTestId('first-event-ai-fallback-notice');
   expect(notice.textContent).toContain('pivt synthesis timed out');
-  expect(notice.textContent).toContain('keeping deterministic offline draft');
+  expect(notice.textContent).toContain('Keeping deterministic offline draft');
   expect(calls.forgeSynth).toHaveBeenCalledTimes(2);
   expect(calls.forgePromote).not.toHaveBeenCalled();
   expect(screen.getByTestId('first-event-verification-strip').textContent).toContain('81.0%');
@@ -593,7 +596,7 @@ it('skips automatic pivt when offline already hits >=95%, auto-promotes immediat
   expect(calls.forgeSynth).toHaveBeenCalledTimes(1);
   expect(await screen.findByTestId('first-event-promoted-badge')).toBeTruthy();
   expect(screen.getByTestId('first-event-verification-strip').textContent).toContain('98.3%');
-  expect(screen.getByTestId('first-event-ai-fallback-notice').textContent).toContain('skipped automatic pivt LLM run');
+  expect(screen.getByTestId('first-event-ai-fallback-notice').textContent).toContain('Skipped automatic pivt run');
   expect(screen.getByTestId('sample-preview-source-label').textContent).toBe('deterministic offline');
 
   // Optional "Refine with pivt" button is shown; clicking it runs pivt, which scores lower (81.2%) -> offline kept!
@@ -700,6 +703,7 @@ it('supports Cloud Pull Peek & auto-parse before first events index and surfaces
           '{"protoPayload":{"serviceName":"storage.googleapis.com","methodName":"storage.objects.get"},"severity":"NOTICE"}',
         ],
       }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     ),
   );
   expect(await screen.findByTestId('first-event-promote-btn')).toBeTruthy();
@@ -1214,4 +1218,290 @@ it('defaults searchField to OCSF metadata.log_source and gates search link/auto-
   expect(screen.queryByTestId('first-event-search-link')).toBeNull();
   expect(calls.search).not.toHaveBeenCalled();
   capabilitiesState.canSearch = true;
+});
+
+it('prefers stratified /api/parsers/forge/samples (limit 256) and passes log_source_id during auto-parse (NAN-6237)', async () => {
+  const now = new Date().toISOString();
+  calls.getStatus.mockResolvedValue({
+    source_id: 'lsrc_strat',
+    route_key: 'gcp_logging',
+    state: 'receiving_unparsed',
+    deployed: false,
+    lifecycle_status: 'draft',
+    push_capable: true,
+    events_24h: 40,
+    active_tokens: 1,
+    last_seen: now,
+    tokens: [{ credential_id: 'c1', name: 'gcp-http', token_prefix: 'nit_x', state: 'active', created_at: issuedAt, last_used_at: now, revocable: true }],
+  });
+  const shape1 = '{"logName":"nat_flows","src_ip":"10.0.0.1"}';
+  const shape2 = '{"logName":"vpc_flows","src_ip":"10.0.0.2"}';
+  calls.forgeSamples.mockResolvedValueOnce({
+    source_type: 'gcp_logging',
+    mode: 'all',
+    source: 'live_catalog',
+    total_shapes_seen: 2,
+    unmatched_shapes_seen: 2,
+    samples: [shape1, shape2],
+    shapes: [],
+  });
+  calls.forgeStatus.mockResolvedValue({
+    active_backend: 'deterministic_offline',
+    via_melod: false,
+    ocsf_version: '1.10.0',
+    registry_generation: 2,
+    total_parsers_loaded: 10,
+    quarantined_fingerprints: 0,
+    quarantined_events: 0,
+    auto_forged_parsers: [],
+    drift_telemetry: [],
+  });
+  calls.forgeSynth.mockResolvedValueOnce({
+    promoted: false,
+    parser_name: 'gcp_logging_ocsf',
+    source_type: 'gcp_logging',
+    ocsf_version: '1.10.0',
+    tenant_id: 'default',
+    fingerprint: 'fp:gcp:1',
+    backend_used: 'deterministic-offline',
+    rounds_used: 1,
+    generation: null,
+    hotswap_us: 0,
+    diagnostics: [],
+    verification: {
+      passed: true,
+      gate1_compile_ok: true,
+      gate2_runtime_ok: true,
+      gate3_contract_ok: true,
+      gate4_linter_ok: true,
+      gate5_coverage_ok: true,
+      samples_tested: 2,
+      samples_parsed_ok: 2,
+      garbage_routed_to_base: true,
+      compile_us: 100,
+      entity_coverage_score: 0.9,
+      unmapped_ratio: 0.05,
+      class_uid_distribution: { '4001': 2 },
+      errors: [],
+      warnings: [],
+      counterexample_diff: '',
+    },
+    parser_vrl: '.class_uid = 4001',
+    parser_yaml: 'name: gcp_logging_ocsf\n',
+    vrl_code: '.class_uid = 4001',
+  });
+
+  renderPanel({
+    logSourceId: 'lsrc_strat',
+    autoParse: true,
+    sourceSlugs: ['gcp_logging'],
+  });
+
+  await waitFor(() =>
+    expect(calls.forgeSamples).toHaveBeenCalledWith(
+      {
+        source_type: 'gcp_logging',
+        log_source_id: 'lsrc_strat',
+        mode: 'all',
+        limit: 256,
+      },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    ),
+  );
+  await waitFor(() =>
+    expect(calls.forgeSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        samples: [shape1, shape2],
+        source_hint: 'gcp_logging',
+        log_source_id: 'lsrc_strat',
+        promote: false,
+      }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    ),
+  );
+  expect(calls.search).not.toHaveBeenCalled();
+});
+
+it('unions initialSamples with stratified shapes, falls back to search on forgeSamples error/oversized-only, and skips forgeSamples on UDM (P1-1 / P2-3 / P3-1)', async () => {
+  const now = new Date().toISOString();
+  const baseStatus = {
+    source_id: 'lsrc_u1',
+    route_key: 'gcp_logging',
+    state: 'receiving_unparsed',
+    deployed: false,
+    lifecycle_status: 'draft',
+    push_capable: true,
+    events_24h: 15,
+    active_tokens: 1,
+    last_seen: now,
+    tokens: [{ credential_id: 'c1', name: 'gcp-http', token_prefix: 'nit_x', state: 'active', created_at: issuedAt, last_used_at: now, revocable: true }],
+  };
+  const baseOfflineStatus = {
+    active_backend: 'deterministic_offline',
+    via_melod: false,
+    ocsf_version: '1.10.0',
+    registry_generation: 2,
+    total_parsers_loaded: 10,
+    quarantined_fingerprints: 0,
+    quarantined_events: 0,
+    auto_forged_parsers: [],
+    drift_telemetry: [],
+  };
+  const baseSynthResp = {
+    promoted: false,
+    parser_name: 'gcp_logging_ocsf',
+    source_type: 'gcp_logging',
+    ocsf_version: '1.10.0',
+    tenant_id: 'default',
+    fingerprint: 'fp:gcp:1',
+    backend_used: 'deterministic-offline',
+    rounds_used: 1,
+    generation: null,
+    hotswap_us: 0,
+    diagnostics: [],
+    verification: {
+      passed: true,
+      gate1_compile_ok: true,
+      gate2_runtime_ok: true,
+      gate3_contract_ok: true,
+      gate4_linter_ok: true,
+      gate5_coverage_ok: true,
+      samples_tested: 2,
+      samples_parsed_ok: 2,
+      garbage_routed_to_base: true,
+      compile_us: 100,
+      entity_coverage_score: 0.9,
+      unmapped_ratio: 0.05,
+      class_uid_distribution: { '4001': 2 },
+      errors: [],
+      warnings: [],
+      counterexample_diff: '',
+    },
+    parser_vrl: '.class_uid = 4001',
+    parser_yaml: 'name: gcp_logging_ocsf\n',
+    vrl_code: '.class_uid = 4001',
+  };
+
+  // 1) overrideSamples (initialSamples) + stratifiedSamples unioning (overrideSamples preserved first!)
+  const peeked = '{"logName":"pull_peek","src_ip":"10.1.0.1"}';
+  const catalogShape = '{"logName":"nat_flows","src_ip":"10.1.0.2"}';
+  calls.getStatus.mockResolvedValue({ ...baseStatus, state: 'awaiting_data', events_24h: 0 });
+  calls.forgeSamples.mockResolvedValueOnce({
+    source_type: 'gcp_logging',
+    mode: 'all',
+    source: 'live_catalog',
+    total_shapes_seen: 2,
+    unmatched_shapes_seen: 1,
+    samples: [peeked, catalogShape],
+    shapes: [],
+  });
+  calls.forgeStatus.mockResolvedValue(baseOfflineStatus);
+  calls.forgeSynth.mockResolvedValue(baseSynthResp);
+
+  renderPanel({
+    logSourceId: 'lsrc_u1',
+    autoParse: true,
+    sourceSlugs: ['gcp_logging'],
+    initialSamples: [peeked],
+  });
+  await waitFor(() =>
+    expect(calls.forgeSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        samples: [peeked, catalogShape],
+        log_source_id: 'lsrc_u1',
+      }),
+      expect.anything(),
+    ),
+  );
+  cleanup();
+
+  // 2) Explicit forgeSamples error falls back cleanly to api.search (skipping >128 KiB before selectDiverseSamples)
+  vi.clearAllMocks();
+  calls.getStatus.mockResolvedValue(baseStatus);
+  calls.forgeStatus.mockResolvedValue(baseOfflineStatus);
+  calls.forgeSynth.mockResolvedValue(baseSynthResp);
+  calls.forgeSamples.mockRejectedValueOnce(new Error('503 ingest proxy down'));
+  calls.search.mockResolvedValueOnce({
+    results: [
+      { raw_data: 'Z'.repeat(130 * 1024) },
+      { raw_data: '{"logName":"search_fallback","src_ip":"10.2.0.1"}' },
+    ],
+  });
+
+  renderPanel({
+    logSourceId: 'lsrc_u1',
+    autoParse: true,
+    sourceSlugs: ['gcp_logging'],
+  });
+  await waitFor(() =>
+    expect(calls.forgeSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        samples: ['{"logName":"search_fallback","src_ip":"10.2.0.1"}'],
+        log_source_id: 'lsrc_u1',
+      }),
+      expect.anything(),
+    ),
+  );
+  expect(calls.search).toHaveBeenCalledTimes(1);
+  cleanup();
+
+  // 3) Oversized-only forgeSamples falls through cleanly to api.search (P3-1)
+  vi.clearAllMocks();
+  calls.getStatus.mockResolvedValue(baseStatus);
+  calls.forgeStatus.mockResolvedValue(baseOfflineStatus);
+  calls.forgeSynth.mockResolvedValue(baseSynthResp);
+  calls.forgeSamples.mockResolvedValueOnce({
+    source_type: 'gcp_logging',
+    mode: 'all',
+    source: 'live_catalog',
+    total_shapes_seen: 1,
+    unmatched_shapes_seen: 1,
+    samples: ['Y'.repeat(130 * 1024)],
+    shapes: [],
+  });
+  calls.search.mockResolvedValueOnce({
+    results: [{ raw_data: '{"logName":"recovered_after_bound"}' }],
+  });
+  renderPanel({
+    logSourceId: 'lsrc_u1',
+    autoParse: true,
+    sourceSlugs: ['gcp_logging'],
+  });
+  await waitFor(() =>
+    expect(calls.forgeSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        samples: ['{"logName":"recovered_after_bound"}'],
+      }),
+      expect.anything(),
+    ),
+  );
+  cleanup();
+
+  // 4) Non-OCSF (UDM) deployment skips /api/parsers/forge/samples completely (P1-1)
+  vi.clearAllMocks();
+  calls.getStatus.mockResolvedValue(baseStatus);
+  calls.forgeStatus.mockResolvedValue(baseOfflineStatus);
+  calls.forgeSynth.mockResolvedValue(baseSynthResp);
+  calls.search.mockResolvedValueOnce({
+    results: [{ raw_data: '{"udm":"sample"}' }],
+  });
+  const udmClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  udmClient.setQueryData(['schema-fields'], { schema: 'udm', fields: [] });
+  render(
+    <QueryClientProvider client={udmClient}>
+      <MemoryRouter>
+        <FirstEventPanel
+          logSourceId="lsrc_u1"
+          credentialId="c1"
+          issuedAt={issuedAt}
+          sourceSlugs={['gcp_logging']}
+          parserHref="/parse"
+          searchField="source_type"
+          autoParse
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(calls.search).toHaveBeenCalledTimes(1));
+  expect(calls.forgeSamples).not.toHaveBeenCalled();
 });

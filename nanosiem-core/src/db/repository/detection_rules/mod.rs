@@ -21,8 +21,6 @@ mod scheduling;
 mod stats;
 mod types;
 
-#[cfg(test)]
-pub(crate) mod delete_archive_live_tests;
 
 pub use scheduling::{
     rule_error_text, BatchClaimReleaseItem, ClaimRelease, CrashRelease, DetectionCoverageGap,

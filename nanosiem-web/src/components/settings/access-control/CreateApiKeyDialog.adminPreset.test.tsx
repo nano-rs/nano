@@ -10,6 +10,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const perms = vi.hoisted(() => ({ value: new Set<string>() }));
 const apiMock = vi.hoisted(() => ({ createApiKey: vi.fn() }));
+// jsdom lacks ResizeObserver; Radix Checkbox measures itself inside a form.
+if (!('ResizeObserver' in globalThis)) {
+  (globalThis as Record<string, unknown>).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+}
+
 vi.mock('@/lib/api', () => ({ api: apiMock }));
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ hasPermission: (p: string) => perms.value.has(p) }),

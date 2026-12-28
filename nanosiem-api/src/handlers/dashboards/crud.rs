@@ -17,7 +17,9 @@ use nanosiem_core::{
     ShareDashboardRequest, UpdateDashboard,
 };
 
-use super::export::{validate_dashboard_name, validate_layout, validate_panels};
+use super::export::{
+    normalize_dashboard_description, validate_dashboard_name, validate_layout, validate_panels,
+};
 use super::types::{
     CreateDashboardRequest, DashboardSummary, ListDashboardsQuery, UpdateDashboardRequest,
 };
@@ -64,14 +66,16 @@ pub async fn list_dashboards(
     let mut summaries: Vec<DashboardSummary> =
         dashboards.into_iter().map(DashboardSummary::from).collect();
 
-    // Demo isolation: hide dashboards created by other demo users
-    if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let exclude = state
-            .get_demo_exclude_ids(
+    // Demo isolation (fail-closed): hide dashboards created by other demo users.
+    // Fails closed with 500 if demo ownership cannot be verified (matching calibration.rs).
+    if auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        let demo_lookup = state
+            .try_get_demo_exclude_ids(
                 auth.user_id(),
                 nanosiem_core::demo::DemoResourceType::Dashboard,
             )
             .await;
+        let exclude = resolve_demo_dashboard_exclude_ids(&auth.claims.roles, demo_lookup)?;
         if !exclude.is_empty() {
             summaries.retain(|d| !exclude.contains(&d.id));
         }
@@ -109,26 +113,14 @@ pub async fn create_dashboard(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
-    Json(request): Json<CreateDashboardRequest>,
+    Json(mut request): Json<CreateDashboardRequest>,
 ) -> Result<Json<Dashboard>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_CREATE)?;
 
-    // DSH14: enforce the same field limits as import on create — name length,
-    // panels-is-array + count + per-panel + unique ids, layout structure.
-    // Previously only import validated these, so the product could create
-    // dashboards its own exporter could not re-import.
-    validate_dashboard_name(&request.name)?;
-    validate_layout(&request.layout)?;
-    validate_panels(&request.panels)?;
-
-    // Validate visibility
-    let visibility = request.visibility.as_str();
-    if !["public", "group", "private"].contains(&visibility) {
-        return Err(ApiError::ValidationError(format!(
-            "Invalid visibility '{}'. Must be one of: public, group, private",
-            visibility
-        )));
-    }
+    // DSH14 / NAN-6253: enforce the same field limits and description
+    // normalization as import on create — name length, description length,
+    // panels, layout structure, and visibility.
+    validate_create_request(&mut request)?;
 
     let repo = DashboardRepository::new(state.pool.clone());
 
@@ -189,6 +181,7 @@ pub async fn get_dashboard(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<DashboardWithContext>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_VIEW)?;
+    ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
 
     let repo = DashboardRepository::new(state.pool.clone());
     let dashboard = repo.find_by_id_for_user(*id, auth.user_id()).await?;
@@ -217,21 +210,15 @@ pub async fn update_dashboard(
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
-    Json(request): Json<UpdateDashboardRequest>,
+    Json(mut request): Json<UpdateDashboardRequest>,
 ) -> Result<Json<Dashboard>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_EDIT)?;
+    ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
 
-    // DSH14: enforce the same field limits as import/create, but only for the
-    // fields actually being changed (partial PUT).
-    if let Some(ref name) = request.name {
-        validate_dashboard_name(name)?;
-    }
-    if let Some(ref layout) = request.layout {
-        validate_layout(layout)?;
-    }
-    if let Some(ref panels) = request.panels {
-        validate_panels(panels)?;
-    }
+    // DSH14 / NAN-6253: enforce the same field limits and description
+    // normalization as import/create, only for the fields actually being
+    // changed (partial PUT).
+    validate_update_request(&mut request)?;
 
     let repo = DashboardRepository::new(state.pool.clone());
 
@@ -300,6 +287,7 @@ pub async fn share_dashboard(
     Json(request): Json<ShareDashboardRequest>,
 ) -> Result<Json<DashboardShareResult>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_EDIT)?;
+    ensure_not_excluded_demo_dashboard(&state, &auth, *dashboard_id).await?;
 
     // Validate visibility
     let visibility = request.visibility.as_str();
@@ -380,6 +368,7 @@ pub async fn delete_dashboard(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_DELETE)?;
+    ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
 
     let repo = DashboardRepository::new(state.pool.clone());
     // DSH2: owner-or-admin only. Legacy (owner-less) dashboards are no longer
@@ -401,4 +390,330 @@ pub async fn delete_dashboard(
     );
 
     Ok(Json(serde_json::json!({ "success": true })))
+}
+
+// ============================================================================
+// Validation & Demo Isolation Helpers
+// ============================================================================
+
+/// Validate visibility on `POST /api/dashboards`.
+///
+/// `CreateDashboardRequest` carries no `group_ids`, so creating a dashboard
+/// directly with `visibility: "group"` would leave an orphaned group-scoped
+/// dashboard with zero shared groups (inconsistent with `share_dashboard`,
+/// which requires non-empty `group_ids`).
+pub(super) fn validate_create_visibility(visibility: &str) -> Result<(), ApiError> {
+    match visibility {
+        "public" | "private" => Ok(()),
+        "group" => Err(ApiError::ValidationError(
+            "Cannot create a dashboard with visibility 'group' without group_ids; create it as 'private' and use POST /api/dashboards/{id}/share to share with groups".to_string(),
+        )),
+        _ => Err(ApiError::ValidationError(format!(
+            "Invalid visibility '{}'. Must be one of: public, private",
+            visibility
+        ))),
+    }
+}
+
+/// Validate and normalize all fields on `POST /api/dashboards`.
+fn validate_create_request(request: &mut CreateDashboardRequest) -> Result<(), ApiError> {
+    validate_dashboard_name(&request.name)?;
+    request.description = normalize_dashboard_description(request.description.take())?;
+    validate_layout(&request.layout)?;
+    validate_panels(&request.panels)?;
+    validate_create_visibility(&request.visibility)?;
+    Ok(())
+}
+
+/// Validate and normalize changed fields on `PUT /api/dashboards/{id}`.
+///
+/// Preserves tri-state semantics for `description`:
+/// - `None` (absent) -> unchanged (`None`)
+/// - `Some(None)` (explicit JSON `null`) -> clear (`Some(None)`)
+/// - `Some(Some(s))` -> trimmed non-empty `Some(Some(trimmed))`, or `Some(None)` if blank-only
+fn validate_update_request(request: &mut UpdateDashboardRequest) -> Result<(), ApiError> {
+    if let Some(ref name) = request.name {
+        validate_dashboard_name(name)?;
+    }
+    if let Some(desc_opt) = request.description.take() {
+        request.description = Some(normalize_dashboard_description(desc_opt)?);
+    }
+    if let Some(ref layout) = request.layout {
+        validate_layout(layout)?;
+    }
+    if let Some(ref panels) = request.panels {
+        validate_panels(panels)?;
+    }
+    Ok(())
+}
+
+/// Fail-closed demo-isolation exclusion resolver (matching `calibration.rs`):
+/// returns `500 InternalError` if demo ownership verification fails for a
+/// `demo_analyst` instead of failing open to an empty exclusion set.
+pub(super) fn resolve_demo_dashboard_exclude_ids(
+    roles: &[String],
+    demo_lookup: Result<std::collections::HashSet<uuid::Uuid>, String>,
+) -> Result<std::collections::HashSet<uuid::Uuid>, ApiError> {
+    if !roles.iter().any(|r| r == "demo_analyst") {
+        return Ok(std::collections::HashSet::new());
+    }
+    demo_lookup.map_err(|e| {
+        tracing::error!(error = %e, "demo ownership lookup failed; denying dashboard access");
+        ApiError::InternalError("Failed to verify demo resource ownership".to_string())
+    })
+}
+
+/// Pure fail-closed demo-isolation check for single-dashboard read, export,
+/// and mutation handlers: returns `500 InternalError` on ownership-lookup
+/// failure and `404 Not Found` when `dashboard_id` belongs to another demo
+/// session (avoiding 403-vs-404 existence oracles on update/share/delete).
+pub(super) fn check_demo_dashboard_exclusion(
+    roles: &[String],
+    dashboard_id: uuid::Uuid,
+    demo_lookup: Result<std::collections::HashSet<uuid::Uuid>, String>,
+) -> Result<(), ApiError> {
+    let exclude = resolve_demo_dashboard_exclude_ids(roles, demo_lookup)?;
+    if exclude.contains(&dashboard_id) {
+        return Err(ApiError::NotFound("Dashboard not found".to_string()));
+    }
+    Ok(())
+}
+
+/// Enforce fail-closed demo isolation on single-dashboard read, export, and
+/// mutation endpoints (`get`, `export`, `update`, `share`, `delete`).
+pub(super) async fn ensure_not_excluded_demo_dashboard(
+    state: &AppState,
+    auth: &AuthContext,
+    dashboard_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    if !auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        return Ok(());
+    }
+    let demo_lookup = state
+        .try_get_demo_exclude_ids(
+            auth.user_id(),
+            nanosiem_core::demo::DemoResourceType::Dashboard,
+        )
+        .await;
+    check_demo_dashboard_exclusion(&auth.claims.roles, dashboard_id, demo_lookup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::types::MAX_DESCRIPTION_LENGTH;
+    use super::*;
+    use std::collections::HashSet;
+    use uuid::Uuid;
+
+    fn valid_create_req(visibility: &str, description: Option<String>) -> CreateDashboardRequest {
+        CreateDashboardRequest {
+            name: "SOC Overview".to_string(),
+            description,
+            layout: serde_json::json!({ "columns": 12, "rowHeight": 80, "items": [] }),
+            panels: serde_json::json!([]),
+            refresh_interval: None,
+            visibility: visibility.to_string(),
+        }
+    }
+
+    #[test]
+    fn create_visibility_rejects_orphaned_group_and_invalid_values() {
+        assert!(validate_create_visibility("private").is_ok());
+        assert!(validate_create_visibility("public").is_ok());
+
+        let group_err = validate_create_visibility("group")
+            .expect_err("group visibility without group_ids must be rejected on create");
+        assert!(
+            matches!(group_err, ApiError::ValidationError(ref msg) if msg.contains("group_ids")),
+            "expected ValidationError mentioning group_ids, got {group_err:?}"
+        );
+
+        let bad_err = validate_create_visibility("internal")
+            .expect_err("unknown visibility must be rejected");
+        assert!(matches!(bad_err, ApiError::ValidationError(_)));
+    }
+
+    #[test]
+    fn create_request_enforces_max_description_length_unicode_and_normalizes() {
+        // Multi-byte Unicode at exact char limit (4000 UTF-8 bytes, 2000 chars) succeeds
+        let unicode_at_limit = "é".repeat(MAX_DESCRIPTION_LENGTH);
+        let mut at_limit = valid_create_req("private", Some(format!("  {unicode_at_limit}  ")));
+        assert!(validate_create_request(&mut at_limit).is_ok());
+        assert_eq!(at_limit.description, Some(unicode_at_limit));
+
+        // Multi-byte Unicode over char limit is rejected with char count
+        let mut over_limit =
+            valid_create_req("private", Some("é".repeat(MAX_DESCRIPTION_LENGTH + 1)));
+        let err = validate_create_request(&mut over_limit)
+            .expect_err("description over MAX_DESCRIPTION_LENGTH chars must fail create");
+        assert!(
+            matches!(
+                err,
+                ApiError::ValidationError(ref msg)
+                    if msg.contains("description too long")
+                        && msg.contains(&format!("{} chars", MAX_DESCRIPTION_LENGTH + 1))
+            ),
+            "expected ValidationError with char count, got {err:?}"
+        );
+
+        // Blank-only description normalizes to None
+        let mut blank_desc = valid_create_req("private", Some("   \t\n  ".to_string()));
+        assert!(validate_create_request(&mut blank_desc).is_ok());
+        assert_eq!(blank_desc.description, None);
+
+        let mut group_req = valid_create_req("group", None);
+        assert!(validate_create_request(&mut group_req).is_err());
+    }
+
+    #[test]
+    fn update_request_enforces_max_description_length_unicode_and_normalizes_tristate() {
+        let mut clear_req: UpdateDashboardRequest = serde_json::from_value(serde_json::json!({
+            "description": null
+        }))
+        .expect("deserialize explicit null description");
+        assert!(validate_update_request(&mut clear_req).is_ok());
+        assert_eq!(clear_req.description, Some(None));
+
+        let mut absent_req: UpdateDashboardRequest = serde_json::from_value(serde_json::json!({
+            "name": "Renamed"
+        }))
+        .expect("deserialize absent description");
+        assert!(validate_update_request(&mut absent_req).is_ok());
+        assert_eq!(absent_req.description, None);
+
+        let mut blank_req: UpdateDashboardRequest = serde_json::from_value(serde_json::json!({
+            "description": "   \t  "
+        }))
+        .expect("deserialize blank description");
+        assert!(validate_update_request(&mut blank_req).is_ok());
+        assert_eq!(blank_req.description, Some(None));
+
+        let unicode_at_limit = "é".repeat(MAX_DESCRIPTION_LENGTH);
+        let mut at_limit_req: UpdateDashboardRequest = serde_json::from_value(serde_json::json!({
+            "description": format!("  {unicode_at_limit}  ")
+        }))
+        .expect("deserialize max-length unicode description");
+        assert!(validate_update_request(&mut at_limit_req).is_ok());
+        assert_eq!(at_limit_req.description, Some(Some(unicode_at_limit)));
+
+        let mut over_limit_req: UpdateDashboardRequest =
+            serde_json::from_value(serde_json::json!({
+                "description": "é".repeat(MAX_DESCRIPTION_LENGTH + 1)
+            }))
+            .expect("deserialize over-length unicode description");
+        let err = validate_update_request(&mut over_limit_req)
+            .expect_err("description over MAX_DESCRIPTION_LENGTH chars must fail update");
+        assert!(
+            matches!(
+                err,
+                ApiError::ValidationError(ref msg)
+                    if msg.contains("description too long")
+                        && msg.contains(&format!("{} chars", MAX_DESCRIPTION_LENGTH + 1))
+            ),
+            "expected ValidationError with char count, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn demo_isolation_fails_closed_and_returns_404_for_other_demo_users_dashboard() {
+        let other_demo_dash = Uuid::now_v7();
+        let own_demo_dash = Uuid::now_v7();
+        let exclude: HashSet<Uuid> = [other_demo_dash].into_iter().collect();
+
+        let demo_roles = vec!["demo_analyst".to_string()];
+
+        // Excluded dashboard yields 404 (not 403) across read/export/update/share/delete guards.
+        let err = check_demo_dashboard_exclusion(&demo_roles, other_demo_dash, Ok(exclude.clone()))
+            .expect_err("demo_analyst must receive 404 for another demo user's dashboard");
+        assert!(
+            matches!(err, ApiError::NotFound(_)),
+            "expected ApiError::NotFound, got {err:?}"
+        );
+
+        assert!(
+            check_demo_dashboard_exclusion(&demo_roles, own_demo_dash, Ok(exclude.clone())).is_ok(),
+            "demo_analyst must retain access to dashboards outside exclude set"
+        );
+
+        // Fail-closed: if demo_service is unavailable or errors, demo_analyst gets 500 InternalError
+        // on both list (`resolve_demo_dashboard_exclude_ids`) and single-resource operations.
+        let list_err = resolve_demo_dashboard_exclude_ids(
+            &demo_roles,
+            Err("demo isolation service unavailable".to_string()),
+        )
+        .expect_err("list_dashboards demo isolation must fail closed on lookup error");
+        assert!(
+            matches!(list_err, ApiError::InternalError(ref msg) if msg == "Failed to verify demo resource ownership"),
+            "expected fail-closed InternalError, got {list_err:?}"
+        );
+
+        let single_err = check_demo_dashboard_exclusion(
+            &demo_roles,
+            other_demo_dash,
+            Err("db connection reset".to_string()),
+        )
+        .expect_err("single-dashboard demo isolation must fail closed on lookup error");
+        assert!(
+            matches!(single_err, ApiError::InternalError(ref msg) if msg == "Failed to verify demo resource ownership"),
+            "expected fail-closed InternalError, got {single_err:?}"
+        );
+
+        // Non-demo roles are unaffected even if demo lookup errors or ID is excluded.
+        let admin_roles = vec!["admin".to_string()];
+        assert!(
+            check_demo_dashboard_exclusion(&admin_roles, other_demo_dash, Ok(exclude)).is_ok(),
+            "non-demo roles are unaffected by demo exclusion set"
+        );
+        assert!(
+            check_demo_dashboard_exclusion(
+                &admin_roles,
+                other_demo_dash,
+                Err("demo isolation service unavailable".to_string())
+            )
+            .is_ok(),
+            "non-demo roles must not fail when demo service is absent"
+        );
+    }
+
+    #[test]
+    fn demo_mutation_handlers_guard_before_validation_and_ownership() {
+        // Guard-order check: verify that for a demo_analyst targeting another demo user's
+        // dashboard, the demo exclusion check returns 404 BEFORE any update/share/delete
+        // validation or ownership check can produce a 400/403 existence oracle.
+        let other_demo_dash = Uuid::now_v7();
+        let exclude: HashSet<Uuid> = [other_demo_dash].into_iter().collect();
+        let demo_roles = vec!["demo_analyst".to_string()];
+
+        // Simulate update / share / delete guard sequence: demo check runs first.
+        let update_guard = check_demo_dashboard_exclusion(&demo_roles, other_demo_dash, Ok(exclude.clone()))
+            .and_then(|()| {
+                let mut invalid_update = UpdateDashboardRequest {
+                    name: Some("".to_string()),
+                    description: None,
+                    layout: None,
+                    panels: None,
+                    refresh_interval: None,
+                    expected_updated_at: None,
+                };
+                validate_update_request(&mut invalid_update)
+            });
+        assert!(
+            matches!(update_guard, Err(ApiError::NotFound(_))),
+            "excluded demo dashboard on update must return 404 before validation, got {update_guard:?}"
+        );
+
+        let share_guard = check_demo_dashboard_exclusion(&demo_roles, other_demo_dash, Ok(exclude.clone()))
+            .and_then(|()| Err::<(), ApiError>(ApiError::Forbidden("not owner".to_string())));
+        assert!(
+            matches!(share_guard, Err(ApiError::NotFound(_))),
+            "excluded demo dashboard on share must return 404 before 403 ownership check, got {share_guard:?}"
+        );
+
+        let delete_guard = check_demo_dashboard_exclusion(&demo_roles, other_demo_dash, Ok(exclude))
+            .and_then(|()| Err::<(), ApiError>(ApiError::Forbidden("not owner".to_string())));
+        assert!(
+            matches!(delete_guard, Err(ApiError::NotFound(_))),
+            "excluded demo dashboard on delete must return 404 before 403 ownership check, got {delete_guard:?}"
+        );
+    }
 }

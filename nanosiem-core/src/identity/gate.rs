@@ -14,7 +14,24 @@
 //! does the real normalizing. The sync status is derived from the counts by
 //! [`verdict`].
 
-use crate::parsers::CompiledNormalizer;
+/// A compiled enrichment normalizer program evaluated in-process over each
+/// identity record before emission (NAN-3483).
+///
+/// Implemented by `nanosiem_parsers::CompiledNormalizer` so `nanosiem-core`
+/// keeps zero upward dependency on the VRL compiler crate.
+pub trait IdentityNormalizer: std::fmt::Debug + Send + Sync {
+    /// Whether the program maps `input` (no abort, no runtime error).
+    fn accepts(&self, input: &serde_json::Value) -> bool;
+
+    /// Run the program on one record; `Err` carries the dead-letter reason.
+    fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, String>;
+}
+
+/// Compiler port that turns an enrichment `normalize_vrl` program into an
+/// [`IdentityNormalizer`].
+pub trait IdentityNormalizerCompiler: Send + Sync {
+    fn compile(&self, normalize_vrl: &str) -> Result<Box<dyn IdentityNormalizer>, String>;
+}
 
 /// Where a gate's normalizer came from, for status messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,19 +56,20 @@ impl std::fmt::Display for NormalizerOrigin {
 pub struct IdentityRecordGate {
     transform: String,
     origin: NormalizerOrigin,
-    normalizer: CompiledNormalizer,
+    normalizer: Box<dyn IdentityNormalizer>,
 }
 
 impl IdentityRecordGate {
-    /// Compile `normalize_vrl` for `source`. An error names the source so a
-    /// broken normalizer fails the sync loudly instead of dead-lettering
-    /// every record.
+    /// Compile `normalize_vrl` for `source` using `compiler`. An error names
+    /// the source so a broken normalizer fails the sync loudly instead of
+    /// dead-lettering every record.
     pub fn new(
         source: &str,
         origin: NormalizerOrigin,
         normalize_vrl: &str,
+        compiler: &dyn IdentityNormalizerCompiler,
     ) -> Result<Self, String> {
-        let normalizer = CompiledNormalizer::compile(normalize_vrl).map_err(|e| {
+        let normalizer = compiler.compile(normalize_vrl).map_err(|e| {
             format!("identity normalizer for source '{source}' ({origin}) does not compile: {e}")
         })?;
         Ok(Self {
@@ -158,6 +176,5 @@ pub fn verdict(tally: &SyncTally, gate: &IdentityRecordGate) -> SyncVerdict {
     }
 }
 
-#[cfg(test)]
-#[path = "gate_tests.rs"]
-mod tests;
+// Full VRL compilation & built-in normalizer tests live in
+// `nanosiem-parsers/tests/identity_gate.rs` alongside `CompiledNormalizer`.

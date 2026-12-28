@@ -104,13 +104,17 @@ parser_vrl: |
       if actor_name == "" { actor_name = string(actor_in.displayName) ?? "" }
       # Only a real RFC-shaped address may go in email_addr; Okta puts service
       # principals and "unknown" in alternateId, which fail the email_t regex.
-      actor_is_email = match(actor_alt, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')
-      actor_domain = ""
-      aparts = split(actor_alt, "@")
-      if actor_is_email && length(aparts) == 2 { actor_domain = downcase(string(aparts[1]) ?? "") }
+      actor_is_email = actor_alt != "" && contains(actor_alt, "@") && match(actor_alt, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')
       actor_user = { "name": downcase(actor_name), "uid": string(actor_in.id) ?? "", "type": string(actor_in.type) ?? "" }
-      if actor_domain != "" { actor_user = set!(actor_user, ["domain"], actor_domain) }
-      if actor_is_email { actor_user = set!(actor_user, ["email_addr"], downcase(actor_alt)) }
+      if actor_is_email {
+          actor_alt_lc = downcase(actor_alt)
+          aparts = split(actor_alt_lc, "@")
+          if length(aparts) == 2 {
+              actor_domain = string(aparts[1]) ?? ""
+              if actor_domain != "" { actor_user.domain = actor_domain }
+          }
+          actor_user.email_addr = actor_alt_lc
+      }
 
       # ---- target[] walk: subject user / group / app / policy + resources[] ----
       targets = array(p.target) ?? []
@@ -128,10 +132,10 @@ parser_vrl: |
           talt = string(tgt.alternateId) ?? ""
           tuid = string(tgt.id) ?? ""
           if ttype == "User" && !have_subj_user {
-              su = { "name": downcase(talt), "uid": tuid }
-              if talt == "" { su = { "name": downcase(tname), "uid": tuid } }
-              if match(talt, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { su = set!(su, ["email_addr"], downcase(talt)) }
-              if tname != "" { su = set!(su, ["full_name"], tname) }
+              talt_lc = downcase(talt)
+              su = if talt == "" { { "name": downcase(tname), "uid": tuid } } else { { "name": talt_lc, "uid": tuid } }
+              if talt != "" && contains(talt, "@") && match(talt, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { su.email_addr = talt_lc }
+              if tname != "" { su.full_name = tname }
               subj_user = su
               have_subj_user = true
           }
@@ -182,26 +186,26 @@ parser_vrl: |
           svc_name = app_name
           if svc_name == "" { svc_name = "Okta" }
           svc = { "name": svc_name }
-          if app_uid != "" { svc = set!(svc, ["uid"], app_uid) }
+          if app_uid != "" { svc.uid = app_uid }
           ocsf.service = svc
 
           sid = string(authctx.externalSessionId) ?? ""
           if sid != "" && sid != "unknown" { ocsf.session = { "uid": sid } }
 
           cred_type = string(authctx.credentialType) ?? ""
+          cred_l = ""
           if cred_type != "" {
               cred_l = downcase(cred_type)
               ap_id = 99
               if cred_l == "saml" { ap_id = 5 }
-              if cred_l == "oauth2" || cred_l == "oauth" { ap_id = 6 }
-              if cred_l == "openid" || cred_l == "oidc" { ap_id = 4 }
+              else if cred_l == "oauth2" || cred_l == "oauth" { ap_id = 6 }
+              else if cred_l == "openid" || cred_l == "oidc" { ap_id = 4 }
               ocsf.auth_protocol_id = ap_id
               ocsf.auth_protocol = cred_type
           }
 
           # MFA: an explicit MFA event type, or an MFA-shaped credential.
-          cred_l2 = downcase(cred_type)
-          is_mfa = contains(event_type, "mfa") || cred_l2 == "otp" || cred_l2 == "sms" || cred_l2 == "push" || cred_l2 == "totp" || cred_l2 == "webauthn" || cred_l2 == "signed_nonce"
+          is_mfa = contains(event_type, "mfa") || cred_l == "otp" || cred_l == "sms" || cred_l == "push" || cred_l == "totp" || cred_l == "webauthn" || cred_l == "signed_nonce"
           ocsf.is_mfa = is_mfa
           # Okta sign-ins are always remote/network; logon_type_id is a
           # Windows-specific enum and is deliberately not emitted.
@@ -294,14 +298,14 @@ parser_vrl: |
           }
       }
       src_ep = {}
-      if src_ip != "" { src_ep = set!(src_ep, ["ip"], downcase(src_ip)) }
+      if src_ip != "" { src_ep.ip = downcase(src_ip) }
       as_num = to_int(sec.asNumber) ?? 0
       as_org = string(sec.asOrg) ?? ""
       if as_num != 0 || as_org != "" {
-          src_ep = set!(src_ep, ["autonomous_system"], { "number": as_num, "name": as_org })
+          src_ep.autonomous_system = { "number": as_num, "name": as_org }
       }
       isp = string(sec.isp) ?? ""
-      if isp != "" { src_ep = set!(src_ep, ["isp"], isp) }
+      if isp != "" { src_ep.isp = isp }
       if length(src_ep) == 0 {
           # network_endpoint needs at_least_one identifying attribute.
           src_ep = { "hostname": "unknown" }
@@ -337,7 +341,7 @@ parser_vrl: |
           "product": { "name": "Identity Cloud", "vendor_name": "Okta" }
       }
       txid = string(tx.id) ?? ""
-      if txid != "" { meta = set!(meta, ["correlation_uid"], txid) }
+      if txid != "" { meta.correlation_uid = txid }
       ocsf.metadata = meta
 
       # ---- Okta signals with no OCSF home ----
@@ -364,12 +368,9 @@ parser_vrl: |
           "security_domain": string(sec.domain) ?? "",
           "transaction_type": string(tx.type) ?? ""
       }
-      unmapped = {}
-      for_each(cand) -> |k, v| {
-          if v != "" { unmapped = set!(unmapped, [k], v) }
-      }
-      if is_boolean(sec.isProxy) { unmapped = set!(unmapped, ["is_proxy"], bool!(sec.isProxy)) }
-      if length(targets) > 0 { unmapped = set!(unmapped, ["okta_targets"], encode_json(targets)) }
+      unmapped = compact(cand, null: false, array: false, object: false, string: true)
+      if is_boolean(sec.isProxy) { unmapped.is_proxy = bool!(sec.isProxy) }
+      if length(targets) > 0 { unmapped.okta_targets = encode_json(targets) }
       if length(unmapped) > 0 { ocsf.unmapped = unmapped }
 
       . = ocsf

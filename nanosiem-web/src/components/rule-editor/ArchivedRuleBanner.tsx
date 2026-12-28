@@ -16,7 +16,7 @@ export function ArchivedRuleBanner({ onUnarchive }: { onUnarchive?: () => void }
       className="h-8 shrink-0 flex items-center gap-2 px-4 border-b border-border bg-muted/40 text-[11.5px]"
     >
       <Archive className="w-3.5 h-3.5 text-muted-foreground shrink-0" strokeWidth={1.5} />
-      <span className="font-mono text-[10.5px] font-semibold tracking-[0.08em] uppercase text-muted-foreground">
+      <span className="text-[11px] font-medium text-muted-foreground">
         Archived
       </span>
       <span className="text-muted-foreground truncate">

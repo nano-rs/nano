@@ -14,10 +14,11 @@ use nanosiem_core::identity::IdentitySyncScheduler;
 use nanosiem_core::marketplace::MarketplaceSyncService;
 use nanosiem_core::mitre::{MitreRepository, MitreSync, MitreSyncOutcome};
 use nanosiem_core::models::detection_rule::DetectionMode;
-use nanosiem_core::parser_repository::ParserRepositoryService;
-use nanosiem_core::rule_repository::RuleRepositoryService;
-use nanosiem_core::tuning::versions::{PendingRuntimeSync, RuleVersionManager};
-use nanosiem_core::{DistributedDetectionScheduler, DistributedSchedulerConfig};
+use nanosiem_parsers::parser_repository::ParserRepositoryService;
+use nanosiem_rules::rule_repository::RuleRepositoryService;
+use nanosiem_rules::tuning::versions::{PendingRuntimeSync, RuleVersionManager};
+use nanosiem_core::DistributedSchedulerConfig;
+use nanosiem_rules::DistributedDetectionScheduler;
 #[cfg(feature = "enterprise")]
 use nanosiem_enterprise::custom_enrichment::scheduler::CustomEnrichmentScheduler;
 #[cfg(feature = "enterprise")]
@@ -454,26 +455,16 @@ impl AppState {
 
         #[cfg(feature = "enterprise")]
         {
-            let inner: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> = Arc::new(
-                PlaybookThreadingCaseGroupingHook::new(
-                    Arc::new(crate::license_admission::LicensedCaseGroupingHook::new(
-                        nanosiem_enterprise::cases::case_grouping_hook(
-                            self.pool.clone(),
-                            self.dual_pool.clone(),
-                            self.shadow_investigation_service.clone(),
-                        ),
-                        self.license_status.clone(),
-                    )),
+            let case_grouping = licensed_case_grouping_hook(
+                nanosiem_enterprise::cases::case_grouping_hook(
                     self.pool.clone(),
+                    self.dual_pool.clone(),
+                    self.shadow_investigation_service.clone(),
                 ),
-            );
-            let case_grouping: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> = Arc::new(
-                nanosiem_core::detection::StormBreakerCaseGroupingHook::with_pg_pool(
-                    inner,
-                    self.detection_service.case_storm_breaker().clone(),
-                    self.pool.clone(),
-                )
-                .with_source("nano_signal_processor"),
+                self.license_status.clone(),
+                self.detection_service.case_storm_breaker().clone(),
+                self.pool.clone(),
+                "nano_signal_processor",
             );
             processor = processor.with_case_grouping(case_grouping);
         }
@@ -677,7 +668,7 @@ impl AppState {
         coordinator
             .sync_to_revision(target_rev, move |fallback_wire_rev| async move {
                 let repo =
-                    nanosiem_core::behavior::BaselineDefinitionRepository::new(pool.clone());
+                    nanosiem_behavior::BaselineDefinitionRepository::new(pool.clone());
                 let mut payload = repo
                     .build_spool_push_payload(0)
                     .await
@@ -685,7 +676,7 @@ impl AppState {
                 // P1-20: Enforce strict 12 MiB total push payload cap before publishing to PG or
                 // fanning out to nano-spool so oversized snapshots fail loudly instead of 413ing.
                 if let Err(err) =
-                    nanosiem_core::behavior::definitions::validate_spool_push_payload_size(&payload)
+                    nanosiem_behavior::definitions::validate_spool_push_payload_size(&payload)
                 {
                     tracing::error!(
                         error = %err,
@@ -1041,7 +1032,7 @@ impl AppState {
         use futures::{stream, StreamExt};
         use nanosiem_core::auth::ScopeSet;
         use nanosiem_core::db::repository::DetectionRuleRepository;
-        use nanosiem_core::detection::scheduler::calculate_next_run_phased;
+        use nanosiem_rules::detection::scheduler::calculate_next_run_phased;
         use nanosiem_core::query::{contains_risk_command, parse_query, Dataset};
         use nanosiem_core::settings::DeveloperSettingsRepository;
         use nanosiem_search::nano_ocsf::detections::{
@@ -1211,11 +1202,11 @@ impl AppState {
                 if lag_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
                 {
                     lag_checked_at = Some(std::time::Instant::now());
-                    match nanosiem_core::detection::schedule_lag::read_dedicated_schedule_lag(&pool)
+                    match nanosiem_rules::detection::schedule_lag::read_dedicated_schedule_lag(&pool)
                         .await
                     {
                         Ok(lag) => {
-                            nanosiem_core::detection::schedule_lag::record_schedule_lag(&lag)
+                            nanosiem_rules::detection::schedule_lag::record_schedule_lag(&lag)
                         }
                         Err(error) => {
                             tracing::warn!(%error, "Nanostore detection scheduling-lag check failed");
@@ -1300,8 +1291,8 @@ impl AppState {
                         let window_end = batch_window_end;
 
                         match nano_rule_breaker_check_and_sync(&rule_breaker, &rule, window_end) {
-                            nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::Admit => {}
-                            nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::HalfOpenProbe {
+                            nanosiem_rules::detection::service::circuit_breaker::BreakerAdmission::Admit => {}
+                            nanosiem_rules::detection::service::circuit_breaker::BreakerAdmission::HalfOpenProbe {
                                 previous_reason,
                             } => {
                                 tracing::info!(
@@ -1311,7 +1302,7 @@ impl AppState {
                                     "Admitting half-open probe for previously soft-paused nanostore detection rule"
                                 );
                             }
-                            nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::Skipped {
+                            nanosiem_rules::detection::service::circuit_breaker::BreakerAdmission::Skipped {
                                 until,
                                 reason,
                                 consecutive_failures,
@@ -1747,7 +1738,7 @@ impl AppState {
                                     let nano_ref = &nano_ocsf;
                                     let sp_ref = &signal_processor;
                                     async move {
-                                        let res = match crate::handlers::evaluate_nano_dataset_rule(
+                                        let res = match crate::handlers::evaluate_nano_dataset_rule_with_default_lookback(
                                             nano_ref,
                                             &rule,
                                             &resolved_query,
@@ -1756,6 +1747,7 @@ impl AppState {
                                             window_plan.window_end,
                                             &ScopeSet::unrestricted(),
                                             &rule_tenant,
+                                            default_lookback_minutes,
                                         )
                                         .await
                                         {
@@ -2100,7 +2092,7 @@ impl AppState {
             return self.sync_nano_tier0_rules_now().await;
         }
         let view_name =
-            nanosiem_core::detection::MaterializedViewGenerator::view_name_for_rule_id(rule_id);
+            nanosiem_rules::detection::MaterializedViewGenerator::view_name_for_rule_id(rule_id);
         match tokio::time::timeout(
             std::time::Duration::from_secs(120),
             self.materialized_view_generator.drop_view(&view_name),
@@ -2238,7 +2230,7 @@ impl AppState {
     /// supervisor and exit the jobs process, NAN-3376).
     #[cfg(feature = "enterprise")]
     pub fn start_hunt_scheduler(&self) -> tokio::task::JoinHandle<()> {
-        nanosiem_core::hunts::HuntScheduler::from_env(self.pool.clone())
+        nanosiem_hunts::HuntScheduler::from_env(self.pool.clone())
             .with_fence(self.leader_fence.clone())
             .start(self.shutdown_token())
     }
@@ -2254,7 +2246,7 @@ impl AppState {
     /// enterprise hunt tables are absent.
     #[cfg(feature = "enterprise")]
     pub fn start_hunt_retention(&self) -> tokio::task::JoinHandle<()> {
-        nanosiem_core::hunts::HuntRetention::from_env(self.pool.clone())
+        nanosiem_hunts::HuntRetention::from_env(self.pool.clone())
             .with_fence(self.leader_fence.clone())
             .with_audit(self.audit_emitter.clone())
             .start(self.shutdown_token())
@@ -2269,7 +2261,7 @@ impl AppState {
     /// Parks when the enterprise eval tables are absent.
     #[cfg(feature = "enterprise")]
     pub fn start_hunt_eval_scheduler(&self) -> tokio::task::JoinHandle<()> {
-        nanosiem_core::hunts::HuntEvalScheduler::from_env(self.pool.clone())
+        nanosiem_hunts::HuntEvalScheduler::from_env(self.pool.clone())
             .with_fence(self.leader_fence.clone())
             .with_audit(self.audit_emitter.clone())
             .start(self.shutdown_token())
@@ -2300,8 +2292,8 @@ impl AppState {
     /// pins a manual run to the caller's tenant).
     #[cfg(feature = "enterprise")]
     pub fn start_hunt_recon_scheduler(&self) -> tokio::task::JoinHandle<()> {
-        let config = nanosiem_core::hunts::ReconScheduleConfig::from_env();
-        nanosiem_core::hunts::telemetry_messages::set_scheduled_recon_active(
+        let config = nanosiem_hunts::ReconScheduleConfig::from_env();
+        nanosiem_hunts::telemetry_messages::set_scheduled_recon_active(
             self.nano_ocsf.is_none() && config.enabled,
         );
         if self.nano_ocsf.is_some() {
@@ -2313,7 +2305,7 @@ impl AppState {
         }
         record_active_clickhouse_scheduler_status(PARKED_HUNT_RECON_SPEC);
         let factory = Arc::new(crate::handlers::hunts::recon::AppReconServiceFactory::new(self.clone()));
-        nanosiem_core::hunts::ReconScheduler::new(
+        nanosiem_hunts::ReconScheduler::new(
             self.pool.clone(),
             self.dual_pool().clickhouse_search().clone(),
             self.dual_pool().table_names(),
@@ -2408,7 +2400,7 @@ impl AppState {
     /// Syncs any repos that have auto_sync_enabled and are past their sync_interval_hours.
     /// Runs first among repo schedulers so parsers are available for rule evaluation.
     pub fn start_parser_repo_sync_scheduler(&self) -> tokio::task::JoinHandle<()> {
-        use nanosiem_core::parser_repository::ParserRepositoryRepository;
+        use nanosiem_parsers::parser_repository::ParserRepositoryRepository;
 
         let state = self.clone();
         let poll_secs = repo_sync_interval_secs(
@@ -2489,7 +2481,7 @@ impl AppState {
     /// then RULE_REPO_SYNC_INTERVAL_SECS (default 15 minutes).
     /// Syncs any repos that have auto_sync_enabled and are past their sync_interval_hours.
     pub fn start_rule_repo_sync_scheduler(&self) -> tokio::task::JoinHandle<()> {
-        use nanosiem_core::rule_repository::RuleRepositoryRepository;
+        use nanosiem_rules::rule_repository::RuleRepositoryRepository;
 
         let state = self.clone();
         let poll_secs = repo_sync_interval_secs(
@@ -2689,7 +2681,7 @@ impl AppState {
         if let Some(ref nano) = self.nano_ocsf {
             return self.start_nano_tuning_scheduler(Arc::clone(nano));
         }
-        use nanosiem_core::tuning::{
+        use nanosiem_rules::tuning::{
             BaselineMonitor, MetricsCollector, NotificationService, ThresholdDetector,
             TuningScheduler,
         };
@@ -2698,7 +2690,7 @@ impl AppState {
         // import it. Keep both imports gated so the open build doesn't trip
         // the unused-import lint.
         #[cfg(feature = "enterprise")]
-        use nanosiem_core::tuning::{TestEngine, TuningRepository};
+        use nanosiem_rules::tuning::{TestEngine, TuningRepository};
         #[cfg(feature = "enterprise")]
         use nanosiem_enterprise::tuning::orchestrator::TuningOrchestrator;
 
@@ -3052,11 +3044,35 @@ impl AppState {
                 // 2. Feed staleness check via nanostore metadata (O(segments), zero ClickHouse)
                 if health_repo.is_feed_monitoring_enabled().await.unwrap_or(true) {
                     if let Ok(sources) = log_source_service.list(None).await {
+                        // NAN-6187 P2-10: avoid double-firing on sources already covered by
+                        // `log_source_health_alerts.silent_enabled = true`.
+                        let managed_by_health_alerts =
+                            nanosiem_core::log_sources::health_alerts::LogSourceHealthAlertRepository::new(
+                                pool.clone(),
+                            )
+                            .list_silent_enabled_source_ids()
+                            .await;
                         let now = chrono::Utc::now();
                         let issue_type = HealthIssueType::DataFeed.to_string();
+                        // NAN-6187 P2-3: resolve any already-open legacy stale alert on
+                        // handover to `log_source_health_alerts.silent_enabled = true`
+                        // so open legacy alerts are never stranded.
+                        for &source_id in &managed_by_health_alerts {
+                            let _ = health_repo
+                                .resolve_issue(&issue_type, &source_id.to_string())
+                                .await;
+                            let _ = system_health_repo
+                                .resolve_by_dedup_key(&format!("feed:stale:{source_id}"))
+                                .await;
+                        }
                         for src in sources
                             .into_iter()
-                            .filter(|s| s.enabled && s.deployed && s.stale_alert_enabled)
+                            .filter(|s| {
+                                s.enabled
+                                    && s.deployed
+                                    && s.stale_alert_enabled
+                                    && !managed_by_health_alerts.contains(&s.id)
+                            })
                         {
                             let nano_clone = Arc::clone(&nano);
                             let src_clone = src.clone();
@@ -3077,7 +3093,7 @@ impl AppState {
                             let dedup_key = format!("feed:stale:{}", src.id);
                             let is_stale = matches!(
                                 health.health_status,
-                                nanosiem_core::log_sources::HealthStatus::Stale
+                                nanosiem_parsers::log_sources::HealthStatus::Stale
                             );
                             if is_stale {
                                 let notification = HealthNotification {
@@ -3468,7 +3484,7 @@ impl AppState {
     /// are skipped cleanly instead of failing the whole batch on an FK violation.
     #[cfg(feature = "enterprise")]
     fn build_detection_rule_metrics_batch_insert(
-        chunk: &[nanosiem_core::tuning::RuleRollupMetrics],
+        chunk: &[nanosiem_rules::tuning::RuleRollupMetrics],
         now: chrono::DateTime<chrono::Utc>,
     ) -> sqlx::QueryBuilder<sqlx::Postgres> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
@@ -3525,18 +3541,18 @@ impl AppState {
     #[cfg(feature = "enterprise")]
     async fn collect_nano_tuning_metrics_tick(
         nano: &Arc<nanosiem_search::NanoOcsfBackend>,
-        state: &mut nanosiem_core::tuning::TuningRollupState,
+        state: &mut nanosiem_rules::tuning::TuningRollupState,
         emit_rule_ids: &[uuid::Uuid],
         retained_rule_ids: &[uuid::Uuid],
         now_ms: i64,
     ) -> Result<
         (
-            Vec<nanosiem_core::tuning::RuleRollupMetrics>,
-            nanosiem_core::tuning::TickPlan,
+            Vec<nanosiem_rules::tuning::RuleRollupMetrics>,
+            nanosiem_rules::tuning::TickPlan,
         ),
         nanosiem_search::SearchError,
     > {
-        use nanosiem_core::tuning::{EntityRefreshPlan, StraddleOverrides};
+        use nanosiem_rules::tuning::{EntityRefreshPlan, StraddleOverrides};
         use std::collections::HashSet;
 
         let mut tick_plan = state.plan_tick(now_ms);
@@ -3661,9 +3677,10 @@ impl AppState {
         nano: Arc<nanosiem_search::NanoOcsfBackend>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         use nanosiem_core::settings::DeveloperSettingsRepository;
-        use nanosiem_core::tuning::{
+        use nanosiem_core::tuning::TuningTask;
+        use nanosiem_rules::tuning::{
             BaselineMonitor, NotificationService, RollupCheckpointError, ThresholdDetector,
-            TuningRollupConfig, TuningRollupState, TuningSchedulerConfig, TuningTask,
+            TuningRollupConfig, TuningRollupState, TuningSchedulerConfig,
         };
 
         let cfg = TuningSchedulerConfig::default();
@@ -3962,7 +3979,7 @@ impl AppState {
                 let agent_config_registry = agent_config_registry.clone();
                 let schema_profile = Arc::clone(&schema_profile);
                 async move {
-                    use nanosiem_core::tuning::{TestEngine, TuningRepository};
+                    use nanosiem_rules::tuning::{TestEngine, TuningRepository};
                     use nanosiem_enterprise::tuning::orchestrator::TuningOrchestrator;
 
                     let ai_configured = melod_service.read().await.is_some();
@@ -5309,7 +5326,7 @@ mod nano_tuning_rollup_tests {
         write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
     };
     use nano_spool::types::{OcsfRecord, OcsfVersion};
-    use nanosiem_core::tuning::{
+    use nanosiem_rules::tuning::{
         TickPlan, TuningRollupConfig, TuningRollupState, DEFAULT_BUCKET_MS, WINDOW_1H_MS,
         WINDOW_24H_MS,
     };
@@ -5709,7 +5726,7 @@ mod nano_tuning_rollup_tests {
         let preserved = state.compute_rule_metrics(
             rule_id,
             t0,
-            &nanosiem_core::tuning::StraddleOverrides::new(),
+            &nanosiem_rules::tuning::StraddleOverrides::new(),
         );
         assert_eq!(preserved.alert_count_7d, 1);
         assert_eq!(preserved.unique_users, 1);
@@ -5720,7 +5737,7 @@ mod nano_tuning_rollup_tests {
     #[test]
     fn batched_pg_metrics_insert_builder_generates_typed_join_sql() {
         use nanosiem_core::auth::SourceProvenance;
-        use nanosiem_core::tuning::RuleRollupMetrics;
+        use nanosiem_rules::tuning::RuleRollupMetrics;
 
         let now = chrono::Utc::now();
         let rows = vec![
@@ -6492,6 +6509,34 @@ pub(crate) fn resolve_alert_case_permissions_for_rule(
     })
 }
 
+/// The one way the API wires cases into a detection path (scheduled rules,
+/// `SignalProcessor`, `NanoSignalProcessor`).
+///
+/// Every write to `cases` goes through the live license check: normal grouping
+/// through [`LicensedCaseGroupingHook`](crate::license_admission::LicensedCaseGroupingHook),
+/// and storm overflow through the gated store that same hook hands the breaker.
+#[cfg(feature = "enterprise")]
+pub(crate) fn licensed_case_grouping_hook(
+    cases: Arc<dyn nanosiem_core::extensions::CaseGroupingHook>,
+    license_status: Arc<tokio::sync::RwLock<nanosiem_core::license::LicenseStatus>>,
+    breaker: nanosiem_rules::detection::CaseStormBreaker,
+    pool: sqlx::PgPool,
+    source: &'static str,
+) -> Arc<dyn nanosiem_core::extensions::CaseGroupingHook> {
+    let licensed = PlaybookThreadingCaseGroupingHook::new(
+        Arc::new(crate::license_admission::LicensedCaseGroupingHook::new(
+            cases,
+            license_status,
+        )),
+        pool.clone(),
+    );
+    Arc::new(
+        nanosiem_rules::detection::StormBreakerCaseGroupingHook::new(Arc::new(licensed), breaker)
+            .with_system_health(nanosiem_core::system_health::SystemHealthRepository::new(pool))
+            .with_source(source),
+    )
+}
+
 /// Decorator around [`CaseGroupingHook`] that hydrates missing [`AlertCasePermissions`]
 /// (including `playbook_selector_mode` and `playbook_id`) from PostgreSQL
 /// `detection_rules` when an upstream caller passes `permissions = None` (e.g.
@@ -6561,6 +6606,12 @@ impl nanosiem_core::extensions::CaseGroupingHook for PlaybookThreadingCaseGroupi
         self.inner
             .group_alert(alert, rule_name, effective_permissions)
             .await
+    }
+
+    fn storm_rollup_store(
+        &self,
+    ) -> Option<Arc<dyn nanosiem_core::extensions::StormRollupStore>> {
+        self.inner.storm_rollup_store()
     }
 }
 
@@ -7223,6 +7274,22 @@ fn detection_rule_to_nano_spec(
     detection_rule_to_nano_spec_with_suppression(rule, default_lookback_minutes, tenant_id, 60)
 }
 
+/// Returns `true` when a detection rule targets the behavioral `deviations` dataset
+/// (`class_uid=2099`), either via `rule.dataset` or an inline `dataset=deviations` selector
+/// (`NAN-6223`).
+pub(crate) fn is_deviations_dataset_rule(rule: &nanosiem_core::models::DetectionRule) -> bool {
+    let resolved_dataset = nanosiem_core::search::query_processing::resolve_dataset_selector(
+        rule.query.trim(),
+        rule.dataset.as_deref(),
+    )
+    .ok()
+    .and_then(|(_, ds)| ds)
+    .or_else(|| rule.dataset.clone());
+    resolved_dataset.as_deref().is_some_and(|d| {
+        d.eq_ignore_ascii_case("deviations") || d.eq_ignore_ascii_case("deviation")
+    })
+}
+
 fn detection_rule_to_nano_spec_with_suppression(
     rule: &nanosiem_core::models::DetectionRule,
     default_lookback_minutes: i64,
@@ -7230,6 +7297,7 @@ fn detection_rule_to_nano_spec_with_suppression(
     default_suppression_window_secs: u64,
 ) -> nanosiem_search::nano_ocsf::detections::NanoOcsfRuleSpec {
     use nanosiem_core::models::{AlertMode, DetectionMode, Severity};
+    use nanosiem_search::nano_ocsf::detections::OCSF_CLASS_DEVIATION;
     use nanosiem_search::nano_ocsf::signals::{
         effective_suppression_window_secs, rule_tenant_scope_with_fallback,
     };
@@ -7248,12 +7316,15 @@ fn detection_rule_to_nano_spec_with_suppression(
         Severity::Informational => "informational",
     };
     let effective_tenant = rule_tenant_scope_with_fallback(rule, tenant_id);
-    let resolved_query = nanosiem_core::search::query_processing::resolve_dataset_selector(
-        rule.query.trim(),
-        rule.dataset.as_deref(),
-    )
-    .map(|(q, _)| q)
-    .unwrap_or_else(|_| rule.query.clone());
+    let (resolved_query, resolved_dataset) =
+        nanosiem_core::search::query_processing::resolve_dataset_selector(
+            rule.query.trim(),
+            rule.dataset.as_deref(),
+        )
+        .unwrap_or_else(|_| (rule.query.clone(), rule.dataset.clone()));
+    let is_deviations = resolved_dataset.as_deref().is_some_and(|d| {
+        d.eq_ignore_ascii_case("deviations") || d.eq_ignore_ascii_case("deviation")
+    });
     let dedup_bucket_secs = (rule.detection_mode == DetectionMode::RealTime
         && rule.alert_mode == AlertMode::Grouped)
         .then(|| effective_suppression_window_secs(rule, default_suppression_window_secs));
@@ -7263,7 +7334,7 @@ fn detection_rule_to_nano_spec_with_suppression(
         name: rule.name.clone(),
         tenant_id: Some(effective_tenant),
         npl_query: append_exclude_nano_replay_filter(&resolved_query),
-        class_uid_hint: None,
+        class_uid_hint: is_deviations.then_some(OCSF_CLASS_DEVIATION),
         lookback_secs: (lookback_mins as u64).saturating_mul(60),
         threshold: 1,
         severity: severity.to_string(),
@@ -7272,6 +7343,8 @@ fn detection_rule_to_nano_spec_with_suppression(
         alert_mode: rule.alert_mode,
         risk_entity_field: rule.risk_entity_field.clone(),
         dedup_bucket_secs,
+        last_run_at_ms: rule.last_run_at.map(|ts| ts.timestamp_millis()),
+        claimed_in_flight: rule.claimed_at.is_some(),
     }
 }
 
@@ -7406,7 +7479,7 @@ impl BaselineDefinitionsSyncCoordinator {
 /// the exact same monotonic revision without redundant `NOTIFY` storms.
 pub(crate) async fn publish_baseline_definitions_control_state(
     pool: &sqlx::PgPool,
-    payload: &nanosiem_core::behavior::SpoolBaselineDefinitionsPayload,
+    payload: &nanosiem_behavior::SpoolBaselineDefinitionsPayload,
 ) -> Result<Option<u64>, sqlx::Error> {
     use nanosiem_core::nanostore_control_plane::{
         is_undefined_table_error, CONTROL_PLANE_NOTIFY_CHANNEL, DOMAIN_BASELINE_DEFINITIONS,
@@ -7502,7 +7575,7 @@ struct BaselineDefinitionsPushAckWire {
 pub(crate) async fn push_baseline_definitions_to_endpoint(
     client: &reqwest::Client,
     base_url: &str,
-    payload: &nanosiem_core::behavior::SpoolBaselineDefinitionsPayload,
+    payload: &nanosiem_behavior::SpoolBaselineDefinitionsPayload,
     internal_token: Option<&str>,
 ) -> anyhow::Result<()> {
     let url = format!(
@@ -7558,7 +7631,7 @@ pub(crate) async fn push_baseline_definitions_to_endpoint(
 pub(crate) async fn fanout_baseline_definitions_sync(
     client: &reqwest::Client,
     endpoints: &[String],
-    payload: &nanosiem_core::behavior::SpoolBaselineDefinitionsPayload,
+    payload: &nanosiem_behavior::SpoolBaselineDefinitionsPayload,
     internal_token: Option<&str>,
 ) -> Vec<(String, anyhow::Result<()>)> {
     let futs = endpoints.iter().map(|ep| async move {
@@ -7760,7 +7833,10 @@ pub(crate) fn plan_nano_rule_window(
     max_catchup_minutes: i64,
 ) -> NanoRuleWindowPlan {
     use nanosiem_core::db::repository::detection_rules::{rule_error_text, DetectionCoverageGap};
-    use nanosiem_search::nano_ocsf::detections::compute_rule_window_start_ms;
+    use nanosiem_search::nano_ocsf::detections::{
+        compute_rule_window_start_ms_with_overlap, DEVIATION_WATERMARK_OVERLAP_BUFFER_MS,
+        WATERMARK_OVERLAP_BUFFER_MS,
+    };
 
     let lookback_mins = rule
         .lookback_minutes
@@ -7773,9 +7849,19 @@ pub(crate) fn plan_nano_rule_window(
     let max_catchup_ms = eff_max_catchup_mins.saturating_mul(60_000);
     let end_ms = window_end.timestamp_millis();
     let last_run_ms = rule.last_run_at.map(|ts| ts.timestamp_millis());
+    let overlap_ms = if is_deviations_dataset_rule(rule) {
+        DEVIATION_WATERMARK_OVERLAP_BUFFER_MS
+    } else {
+        WATERMARK_OVERLAP_BUFFER_MS
+    };
 
-    let (start_ms, gap_ms) =
-        compute_rule_window_start_ms(end_ms, lookback_ms, last_run_ms, max_catchup_ms);
+    let (start_ms, gap_ms) = compute_rule_window_start_ms_with_overlap(
+        end_ms,
+        lookback_ms,
+        last_run_ms,
+        max_catchup_ms,
+        overlap_ms,
+    );
     let window_start = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(start_ms)
         .unwrap_or_else(|| window_end - chrono::Duration::minutes(lookback_mins));
     // R2 G2: catch up in slices instead of one wide window: a long outage is when the alert and
@@ -7811,7 +7897,7 @@ pub(crate) fn build_breaker_skip_coverage_gap(
     rule: &nanosiem_core::models::DetectionRule,
     release_now: chrono::DateTime<chrono::Utc>,
     paused_until: chrono::DateTime<chrono::Utc>,
-    reason: nanosiem_core::detection::service::circuit_breaker::BreakerTripReason,
+    reason: nanosiem_rules::detection::service::circuit_breaker::BreakerTripReason,
     consecutive_failures: u32,
     consecutive_storms: u32,
     default_lookback_minutes: i64,
@@ -8191,6 +8277,7 @@ struct BackcheckSegmentMeta {
     min_event_time_ms: i64,
     max_event_time_ms: i64,
     compaction_level: u8,
+    created_at_ms: i64,
 }
 
 #[inline]
@@ -8239,6 +8326,7 @@ fn collect_backcheck_segment_meta(
             min_event_time_ms: seg.min_event_time_ms,
             max_event_time_ms: seg.max_event_time_ms,
             compaction_level: seg.compaction_level,
+            created_at_ms: seg.created_at_ms,
         })
         .collect();
     for cold in meta_snap.cold_segments {
@@ -8254,9 +8342,46 @@ fn collect_backcheck_segment_meta(
             min_event_time_ms: cold.min_event_time_ms,
             max_event_time_ms: cold.max_event_time_ms,
             compaction_level: 1,
+            created_at_ms: cold.tiered_at_ms,
         });
     }
     out
+}
+
+/// Scoped `(tenant_id, class_uid, ranges, completed_rules)` metadata for a pending/deferred
+/// segment so when L1→L2 (or L2→L2) compaction replaces a pending segment, ONLY compacted
+/// segments of the same `(tenant_id, class_uid)` have ONLY the overlapping pending sub-range(s)
+/// evaluated — never disabling `can_skip_compacted` globally or re-scanning a full-day L2 span
+/// (`NAN-6223`, Fable R2 P1-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSegmentMeta {
+    pub tenant_id: String,
+    pub class_uid: u32,
+    /// Sorted, merged non-overlapping `[min_ms, max_ms]` sub-ranges still pending evaluation.
+    pub ranges: Vec<(i64, i64)>,
+    /// Rule IDs that already completed evaluation (or determined no back-check work was needed)
+    /// for this segment's pending ranges so repeated ticks / L2 re-compactions never re-scan them.
+    pub completed_rules: std::collections::HashSet<String>,
+}
+
+/// Sort and merge overlapping/adjacent `[min_ms, max_ms]` event-time intervals (`NAN-6223`).
+fn merge_event_time_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.retain(|&(lo, hi)| lo <= hi);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged
 }
 
 /// Non-dropping per-`(segment_id, rule_id, window_start_ms)` back-check watermark state
@@ -8268,6 +8393,9 @@ pub(crate) struct ScheduledBackcheckState {
     /// `segment_id -> rule_id -> set of successfully evaluated bucket_start_ms`.
     pub pending_segment_evaluated:
         std::collections::HashMap<String, std::collections::HashMap<String, std::collections::HashSet<i64>>>,
+    /// In-memory scoped metadata (`tenant_id`, `class_uid`, pending sub-ranges, completed rules)
+    /// for segments currently in `pending_segment_evaluated` (`NAN-6223`, Fable R2 P1-1).
+    pub pending_segment_meta: std::collections::HashMap<String, PendingSegmentMeta>,
     /// Timestamp (`now_ms`) of the most recent completed back-check tick, persisted on the
     /// `__bootstrap__` sentinel row (`window_start_ms`) so compacted `l2_*` segments are only
     /// auto-skipped during continuous healthy operation when no pending L1 was interrupted (Opus `H2`).
@@ -8279,6 +8407,7 @@ impl ScheduledBackcheckState {
         Self {
             seen_segment_ids,
             pending_segment_evaluated: std::collections::HashMap::new(),
+            pending_segment_meta: std::collections::HashMap::new(),
             last_tick_ms: None,
         }
     }
@@ -8686,12 +8815,16 @@ fn evaluate_backcheck_bucket_shared(
             alert.window_start_ms = b_start;
             alert.window_end_ms = b_end;
             alert.window_bucket_start_ms = b_start;
-            alert.dedup_hash = compute_alert_dedup_hash(
-                &alert.rule_id,
-                alert.tenant_id.as_deref(),
-                &alert.entity_key,
-                b_start,
-            );
+            // NAN-6223: Preserve PerEvent event-id dedup hashes so overlapping normal + backcheck
+            // PerEvent alerts deduplicate 1:1 instead of collapsing onto a bucket hash.
+            if specs[idx].alert_mode != nanosiem_core::models::AlertMode::PerEvent {
+                alert.dedup_hash = compute_alert_dedup_hash(
+                    &alert.rule_id,
+                    alert.tenant_id.as_deref(),
+                    &alert.entity_key,
+                    b_start,
+                );
+            }
             per_rule_alerts.entry(idx).or_default().push(alert);
         }
     }
@@ -8741,10 +8874,22 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
 )> {
     use nano_spool::detection::extract_class_uid_hint;
     use nanosiem_core::auth::ScopeSet;
-    use nanosiem_search::nano_ocsf::detections::bucket_floor_ms;
+    use nanosiem_search::nano_ocsf::detections::{
+        bucket_floor_ms, DEVIATION_WATERMARK_OVERLAP_BUFFER_MS, OCSF_CLASS_DEVIATION,
+        WATERMARK_OVERLAP_BUFFER_MS,
+    };
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
     const OCSF_CLASS_DETECTION_FINDING: u32 = 2004;
+    /// Visibility margin (`5s`) around `rule.last_run_at` so segments committed just before a
+    /// scheduled run (while a search pod's catalog snapshot had not yet refreshed) are still
+    /// eligible for late-arrival back-check (`NAN-6223`).
+    const CATALOG_VISIBILITY_MARGIN_MS: i64 = 5_000;
+    /// Bounded hold window (`10s` = `2 * CATALOG_VISIBILITY_MARGIN_MS`) keeping freshly committed
+    /// high-lag Multi-VM segments pending until any concurrent scheduled run can no longer read a
+    /// pre-commit catalog snapshot (in-flight runs that started earlier are independently protected
+    /// by `spec.claimed_in_flight`, `NAN-6223`).
+    const INFLIGHT_HIGH_LAG_HOLD_MS: i64 = 10_000;
 
     // D30-15 (F-07): Bound tracked watermark segments strictly to the late-arrival
     // lookback horizon (`max_late_arrival_hours`, default 72h). Segments older than
@@ -8753,16 +8898,50 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
     let all_segment_metas = collect_backcheck_segment_meta(nano);
     let max_late_ms = (config.max_late_arrival_hours as i64).saturating_mul(3_600_000);
     let late_cutoff_ms = now_ms.saturating_sub(max_late_ms);
-    let had_disappeared_pending = {
+
+    // Fable R2 P1-1: Track disappeared pending segments per `(tenant_id, class_uid)` with their
+    // exact pending `[min_ms, max_ms]` sub-ranges, already-evaluated `(rule_id, bucket)` map, and
+    // already-completed `rule_id`s. Only fail closed globally (`had_unknown_disappeared_pending`)
+    // if a persisted pending segment vanished across a restart before its in-memory metadata was
+    // populated.
+    struct DisappearedPending {
+        ranges: Vec<(i64, i64)>,
+        evaluated: HashMap<String, HashSet<i64>>,
+        completed_rules: HashSet<String>,
+    }
+    let mut disappeared_by_key: HashMap<(String, u32), Vec<DisappearedPending>> = HashMap::new();
+    let mut had_unknown_disappeared_pending = false;
+    {
         let all_live_ids: HashSet<&str> = all_segment_metas
             .iter()
             .map(|meta| meta.segment_id.as_str())
             .collect();
-        prev_state
-            .pending_segment_evaluated
-            .keys()
-            .any(|id| !all_live_ids.contains(id.as_str()))
-    };
+        for (seg_id, eval_map) in &prev_state.pending_segment_evaluated {
+            if all_live_ids.contains(seg_id.as_str()) {
+                continue;
+            }
+            if let Some(pmeta) = prev_state.pending_segment_meta.get(seg_id) {
+                let live_ranges: Vec<(i64, i64)> = pmeta
+                    .ranges
+                    .iter()
+                    .copied()
+                    .filter(|&(_, hi)| hi >= late_cutoff_ms)
+                    .collect();
+                if !live_ranges.is_empty() {
+                    disappeared_by_key
+                        .entry((pmeta.tenant_id.clone(), pmeta.class_uid))
+                        .or_default()
+                        .push(DisappearedPending {
+                            ranges: live_ranges,
+                            evaluated: eval_map.clone(),
+                            completed_rules: pmeta.completed_rules.clone(),
+                        });
+                }
+            } else {
+                had_unknown_disappeared_pending = true;
+            }
+        }
+    }
     let segment_metas: Vec<BackcheckSegmentMeta> = all_segment_metas
         .into_iter()
         .filter(|meta| meta.max_event_time_ms >= late_cutoff_ms)
@@ -8772,11 +8951,10 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
         .map(|meta| meta.segment_id.clone())
         .collect();
 
-    // Opus H2: check whether any partially-backchecked L1 segment vanished (e.g. compacted into
-    // L2 before finishing its remaining 72h buckets) or whether jobs lagged/was offline > 60s.
-    // Only auto-mark compacted `l2_*` segments as seen when continuous healthy operation guarantees
-    // their constituent L1s were already fully seen and completed!
-    let can_skip_compacted = !had_disappeared_pending
+    // Opus H2 + Fable R2 P1-1: Auto-skip compacted `l2_*` segments during continuous healthy
+    // operation EXCEPT for compacted segments matching `(tenant_id, class_uid)` whose time range
+    // overlaps a disappeared pending segment (and even then, ONLY scan the overlapping sub-range!).
+    let base_can_skip_compacted = !had_unknown_disappeared_pending
         && prev_state
             .last_tick_ms
             .is_some_and(|t| now_ms >= t && now_ms.saturating_sub(t) <= 60_000);
@@ -8789,28 +8967,126 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
     next_state
         .pending_segment_evaluated
         .retain(|id, _| active_segment_ids.contains(id));
+    next_state
+        .pending_segment_meta
+        .retain(|id, _| active_segment_ids.contains(id));
+
+    // Backfill in-memory `pending_segment_meta` for still-live pending segments hydrated from PG.
+    for meta in &segment_metas {
+        if next_state.pending_segment_evaluated.contains_key(&meta.segment_id) {
+            next_state
+                .pending_segment_meta
+                .entry(meta.segment_id.clone())
+                .or_insert_with(|| PendingSegmentMeta {
+                    tenant_id: meta.tenant_id.clone(),
+                    class_uid: meta.class_uid,
+                    ranges: vec![(meta.min_event_time_ms, meta.max_event_time_ms)],
+                    completed_rules: HashSet::new(),
+                });
+        }
+    }
 
     if specs.is_empty() {
         for meta in &segment_metas {
             next_state.seen_segment_ids.insert(meta.segment_id.clone());
         }
         next_state.pending_segment_evaluated.clear();
+        next_state.pending_segment_meta.clear();
         return Ok((next_state, Vec::new(), 0));
     }
 
-    let mut new_segments: Vec<&BackcheckSegmentMeta> = Vec::new();
+    // Pair each candidate unseen segment with its exact `(eval_ranges, completed_rules)` scope.
+    let mut new_segments: Vec<(&BackcheckSegmentMeta, Vec<(i64, i64)>, HashSet<String>)> =
+        Vec::new();
     for meta in &segment_metas {
         if next_state.seen_segment_ids.contains(&meta.segment_id) {
             continue;
         }
-        if can_skip_compacted
-            && is_compacted_segment_for_backcheck(&meta.segment_id, meta.compaction_level)
-        {
-            next_state.seen_segment_ids.insert(meta.segment_id.clone());
-            next_state.pending_segment_evaluated.remove(&meta.segment_id);
+        if let Some(existing) = next_state.pending_segment_meta.get(&meta.segment_id).cloned() {
+            new_segments.push((meta, existing.ranges, existing.completed_rules));
             continue;
         }
-        new_segments.push(meta);
+        let is_compacted = meta.class_uid != OCSF_CLASS_DEVIATION
+            && is_compacted_segment_for_backcheck(&meta.segment_id, meta.compaction_level);
+        if is_compacted && base_can_skip_compacted {
+            let mut overlapping_ranges: Vec<(i64, i64)> = Vec::new();
+            // Fable R3 P1-1: Intersect (NEVER union!) already-evaluated `(rule_id, bucket)` sets
+            // across co-compacted disappeared pending segments so a bucket is only skipped on the
+            // compacted L2 if EVERY overlapping disappeared pending segment already evaluated it.
+            let mut carried_eval: Option<HashMap<String, HashSet<i64>>> = None;
+            let mut intersected_completed: Option<HashSet<String>> = None;
+
+            if let Some(dps) = disappeared_by_key.get(&(meta.tenant_id.clone(), meta.class_uid)) {
+                for dp in dps {
+                    let mut dp_overlaps = false;
+                    for &(r_min, r_max) in &dp.ranges {
+                        if r_min <= meta.max_event_time_ms && r_max >= meta.min_event_time_ms {
+                            dp_overlaps = true;
+                            overlapping_ranges.push((
+                                r_min.max(meta.min_event_time_ms),
+                                r_max.min(meta.max_event_time_ms),
+                            ));
+                        }
+                    }
+                    if dp_overlaps {
+                        carried_eval = Some(match carried_eval {
+                            None => dp.evaluated.clone(),
+                            Some(prev) => {
+                                let mut inter = HashMap::new();
+                                for (rid, prev_buckets) in prev {
+                                    if let Some(dp_buckets) = dp.evaluated.get(&rid) {
+                                        let shared: HashSet<i64> = prev_buckets
+                                            .intersection(dp_buckets)
+                                            .copied()
+                                            .collect();
+                                        if !shared.is_empty() {
+                                            inter.insert(rid, shared);
+                                        }
+                                    }
+                                }
+                                inter
+                            }
+                        });
+                        intersected_completed = Some(match intersected_completed {
+                            None => dp.completed_rules.clone(),
+                            Some(prev) => prev
+                                .intersection(&dp.completed_rules)
+                                .cloned()
+                                .collect(),
+                        });
+                    }
+                }
+            }
+
+            let scoped_ranges = merge_event_time_ranges(overlapping_ranges);
+            if scoped_ranges.is_empty() {
+                next_state.seen_segment_ids.insert(meta.segment_id.clone());
+                next_state.pending_segment_evaluated.remove(&meta.segment_id);
+                next_state.pending_segment_meta.remove(&meta.segment_id);
+                continue;
+            }
+
+            if let Some(eval_map) = carried_eval.filter(|m| !m.is_empty()) {
+                let target = next_state
+                    .pending_segment_evaluated
+                    .entry(meta.segment_id.clone())
+                    .or_default();
+                for (rid, buckets) in eval_map {
+                    target.entry(rid).or_default().extend(buckets);
+                }
+            }
+            new_segments.push((
+                meta,
+                scoped_ranges,
+                intersected_completed.unwrap_or_default(),
+            ));
+            continue;
+        }
+        new_segments.push((
+            meta,
+            vec![(meta.min_event_time_ms, meta.max_event_time_ms)],
+            HashSet::new(),
+        ));
     }
     if new_segments.is_empty() {
         return Ok((next_state, Vec::new(), 0));
@@ -8829,6 +9105,9 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
                 nano_spool::query::parse_npl(&s.npl_query)
                     .ok()
                     .and_then(|plan| extract_class_uid_hint(&plan.search))
+                    // Fable P2-2: Never let a `dataset="logs"` query escalate into `class_uid=2099`
+                    // (deviations); `2099` is ONLY allowed via explicit `spec.class_uid_hint`.
+                    .filter(|&cls| cls != OCSF_CLASS_DEVIATION)
             });
             (idx, lookback_ms, current_window_start, class_hint)
         })
@@ -8837,9 +9116,10 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
     let mut planned: BTreeSet<(usize, i64, i64)> = BTreeSet::new();
     let mut window_segments: HashMap<(usize, i64, i64), Vec<String>> = HashMap::new();
     let mut segment_has_remaining: HashMap<String, bool> = HashMap::new();
+    let mut segment_rule_has_remaining: HashSet<(String, String)> = HashSet::new();
     let mut expired_segments: HashSet<String> = HashSet::new();
 
-    for meta in &new_segments {
+    for (meta, eval_ranges, completed_rules) in &new_segments {
         let seg_id = &meta.segment_id;
         if meta.max_event_time_ms < late_cutoff_ms {
             expired_segments.insert(seg_id.clone());
@@ -8849,6 +9129,9 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
 
         for &(rule_idx, lookback_ms, current_window_start, class_hint) in &prepared {
             let spec = &specs[rule_idx];
+            if completed_rules.contains(&spec.id) {
+                continue;
+            }
             if spec
                 .tenant_id
                 .as_deref()
@@ -8859,69 +9142,151 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
             if class_hint.is_some_and(|cls| cls != meta.class_uid) {
                 continue;
             }
-            if class_hint.is_none() && meta.class_uid == OCSF_CLASS_DETECTION_FINDING {
+            if class_hint.is_none()
+                && (meta.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    || meta.class_uid == OCSF_CLASS_DEVIATION)
+            {
                 continue;
             }
-            if meta.min_event_time_ms >= current_window_start {
-                continue;
-            }
-            let eff_min = meta.min_event_time_ms.max(late_cutoff_ms);
-            let eff_max = meta
-                .max_event_time_ms
-                .min(current_window_start.saturating_sub(1));
-            if eff_min > eff_max {
-                continue;
-            }
-            let first_bucket = bucket_floor_ms(eff_min, lookback_ms);
-            let last_bucket = bucket_floor_ms(eff_max, lookback_ms);
-            let span_buckets = ((last_bucket.saturating_sub(first_bucket)) / lookback_ms.max(1))
-                .saturating_add(1) as usize;
+            // NAN-6223: Determine the exact event-time range in `meta` that this rule may have
+            // missed, rather than blindly skipping `>= now - lookback` and marking `meta` seen!
+            let eff_created_t = if meta.created_at_ms > 0 {
+                meta.created_at_ms
+            } else {
+                now_ms
+            };
+            let overlap_ms = if class_hint == Some(OCSF_CLASS_DEVIATION) {
+                DEVIATION_WATERMARK_OVERLAP_BUFFER_MS
+            } else {
+                WATERMARK_OVERLAP_BUFFER_MS
+            };
             let rule_eval_set = seg_eval_map.and_then(|m| m.get(&spec.id));
 
-            if planned.len() >= cap {
-                let already_done = rule_eval_set
-                    .map(|done| {
-                        done.iter()
-                            .filter(|&&b| b >= first_bucket && b <= last_bucket)
-                            .count()
-                    })
-                    .unwrap_or(0);
-                if span_buckets.saturating_sub(already_done) > 0 {
-                    segment_has_remaining.insert(seg_id.clone(), true);
+            for &(range_min, range_max) in eval_ranges {
+                if range_max < late_cutoff_ms {
+                    continue;
                 }
-                continue;
-            }
+                let (eff_max_opt, defer_mark_seen) = if let Some(last_run_ms) = spec.last_run_at_ms {
+                    let committed_after_last_run =
+                        eff_created_t.saturating_add(CATALOG_VISIBILITY_MARGIN_MS) >= last_run_ms;
+                    // Fable P1-2: Strict exclusive upper bound below the next scheduled run's overlap
+                    // window (`last_run_ms - overlap_ms - 1`). Routine on-time segments inside
+                    // `[last_run_ms - overlap_ms .. last_run_ms)` are handled by the normal scheduler's
+                    // 30s/90s overlap (respecting `alert_cooldown_minutes` and preserving the 64-window
+                    // back-check cap for genuine late arrivals!).
+                    let overlap_floor_excl = last_run_ms.saturating_sub(overlap_ms).saturating_sub(1);
+                    let backcheck_upper = if committed_after_last_run {
+                        overlap_floor_excl
+                    } else {
+                        // Segment was already visible before `last_run_ms - margin`; only events
+                        // older than `eff_created_t + margin - overlap_ms` (capped at
+                        // `overlap_floor_excl`) could have been missed across watermark catch-up.
+                        eff_created_t
+                            .saturating_add(CATALOG_VISIBILITY_MARGIN_MS)
+                            .saturating_sub(overlap_ms)
+                            .saturating_sub(1)
+                            .min(overlap_floor_excl)
+                    };
+                    let safe_future_floor = eff_created_t
+                        .saturating_add(CATALOG_VISIBILITY_MARGIN_MS)
+                        .saturating_sub(overlap_ms);
+                    // Multi-VM only (`meta.created_at_ms > 0`) AND guarded against future clock skew
+                    // (`now_ms >= eff_created_t`) so neither Single-VM (`created_at_ms == 0`) nor a
+                    // future-skewed `created_at_ms > now_ms` can defer indefinitely (`Fable P1-2`).
+                    let high_lag_recent = meta.created_at_ms > 0
+                        && range_min < safe_future_floor
+                        && now_ms >= eff_created_t
+                        && now_ms.saturating_sub(eff_created_t) < INFLIGHT_HIGH_LAG_HOLD_MS;
+                    // Defer marking `seg_id` seen whenever this range has events inside or newer
+                    // than the next scheduled run's overlap window (`> overlap_floor_excl`) AND
+                    // either an in-flight claim is executing OR `meta` arrived recently with high
+                    // commit lag (`high_lag_recent`).
+                    let defer = range_max > overlap_floor_excl
+                        && (spec.claimed_in_flight || high_lag_recent);
+                    let upper = (range_min <= backcheck_upper)
+                        .then(|| range_max.min(backcheck_upper));
+                    (upper, defer)
+                } else {
+                    let defer = spec.claimed_in_flight && range_max >= current_window_start;
+                    let upper = (range_min < current_window_start)
+                        .then(|| range_max.min(current_window_start.saturating_sub(1)));
+                    (upper, defer)
+                };
+                if defer_mark_seen {
+                    segment_has_remaining.insert(seg_id.clone(), true);
+                    segment_rule_has_remaining.insert((seg_id.clone(), spec.id.clone()));
+                }
+                let Some(eff_max) = eff_max_opt else {
+                    continue;
+                };
+                let eff_min = range_min.max(late_cutoff_ms);
+                if eff_min > eff_max {
+                    continue;
+                }
+                let first_bucket = bucket_floor_ms(eff_min, lookback_ms);
+                let last_bucket = bucket_floor_ms(eff_max, lookback_ms);
+                let span_buckets = ((last_bucket.saturating_sub(first_bucket)) / lookback_ms.max(1))
+                    .saturating_add(1) as usize;
 
-            let mut b_start = first_bucket;
-            while b_start <= last_bucket {
-                if rule_eval_set.is_some_and(|done| done.contains(&b_start)) {
+                if planned.len() >= cap {
+                    let already_done = rule_eval_set
+                        .map(|done| {
+                            done.iter()
+                                .filter(|&&b| b >= first_bucket && b <= last_bucket)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if span_buckets.saturating_sub(already_done) > 0 {
+                        segment_has_remaining.insert(seg_id.clone(), true);
+                        segment_rule_has_remaining.insert((seg_id.clone(), spec.id.clone()));
+                    }
+                    continue;
+                }
+
+                let mut b_start = first_bucket;
+                while b_start <= last_bucket {
+                    if rule_eval_set.is_some_and(|done| done.contains(&b_start)) {
+                        match b_start.checked_add(lookback_ms) {
+                            Some(next) if next > b_start => b_start = next,
+                            _ => break,
+                        }
+                        continue;
+                    }
+                    let b_end = b_start.saturating_add(lookback_ms).saturating_sub(1);
+                    // Fable P1-2: Never evaluate an incomplete or future bucket (`b_end >= last_run_ms`
+                    // or `b_end >= now_ms`)! Keep `seg_id` pending until the bucket finishes so late
+                    // events in mid-bucket runs are caught cleanly without premature/future windows.
+                    let bucket_incomplete = b_end >= now_ms
+                        || spec
+                            .last_run_at_ms
+                            .is_some_and(|last_run_ms| b_end >= last_run_ms);
+                    if bucket_incomplete {
+                        segment_has_remaining.insert(seg_id.clone(), true);
+                        segment_rule_has_remaining.insert((seg_id.clone(), spec.id.clone()));
+                        break;
+                    }
+                    let win_key = (rule_idx, b_start, b_end);
+                    if planned.contains(&win_key) {
+                        window_segments
+                            .entry(win_key)
+                            .or_default()
+                            .push(seg_id.clone());
+                    } else if planned.len() < cap {
+                        planned.insert(win_key);
+                        window_segments
+                            .entry(win_key)
+                            .or_default()
+                            .push(seg_id.clone());
+                    } else {
+                        // Cap reached: keep this segment pending for subsequent ticks!
+                        segment_has_remaining.insert(seg_id.clone(), true);
+                        segment_rule_has_remaining.insert((seg_id.clone(), spec.id.clone()));
+                        break;
+                    }
                     match b_start.checked_add(lookback_ms) {
                         Some(next) if next > b_start => b_start = next,
                         _ => break,
                     }
-                    continue;
-                }
-                let b_end = b_start.saturating_add(lookback_ms).saturating_sub(1);
-                let win_key = (rule_idx, b_start, b_end);
-                if planned.contains(&win_key) {
-                    window_segments
-                        .entry(win_key)
-                        .or_default()
-                        .push(seg_id.clone());
-                } else if planned.len() < cap {
-                    planned.insert(win_key);
-                    window_segments
-                        .entry(win_key)
-                        .or_default()
-                        .push(seg_id.clone());
-                } else {
-                    // Cap reached: keep this segment pending for subsequent ticks!
-                    segment_has_remaining.insert(seg_id.clone(), true);
-                    break;
-                }
-                match b_start.checked_add(lookback_ms) {
-                    Some(next) if next > b_start => b_start = next,
-                    _ => break,
                 }
             }
         }
@@ -8966,12 +9331,13 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
                 Err(err) => {
                     tracing::debug!(
                         rule_id = %spec.id,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "Nanostore late-arrival back-check window failed; keeping segment pending for retry"
                     );
                     if let Some(seg_ids) = window_segments.get(&win_key) {
                         for seg_id in seg_ids {
                             segment_has_remaining.insert(seg_id.clone(), true);
+                            segment_rule_has_remaining.insert((seg_id.clone(), spec.id.clone()));
                         }
                     }
                 }
@@ -9007,6 +9373,8 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
                                 if let Some(seg_ids) = window_segments.get(&win_key) {
                                     for seg_id in seg_ids {
                                         segment_has_remaining.insert(seg_id.clone(), true);
+                                        segment_rule_has_remaining
+                                            .insert((seg_id.clone(), spec.id.clone()));
                                     }
                                 }
                             }
@@ -9014,6 +9382,8 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
                                 if let Some(seg_ids) = window_segments.get(&win_key) {
                                     for seg_id in seg_ids {
                                         segment_has_remaining.insert(seg_id.clone(), true);
+                                        segment_rule_has_remaining
+                                            .insert((seg_id.clone(), spec.id.clone()));
                                     }
                                 }
                             }
@@ -9022,14 +9392,16 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
                 }
                 Err(err) => {
                     tracing::debug!(
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "Nanostore shared late-arrival back-check batch failed; keeping segments pending for retry"
                     );
                     for rule_idx in rule_indices {
                         let win_key = (rule_idx, b_start, b_end);
+                        let rule_id = &specs[rule_idx].id;
                         if let Some(seg_ids) = window_segments.get(&win_key) {
                             for seg_id in seg_ids {
                                 segment_has_remaining.insert(seg_id.clone(), true);
+                                segment_rule_has_remaining.insert((seg_id.clone(), rule_id.clone()));
                             }
                         }
                     }
@@ -9041,17 +9413,59 @@ pub(crate) fn run_late_arrival_backchecks_for_scheduled_rules(
     // ONLY promote a pending segment into `seen_segment_ids` once 100% of its eligible backcheck
     // windows succeeded without hitting `cap` or returning `Err`. Expired segments (>72h) are
     // pruned rather than persisted into `seen_segment_ids` (`D30-15`).
-    for meta in &new_segments {
+    for (meta, eval_ranges, mut completed_rules) in new_segments {
         let seg_id = &meta.segment_id;
         if expired_segments.contains(seg_id) {
             next_state.seen_segment_ids.remove(seg_id);
             next_state.pending_segment_evaluated.remove(seg_id);
+            next_state.pending_segment_meta.remove(seg_id);
             continue;
         }
         let has_remaining = segment_has_remaining.get(seg_id).copied().unwrap_or(false);
         if !has_remaining {
             next_state.seen_segment_ids.insert(seg_id.clone());
             next_state.pending_segment_evaluated.remove(seg_id);
+            next_state.pending_segment_meta.remove(seg_id);
+        } else {
+            // Fable R2 P1-1: Record every deferred/pending segment WITH its scoped
+            // `(tenant_id, class_uid, ranges, completed_rules)` so if it compacts into a wide L2
+            // segment, ONLY matching `(tenant_id, class_uid)` L2 replacements scan ONLY the
+            // overlapping pending sub-range(s) for rules that have not already completed!
+            for &(rule_idx, _, _, class_hint) in &prepared {
+                let spec = &specs[rule_idx];
+                if spec
+                    .tenant_id
+                    .as_deref()
+                    .is_some_and(|expected| expected != meta.tenant_id)
+                {
+                    continue;
+                }
+                if class_hint.is_some_and(|cls| cls != meta.class_uid) {
+                    continue;
+                }
+                if class_hint.is_none()
+                    && (meta.class_uid == OCSF_CLASS_DETECTION_FINDING
+                        || meta.class_uid == OCSF_CLASS_DEVIATION)
+                {
+                    continue;
+                }
+                if !segment_rule_has_remaining.contains(&(seg_id.clone(), spec.id.clone())) {
+                    completed_rules.insert(spec.id.clone());
+                }
+            }
+            next_state
+                .pending_segment_evaluated
+                .entry(seg_id.clone())
+                .or_default();
+            next_state.pending_segment_meta.insert(
+                seg_id.clone(),
+                PendingSegmentMeta {
+                    tenant_id: meta.tenant_id.clone(),
+                    class_uid: meta.class_uid,
+                    ranges: eval_ranges,
+                    completed_rules,
+                },
+            );
         }
     }
 
@@ -9922,7 +10336,7 @@ async fn evaluate_log_rule_group_and_collect(
 struct BreakerSkippedNanoRule {
     rule: nanosiem_core::models::DetectionRule,
     until: chrono::DateTime<chrono::Utc>,
-    reason: nanosiem_core::detection::service::circuit_breaker::BreakerTripReason,
+    reason: nanosiem_rules::detection::service::circuit_breaker::BreakerTripReason,
     consecutive_failures: u32,
     consecutive_storms: u32,
 }
@@ -9939,7 +10353,7 @@ async fn release_nanostore_breaker_skipped_rules(
 ) {
     use futures::{stream, StreamExt};
     use nanosiem_core::db::repository::detection_rules::{BatchClaimReleaseItem, ClaimRelease};
-    use nanosiem_core::detection::scheduler::calculate_next_run_phased;
+    use nanosiem_rules::detection::scheduler::calculate_next_run_phased;
 
     if skipped_rules.is_empty() {
         return;
@@ -10063,7 +10477,7 @@ async fn release_nanostore_breaker_skipped_rules(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_nanostore_completed_rules(
     rule_repo: &nanosiem_core::db::repository::DetectionRuleRepository,
-    rule_breaker: &nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker,
+    rule_breaker: &nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker,
     health_repo: &nanosiem_core::system_health::SystemHealthRepository,
     node_id: &str,
     phase_cap_secs: u64,
@@ -10073,7 +10487,7 @@ pub(crate) async fn release_nanostore_completed_rules(
 ) {
     use futures::{stream, StreamExt};
     use nanosiem_core::db::repository::detection_rules::{BatchClaimReleaseItem, ClaimRelease};
-    use nanosiem_core::detection::scheduler::calculate_next_run_phased;
+    use nanosiem_rules::detection::scheduler::calculate_next_run_phased;
 
     if completed_rules.is_empty() {
         return;
@@ -10115,7 +10529,7 @@ pub(crate) async fn release_nanostore_completed_rules(
             Some(cron) => calculate_next_run_phased(cron, release_now, rule.id, phase_cap_secs),
             None => release_now + chrono::Duration::minutes(5),
         };
-        if let nanosiem_core::detection::service::circuit_breaker::BreakerTransition::Tripped {
+        if let nanosiem_rules::detection::service::circuit_breaker::BreakerTransition::Tripped {
             until,
             ..
         } = breaker_transition
@@ -10675,7 +11089,9 @@ pub(crate) fn spawn_nano_ocsf_backcheck_scheduler(
                         Some((gap.gap_start_ms, sweep_end_ms, gap.reason.clone(), Some(gap)))
                     } else if safety_due {
                         Some((
-                            last_tier0_safety_reconcile_ms.saturating_sub(5_000),
+                            last_tier0_safety_reconcile_ms.saturating_sub(
+                                nanosiem_search::nano_ocsf::detections::WATERMARK_OVERLAP_BUFFER_MS,
+                            ),
                             now_ms,
                             "periodic_safety_net".to_string(),
                             None,
@@ -10767,16 +11183,28 @@ pub(crate) fn spawn_nano_ocsf_backcheck_scheduler(
                 break;
             }
 
-            // (b) 72h late-arrival back-checks for newly arrived late segments on scheduled log rules.
+            // (b) 72h late-arrival back-checks for newly arrived late segments on scheduled log
+            //     AND behavioral deviation (`dataset=deviations`, `class_uid=2099`) rules (`NAN-6223`).
             let scheduled_log_rules: Vec<nanosiem_core::models::DetectionRule> = active_rules
                 .into_iter()
                 .filter(|rule| {
-                    !rule.is_retro_hunt()
-                        && rule.detection_mode == DetectionMode::Scheduled
-                        && rule
-                            .dataset
-                            .as_deref()
-                            .is_none_or(|d| d.is_empty() || d.eq_ignore_ascii_case("logs"))
+                    if rule.is_retro_hunt() || rule.detection_mode != DetectionMode::Scheduled {
+                        return false;
+                    }
+                    let resolved_ds =
+                        nanosiem_core::search::query_processing::resolve_dataset_selector(
+                            rule.query.trim(),
+                            rule.dataset.as_deref(),
+                        )
+                        .ok()
+                        .and_then(|(_, ds)| ds)
+                        .or_else(|| rule.dataset.clone());
+                    resolved_ds.as_deref().is_none_or(|d| {
+                        d.is_empty()
+                            || d.eq_ignore_ascii_case("logs")
+                            || d.eq_ignore_ascii_case("deviations")
+                            || d.eq_ignore_ascii_case("deviation")
+                    })
                 })
                 .collect();
 
@@ -10866,7 +11294,7 @@ pub(crate) async fn claim_pending_runtime_sync_batch(
     owner: &str,
     limit: i64,
 ) -> Result<Vec<PendingRuntimeSync>, String> {
-    use nanosiem_core::tuning::versions::MAX_RUNTIME_SYNC_ATTEMPTS;
+    use nanosiem_rules::tuning::versions::MAX_RUNTIME_SYNC_ATTEMPTS;
 
     let rows = sqlx::query_as::<_, (uuid::Uuid, i32)>(
         r#"
@@ -10934,7 +11362,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    use nanosiem_core::tuning::versions::{
+    use nanosiem_rules::tuning::versions::{
         is_deterministic_runtime_sync_poison, is_runtime_sync_dead_letter,
         MAX_RUNTIME_SYNC_ATTEMPTS, RUNTIME_SYNC_POISON_PREFIX,
     };
@@ -11948,6 +12376,10 @@ pub(crate) async fn run_nanostore_gdpr_jobs_once(
 /// nanostore nodes' `NANO_INTERNAL_ADMIN_TOKEN`.
 const NANO_INTERNAL_ADMIN_TOKEN_ENV: &str = "NANO_INTERNAL_ADMIN_TOKEN";
 const NANO_INTERNAL_ADMIN_TOKEN_HEADER: &str = "X-Nano-Internal-Admin-Token";
+
+#[cfg(all(test, feature = "enterprise"))]
+#[path = "licensed_case_grouping_tests.rs"]
+mod licensed_case_grouping_tests;
 
 #[cfg(test)]
 mod tests {
@@ -13627,7 +14059,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn test_detection_rule(
+    pub(super) fn test_detection_rule(
         id: uuid::Uuid,
         name: &str,
         updated_at: chrono::DateTime<Utc>,
@@ -13690,7 +14122,7 @@ mod tests {
 
     #[tokio::test]
     async fn nan_6099_nano_rule_breaker_trips_only_spiraling_rule_and_recovers_after_cooldown() {
-        use nanosiem_core::detection::service::circuit_breaker::{
+        use nanosiem_rules::detection::service::circuit_breaker::{
             BreakerAdmission, BreakerTransition, BreakerTripReason, RuleCircuitBreaker,
             RuleCircuitBreakerConfig,
         };
@@ -13780,7 +14212,7 @@ mod tests {
 
     #[tokio::test]
     async fn nan_6099_nano_rule_breaker_trips_on_consecutive_storms_and_clears_on_external_reset() {
-        use nanosiem_core::detection::service::circuit_breaker::{
+        use nanosiem_rules::detection::service::circuit_breaker::{
             BreakerAdmission, BreakerTransition, BreakerTripReason, RuleCircuitBreaker,
             RuleCircuitBreakerConfig,
         };
@@ -14013,7 +14445,7 @@ mod tests {
 
     #[test]
     fn a4_1_plan_nano_rule_window_uses_watermark_and_records_coverage_gaps() {
-        use nanosiem_core::detection::service::circuit_breaker::BreakerTripReason;
+        use nanosiem_rules::detection::service::circuit_breaker::BreakerTripReason;
 
         let now = Utc::now();
         let mut rule = test_detection_rule(uuid::Uuid::now_v7(), "wm_rule", now);
@@ -14026,12 +14458,12 @@ mod tests {
         assert_eq!((now - p_first.window_start).num_minutes(), 15);
         assert!(p_first.coverage_gap.is_none());
 
-        // 2. Downtime of 2 hours (< 24h max_catchup): catches up from last_run_at - 5s, no gap.
+        // 2. Downtime of 2 hours (< 24h max_catchup): catches up from last_run_at - 30s, no gap.
         rule.last_run_at = Some(now - Duration::hours(2));
         let p_catchup = super::plan_nano_rule_window(&rule, now, 15, 1440);
         assert_eq!(
             p_catchup.window_start.timestamp_millis(),
-            (now - Duration::hours(2) - Duration::seconds(5)).timestamp_millis()
+            (now - Duration::hours(2) - Duration::seconds(30)).timestamp_millis()
         );
         assert!(p_catchup.coverage_gap.is_none());
         // R2 G2: a 2 h catch-up runs in slices of max(lookback, 15m) + 5m, not one wide window.
@@ -14267,10 +14699,10 @@ mod tests {
 /// honoring cross-process admin resets when `detection_rules.updated_at` advances past
 /// the local breaker's `last_tripped_at` (NAN-6099).
 pub(crate) fn nano_rule_breaker_check_and_sync(
-    rule_breaker: &nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker,
+    rule_breaker: &nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker,
     rule: &nanosiem_core::models::DetectionRule,
     now: chrono::DateTime<chrono::Utc>,
-) -> nanosiem_core::detection::service::circuit_breaker::BreakerAdmission {
+) -> nanosiem_rules::detection::service::circuit_breaker::BreakerAdmission {
     if rule_breaker.tracked_len() > 0 {
         let should_clear = rule_breaker
             .snapshot_at(now)
@@ -14284,7 +14716,7 @@ pub(crate) fn nano_rule_breaker_check_and_sync(
             });
         if should_clear {
             tracing::info!(
-                audit_event = nanosiem_core::detection::service::circuit_breaker::AUDIT_RULE_BREAKER_RESUMED,
+                audit_event = nanosiem_rules::detection::service::circuit_breaker::AUDIT_RULE_BREAKER_RESUMED,
                 rule_id = %rule.id,
                 rule_name = %rule.name,
                 updated_at = %rule.updated_at,
@@ -14299,14 +14731,14 @@ pub(crate) fn nano_rule_breaker_check_and_sync(
 /// Record one nanostore scheduled detection rule outcome into [`RuleCircuitBreaker`]
 /// and emit matching metrics, audit logs, and deduped `SystemHealth` events (NAN-6099).
 pub(crate) async fn record_nano_rule_breaker_outcome(
-    rule_breaker: &nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker,
+    rule_breaker: &nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker,
     health_repo: Option<&nanosiem_core::system_health::SystemHealthRepository>,
     rule: &nanosiem_core::models::DetectionRule,
     eval_result: &Result<usize, String>,
     storm_threshold: usize,
     now: chrono::DateTime<chrono::Utc>,
-) -> nanosiem_core::detection::service::circuit_breaker::BreakerTransition {
-    use nanosiem_core::detection::service::circuit_breaker::{
+) -> nanosiem_rules::detection::service::circuit_breaker::BreakerTransition {
+    use nanosiem_rules::detection::service::circuit_breaker::{
         build_rule_breaker_health_event, rule_breaker_health_dedup_key, BreakerTransition,
         AUDIT_RULE_BREAKER_RECOVERED, AUDIT_RULE_BREAKER_TRIPPED,
     };
@@ -15037,6 +15469,7 @@ mod r3_13_source_timezone_tests {
             source_type_counts: counts.into_iter().collect(),
             is_cold: false,
             compaction_level: 1,
+            created_at_ms: ts_day + 10_000,
         };
 
         let mk_cold = |id: &str, class_uid: u32, rows: u64, wire: u64, st_id: u16, st_name: &str| {
@@ -15135,6 +15568,7 @@ mod r3_13_source_timezone_tests {
                 prevalence_index: None,
                 entity_directory: None,
                 total_rows: 0,
+                committed_flush_ids: std::sync::Arc::new(std::collections::HashSet::new()),
             }),
         };
 
@@ -15187,6 +15621,7 @@ mod r3_13_source_timezone_tests {
             source_type_counts: BTreeMap::from([(st_win, rows)]),
             is_cold: false,
             compaction_level: 1,
+            created_at_ms: ts + 5_000,
         };
         let mk_cold = |id: &str, tenant: &str, rows: u64, wire: u64| ColdSegmentRef {
             segment_id: id.to_string(),
@@ -15231,6 +15666,7 @@ mod r3_13_source_timezone_tests {
                 prevalence_index: None,
                 entity_directory: None,
                 total_rows: 300,
+                committed_flush_ids: std::sync::Arc::new(std::collections::HashSet::new()),
             }),
         };
 
@@ -15256,7 +15692,7 @@ mod r3_13_source_timezone_tests {
     #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn wave2_p1_9_shared_tuning_cache_clone_shares_state_across_schedulers() {
-        use nanosiem_core::tuning::{RuleConfig, TuningCache};
+        use nanosiem_rules::tuning::{RuleConfig, TuningCache};
 
         let app_cache = TuningCache::new();
         let scheduler_cache = app_cache.clone();
@@ -16376,7 +16812,7 @@ mod r3_13_source_timezone_tests {
             .unwrap();
         let rule_repo = nanosiem_core::db::repository::DetectionRuleRepository::new(dead_pg.clone());
         let rule_breaker =
-            nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker::default();
+            nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker::default();
         let health_repo =
             nanosiem_core::system_health::SystemHealthRepository::new(dead_pg.clone());
 
@@ -16726,7 +17162,7 @@ mod r3_13_source_timezone_tests {
 
         let endpoint = format!("http://{addr}");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let payload = nanosiem_core::behavior::SpoolBaselineDefinitionsPayload {
+        let payload = nanosiem_behavior::SpoolBaselineDefinitionsPayload {
             revision: 3,
             tenants: Vec::new(),
         };
@@ -16801,5 +17237,1670 @@ mod r3_13_source_timezone_tests {
         assert!(errors2.is_empty());
         assert_eq!(coord.synced_revision(), target_rev);
     }
-}
 
+    #[tokio::test]
+    async fn nan_6223_scheduled_flush_gap_15s_late_caught_by_both_overlap_and_backcheck_with_zero_duplicates() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, CatalogSegmentRecord, CatalogTier, ColdTierConfig,
+            InMemoryObjectStore, InMemorySegmentCatalog, ObjectStore, SegmentCatalog,
+            SegmentFormat, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::models::AlertMode;
+        use nanosiem_search::nano_ocsf::detections::{
+            LateArrivalBackcheckConfig, NanoOcsfDetectionRunner, WATERMARK_OVERLAP_BUFFER_MS,
+        };
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        assert_eq!(WATERMARK_OVERLAP_BUFFER_MS, 30_000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let store = Arc::new(InMemoryObjectStore::new());
+        let nano = Arc::new(
+            nanosiem_search::NanoOcsfBackend::open_with_multi_vm(
+                dir.path(),
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        // Pin T to an exact minute boundary (`1m cron / 1m lookback`).
+        let t_ms: i64 = 1_767_000_000_000 - (1_767_000_000_000 % 60_000);
+        let t_dt = chrono::DateTime::<Utc>::from_timestamp_millis(t_ms).unwrap();
+        let event_ts_ms = t_ms - 12_000; // Event occurred 12s before Run 1 (outside old 5s overlap!)
+        let seg_commit_ms = t_ms + 15_000; // Segment flushed 15s AFTER Run 1 completed at T!
+
+        let grouped_rule_id = uuid::Uuid::now_v7();
+        let mut grouped_rule =
+            super::tests::test_detection_rule(grouped_rule_id, "auth_fail_grouped_1m", t_dt);
+        grouped_rule.query = "class_uid=3002 status_id=2".to_string();
+        grouped_rule.lookback_minutes = Some(1);
+        grouped_rule.alert_mode = AlertMode::Grouped;
+        grouped_rule.last_run_at = None;
+
+        let perevent_rule_id = uuid::Uuid::now_v7();
+        let mut perevent_rule =
+            super::tests::test_detection_rule(perevent_rule_id, "auth_fail_perevent_1m", t_dt);
+        perevent_rule.query = "class_uid=3002 status_id=2".to_string();
+        perevent_rule.lookback_minutes = Some(1);
+        perevent_rule.alert_mode = AlertMode::PerEvent;
+        perevent_rule.last_run_at = None;
+
+        // --- Run 1 at T: event is still in ingest's flush buffer (segment not committed yet) ---
+        let run1_grouped_plan = super::plan_nano_rule_window(&grouped_rule, t_dt, 1, 1440);
+        let run1_pe_plan = super::plan_nano_rule_window(&perevent_rule, t_dt, 1, 1440);
+        let mut run1_windows = HashMap::new();
+        run1_windows.insert(
+            grouped_rule_id.to_string(),
+            (
+                run1_grouped_plan.window_start.timestamp_millis(),
+                run1_grouped_plan.window_end.timestamp_millis(),
+            ),
+        );
+        run1_windows.insert(
+            perevent_rule_id.to_string(),
+            (
+                run1_pe_plan.window_start.timestamp_millis(),
+                run1_pe_plan.window_end.timestamp_millis(),
+            ),
+        );
+        let run1_specs = vec![
+            super::detection_rule_to_nano_spec_with_suppression(&grouped_rule, 1, "default", 60),
+            super::detection_rule_to_nano_spec_with_suppression(&perevent_rule, 1, "default", 60),
+        ];
+        let run1_rep = super::evaluate_scheduled_log_rules_shared_with_windows(
+            &nano,
+            &run1_specs,
+            t_ms,
+            &run1_windows,
+            &HashMap::new(),
+            86_400,
+        )
+        .unwrap();
+        assert!(run1_rep.alerts.is_empty(), "Run 1 at T sees 0 alerts before flush");
+
+        // --- At T + 15s: ingest flushes TWO segments AFTER Run 1 completed at T:
+        //     (a) `seg_late_15s` at T - 12s (inside 30s overlap -> caught by Run 2, MUST NOT
+        //         burn back-check windows or bypass alert_cooldown_minutes per Fable P1-2!)
+        //     (b) `seg_late_50s` at T - 35s (beyond 30s overlap -> MUST be caught by 72h back-check!)
+        let stid = deterministic_source_type_id("windows_security");
+        let rec_15s = OcsfRecord {
+            id: mint_uuidv8(event_ts_ms, 3002, stid, 77),
+            event_time_ms: event_ts_ms,
+            ingest_time_ms: seg_commit_ms,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: "windows_security".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 3002,
+                "status_id": 2,
+                "user": { "name": "alice_flush_gap" },
+                "src_endpoint": { "ip": "198.51.100.42" },
+                "metadata": { "log_source": "windows_security" }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let seg_path = dir.path().join("seg_late_15s.seg");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            vec![rec_15s],
+            WriterConfig {
+                segment_id: "seg_late_15s".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg_bytes = std::fs::read(&seg_path).unwrap();
+        let seg_sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes));
+        let obj_key = "segments/seg_late_15s.seg".to_string();
+        store.put(&obj_key, &seg_bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_late_15s".to_string(),
+                node_id: "ing-1".to_string(),
+                object_key: obj_key.clone(),
+                object_uri: format!("mem://{obj_key}"),
+                format: SegmentFormat::Seg,
+                sha256: seg_sha,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: seg_bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: meta.source_type_ids.clone(),
+                source_type_names: meta.source_type_names.clone(),
+                source_type_counts: meta.source_type_counts.clone(),
+                tenant_ids: vec!["default".to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: seg_commit_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .await
+            .unwrap();
+
+        let event_50s_ms = t_ms - 35_000;
+        let rec_50s = OcsfRecord {
+            id: mint_uuidv8(event_50s_ms, 3002, stid, 78),
+            event_time_ms: event_50s_ms,
+            ingest_time_ms: seg_commit_ms,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: "windows_security".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 3002,
+                "status_id": 2,
+                "user": { "name": "alice_flush_gap" },
+                "src_endpoint": { "ip": "198.51.100.43" },
+                "metadata": { "log_source": "windows_security" }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let seg50_path = dir.path().join("seg_late_50s.seg");
+        let (meta50, _) = write_segment_atomic_with_sidecar(
+            &seg50_path,
+            vec![rec_50s],
+            WriterConfig {
+                segment_id: "seg_late_50s".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg50_bytes = std::fs::read(&seg50_path).unwrap();
+        let seg50_sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg50_bytes));
+        let obj50_key = "segments/seg_late_50s.seg".to_string();
+        store.put(&obj50_key, &seg50_bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_late_50s".to_string(),
+                node_id: "ing-1".to_string(),
+                object_key: obj50_key.clone(),
+                object_uri: format!("mem://{obj50_key}"),
+                format: SegmentFormat::Seg,
+                sha256: seg50_sha,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta50.min_event_time_ms,
+                max_event_time_ms: meta50.max_event_time_ms,
+                row_count: meta50.row_count,
+                bytes: seg50_bytes.len() as u64,
+                raw_wire_bytes: meta50.raw_wire_bytes,
+                source_type_ids: meta50.source_type_ids.clone(),
+                source_type_names: meta50.source_type_names.clone(),
+                source_type_counts: meta50.source_type_counts.clone(),
+                tenant_ids: vec!["default".to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: seg_commit_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .await
+            .unwrap();
+
+        // --- In-flight Run 1 race check (T + 16s): rule still claimed with last_run_at = T - 60s ---
+        let mut inflight_grouped = grouped_rule.clone();
+        inflight_grouped.last_run_at = Some(t_dt - Duration::minutes(1));
+        inflight_grouped.claimed_at = Some(t_dt);
+        let cfg = LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(72);
+        let runner = NanoOcsfDetectionRunner::with_config(Arc::clone(&nano), cfg.clone());
+        let inflight_specs = vec![super::detection_rule_to_nano_spec_with_suppression(
+            &inflight_grouped,
+            1,
+            "default",
+            60,
+        )];
+        let (state_inflight, _, _) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &inflight_specs,
+            &super::ScheduledBackcheckState::default(),
+            &cfg,
+            t_ms + 16_000,
+        )
+        .unwrap();
+        assert!(
+            !state_inflight.seen_segment_ids.contains("seg_late_50s"),
+            "in-flight rule claim must prevent premature promotion into seen_segment_ids"
+        );
+        assert!(
+            state_inflight.pending_segment_evaluated.contains_key("seg_late_50s"),
+            "deferred segment must be tracked in pending_segment_evaluated for L1->L2 compaction safety"
+        );
+
+        // --- Now Run 1 has completed (`last_run_at = T`, `claimed_at = None`) ---
+        grouped_rule.last_run_at = Some(t_dt);
+        perevent_rule.last_run_at = Some(t_dt);
+
+        // 1. Late-arrival back-check at T + 20s:
+        //    - `seg_late_15s` (T - 12s, inside 30s overlap) is handled by Run 2's overlap (NOT
+        //      wastefully back-checked), preserving cooldown and the 64-window cap.
+        //    - `seg_late_50s` (T - 35s, outside 30s overlap) MUST be caught immediately by
+        //      back-check (`b_end < last_run_at`) for BOTH Grouped and PerEvent rules!
+        let bc_specs = vec![
+            super::detection_rule_to_nano_spec_with_suppression(&grouped_rule, 1, "default", 60),
+            super::detection_rule_to_nano_spec_with_suppression(&perevent_rule, 1, "default", 60),
+        ];
+        let (state_after_bc, bc_alerts, bc_wins) =
+            super::run_late_arrival_backchecks_for_scheduled_rules(
+                &nano,
+                &runner,
+                &bc_specs,
+                &state_inflight,
+                &cfg,
+                t_ms + 20_000,
+            )
+            .unwrap();
+        assert_eq!(bc_wins, 2, "back-check must evaluate both rules for the missed bucket B0");
+        assert!(
+            bc_alerts.len() >= 2,
+            "back-check must catch 100% of late-flushed events in bucket B0"
+        );
+        assert!(state_after_bc.seen_segment_ids.contains("seg_late_50s"));
+        // `seg_late_15s` (`ev = T - 12s`, `created_at = T + 15s`) has `27s + 5s = 32s > 30s`
+        // commit lag + visibility margin and is still inside the 10s `INFLIGHT_HIGH_LAG_HOLD_MS`
+        // window at `T + 20s`, so it is held pending briefly to protect against a concurrent
+        // Run 2 overlap race, then marked `seen` once the 10s hold expires (`T + 26s`) with 0
+        // wasted back-check windows.
+        assert!(state_after_bc.pending_segment_evaluated.contains_key("seg_late_15s"));
+        let (state_after_hold, hold_alerts, hold_wins) =
+            super::run_late_arrival_backchecks_for_scheduled_rules(
+                &nano,
+                &runner,
+                &bc_specs,
+                &state_after_bc,
+                &cfg,
+                t_ms + 26_000,
+            )
+            .unwrap();
+        assert_eq!(hold_wins, 0);
+        assert!(hold_alerts.is_empty());
+        assert!(state_after_hold.seen_segment_ids.contains("seg_late_15s"));
+        let bc_grouped = bc_alerts
+            .iter()
+            .find(|a| a.rule_id == grouped_rule_id.to_string())
+            .expect("grouped back-check alert");
+        let bc_pe_15s = bc_alerts
+            .iter()
+            .find(|a| {
+                a.rule_id == perevent_rule_id.to_string()
+                    && a.matched_rows
+                        .first()
+                        .and_then(|r| r.pointer("/src_endpoint/ip").or_else(|| r.get("src_endpoint.ip")))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("198.51.100.42")
+            })
+            .expect("per-event back-check alert for T-12s event in same bucket B0");
+        assert!(bc_grouped.is_late_arrival_backcheck);
+        assert!(bc_pe_15s.is_late_arrival_backcheck);
+
+        // 2. Run 2 at T + 60s: `plan_nano_rule_window` overlaps 30s behind T (`[T - 30s .. T + 60s]`)
+        //    and independently catches `seg_late_15s` with IDENTICAL dedup_hash (0 duplicate alerts!).
+        let t2_dt = t_dt + Duration::minutes(1);
+        let t2_ms = t2_dt.timestamp_millis();
+        let run2_grouped_plan = super::plan_nano_rule_window(&grouped_rule, t2_dt, 1, 1440);
+        let run2_pe_plan = super::plan_nano_rule_window(&perevent_rule, t2_dt, 1, 1440);
+        assert_eq!(
+            run2_grouped_plan.window_start.timestamp_millis(),
+            t_ms - 30_000,
+            "Run 2 must overlap 30s behind T"
+        );
+        let mut run2_windows = HashMap::new();
+        run2_windows.insert(
+            grouped_rule_id.to_string(),
+            (
+                run2_grouped_plan.window_start.timestamp_millis(),
+                run2_grouped_plan.window_end.timestamp_millis(),
+            ),
+        );
+        run2_windows.insert(
+            perevent_rule_id.to_string(),
+            (
+                run2_pe_plan.window_start.timestamp_millis(),
+                run2_pe_plan.window_end.timestamp_millis(),
+            ),
+        );
+        let mut last_runs = HashMap::new();
+        last_runs.insert(grouped_rule_id.to_string(), t_ms);
+        last_runs.insert(perevent_rule_id.to_string(), t_ms);
+        let run2_rep = super::evaluate_scheduled_log_rules_shared_with_windows(
+            &nano,
+            &bc_specs,
+            t2_ms,
+            &run2_windows,
+            &last_runs,
+            86_400,
+        )
+        .unwrap();
+        assert_eq!(
+            run2_rep.alerts.len(),
+            2,
+            "Run 2 (30s overlap) must independently catch 100% of late-flushed events in [T-30s..T+60s]"
+        );
+        let r2_grouped = run2_rep
+            .alerts
+            .iter()
+            .find(|a| a.rule_id == grouped_rule_id.to_string())
+            .expect("Run 2 grouped alert");
+        let r2_pe = run2_rep
+            .alerts
+            .iter()
+            .find(|a| a.rule_id == perevent_rule_id.to_string())
+            .expect("Run 2 per-event alert");
+
+        assert_eq!(
+            r2_grouped.dedup_hash, bc_grouped.dedup_hash,
+            "Grouped Run 2 (30s overlap) and back-check MUST emit byte-identical dedup_hash (0 duplicate alerts)"
+        );
+        assert_eq!(
+            r2_pe.dedup_hash, bc_pe_15s.dedup_hash,
+            "PerEvent Run 2 (30s overlap) and back-check MUST emit byte-identical dedup_hash (0 duplicate alerts)"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6223_late_published_deviation_2099_45s_lag_zero_missed_events_and_zero_duplicates() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, CatalogSegmentRecord, CatalogTier, ColdTierConfig,
+            InMemoryObjectStore, InMemorySegmentCatalog, ObjectStore, SegmentCatalog,
+            SegmentFormat, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::models::AlertMode;
+        use nanosiem_search::nano_ocsf::detections::{
+            LateArrivalBackcheckConfig, NanoOcsfDetectionRunner,
+            DEVIATION_WATERMARK_OVERLAP_BUFFER_MS, OCSF_CLASS_DEVIATION,
+        };
+        use serde_json::json;
+        use std::sync::Arc;
+
+        assert_eq!(DEVIATION_WATERMARK_OVERLAP_BUFFER_MS, 90_000);
+        assert_eq!(OCSF_CLASS_DEVIATION, 2099);
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let store = Arc::new(InMemoryObjectStore::new());
+        let nano = Arc::new(
+            nanosiem_search::NanoOcsfBackend::open_with_multi_vm(
+                dir.path(),
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        let t_ms: i64 = 1_767_100_000_000 - (1_767_100_000_000 % 60_000);
+        let t_dt = chrono::DateTime::<Utc>::from_timestamp_millis(t_ms).unwrap();
+        // Deviation A: 45s publish lag (T - 40s committed at T + 5s) -> caught by Run 2's 90s overlap!
+        // Deviation B: 105s publish lag (T - 100s committed at T + 5s, beyond 90s overlap!) ->
+        //   caught by 72h late-arrival back-check even when immediately compacted to L2!
+        let event_45s_ms = t_ms - 40_000;
+        let event_105s_ms = t_ms - 100_000;
+        let seg_commit_ms = t_ms + 5_000;
+
+        let dev_rule_id = uuid::Uuid::now_v7();
+        let mut dev_rule =
+            super::tests::test_detection_rule(dev_rule_id, "behavior_dev_high_1m", t_dt);
+        dev_rule.dataset = Some("deviations".to_string());
+        // Explicitly mention `class_uid=2099` to also verify Fable P2-2 back-check compilation!
+        dev_rule.query = "class_uid=2099 severity_id>=4".to_string();
+        dev_rule.lookback_minutes = Some(1);
+        dev_rule.alert_mode = AlertMode::Grouped;
+        dev_rule.last_run_at = Some(t_dt);
+
+        // BOTH wildcard log rule AND explicit `class_uid=2099` log rule MUST NOT match deviations (P2-2)!
+        let log_rule_id = uuid::Uuid::now_v7();
+        let mut wildcard_log_rule =
+            super::tests::test_detection_rule(log_rule_id, "wildcard_log_rule", t_dt);
+        wildcard_log_rule.dataset = Some("logs".to_string());
+        wildcard_log_rule.query = "severity_id>=4".to_string();
+        wildcard_log_rule.lookback_minutes = Some(1);
+        wildcard_log_rule.last_run_at = Some(t_dt);
+
+        let explicit_log_2099_id = uuid::Uuid::now_v7();
+        let mut explicit_log_2099_rule =
+            super::tests::test_detection_rule(explicit_log_2099_id, "logs_explicit_2099", t_dt);
+        explicit_log_2099_rule.dataset = Some("logs".to_string());
+        explicit_log_2099_rule.query = "class_uid=2099 severity_id>=4".to_string();
+        explicit_log_2099_rule.lookback_minutes = Some(1);
+        explicit_log_2099_rule.last_run_at = Some(t_dt);
+
+        let stid = deterministic_source_type_id("nano_behavior");
+        let mk_dev_seg = |seg_id: &str, ts_ms: i64, user: &str, rand: u64, level: u8| {
+            let rec = OcsfRecord {
+                id: mint_uuidv8(ts_ms, 2099, stid, rand),
+                event_time_ms: ts_ms,
+                ingest_time_ms: seg_commit_ms,
+                class_uid: 2099,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: stid,
+                source_type: "nano_behavior".to_string(),
+                wire_bytes: 160,
+                payload: json!({
+                    "class_uid": 2099,
+                    "type_uid": 209901,
+                    "severity_id": 4,
+                    "time": ts_ms,
+                    "actor": { "user": { "name": user } },
+                    "device": { "hostname": "srv-prod-09" },
+                    "metadata": { "log_source": "nano_behavior" }
+                }),
+                matched_rule_ids: Vec::new(),
+            };
+            let seg_path = dir.path().join(format!("{seg_id}.seg"));
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &seg_path,
+                vec![rec],
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let seg_bytes = std::fs::read(&seg_path).unwrap();
+            let seg_sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes));
+            let obj_key = format!("segments/d=20450/c=2099/{seg_id}.seg");
+            store.put(&obj_key, &seg_bytes).unwrap();
+            CatalogSegmentRecord {
+                segment_id: seg_id.to_string(),
+                node_id: "compactor-1".to_string(),
+                object_key: obj_key.clone(),
+                object_uri: format!("mem://{obj_key}"),
+                format: SegmentFormat::Seg,
+                sha256: seg_sha,
+                class_uid: 2099,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: seg_bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: meta.source_type_ids.clone(),
+                source_type_names: meta.source_type_names.clone(),
+                source_type_counts: meta.source_type_counts.clone(),
+                tenant_ids: vec!["default".to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level: level,
+                created_at_ms: seg_commit_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            }
+        };
+        catalog
+            .register_segment(mk_dev_seg("l1_dev_2099_45s", event_45s_ms, "carol_dev", 404, 1))
+            .await
+            .unwrap();
+        catalog
+            .register_segment(mk_dev_seg("l2_dev_2099_105s", event_105s_ms, "erin_dev", 405, 2))
+            .await
+            .unwrap();
+
+        // 1. Run 2 at T + 60s via `plan_nano_rule_window` + `evaluate_nano_dataset_rule`:
+        //    `plan_nano_rule_window` MUST apply 90s deviation overlap (`[T - 90s .. T + 60s]`)
+        //    catching the 45s-lagged deviation (`T - 40s`) 100%!
+        let t2_dt = t_dt + Duration::minutes(1);
+        let dev_plan = super::plan_nano_rule_window(&dev_rule, t2_dt, 1, 1440);
+        assert_eq!(
+            dev_plan.window_start.timestamp_millis(),
+            t_ms - 90_000,
+            "dataset=deviations scheduled rule must overlap 90s behind last_run_at"
+        );
+        let run2_alerts = crate::handlers::evaluate_nano_dataset_rule_with_default_lookback(
+            &nano,
+            &dev_rule,
+            &dev_rule.query,
+            Some("deviations"),
+            dev_plan.window_start,
+            dev_plan.window_end,
+            &ScopeSet::unrestricted(),
+            "default",
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run2_alerts.len(),
+            1,
+            "Run 2 (90s deviation overlap) MUST catch the 45s-lagged class_uid=2099 deviation"
+        );
+
+        // Also evaluate wider catch-up window covering `event_105s_ms` to verify byte-identical
+        // dedup_hash between `evaluate_nano_dataset_rule` and 72h back-check!
+        let catchup_105s_alerts = crate::handlers::evaluate_nano_dataset_rule_with_default_lookback(
+            &nano,
+            &dev_rule,
+            &dev_rule.query,
+            Some("deviations"),
+            t_dt - Duration::minutes(2),
+            t_dt - Duration::minutes(1),
+            &ScopeSet::unrestricted(),
+            "default",
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(catchup_105s_alerts.len(), 1);
+
+        // 2. Late-arrival back-check at T + 10s (with continuous healthy `last_tick_ms` so
+        //    `can_skip_compacted == true`):
+        //    - Routine 45s segment inside 90s overlap is NOT wastefully back-checked.
+        //    - 105s-lagged compacted L2 `class_uid=2099` segment IS caught, emits byte-identical
+        //      `dedup_hash` to `evaluate_nano_dataset_rule` (0 duplicates!), and emits 0 alerts for
+        //      BOTH the wildcard log rule AND the explicit `class_uid=2099` log rule!
+        let cfg = LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(72);
+        let runner = NanoOcsfDetectionRunner::with_config(Arc::clone(&nano), cfg.clone());
+        let specs = vec![
+            super::detection_rule_to_nano_spec_with_suppression(&dev_rule, 1, "default", 60),
+            super::detection_rule_to_nano_spec_with_suppression(&wildcard_log_rule, 1, "default", 60),
+            super::detection_rule_to_nano_spec_with_suppression(
+                &explicit_log_2099_rule,
+                1,
+                "default",
+                60,
+            ),
+        ];
+        let mut prev_state = super::ScheduledBackcheckState::default();
+        prev_state.last_tick_ms = Some(t_ms); // continuous healthy loop => can_skip_compacted = true!
+        let (next_state, bc_alerts, bc_wins) =
+            super::run_late_arrival_backchecks_for_scheduled_rules(
+                &nano,
+                &runner,
+                &specs,
+                &prev_state,
+                &cfg,
+                t_ms + 10_000,
+            )
+            .unwrap();
+        assert_eq!(
+            bc_wins, 1,
+            "only the dataset=deviations rule should evaluate the >90s-lagged 2099 segment"
+        );
+        assert_eq!(bc_alerts.len(), 1, "late-arrival back-check MUST catch the 2099 deviation");
+        assert_eq!(bc_alerts[0].rule_id, dev_rule_id.to_string());
+        assert!(bc_alerts[0].is_late_arrival_backcheck);
+        assert!(next_state.seen_segment_ids.contains("l2_dev_2099_105s"));
+        assert_eq!(
+            catchup_105s_alerts[0].dedup_hash, bc_alerts[0].dedup_hash,
+            "dataset rule evaluation and back-check MUST produce byte-identical dedup_hash (0 duplicate alerts)"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6223_single_vm_parity_flush_gap_and_2099_deviation_zero_misses() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::live_store::{ManifestCoordinator, ManifestSegmentEntry};
+        use nano_spool::storage::{write_segment_atomic_with_sidecar, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::models::AlertMode;
+        use nanosiem_search::nano_ocsf::detections::{
+            LateArrivalBackcheckConfig, NanoOcsfDetectionRunner,
+        };
+        use serde_json::json;
+        use std::sync::Arc;
+
+        // Pure Single-VM colocated `LiveOcsfStore` (NO Multi-VM catalog, `created_at_ms == 0` fallback).
+        let dir = tempfile::tempdir().unwrap();
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(dir.path()).unwrap());
+
+        let t_ms: i64 = 1_767_200_000_000 - (1_767_200_000_000 % 60_000);
+        let t_dt = chrono::DateTime::<Utc>::from_timestamp_millis(t_ms).unwrap();
+
+        let log_rule_id = uuid::Uuid::now_v7();
+        let mut log_rule =
+            super::tests::test_detection_rule(log_rule_id, "single_vm_auth_1m", t_dt);
+        log_rule.query = "class_uid=3002 status_id=2".to_string();
+        log_rule.lookback_minutes = Some(1);
+        log_rule.alert_mode = AlertMode::Grouped;
+        log_rule.last_run_at = Some(t_dt);
+
+        let dev_rule_id = uuid::Uuid::now_v7();
+        let mut dev_rule =
+            super::tests::test_detection_rule(dev_rule_id, "single_vm_dev_1m", t_dt);
+        dev_rule.dataset = Some("deviations".to_string());
+        dev_rule.query = "severity_id>=4".to_string();
+        dev_rule.lookback_minutes = Some(1);
+        dev_rule.alert_mode = AlertMode::Grouped;
+        dev_rule.last_run_at = Some(t_dt);
+
+        // Commit both a late auth L0 segment (`T - 35s`, beyond 30s overlap) and a late 2099
+        // deviation (`T - 100s`, beyond 90s deviation overlap) locally AFTER Run 1 completed at T.
+        let st_auth = deterministic_source_type_id("windows_security");
+        let (meta_auth, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("single_vm_auth_late.seg"),
+            vec![OcsfRecord {
+                id: mint_uuidv8(t_ms - 35_000, 3002, st_auth, 1),
+                event_time_ms: t_ms - 35_000,
+                ingest_time_ms: t_ms + 15_000,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_auth,
+                source_type: "windows_security".to_string(),
+                wire_bytes: 120,
+                payload: json!({
+                    "class_uid": 3002,
+                    "status_id": 2,
+                    "user": { "name": "bob_single_vm" }
+                }),
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "single_vm_auth_late".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(
+                    &meta_auth,
+                    "single_vm_auth_late.seg".to_string(),
+                    "l0",
+                ),
+                None,
+            )
+            .unwrap();
+
+        let st_dev = deterministic_source_type_id("nano_behavior");
+        let (meta_dev, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("single_vm_dev_late.seg"),
+            vec![OcsfRecord {
+                id: mint_uuidv8(t_ms - 100_000, 2099, st_dev, 2),
+                event_time_ms: t_ms - 100_000,
+                ingest_time_ms: t_ms + 5_000,
+                class_uid: 2099,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_dev,
+                source_type: "nano_behavior".to_string(),
+                wire_bytes: 140,
+                payload: json!({
+                    "class_uid": 2099,
+                    "type_uid": 209901,
+                    "severity_id": 4,
+                    "time": t_ms - 100_000,
+                    "actor": { "user": { "name": "dave_single_vm" } }
+                }),
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "single_vm_dev_late".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(
+                    &meta_dev,
+                    "single_vm_dev_late.seg".to_string(),
+                    "l0",
+                ),
+                None,
+            )
+            .unwrap();
+
+        let cfg = LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(72);
+        let runner = NanoOcsfDetectionRunner::with_config(Arc::clone(&nano), cfg.clone());
+        let specs = vec![
+            super::detection_rule_to_nano_spec_with_suppression(&log_rule, 1, "default", 60),
+            super::detection_rule_to_nano_spec_with_suppression(&dev_rule, 1, "default", 60),
+        ];
+
+        let (state, bc_alerts, bc_wins) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs,
+            &super::ScheduledBackcheckState::default(),
+            &cfg,
+            t_ms + 20_000,
+        )
+        .unwrap();
+        assert_eq!(bc_wins, 2, "Single-VM back-check must evaluate both late auth and 2099 deviation");
+        assert_eq!(bc_alerts.len(), 2, "Single-VM back-check must catch both events with 0 misses");
+        assert!(state.seen_segment_ids.contains("single_vm_auth_late"));
+        assert!(state.seen_segment_ids.contains("single_vm_dev_late"));
+
+        // Verify overlap window plans on Run 2 at T + 60s.
+        let t2 = t_dt + Duration::minutes(1);
+        assert_eq!(
+            super::plan_nano_rule_window(&log_rule, t2, 1, 1440)
+                .window_start
+                .timestamp_millis(),
+            t_ms - 30_000
+        );
+        assert_eq!(
+            super::plan_nano_rule_window(&dev_rule, t2, 1, 1440)
+                .window_start
+                .timestamp_millis(),
+            t_ms - 90_000
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6223_fable_r1_backcheck_ontime_skip_incomplete_bucket_deferred_l2_and_future_clock_skew() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, CatalogSegmentRecord, CatalogTier, ColdTierConfig,
+            InMemoryObjectStore, InMemorySegmentCatalog, ObjectStore, SegmentCatalog,
+            SegmentFormat, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::models::AlertMode;
+        use nanosiem_search::nano_ocsf::detections::{
+            LateArrivalBackcheckConfig, NanoOcsfDetectionRunner,
+        };
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let store = Arc::new(InMemoryObjectStore::new());
+        let nano = Arc::new(
+            nanosiem_search::NanoOcsfBackend::open_with_multi_vm(
+                dir.path(),
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        let t_ms: i64 = 1_767_300_000_000 - (1_767_300_000_000 % 60_000);
+        let t_dt = chrono::DateTime::<Utc>::from_timestamp_millis(t_ms).unwrap();
+        let stid = deterministic_source_type_id("windows_security");
+
+        let register_seg = |seg_id: &str,
+                            ev_ms: i64,
+                            created_ms: i64,
+                            user: &str,
+                            rand: u64,
+                            level: u8| {
+            let rec = OcsfRecord {
+                id: mint_uuidv8(ev_ms, 3002, stid, rand),
+                event_time_ms: ev_ms,
+                ingest_time_ms: created_ms,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: stid,
+                source_type: "windows_security".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 3002,
+                    "status_id": 2,
+                    "user": { "name": user }
+                }),
+                matched_rule_ids: Vec::new(),
+            };
+            let path = dir.path().join(format!("{seg_id}.seg"));
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &path,
+                vec![rec],
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&bytes));
+            let key = format!("segments/{seg_id}.seg");
+            store.put(&key, &bytes).unwrap();
+            CatalogSegmentRecord {
+                segment_id: seg_id.to_string(),
+                node_id: "ing-1".to_string(),
+                object_key: key.clone(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: meta.source_type_ids.clone(),
+                source_type_names: meta.source_type_names.clone(),
+                source_type_counts: meta.source_type_counts.clone(),
+                tenant_ids: vec!["default".to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level: level,
+                created_at_ms: created_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            }
+        };
+
+        let rule_id = uuid::Uuid::now_v7();
+        let mut rule = super::tests::test_detection_rule(rule_id, "fable_p1_2_rule", t_dt);
+        rule.query = "class_uid=3002 status_id=2".to_string();
+        rule.lookback_minutes = Some(1);
+        rule.alert_mode = AlertMode::Grouped;
+        rule.last_run_at = Some(t_dt);
+
+        let cfg = LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(72);
+        let runner = NanoOcsfDetectionRunner::with_config(Arc::clone(&nano), cfg.clone());
+
+        // 1. Routine on-time segment (`T - 5s`, committed at `T + 2s`, well inside 30s overlap)
+        //    MUST NOT trigger back-check (`0` windows, preserving cooldown & 64-window cap).
+        catalog
+            .register_segment(register_seg("seg_ontime", t_ms - 5_000, t_ms + 2_000, "ontime", 1, 1))
+            .await
+            .unwrap();
+        let spec_t = vec![super::detection_rule_to_nano_spec_with_suppression(&rule, 1, "default", 60)];
+        let (st1, al1, wins1) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &spec_t,
+            &super::ScheduledBackcheckState::default(),
+            &cfg,
+            t_ms + 5_000,
+        )
+        .unwrap();
+        assert_eq!(wins1, 0, "routine on-time segment inside 30s overlap must not trigger back-check");
+        assert!(al1.is_empty());
+        assert!(st1.seen_segment_ids.contains("seg_ontime"));
+
+        // 2. Future clock skew (`created_at_ms = now_ms + 60s`): must NOT defer indefinitely!
+        catalog
+            .register_segment(register_seg(
+                "seg_future_clock",
+                t_ms + 1_000,
+                t_ms + 70_000,
+                "future_skew",
+                2,
+                1,
+            ))
+            .await
+            .unwrap();
+        let (st2, _, _) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &spec_t,
+            &st1,
+            &cfg,
+            t_ms + 10_000,
+        )
+        .unwrap();
+        assert!(
+            st2.seen_segment_ids.contains("seg_future_clock"),
+            "future-skewed created_at_ms > now_ms must NOT defer indefinitely via saturating_sub"
+        );
+
+        // 3. Mid-bucket `last_run_at` (`T + 35s`): late event at `T + 2s` (< `T + 5s = last_run - 30s`)
+        //    belongs to INCOMPLETE bucket `[T .. T + 59.999s]` (`b_end >= last_run_at`): MUST NOT
+        //    evaluate prematurely at `T + 40s`, MUST defer in `pending_segment_evaluated`, and MUST
+        //    catch once `last_run_at` advances past `T + 60s` (`T + 95s`)!
+        let mut mid_rule = rule.clone();
+        mid_rule.last_run_at = Some(t_dt + Duration::seconds(35));
+        catalog
+            .register_segment(register_seg(
+                "seg_mid_bucket",
+                t_ms + 2_000,
+                t_ms + 38_000,
+                "mid_bucket_user",
+                3,
+                1,
+            ))
+            .await
+            .unwrap();
+        let spec_mid =
+            vec![super::detection_rule_to_nano_spec_with_suppression(&mid_rule, 1, "default", 60)];
+        let (st3, al3, wins3) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &spec_mid,
+            &st2,
+            &cfg,
+            t_ms + 40_000,
+        )
+        .unwrap();
+        assert_eq!(wins3, 0, "incomplete/future bucket must NOT be evaluated before b_end < last_run_at");
+        assert!(al3.is_empty());
+        assert!(!st3.seen_segment_ids.contains("seg_mid_bucket"));
+        assert!(st3.pending_segment_evaluated.contains_key("seg_mid_bucket"));
+
+        // Now advance `last_run_at = T + 95s` (`> b_end = T + 59.999s`) -> bucket completes -> CAUGHT!
+        mid_rule.last_run_at = Some(t_dt + Duration::seconds(95));
+        let spec_mid_done =
+            vec![super::detection_rule_to_nano_spec_with_suppression(&mid_rule, 1, "default", 60)];
+        let (st4, al4, wins4) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &spec_mid_done,
+            &st3,
+            &cfg,
+            t_ms + 96_000,
+        )
+        .unwrap();
+        assert_eq!(wins4, 1, "completed mid-bucket late segment must be caught once last_run_at > b_end");
+        assert!(
+            al4.iter().any(|a| a.entity_key.contains("mid_bucket_user")),
+            "completed bucket [T .. T+59.999s] must emit alert for mid_bucket_user: {al4:?}"
+        );
+        assert!(st4.seen_segment_ids.contains("seg_mid_bucket"));
+
+        // 4. Deferred L1 compacted into L2 before Tick 2 (with continuous healthy `last_tick_ms`):
+        //    Tick 1 defers `seg_defer_l1` while `claimed_in_flight = true`, recording it in
+        //    `pending_segment_evaluated`. Compactor tombstones `seg_defer_l1` and commits
+        //    `l2_compacted_replacement` BEFORE Tick 2. `had_disappeared_pending` MUST disable
+        //    `can_skip_compacted` so Tick 2 catches `l2_compacted_replacement` with 0 misses!
+        let mut inflight_rule = rule.clone();
+        inflight_rule.last_run_at = Some(t_dt + Duration::seconds(95));
+        inflight_rule.claimed_at = Some(t_dt + Duration::seconds(155));
+        catalog
+            .register_segment(register_seg(
+                "seg_defer_l1",
+                t_ms + 100_000,
+                t_ms + 156_000,
+                "l1_to_l2_user",
+                4,
+                1,
+            ))
+            .await
+            .unwrap();
+        let spec_inflight = vec![super::detection_rule_to_nano_spec_with_suppression(
+            &inflight_rule,
+            1,
+            "default",
+            60,
+        )];
+        let (st5, _, _) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &spec_inflight,
+            &st4,
+            &cfg,
+            t_ms + 157_000,
+        )
+        .unwrap();
+        assert!(!st5.seen_segment_ids.contains("seg_defer_l1"));
+        assert!(st5.pending_segment_evaluated.contains_key("seg_defer_l1"));
+
+        // Compact `seg_defer_l1` -> `l2_compacted_replacement` (compaction_level = 2) before Tick 2!
+        let l2_rec = register_seg(
+            "l2_compacted_replacement",
+            t_ms + 100_000,
+            t_ms + 160_000,
+            "l1_to_l2_user",
+            4,
+            2,
+        );
+        catalog
+            .commit_compaction(&["seg_defer_l1".to_string()], l2_rec, t_ms + 160_000)
+            .await
+            .unwrap();
+
+        // Claim completes (`last_run_at = T + 180s`, `claimed_at = None`), Tick 2 runs 10s later
+        // (<= 60s continuous tick gap -> `can_skip_compacted` would skip L2 if not for
+        // `had_disappeared_pending`!).
+        let mut completed_rule = rule.clone();
+        completed_rule.last_run_at = Some(t_dt + Duration::seconds(180));
+        completed_rule.claimed_at = None;
+        let spec_done = vec![super::detection_rule_to_nano_spec_with_suppression(
+            &completed_rule,
+            1,
+            "default",
+            60,
+        )];
+        let (st6, al6, wins6) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &spec_done,
+            &st5,
+            &cfg,
+            t_ms + 185_000,
+        )
+        .unwrap();
+        assert_eq!(
+            wins6, 1,
+            "disappeared deferred L1 must disable can_skip_compacted and back-check L2 replacement"
+        );
+        assert_eq!(al6.len(), 1, "deferred L1->L2 compaction must incur 0 missed events");
+        assert!(st6.seen_segment_ids.contains("l2_compacted_replacement"));
+    }
+
+    #[tokio::test]
+    async fn nan_6223_fable_r2_p1_1_scoped_l1_to_l2_compaction_prevents_historical_storm() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, CatalogSegmentRecord, CatalogTier, ColdTierConfig,
+            InMemoryObjectStore, InMemorySegmentCatalog, ObjectStore, SegmentCatalog,
+            SegmentFormat, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::models::AlertMode;
+        use nanosiem_search::nano_ocsf::detections::LateArrivalBackcheckConfig;
+        use nanosiem_search::nano_ocsf::{NanoOcsfBackend, NanoOcsfDetectionRunner};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::new());
+        let nano = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                dir.path(),
+                Arc::clone(&catalog),
+                Arc::clone(&store),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        // Pin exact hour boundary `H` = `10:00:00.000` (10 hours after midnight `day_start = H - 10h`).
+        let now_ms = Utc::now().timestamp_millis();
+        let hour_ms = now_ms - (now_ms % 3_600_000);
+        let day_start_ms = hour_ms - 10 * 3_600_000;
+        let h_dt = chrono::DateTime::from_timestamp_millis(hour_ms).unwrap();
+
+        let st_auth = deterministic_source_type_id("okta");
+        let st_net = deterministic_source_type_id("firewall");
+
+        let write_rec_seg = |seg_id: &str,
+                             tenant_id: &str,
+                             class_uid: u32,
+                             ev_times: &[i64],
+                             created_at_ms: i64,
+                             user_prefix: &str,
+                             compaction_level: u8|
+         -> CatalogSegmentRecord {
+            let local_seg = dir.path().join(format!("{seg_id}.seg"));
+            let st_id = if class_uid == 3002 { st_auth } else { st_net };
+            let st_name = if class_uid == 3002 { "okta" } else { "firewall" };
+            let records: Vec<OcsfRecord> = ev_times
+                .iter()
+                .enumerate()
+                .map(|(i, &ev_ms)| {
+                    let payload = if class_uid == 3002 {
+                        json!({
+                            "class_uid": 3002,
+                            "status_id": 2,
+                            "user": { "name": format!("{user_prefix}_{i}") }
+                        })
+                    } else {
+                        json!({
+                            "class_uid": 4001,
+                            "disposition_id": 2,
+                            "src_endpoint": { "ip": format!("198.51.100.{}", i + 1) }
+                        })
+                    };
+                    OcsfRecord {
+                        id: mint_uuidv8(ev_ms, class_uid, st_id, (i + 1) as u64),
+                        event_time_ms: ev_ms,
+                        ingest_time_ms: created_at_ms,
+                        class_uid,
+                        ocsf_version: OcsfVersion::V1_10,
+                        source_type_id: st_id,
+                        source_type: st_name.to_string(),
+                        wire_bytes: 140,
+                        payload,
+                        matched_rule_ids: Vec::new(),
+                    }
+                })
+                .collect();
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &local_seg,
+                records,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: tenant_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let bytes = std::fs::read(&local_seg).unwrap();
+            let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&bytes));
+            let key = format!("segments/{seg_id}.seg");
+            store.put(&key, &bytes).unwrap();
+            let _ = std::fs::remove_file(&local_seg);
+            CatalogSegmentRecord {
+                segment_id: seg_id.to_string(),
+                node_id: "node-1".to_string(),
+                object_key: key.clone(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: meta.source_type_ids.clone(),
+                source_type_names: meta.source_type_names.clone(),
+                source_type_counts: meta.source_type_counts.clone(),
+                tenant_ids: vec![tenant_id.to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level,
+                created_at_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            }
+        };
+
+        // 1m auth rule (`default`), 1h auth rule (`default`), 1m net rule (`default`), 1m auth rule (`other-tenant`).
+        let mut rule_1m_auth =
+            super::tests::test_detection_rule(uuid::Uuid::now_v7(), "auth_1m", h_dt);
+        rule_1m_auth.query = "class_uid=3002 status_id=2".to_string();
+        rule_1m_auth.lookback_minutes = Some(1);
+        rule_1m_auth.alert_mode = AlertMode::Grouped;
+        rule_1m_auth.last_run_at = Some(h_dt + Duration::minutes(4)); // 10:04
+
+        let mut rule_1h_auth =
+            super::tests::test_detection_rule(uuid::Uuid::now_v7(), "auth_1h", h_dt);
+        rule_1h_auth.query = "class_uid=3002 status_id=2".to_string();
+        rule_1h_auth.lookback_minutes = Some(60);
+        rule_1h_auth.alert_mode = AlertMode::Grouped;
+        rule_1h_auth.last_run_at = Some(h_dt + Duration::minutes(4)); // 10:04 (mid-hour -> [10:00..11:00) incomplete!)
+
+        let mut rule_1m_net =
+            super::tests::test_detection_rule(uuid::Uuid::now_v7(), "net_1m", h_dt);
+        rule_1m_net.query = "class_uid=4001 disposition_id=2".to_string();
+        rule_1m_net.lookback_minutes = Some(1);
+        rule_1m_net.alert_mode = AlertMode::Grouped;
+        rule_1m_net.last_run_at = Some(h_dt + Duration::minutes(4));
+
+        let mut rule_1m_other_tenant =
+            super::tests::test_detection_rule(uuid::Uuid::now_v7(), "other_tenant_1m", h_dt);
+        rule_1m_other_tenant.query = "class_uid=3002 status_id=2".to_string();
+        rule_1m_other_tenant.lookback_minutes = Some(1);
+        rule_1m_other_tenant.alert_mode = AlertMode::Grouped;
+        rule_1m_other_tenant.last_run_at = Some(h_dt + Duration::minutes(4));
+
+        let mk_specs = |r1m: &nanosiem_core::DetectionRule,
+                        r1h: &nanosiem_core::DetectionRule,
+                        rnet: &nanosiem_core::DetectionRule,
+                        rother: &nanosiem_core::DetectionRule| {
+            vec![
+                super::detection_rule_to_nano_spec_with_suppression(r1m, 1, "default", 60),
+                super::detection_rule_to_nano_spec_with_suppression(r1h, 60, "default", 3600),
+                super::detection_rule_to_nano_spec_with_suppression(rnet, 1, "default", 60),
+                super::detection_rule_to_nano_spec_with_suppression(rother, 1, "other-tenant", 60),
+            ]
+        };
+
+        let cfg = LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(72);
+        let runner = NanoOcsfDetectionRunner::with_config(Arc::clone(&nano), cfg.clone());
+
+        // Tick 1 at 10:04:30: late L1 `seg_l1_1002` covers [10:02:10 .. 10:02:40], committed at 10:04:15.
+        // - `rule_1m_auth` evaluates the single missed bucket [10:02..10:03) and completes!
+        // - `rule_1h_auth` sees incomplete bucket [10:00..11:00) (`b_end >= 10:04`) -> parks `seg_l1_1002`
+        //   in `pending_segment_evaluated` + `pending_segment_meta`!
+        let ev_1002_a = hour_ms + 130_000; // 10:02:10
+        let ev_1002_b = hour_ms + 160_000; // 10:02:40
+        catalog
+            .register_segment(write_rec_seg(
+                "seg_l1_1002",
+                "default",
+                3002,
+                &[ev_1002_a, ev_1002_b],
+                hour_ms + 255_000,
+                "l1_1002",
+                1,
+            ))
+            .await
+            .unwrap();
+        let specs_t1 = mk_specs(&rule_1m_auth, &rule_1h_auth, &rule_1m_net, &rule_1m_other_tenant);
+        let (st1, al1, wins1) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs_t1,
+            &super::ScheduledBackcheckState::default(),
+            &cfg,
+            hour_ms + 270_000, // 10:04:30
+        )
+        .unwrap();
+        assert_eq!(wins1, 1, "Tick 1 must evaluate only the 1m auth bucket [10:02..10:03)");
+        assert!(!al1.is_empty());
+        assert!(!st1.seen_segment_ids.contains("seg_l1_1002"));
+        let pmeta1 = st1
+            .pending_segment_meta
+            .get("seg_l1_1002")
+            .expect("pending_segment_meta recorded");
+        assert_eq!(pmeta1.ranges, vec![(ev_1002_a, ev_1002_b)]);
+        assert!(
+            pmeta1.completed_rules.contains(&rule_1m_auth.id.to_string()),
+            "1m auth rule finished seg_l1_1002 and must be marked completed"
+        );
+        assert!(
+            !pmeta1.completed_rules.contains(&rule_1h_auth.id.to_string()),
+            "1h auth rule is still waiting on incomplete bucket [10:00..11:00)"
+        );
+
+        // Compaction at 10:04:50 (20s later, continuous healthy tick <= 60s):
+        // 1. `seg_l1_1002` compacts into a FULL-DAY L2 `l2_day_auth` spanning [00:00 .. 10:04:45]!
+        // 2. Unrelated tenant L2 `l2_other_tenant` (`other-tenant`, 3002, [00:00 .. 10:04:45]) appears.
+        // 3. Unrelated class L2 `l2_other_class` (`default`, 4001, [00:00 .. 10:04:45]) appears.
+        // 4. Non-overlapping same-(tenant, class) L2 `l2_older_day` (`default`, 3002, [00:00 .. 05:00]) appears.
+        let l2_day_auth = write_rec_seg(
+            "l2_day_auth",
+            "default",
+            3002,
+            &[day_start_ms + 60_000, day_start_ms + 3_600_000, ev_1002_a, ev_1002_b, hour_ms + 285_000],
+            hour_ms + 290_000,
+            "day_auth",
+            2,
+        );
+        catalog
+            .commit_compaction(&["seg_l1_1002".to_string()], l2_day_auth, hour_ms + 290_000)
+            .await
+            .unwrap();
+        catalog
+            .register_segment(write_rec_seg(
+                "l2_other_tenant",
+                "other-tenant",
+                3002,
+                &[day_start_ms + 60_000, ev_1002_a, hour_ms + 285_000],
+                hour_ms + 290_000,
+                "other_t",
+                2,
+            ))
+            .await
+            .unwrap();
+        catalog
+            .register_segment(write_rec_seg(
+                "l2_other_class",
+                "default",
+                4001,
+                &[day_start_ms + 60_000, ev_1002_a, hour_ms + 285_000],
+                hour_ms + 290_000,
+                "other_c",
+                2,
+            ))
+            .await
+            .unwrap();
+        catalog
+            .register_segment(write_rec_seg(
+                "l2_older_day",
+                "default",
+                3002,
+                &[day_start_ms + 60_000, day_start_ms + 5 * 3_600_000],
+                hour_ms + 290_000,
+                "older_d",
+                2,
+            ))
+            .await
+            .unwrap();
+
+        // Tick 2 at 10:05:00 (30s after Tick 1):
+        // MUST evaluate 0 historical [00:00..10:00] windows, 0 unrelated tenant/class L2 windows,
+        // and 0 redundant 1m auth windows!
+        let (st2, al2, wins2) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs_t1,
+            &st1,
+            &cfg,
+            hour_ms + 300_000, // 10:05:00
+        )
+        .unwrap();
+        assert_eq!(
+            wins2, 0,
+            "L1->L2 compaction must NOT trigger a historical back-check storm across 00:00..10:00 or unrelated L2s"
+        );
+        assert!(al2.is_empty());
+        assert!(st2.seen_segment_ids.contains("l2_other_tenant"));
+        assert!(st2.seen_segment_ids.contains("l2_other_class"));
+        assert!(st2.seen_segment_ids.contains("l2_older_day"));
+        assert!(!st2.seen_segment_ids.contains("l2_day_auth"));
+        let pmeta2 = st2
+            .pending_segment_meta
+            .get("l2_day_auth")
+            .expect("l2_day_auth keeps scoped pending sub-range");
+        assert_eq!(
+            pmeta2.ranges,
+            vec![(ev_1002_a, ev_1002_b)],
+            "l2_day_auth must stay scoped ONLY to [10:02:10..10:02:40], NEVER widened to [00:00..10:04:45]"
+        );
+
+        // Re-compact `l2_day_auth` -> `l2_day_auth_v2` at 10:05:10, then advance Tick 3 at 10:05:20:
+        // STILL 0 storm windows and scoped sub-range stays exact!
+        let l2_day_auth_v2 = write_rec_seg(
+            "l2_day_auth_v2",
+            "default",
+            3002,
+            &[day_start_ms + 60_000, ev_1002_a, ev_1002_b, hour_ms + 305_000],
+            hour_ms + 310_000,
+            "day_auth_v2",
+            2,
+        );
+        catalog
+            .commit_compaction(&["l2_day_auth".to_string()], l2_day_auth_v2, hour_ms + 310_000)
+            .await
+            .unwrap();
+        let (st3, al3, wins3) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs_t1,
+            &st2,
+            &cfg,
+            hour_ms + 320_000, // 10:05:20
+        )
+        .unwrap();
+        assert_eq!(wins3, 0, "L2->L2 re-compaction must remain O(1) with 0 storm windows");
+        assert!(al3.is_empty());
+        assert_eq!(
+            st3.pending_segment_meta["l2_day_auth_v2"].ranges,
+            vec![(ev_1002_a, ev_1002_b)]
+        );
+
+        // Now advance past 11:00 (`last_run_at = 11:05` for all rules, `now = 11:05:10`):
+        // ONLY the single completed 1h bucket [10:00..11:00) for `rule_1h_auth` fires — 0 historical
+        // [00:00..10:00] buckets, 0 redundant 1m buckets — and `l2_day_auth_v2` promotes to `seen`!
+        let mut st3_ready = st3.clone();
+        st3_ready.last_tick_ms = Some(hour_ms + 3_900_000); // continuous healthy tick at 11:05:00
+        rule_1m_auth.last_run_at = Some(h_dt + Duration::minutes(65));
+        rule_1h_auth.last_run_at = Some(h_dt + Duration::minutes(65));
+        rule_1m_net.last_run_at = Some(h_dt + Duration::minutes(65));
+        rule_1m_other_tenant.last_run_at = Some(h_dt + Duration::minutes(65));
+        let specs_done = mk_specs(&rule_1m_auth, &rule_1h_auth, &rule_1m_net, &rule_1m_other_tenant);
+        let (st4, al4, wins4) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs_done,
+            &st3_ready,
+            &cfg,
+            hour_ms + 3_910_000, // 11:05:10
+        )
+        .unwrap();
+        assert_eq!(
+            wins4, 1,
+            "once 1h bucket [10:00..11:00) completes, ONLY that 1 single bucket must run (0 historical 00:00..10:00 buckets)"
+        );
+        assert!(
+            al4.iter().all(|a| a.rule_id == rule_1h_auth.id.to_string()),
+            "only the deferred 1h rule should fire on the completed [10:00..11:00) bucket: {al4:?}"
+        );
+        assert!(
+            al4.iter().all(|a| a.window_bucket_start_ms == hour_ms),
+            "fired bucket must be [10:00..11:00), never 00:00..09:00: {al4:?}"
+        );
+        assert!(st4.seen_segment_ids.contains("l2_day_auth_v2"));
+        assert!(!st4.pending_segment_meta.contains_key("l2_day_auth_v2"));
+    }
+
+    #[tokio::test]
+    async fn nan_6223_fable_r3_p1_1_cocompacted_pending_segments_intersect_evaluated_buckets() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, CatalogSegmentRecord, CatalogTier, ColdTierConfig,
+            InMemoryObjectStore, InMemorySegmentCatalog, ObjectStore, SegmentCatalog,
+            SegmentFormat, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::models::AlertMode;
+        use nanosiem_search::nano_ocsf::detections::LateArrivalBackcheckConfig;
+        use nanosiem_search::nano_ocsf::{NanoOcsfBackend, NanoOcsfDetectionRunner};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::new());
+        let nano = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                dir.path(),
+                Arc::clone(&catalog),
+                Arc::clone(&store),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        let now_ms = Utc::now().timestamp_millis();
+        let hour_ms = now_ms - (now_ms % 3_600_000);
+        let day_start_ms = hour_ms - 6 * 3_600_000;
+        let h_dt = chrono::DateTime::from_timestamp_millis(hour_ms).unwrap();
+        let st_auth = deterministic_source_type_id("okta");
+
+        let write_auth_seg = |seg_id: &str,
+                              events: &[(i64, &str)],
+                              created_at_ms: i64,
+                              compaction_level: u8|
+         -> CatalogSegmentRecord {
+            let local_seg = dir.path().join(format!("{seg_id}.seg"));
+            let records: Vec<OcsfRecord> = events
+                .iter()
+                .enumerate()
+                .map(|(i, &(ev_ms, user))| OcsfRecord {
+                    id: mint_uuidv8(ev_ms, 3002, st_auth, (i + 1) as u64),
+                    event_time_ms: ev_ms,
+                    ingest_time_ms: created_at_ms,
+                    class_uid: 3002,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: st_auth,
+                    source_type: "okta".to_string(),
+                    wire_bytes: 140,
+                    payload: json!({
+                        "class_uid": 3002,
+                        "status_id": 2,
+                        "user": { "name": user }
+                    }),
+                    matched_rule_ids: Vec::new(),
+                })
+                .collect();
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &local_seg,
+                records,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let bytes = std::fs::read(&local_seg).unwrap();
+            let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&bytes));
+            let key = format!("segments/{seg_id}.seg");
+            store.put(&key, &bytes).unwrap();
+            let _ = std::fs::remove_file(&local_seg);
+            CatalogSegmentRecord {
+                segment_id: seg_id.to_string(),
+                node_id: "node-1".to_string(),
+                object_key: key.clone(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: meta.source_type_ids.clone(),
+                source_type_names: meta.source_type_names.clone(),
+                source_type_counts: meta.source_type_counts.clone(),
+                tenant_ids: vec!["default".to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level,
+                created_at_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            }
+        };
+
+        let mut rule_1m = super::tests::test_detection_rule(uuid::Uuid::now_v7(), "auth_1m", h_dt);
+        rule_1m.query = "class_uid=3002 status_id=2".to_string();
+        rule_1m.lookback_minutes = Some(1);
+        rule_1m.alert_mode = AlertMode::Grouped;
+        rule_1m.last_run_at = Some(h_dt + Duration::minutes(4)); // 10:04
+
+        let mut rule_1h = super::tests::test_detection_rule(uuid::Uuid::now_v7(), "auth_1h", h_dt);
+        rule_1h.query = "class_uid=3002 status_id=2".to_string();
+        rule_1h.lookback_minutes = Some(60);
+        rule_1h.alert_mode = AlertMode::Grouped;
+        rule_1h.last_run_at = Some(h_dt + Duration::minutes(4)); // [10:00..11:00) incomplete
+
+        let specs = vec![
+            super::detection_rule_to_nano_spec_with_suppression(&rule_1m, 1, "default", 60),
+            super::detection_rule_to_nano_spec_with_suppression(&rule_1h, 60, "default", 3600),
+        ];
+
+        // 1. Tick 1 (10:04:15): `seg_s1` (10:02:10) is evaluated by `rule_1m` on bucket 10:02:00
+        //    and stays pending for `rule_1h` (incomplete 1h bucket).
+        let ev_s1 = hour_ms + 130_000; // 10:02:10
+        let ev_s2 = hour_ms + 160_000; // 10:02:40
+        let bucket_1002 = hour_ms + 120_000; // 10:02:00
+        catalog
+            .register_segment(write_auth_seg(
+                "seg_s1",
+                &[(ev_s1, "benign_s1")],
+                hour_ms + 250_000,
+                1,
+            ))
+            .await
+            .unwrap();
+        let cfg = LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(72);
+        let runner = NanoOcsfDetectionRunner::with_config(Arc::clone(&nano), cfg.clone());
+        let (st1, al1, wins1) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs,
+            &super::ScheduledBackcheckState::default(),
+            &cfg,
+            hour_ms + 255_000,
+        )
+        .unwrap();
+        assert_eq!(wins1, 1);
+        assert!(al1.iter().any(|a| a.entity_key.contains("benign_s1")));
+        assert!(
+            st1.pending_segment_evaluated["seg_s1"][&rule_1m.id.to_string()].contains(&bucket_1002),
+            "S_1 must have recorded rule_1m bucket 10:02:00 as evaluated"
+        );
+
+        // 2. Tick 2 (10:04:30): `seg_s2` arrives with malicious `attacker_s2` at 10:02:40 (same
+        //    10:02:00 bucket!), AND `seg_cap_filler` (at 10:01:10) exhausts `cap = 1` first so
+        //    `seg_s2` stays pending UNEVALUATED by `rule_1m`!
+        catalog
+            .register_segment(write_auth_seg(
+                "seg_a_cap_filler",
+                &[(hour_ms + 70_000, "cap_filler")],
+                hour_ms + 265_000,
+                1,
+            ))
+            .await
+            .unwrap();
+        catalog
+            .register_segment(write_auth_seg(
+                "seg_s2",
+                &[(ev_s2, "attacker_s2")],
+                hour_ms + 265_000,
+                1,
+            ))
+            .await
+            .unwrap();
+        let mut cfg_cap1 = cfg.clone();
+        cfg_cap1.max_backcheck_windows_per_tick = 1;
+        let (mut st2, _, _) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs,
+            &st1,
+            &cfg_cap1,
+            hour_ms + 270_000,
+        )
+        .unwrap();
+        // Guarantee the exact Fable R3 scenario: S_1 has bucket 10:02:00 evaluated for rule_1m,
+        // while S_2 is pending with 0 evaluated buckets for rule_1m.
+        if st2
+            .pending_segment_evaluated
+            .get("seg_s2")
+            .and_then(|m| m.get(&rule_1m.id.to_string()))
+            .is_some_and(|s| s.contains(&bucket_1002))
+        {
+            // HashSet iteration order picked seg_s2 before seg_a_cap_filler: explicitly set
+            // seg_s2 unevaluated to deterministically exercise the co-compaction intersection.
+            st2.pending_segment_evaluated
+                .entry("seg_s2".to_string())
+                .or_default()
+                .remove(&rule_1m.id.to_string());
+            if let Some(meta) = st2.pending_segment_meta.get_mut("seg_s2") {
+                meta.completed_rules.remove(&rule_1m.id.to_string());
+            }
+        }
+        assert!(st2.pending_segment_meta.contains_key("seg_s1"));
+        assert!(st2.pending_segment_meta.contains_key("seg_s2"));
+
+        // 3. Co-compact `seg_s1` + `seg_s2` into full-day `l2_day_cocompact` [04:00..10:04:40]!
+        let l2_day = write_auth_seg(
+            "l2_day_cocompact",
+            &[
+                (day_start_ms + 60_000, "historical_old"),
+                (ev_s1, "benign_s1"),
+                (ev_s2, "attacker_s2"),
+                (hour_ms + 280_000, "recent_ontime"),
+            ],
+            hour_ms + 285_000,
+            2,
+        );
+        catalog
+            .commit_compaction(
+                &["seg_s1".to_string(), "seg_s2".to_string()],
+                l2_day,
+                hour_ms + 285_000,
+            )
+            .await
+            .unwrap();
+
+        // 4. Tick 3 (10:04:50, continuous healthy tick): `carried_eval` MUST INTERSECT S_1 and S_2
+        //    (`{10:02:00} ∩ {} = {}`), so `rule_1m` evaluates ONLY bucket 10:02:00 on `l2_day`
+        //    and catches `attacker_s2` (0 missed events, 0 historical [04:00..10:00] buckets)!
+        let (st3, al3, wins3) = super::run_late_arrival_backchecks_for_scheduled_rules(
+            &nano,
+            &runner,
+            &specs,
+            &st2,
+            &cfg,
+            hour_ms + 290_000,
+        )
+        .unwrap();
+        assert!(
+            wins3 >= 1 && wins3 <= 2,
+            "co-compaction must evaluate bucket 10:02:00 without scanning historical 04:00..10:00 buckets (wins={wins3})"
+        );
+        assert!(
+            al3.iter()
+                .any(|a| a.rule_id == rule_1m.id.to_string() && a.entity_key.contains("attacker_s2")),
+            "intersected carried_eval must ensure rule_1m catches unevaluated S_2 event `attacker_s2` after co-compaction: {al3:?}"
+        );
+        assert!(
+            !al3.iter().any(|a| a.entity_key.contains("historical_old")),
+            "historical 04:00 event outside [10:02..10:03] must NOT be scanned: {al3:?}"
+        );
+        assert_eq!(
+            st3.pending_segment_meta["l2_day_cocompact"].ranges,
+            vec![(ev_s1, ev_s1), (ev_s2, ev_s2)]
+        );
+    }
+}

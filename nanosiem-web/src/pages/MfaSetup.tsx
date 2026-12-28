@@ -44,6 +44,7 @@ import { cn } from '@/lib/utils';
 import { Checkbox } from '@/components/ui/checkbox';
 import { OUTSIDE_ARRIVAL_STATE } from '@/lib/search-auto-run';
 import { Term } from '@/components/ui/term';
+import { copyText } from '@/lib/clipboard';
 
 type Step = 'scan' | 'verify' | 'backup';
 
@@ -168,9 +169,12 @@ export function MfaSetup() {
     }
   };
 
-  const copyBackupCodes = () => {
-    navigator.clipboard.writeText(backupCodes.join('\n'));
-    toast({ title: 'Copied', description: 'Backup codes copied to clipboard' });
+  const copyBackupCodes = async () => {
+    if (await copyText(backupCodes.join('\n'))) {
+      toast({ title: 'Copied', description: 'Backup codes copied to clipboard' });
+    } else {
+      toast({ title: 'Copy failed', description: 'Download the codes instead, or select and copy them by hand.', variant: 'destructive' });
+    }
   };
 
   const downloadBackupCodes = () => {
@@ -191,7 +195,7 @@ export function MfaSetup() {
     return (
       <AuthSplitShell {...SHELL_PROPS}>
         <div className="flex items-center gap-2 text-[12px] text-muted-foreground" role="status">
-          <LoadingIcon className="h-3.5 w-3.5 text-primary" />
+          <LoadingIcon variant="nano" className="h-3.5 w-3.5 text-primary" />
           Setting up two-factor authentication…
         </div>
       </AuthSplitShell>
@@ -393,7 +397,7 @@ export function MfaSetup() {
                 className={cn(AUTH_PRIMARY_BUTTON, 'h-9 w-auto flex-1 text-[12.5px] font-semibold')}
               >
                 {loading ? (
-                  <LoadingIcon className="w-3.5 h-3.5" />
+                  <LoadingIcon variant="nano" className="w-3.5 h-3.5" />
                 ) : (
                   <ShieldCheck strokeWidth={1.5} className="w-3.5 h-3.5" />
                 )}

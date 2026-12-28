@@ -239,3 +239,72 @@ fn multi_alias_source_sums_every_match_value() {
         "latest last_seen across aliases"
     );
 }
+
+#[test]
+fn connect_statuses_enriched_respects_scope_and_exposes_enabled_and_sparklines() {
+    use std::collections::HashMap;
+    use crate::log_sources::health_series::{
+        hour_floor, HealthPolicy, HourlyCount, SmartSourceHealthState,
+    };
+
+    let now = Utc.with_ymd_and_hms(2026, 11, 10, 12, 30, 0).unwrap();
+    let okta = source("Okta", Some(&["okta"]), true);
+    let mut paused = source("Legacy", Some(&["legacy"]), true);
+    paused.enabled = false;
+    let secret = source("HR Payroll", Some(&["hr_payroll"]), true);
+
+    let tokens = vec![
+        token(Some(secret.id), "active", Some(5)),
+        token(Some(okta.id), "active", Some(10)),
+    ];
+    let counts = vec![
+        HourlyCount {
+            route_key: "okta".into(),
+            hour: hour_floor(now),
+            events: 120,
+            last_event_at: Some(now - chrono::Duration::minutes(1)),
+        },
+        HourlyCount {
+            route_key: "hr_payroll".into(),
+            hour: hour_floor(now),
+            events: 99,
+            last_event_at: Some(now - chrono::Duration::minutes(1)),
+        },
+    ];
+    let mut parse_rates = HashMap::new();
+    parse_rates.insert(okta.id, 99.5);
+    parse_rates.insert(secret.id, 40.0);
+
+    let scope = ScopeSet::from_denied(BTreeSet::from(["hr_payroll".to_string()]));
+    let statuses = connect_statuses_enriched(
+        &[okta.clone(), paused.clone(), secret.clone()],
+        &[activity("okta", 120), activity("hr_payroll", 99)],
+        &tokens,
+        &counts,
+        hour_floor(now) - chrono::Duration::days(7),
+        &parse_rates,
+        &HashMap::new(),
+        &scope,
+        now,
+        &HealthPolicy::default(),
+        false,
+    );
+
+    let s_okta = statuses.iter().find(|s| s.source_id == okta.id).unwrap();
+    assert!(s_okta.enabled);
+    assert_eq!(s_okta.hourly_24h.len(), 24);
+    assert_eq!(s_okta.health_state, SmartSourceHealthState::Receiving);
+    assert_eq!(s_okta.parsed_pct, Some(99.5));
+
+    let s_paused = statuses.iter().find(|s| s.source_id == paused.id).unwrap();
+    assert!(!s_paused.enabled);
+    assert_eq!(s_paused.state, ConnectState::Disabled);
+    assert_eq!(s_paused.health_reason.as_deref(), Some("Source is paused"));
+
+    let s_secret = statuses.iter().find(|s| s.source_id == secret.id).unwrap();
+    assert_eq!(s_secret.events_24h, 0, "denied source must read 0 events");
+    assert_eq!(s_secret.parsed_pct, None, "denied source must not leak parse rate");
+    assert_eq!(s_secret.token_last_used_at, None, "denied source must not leak token activity");
+    assert_eq!(s_secret.health_state, SmartSourceHealthState::NeverSent);
+    assert!(s_secret.hourly_24h.iter().all(|b| b.events == 0));
+}

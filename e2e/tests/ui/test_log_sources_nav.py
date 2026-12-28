@@ -35,7 +35,12 @@ TABS = {
     "Log sources": "/ingestion/log-sources",
     "Credentials": "/ingestion/log-sources/credentials",
     "Cloud pull": "/ingestion/log-sources/cloud-pull",
-    "Pull feeds": "/ingestion/log-sources/pull-feeds",
+    "3rd-Party Feeds": "/ingestion/log-sources/pull-feeds",
+}
+SUBPAGE_TABS = {
+    "Credentials": "/ingestion/log-sources/credentials",
+    "Cloud pull": "/ingestion/log-sources/cloud-pull",
+    "3rd-Party Feeds": "/ingestion/log-sources/pull-feeds",
 }
 # Repositories left the tab strip for the rail (Ingestion > Repositories).
 REPOSITORIES = "/ingestion/log-sources/repositories"
@@ -82,7 +87,15 @@ def _confirm(page: uilib.UiPage, trigger: dict, confirm_label: str) -> None:
 
 
 def test_tab_strip_routes(page: uilib.UiPage, timeline) -> None:
-    for label, path in TABS.items():
+    # NAN-6192: main Sources home drops the legacy 4-tab bar in favor of All credentials + Connect a source,
+    # while direct sub-pages retain their route and navigation back to Log sources.
+    page.goto("/ingestion/log-sources")
+    page.wait_for({"testid": "log-sources-page"})
+    page.wait_for({"testid": "log-sources-all-credentials"})
+    assert page.count(TAB_NAV) == 0, "/ingestion/log-sources should not render the legacy 4-tab bar"
+    timeline.step("sources-home", path="/ingestion/log-sources")
+
+    for label, path in SUBPAGE_TABS.items():
         page.goto(path)
         page.wait_for({"role": "link", "name": label, "exact": True, "within": TAB_NAV})
         current = page.attr({"role": "link", "name": label, "exact": True, "within": TAB_NAV}, "aria-current")
@@ -281,3 +294,66 @@ def test_without_log_sources_view_lands_on_first_tab(
             failed = False
         finally:
             p.finish(failed)
+
+
+def test_connect_source_flow_and_aws_external_id(page: uilib.UiPage, timeline) -> None:
+    """NAN-6188: Connect a source flow (reconciled filter pills, nickname search,
+    CrowdStrike FDR keys default, AWS Cross-account Role default, optional editable
+    External ID + Generate + IaC snippet, and /log-sources/connect redirect)."""
+    page.goto("/ingestion/log-sources")
+    page.wait_for({"testid": "log-sources-filter-all"})
+    page.click({"testid": "log-sources-connect-source"})
+    page.wait_url(r"/ingestion/log-sources/connect")
+    page.wait_for({"testid": "connect-step-pick"})
+
+    # Nickname search ("falcon" -> CrowdStrike Falcon FDR, defaults to Access keys)
+    page.fill(field({"testid": "connect-product-search"}, "falcon"))
+    page.click({"testid": "connect-catalog-crowdstrike_fdr"})
+    page.wait_for({"testid": "connect-step-configure"})
+    assert page.attr({"testid": "aws-posture-keys"}, "aria-checked") == "true"
+    page.click({"testid": "connect-back-to-pick"})
+    page.wait_for({"testid": "connect-step-pick"})
+
+    # Search AWS CloudTrail / S3 + SQS (defaults to Cross-account IAM Role)
+    page.fill(field({"testid": "connect-product-search"}, "cloudtrail"))
+    page.click({"testid": "connect-catalog-aws_cloudtrail"})
+    page.wait_for({"testid": "connect-step-configure"})
+    assert page.attr({"testid": "aws-posture-role"}, "aria-checked") == "true"
+
+    # Self-hosted External ID starts empty & editable, and Generate mints a nano-* ID
+    assert page.value({"testid": "aws-external-id-input"}) == ""
+    page.click({"testid": "aws-external-id-generate"})
+    generated = page.value({"testid": "aws-external-id-input"})
+    assert generated.startswith("nano-"), generated
+    assert generated in " ".join(page.texts({"testid": "aws-iac-snippets"}))
+    timeline.step("connect-aws-external-id", generated=generated)
+
+    # /log-sources/connect alias redirects cleanly to /ingestion/log-sources/connect
+    page.goto("/log-sources/connect")
+    page.wait_url(r"/ingestion/log-sources/connect")
+    page.wait_for({"testid": "connect-step-pick"})
+
+
+def test_source_detail_delivery_strip_and_health_alerts(
+    nano: Nano, page: uilib.UiPage, draft: dict, timeline
+) -> None:
+    """NAN-6188: Source detail 4-card delivery path strip (wired to /dependents)
+    and 'Tell me when' per-source health alerts GET/PUT round-trip."""
+    src_id = draft["id"]
+    page.goto(f"/ingestion/log-sources/{src_id}")
+    page.wait_for({"testid": "source-delivery-strip"})
+    page.wait_for({"testid": "delivery-card-arrives"})
+    page.wait_for({"testid": "delivery-card-credential"})
+    page.wait_for({"testid": "delivery-card-parser"})
+    page.wait_for({"testid": "delivery-card-used-by"})
+
+    # Toggle and persist 'Tell me when' silent health alert via PUT /health-alerts
+    page.wait_for({"testid": "source-health-alerts-panel"})
+    page.click({"testid": "health-alert-silent-toggle"})
+    page.fill(field({"testid": "health-alert-silent-minutes"}, "45"))
+    page.click({"testid": "health-alerts-save-btn"})
+    page.wait_text("Health alerts saved", exact=False, timeout_ms=20_000)
+
+    saved = api_expect(nano.api.get(f"/api/log-sources/{src_id}/health-alerts"), 200)
+    assert saved.get("silent_enabled") is True and saved.get("silent_minutes") == 45, saved
+    timeline.step("health-alerts-persisted", source_id=src_id, silent_minutes=45)

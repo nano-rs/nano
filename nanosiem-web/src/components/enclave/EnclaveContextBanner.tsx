@@ -475,7 +475,7 @@ export function EnclaveContextBanner({
 
     if (!serverConfirmedEnded) {
       setEndingSession(false);
-      setEndError('Could not end session — try again');
+      setEndError('Could not end session. Try again');
       setAnnouncement(`Could not end session with ${displayName}. Try again.`);
       return;
     }
@@ -643,7 +643,7 @@ export function EnclaveContextBanner({
               align="start"
               sideOffset={8}
               data-testid="enclave-details-panel"
-              className="w-[380px] max-w-[92vw] rounded-xl border border-border bg-popover p-4 text-popover-foreground shadow-xl"
+              className="w-[380px] max-w-[92vw] rounded-md border border-border bg-popover p-4 text-popover-foreground shadow-xl"
             >
               <div className="flex flex-col gap-3.5">
                 <div className="flex items-center justify-between gap-2">
@@ -802,7 +802,7 @@ export function EnclaveContextBanner({
               <PopoverContent
                 align="start"
                 sideOffset={8}
-                className="w-72 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-xl"
+                className="w-72 rounded-md border border-border bg-popover p-3 text-popover-foreground shadow-xl"
               >
                 <form onSubmit={handleSaveReason} className="space-y-2.5">
                   <label

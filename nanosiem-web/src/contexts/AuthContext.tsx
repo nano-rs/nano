@@ -161,6 +161,7 @@ function isValidReturnPath(path: string): boolean {
   const pathname = path.split(/[?#]/, 1)[0];
 
   // No control characters or whitespace in the path
+  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0020\u007f]/.test(pathname)) {
     return false;
   }
@@ -346,6 +347,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
           access_token: string;
           refresh_token: string;
           expires_in: number;
+          user?: User;
         }>('/api/auth/refresh', {
           method: 'POST',
           body: demoRefreshToken
@@ -356,30 +358,38 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
         let accessToken: string;
         let expiresIn: number;
+        let inlineUser: User | undefined;
         let demoRotated: string | null = null;
         if (demoRefreshToken) {
           const response = await callRefresh();
           accessToken = response.access_token;
           expiresIn = response.expires_in;
+          inlineUser = response.user;
           // An empty refresh_token is a grace refresh (the token was rotated a
           // moment ago by a concurrent tab): keep whatever that tab persisted.
           demoRotated = response.refresh_token || getDemoRefreshToken() || demoRefreshToken;
         } else {
-          // Only the access token crosses tabs; the refresh token stays in
-          // the HttpOnly cookie.
+          // Only the access token (and optional inline user) crosses tabs;
+          // the refresh token stays in the HttpOnly cookie.
           const shared = await coordinateBrowserRefresh(
             async () => accessOnlyRefreshResult(await callRefresh()),
           );
           accessToken = shared.access_token;
           expiresIn = shared.expires_in;
+          inlineUser = shared.user;
         }
 
-        // Get current user info with the new bearer before adopting it.
-        const userInfo = await apiRequest<User>(
-          '/api/auth/me',
-          { signal: AbortSignal.timeout(10_000) },
-          accessToken,
-        );
+        // NAN-6182: POST /api/auth/refresh returns `user` inline on current servers,
+        // eliminating the extra /api/auth/me round-trip. Fall back to /api/auth/me
+        // when absent (N-1 servers, MSSP brokered sessions, or lookup timeout).
+        const userInfo =
+          inlineUser && typeof inlineUser.id === 'string'
+            ? inlineUser
+            : await apiRequest<User>(
+                '/api/auth/me',
+                { signal: AbortSignal.timeout(10_000) },
+                accessToken,
+              );
         setAccessToken(accessToken, expiresIn, userInfo.id);
 
         // Update demo session with new tokens

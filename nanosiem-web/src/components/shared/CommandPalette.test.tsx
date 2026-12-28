@@ -71,7 +71,7 @@ describe('CommandPalette (NAN-5864)', () => {
     const shown = labels();
     for (const gone of [
       'Go to Cases', 'Go to Risk Scoring', 'Go to Notebooks', 'Go to Hunts', 'Go to Playbooks',
-      'Go to Automation', 'Go to AI Tuning', 'Go to IOC Lists', 'Open pivt Assistant',
+      'Go to Automation', 'Go to pivt Tuning', 'Go to IOC Lists', 'Open pivt Assistant',
       'Create New Case', 'Create New Notebook', 'Case Settings', 'AI & pivt Settings',
     ]) {
       expect(shown).not.toContain(gone);
@@ -87,10 +87,12 @@ describe('CommandPalette (NAN-5864)', () => {
   test('enterprise offers them, without shortcut hints nothing implements', () => {
     mock.enterprise = true;
     openPalette();
-    expect(labels()).toEqual(expect.arrayContaining([
-      'Go to Cases', 'Go to Notebooks', 'Go to Hunts', 'Go to Playbooks', 'Go to Automation',
+    const shown = labels();
+    expect(shown).toEqual(expect.arrayContaining([
+      'Go to Cases', 'Go to Notebooks', 'Go to Hunts', 'Go to Automation',
       'Open pivt Assistant', 'Create New Case', 'Case Settings', 'AI & pivt Settings',
     ]));
+    expect(shown).not.toContain('Go to Playbooks');
     expect(screen.queryByText('G C')).toBeNull();
     expect(screen.queryByText('G S')).toBeNull();
   });

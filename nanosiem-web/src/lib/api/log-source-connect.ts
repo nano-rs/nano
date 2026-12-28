@@ -17,12 +17,32 @@ export type ConnectState =
   | 'receiving'
   | 'no_recent_data';
 
+/** NAN-6187: Smart health state computed from 7-day seasonal volume + parse rate. */
+export type SmartSourceHealthState =
+  | 'receiving'
+  | 'volume_dropped'
+  | 'silent_unexpected'
+  | 'quiet_normal'
+  | 'never_sent'
+  | 'not_parsed';
+
+/** NAN-6187: One hour of the 24h sparkline + 7d seasonal expected band. */
+export interface SourceHourlyBucket {
+  hour_utc: string;
+  events: number;
+  normal_low?: number | null;
+  normal_median?: number | null;
+  normal_high?: number | null;
+}
+
 export interface LogSourceConnectStatus {
   /** Log source TypeID (same as `LogSource.id`). */
   source_id: string;
   /** The `source_type` this source's events carry. */
   route_key: string;
   state: ConnectState;
+  /** NAN-6187: whether the log source is enabled. */
+  enabled?: boolean;
   deployed: boolean;
   lifecycle_status: string;
   /** Whether a token can be bound (push transports: HTTP, HEC, OTLP). */
@@ -32,6 +52,30 @@ export interface LogSourceConnectStatus {
   last_seen?: string | null;
   active_tokens: number;
   token_last_used_at?: string | null;
+  /** NAN-6187: total requests seen on active tokens bound to this source. */
+  token_request_count?: number;
+  /** NAN-6187: 24 hourly buckets (oldest to newest) with 7d seasonal band. */
+  hourly_24h?: SourceHourlyBucket[];
+  /** NAN-6187: distinct baseline days observed (0..=7). */
+  baseline_days_observed?: number;
+  /** NAN-6187: true once >= 3 baseline days are observed. */
+  normal_range_ready?: boolean;
+  /** NAN-6187: expected events per hour from the 7d median. */
+  expected_events_per_hour?: number | null;
+  /** NAN-6187: rolling 60-minute rate in events/minute. */
+  current_rate_per_min?: number | null;
+  /** NAN-6187: expected normal rate in events/minute. */
+  normal_rate_per_min?: number | null;
+  /** NAN-6187: smart health classification. */
+  health_state?: SmartSourceHealthState;
+  /** NAN-6187: human explanation for the smart health classification. */
+  health_reason?: string | null;
+  /** NAN-6187: 24h parse success percentage (0..=100), excluding fallbacks. */
+  parsed_pct?: number | null;
+  /** NAN-6222: timestamp when the active non-passthrough parser was published/deployed. */
+  parser_updated_at?: string | null;
+  /** NAN-6222: post-publish parse success percentage (0..=100) since `parser_updated_at`. */
+  recent_parsed_pct?: number | null;
 }
 
 export interface LogSourceConnectDetail extends LogSourceConnectStatus {

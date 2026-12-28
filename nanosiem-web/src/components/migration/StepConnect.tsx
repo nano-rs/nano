@@ -770,7 +770,7 @@ export function StepConnect({
             </SelectTrigger>
             <SelectContent>
               {field.selectOptions.map((opt) => (
-                <SelectItem key={opt} value={opt} className="font-mono text-[12.5px]">
+                <SelectItem key={opt} value={opt} className="font-mono">
                   {opt}
                 </SelectItem>
               ))}
@@ -865,9 +865,9 @@ export function StepConnect({
           <div
             role="status"
             data-testid="connect-pulling-status"
-            className="rounded-lg border border-border bg-card px-6 py-7 flex items-center gap-4"
+            className="rounded-md border border-border bg-card px-6 py-7 flex items-center gap-4"
           >
-            <LoadingIcon className="w-7 h-7 text-primary shrink-0" />
+            <LoadingIcon variant="parse" className="w-7 h-7 text-primary shrink-0" />
             <div>
               <div className="text-[15px] font-medium text-foreground">
                 {effectiveMode === 'api'
@@ -890,7 +890,7 @@ export function StepConnect({
               <div
                 role="group"
                 aria-label="How to bring rules in"
-                className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-muted border border-border"
+                className="grid grid-cols-2 gap-1 p-1 rounded-md bg-muted border border-border"
               >
                 <button
                   type="button"
@@ -955,7 +955,7 @@ export function StepConnect({
                       <div
                         id="mig-more-options-panel"
                         data-testid="more-options-panel"
-                        className="mt-3 space-y-4 rounded-lg border border-border bg-card p-4"
+                        className="mt-3 space-y-4 rounded-md border border-border bg-card p-4"
                       >
                         {vendor.authModes.length > 1 && (
                           <div className="flex flex-col gap-1.5">

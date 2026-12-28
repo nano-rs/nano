@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Search as SearchIcon, Settings as SettingsIcon, X } from 'lucide-react';
+import { preloadOnIntent } from '@/lib/route-preload';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -21,17 +22,9 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSection,
   type SettingsSectionChild,
-  type SectionStatus,
   resolveActiveSection,
   isSectionVisible,
 } from './sections';
-
-const STATUS_DOT_COLOR: Record<NonNullable<SectionStatus>, string> = {
-  ok: '',
-  attention: 'var(--nav-acc)',
-  warn: 'var(--nav-warn)',
-  danger: 'var(--nav-bad)',
-};
 
 const SUBROW_STRIDE_PX = 28;
 const SUBROW_CENTER_OFFSET_PX = 14;
@@ -59,7 +52,6 @@ function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChild
   const Icon = section.icon;
   const hasChildren = filteredChildren.length > 0;
   const isActive = activeId === section.id || parentId === section.id;
-  const dotColor = section.status && section.status !== 'ok' ? STATUS_DOT_COLOR[section.status] : '';
 
   useEffect(() => {
     if (!isOpen) {
@@ -93,21 +85,12 @@ function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChild
       >
         <Icon className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
         <span className="truncate">{section.label}</span>
-        {(dotColor || hasChildren) && (
+        {hasChildren && (
           <span className="nano-nav-end">
-            {dotColor && (
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ backgroundColor: dotColor }}
-                aria-hidden="true"
-              />
-            )}
-            {hasChildren && (
-              isOpen ? (
-                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-              )
+            {isOpen ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
             )}
           </span>
         )}
@@ -306,7 +289,7 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
       </div>
 
       {/* Body — grouped sections */}
-      <nav aria-label="Settings" className="nano-nav-scroll scrollbar-thin">
+      <nav {...preloadOnIntent} aria-label="Settings" className="nano-nav-scroll scrollbar-thin">
         {SETTINGS_GROUPS.map(g => {
           const items = byGroup[g.id] || [];
           if (!items.length) return null;

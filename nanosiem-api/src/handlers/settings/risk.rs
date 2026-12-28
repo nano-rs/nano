@@ -4,7 +4,7 @@
 //!
 //! - Risk **weight** (`/api/settings/risk`) stays open: it's a single PG
 //!   column on `system_settings` consumed by the detection scoring path
-//!   (`nanosiem_core::detection::risk::ScoreCalculator`).
+//!   (`nanosiem_rules::detection::risk::ScoreCalculator`).
 //! - Risk **decay TTL** (`/api/settings/risk-decay`) is enterprise-only —
 //!   the decay factors are read by `RiskAnalyticsService` time-windowed
 //!   queries, which live in `nanosiem-enterprise::risk`.
@@ -114,7 +114,7 @@ pub async fn update_risk_config(
 ) -> Result<Json<RiskConfigResponse>, ApiError> {
     ensure_permission(&auth, permissions::RISK_CONFIGURE)?;
 
-    use nanosiem_core::detection::risk::ScoreCalculator;
+    use nanosiem_rules::detection::risk::ScoreCalculator;
 
     // Validate the weight is within bounds
     ScoreCalculator::validate_weight(request.risk_weight)?;

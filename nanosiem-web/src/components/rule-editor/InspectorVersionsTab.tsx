@@ -14,16 +14,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { diffLines, type Change } from 'diff';
 import { RotateCcw } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useRevertRuleVersion, useRuleVersions } from '@/hooks/use-api';
 import type { RuleVersionResponse } from '@/lib/api/types';
@@ -89,7 +80,7 @@ function SnapshotView({ query, versionNumber }: { query: string; versionNumber: 
       data-testid="version-initial-snapshot"
       className="rounded-md border border-border overflow-hidden bg-input"
     >
-      <div className="h-6 px-2 border-b border-border flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-[0.1em] text-muted-foreground">
+      <div className="h-6 px-2 border-b border-border flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <span>Initial snapshot</span>
         <span className="normal-case tracking-normal">v{versionNumber}</span>
       </div>
@@ -125,7 +116,7 @@ function DiffView({ original, current, label, diffMode, onDiffModeChange }: Diff
 
   return (
     <div data-testid="version-diff-view" className="rounded-md border border-border overflow-hidden bg-input">
-      <div className="min-h-6 px-2 py-0.5 border-b border-border flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] font-mono uppercase tracking-[0.1em] text-muted-foreground">
+      <div className="min-h-6 px-2 py-0.5 border-b border-border flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground">
         <span className="flex items-center gap-1">
           <span className="inline-block w-2 h-2 rounded-sm bg-[var(--destructive)]/20 border border-[var(--destructive)]/40" />
           Removed
@@ -334,8 +325,8 @@ export function InspectorVersionsTab({
                           v{v.version_number}
                         </span>
                         {v.is_active && (
-                          <span className="px-[5px] py-px rounded-sm bg-[var(--success)]/10 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--success)]">
-                            current
+                          <span className="text-[11px] font-medium text-success">
+                            Current
                           </span>
                         )}
                       </span>
@@ -354,7 +345,7 @@ export function InspectorVersionsTab({
                   </button>
 
                   {active && (
-                    <div className="ml-6 mt-1 mb-2 flex flex-col gap-2 px-3 py-2.5 rounded-lg border border-border bg-card">
+                    <div className="ml-6 mt-1 mb-2 flex flex-col gap-2 py-1">
                       {showInitialSnapshot ? (
                         <SnapshotView query={v.query} versionNumber={v.version_number} />
                       ) : activeMode === 'prev' && prev !== null ? (
@@ -395,37 +386,18 @@ export function InspectorVersionsTab({
           </div>
         )}
 
-        <AlertDialog
+        <ConfirmDialog
           open={confirming !== null}
           onOpenChange={(open) => {
             if (!open) setConfirming(null);
           }}
-        >
-          <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
-            <AlertDialogHeader className="border-b border-border px-5 py-4">
-              <AlertDialogTitle className="flex items-center gap-2 text-[14px] font-semibold">
-                <RotateCcw className="w-4 h-4 text-[var(--warning,_#D08770)]" strokeWidth={1.5} />
-                Revert to v{confirming?.version_number}?
-              </AlertDialogTitle>
-              <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground leading-relaxed">
-                Replaces the current rule body. The revert is recorded as a new version.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter className="border-t border-border px-5 py-3">
-              <AlertDialogCancel className="h-8 text-[11.5px] bg-accent/50 border-border text-foreground hover:bg-accent">
-                Cancel
-              </AlertDialogCancel>
-              <AlertDialogAction
-                className="h-8 text-[11.5px] gap-1.5 bg-[var(--warning)] text-[var(--warning-foreground)] hover:bg-[var(--warning)]/90"
-                onClick={handleRevert}
-                disabled={reverting}
-              >
-                {reverting && <LoadingIcon className="w-3 h-3" />}
-                Revert rule
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+          variant="warning"
+          title={`Revert to v${confirming?.version_number}?`}
+          description="Replaces the current rule body. The revert is recorded as a new version."
+          confirmLabel="Revert rule"
+          loading={reverting}
+          onConfirm={handleRevert}
+        />
       </div>
     </ScrollArea>
   );

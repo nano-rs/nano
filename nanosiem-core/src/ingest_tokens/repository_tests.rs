@@ -586,3 +586,112 @@ async fn direct_ocsf_policy_is_stored_synced_and_survives_rotation() {
     }
     drop_schema(&pool, &schema).await;
 }
+
+/// NAN-6186: single-VM NanoStore `/metrics` sampling updates `request_count` and
+/// `last_used_at` (including across a Vector -> NanoStore counter reset), and
+/// skips static scraping whenever Multi-VM HPA pods register in `nanostore_ingest_nodes`.
+#[tokio::test]
+#[ignore = "requires a disposable NANOSIEM_TEST_DATABASE_URL"]
+async fn nanostore_usage_sampling_updates_last_used_and_skips_in_multivm_hpa() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let Some((pool, schema)) = pool_with(
+        "CREATE TABLE IF NOT EXISTS nanostore_ingest_nodes (
+            node_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            last_heartbeat_at TIMESTAMPTZ NOT NULL
+        );",
+    )
+    .await
+    else {
+        return;
+    };
+    add_source(&pool, APACHE, "Apache", "routed", &["apache_access"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = IngestTokenService::with_paths(
+        pool.clone(),
+        dir.path().join("tokens.json"),
+        String::new(),
+        None,
+    )
+    .with_delivery(TokenDelivery::Http);
+    let (tok, _) = svc.create("ops-api", APACHE, None).await.unwrap();
+    let cred_id = tok.credential_id;
+
+    // Simulate legacy Vector state frozen before NanoStore migration (counter=500, old last_used_at).
+    let old_ts = Utc::now() - chrono::Duration::days(20);
+    sqlx::query(
+        "UPDATE ingest_tokens
+            SET request_count = 500, vector_request_counter = 500, last_used_at = $2
+          WHERE id = $1",
+    )
+    .bind(cred_id)
+    .bind(old_ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let body = format!(
+        "nanosiem_vector_hashed_token_requests_total{{credential_id=\"{cred_id}\"}} 12\n"
+    );
+    Mock::given(method("GET"))
+        .and(path("/metrics"))
+        .and(header(
+            crate::enrichment::nano_feeds::INTERNAL_CONTROL_TOKEN_HEADER,
+            "ctrl-secret",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let updated = svc
+        .sample_nanostore_usage_from(&[server.uri()], Some("ctrl-secret"))
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let after = svc.get(cred_id).await.unwrap().unwrap();
+    assert_eq!(after.request_count, 512);
+    assert!(
+        after.last_used_at.is_some_and(|t| t > old_ts),
+        "last_used_at must advance from frozen Vector timestamp"
+    );
+
+    // Repeating identical sample must be idempotent (zero double-counting).
+    let repeat = svc
+        .sample_nanostore_usage_from(&[server.uri()], Some("ctrl-secret"))
+        .await
+        .unwrap();
+    assert_eq!(repeat, 0);
+    assert_eq!(svc.get(cred_id).await.unwrap().unwrap().request_count, 512);
+
+    // Now simulate Multi-VM HPA pod registration: scraping must be skipped completely.
+    sqlx::query(
+        "INSERT INTO nanostore_ingest_nodes (node_id, state, last_heartbeat_at)
+         VALUES ('ingest-0', 'ready', NOW())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let server2 = MockServer::start().await;
+    let body2 = format!(
+        "nanosiem_vector_hashed_token_requests_total{{credential_id=\"{cred_id}\"}} 999\n"
+    );
+    Mock::given(method("GET"))
+        .and(path("/metrics"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body2))
+        .mount(&server2)
+        .await;
+
+    let skipped = svc
+        .sample_nanostore_usage_from(&[server2.uri()], Some("ctrl-secret"))
+        .await
+        .unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(svc.get(cred_id).await.unwrap().unwrap().request_count, 512);
+
+    drop_schema(&pool, &schema).await;
+}

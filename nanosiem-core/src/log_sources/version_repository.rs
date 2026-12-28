@@ -3,7 +3,7 @@
 //! Log Source Version Repository
 //!
 //! Manages versioned snapshots of log source parser configurations.
-//! Follows the same pattern as `crate::tuning::versions::RuleVersionManager`.
+//! Follows the same pattern as `nanosiem_rules::tuning::versions::RuleVersionManager`.
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};

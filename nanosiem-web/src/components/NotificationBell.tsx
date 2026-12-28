@@ -100,9 +100,9 @@ export const NOTIFICATION_TONE: Partial<Record<NotificationType, Tone>> = {
 
 const TONE_TILE: Record<Tone, string> = {
   attention: 'bg-primary/15 text-primary',
-  warn: 'bg-[color-mix(in_srgb,var(--warning)_15%,transparent)] text-[var(--warning)]',
+  warn: 'bg-warning/15 text-warning',
   danger: 'bg-destructive/15 text-destructive',
-  good: 'bg-[color-mix(in_srgb,var(--success)_15%,transparent)] text-[var(--success)]',
+  good: 'bg-success/15 text-success',
   neutral: 'bg-foreground/8 text-muted-foreground',
 };
 
@@ -177,6 +177,7 @@ const NOTIFICATION_LINK_GATES: LinkGate[] = [
   { prefix: '/settings/compliance', permissions: 'compliance:export', capability: 'complianceExport' },
   { prefix: '/settings/gdpr', permissions: 'gdpr:anonymize' },
   { prefix: '/settings/search', permissions: 'settings:system' },
+  { prefix: '/settings/etch', permissions: ['settings:view', 'settings:system', 'parsers:view'] },
   { prefix: '/settings/user' },
   { prefix: '/settings', permissions: SETTINGS_LANDING_PERMISSIONS },
   { prefix: '/inbox', permissions: 'cases:view', capability: 'cases' },
@@ -189,8 +190,8 @@ const NOTIFICATION_LINK_GATES: LinkGate[] = [
   { prefix: '/trace', permissions: 'search:execute' },
   { prefix: '/notebooks', permissions: 'notebooks:view', capability: 'notebooks' },
   { prefix: '/hunts', permissions: 'hunts:view', capability: 'hunts' },
-  { prefix: '/playbooks', permissions: 'playbooks:view', capability: 'playbooks' },
-  { prefix: '/automation/playbooks', permissions: 'playbooks:view', capability: 'playbooks' },
+  { prefix: '/playbooks', permissions: 'soar:view', capability: 'soar' },
+  { prefix: '/automation/playbooks', permissions: 'soar:view', capability: 'soar' },
   { prefix: '/automation/settings', permissions: ['settings:system', 'soar:view'], capability: 'soar' },
   { prefix: '/automation', permissions: 'soar:view', capability: 'soar' },
   { prefix: '/risk', permissions: 'risk:view', capability: 'risk' },
@@ -199,10 +200,51 @@ const NOTIFICATION_LINK_GATES: LinkGate[] = [
   { prefix: '/platform/health', permissions: 'settings:system' },
   { prefix: '/ingestion/log-sources/repositories', permissions: 'parsers:view' },
   { prefix: '/ingestion/pipelines', permissions: 'log_sources:view' },
-  { prefix: '/ingestion/log-sources', permissions: ['log_sources:view', 'source_configs:view', 'credentials:view'] },
+  { prefix: '/ingestion/log-sources', permissions: ['log_sources:view', 'source_configs:view', 'credentials:view', 'parsers:view'] },
   { prefix: '/marketplace', permissions: 'enrichments:view' },
   { prefix: '/enrichments', permissions: 'enrichments:view' },
 ];
+
+const ETCH_REVISIONS_NOTIFICATION_KINDS = new Set([
+  'etch_quarantine_auto_forged',
+  'proposal_auto_promoted_clean',
+  'proposal_auto_promoted_beneficial',
+]);
+
+/**
+ * Resolve the target link for a notification, retroactively upgrading legacy
+ * Etch notifications stored in PostgreSQL with `link === '/settings/etch'`
+ * using structured `notification.metadata` (`NAN-6185`).
+ */
+export function resolveNotificationLink(
+  notification: Pick<Notification, 'link' | 'metadata'>,
+): string | null {
+  const rawLink = notification.link?.trim() || null;
+  const meta = notification.metadata;
+  if (rawLink === '/settings/etch' && meta && typeof meta === 'object') {
+    const kind = typeof meta.kind === 'string' ? meta.kind : '';
+    const parserName =
+      typeof meta.parser_name === 'string' ? meta.parser_name.trim() : '';
+    const rawRev = meta.revision;
+    const rev =
+      typeof rawRev === 'number' && Number.isInteger(rawRev) && rawRev > 0
+        ? rawRev
+        : null;
+
+    if (ETCH_REVISIONS_NOTIFICATION_KINDS.has(kind) && parserName) {
+      const qs = new URLSearchParams({ etch_parser: parserName });
+      if (rev !== null) qs.set('revision', String(rev));
+      return `/ingestion/log-sources?${qs.toString()}`;
+    }
+
+    const proposalId =
+      typeof meta.proposal_id === 'string' ? meta.proposal_id.trim() : '';
+    if (proposalId) {
+      return `/settings/etch?proposal=${encodeURIComponent(proposalId)}`;
+    }
+  }
+  return rawLink;
+}
 
 /**
  * Validate a notification link before navigating:
@@ -295,7 +337,7 @@ export function NotificationBell() {
         markReadMutation.mutate(notification.id);
       }
       const safeLink = resolveSafeNotificationLink(
-        notification.link,
+        resolveNotificationLink(notification),
         hasPermission,
         hasAnyPermission,
         capabilities,
@@ -334,7 +376,7 @@ export function NotificationBell() {
           {unreadCount > 0 && (
             // NAN-917 F-23: show the count instead of a featureless dot.
             // The popover header already uses this exact treatment.
-            <span className="absolute -top-1 -right-1 min-w-[16px] h-[14px] px-[3px] inline-flex items-center justify-center rounded-sm bg-primary text-primary-foreground text-[9px] font-mono tabular-nums leading-none">
+            <span className="absolute -top-1 -right-1 min-w-[16px] h-[14px] px-[3px] inline-flex items-center justify-center rounded-sm bg-primary text-primary-foreground text-[11px] font-mono tabular-nums leading-none">
               {unreadCount > 99 ? '99+' : unreadCount}
             </span>
           )}
@@ -348,13 +390,10 @@ export function NotificationBell() {
         {/* Header */}
         <div className="px-3 py-2.5 border-b border-border flex items-center gap-2">
           <div className="flex flex-col min-w-0">
-            <span className="text-[10px] font-mono uppercase tracking-[0.18em] text-muted-foreground">
-              Inbox
-            </span>
             <span className="text-[12.5px] font-medium text-foreground leading-tight">
               Notifications
               {unreadCount > 0 && (
-                <span className="ml-1.5 inline-flex items-center justify-center min-w-[18px] h-[16px] px-1 rounded-sm bg-primary/15 text-primary text-[10px] font-mono tabular-nums">
+                <span className="ml-1.5 inline-flex items-center justify-center min-w-[18px] h-[16px] px-1 rounded-sm bg-primary/15 text-primary text-[11px] font-mono tabular-nums">
                   {unreadCount > 99 ? '99+' : unreadCount}
                 </span>
               )}
@@ -364,12 +403,12 @@ export function NotificationBell() {
           {unreadCount > 0 && (
             <button
               type="button"
-              className="h-7 px-2 inline-flex items-center gap-1.5 rounded-md text-[11px] font-mono text-muted-foreground hover:text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50"
+              className="h-7 px-2 inline-flex items-center gap-1.5 rounded-md text-[11.5px] text-muted-foreground hover:text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50"
               onClick={() => markAllReadMutation.mutate()}
               disabled={markAllReadMutation.isPending}
             >
               {markAllReadMutation.isPending ? (
-                <LoadingIcon className="w-3 h-3" />
+                <LoadingIcon variant="join" className="w-3 h-3" />
               ) : (
                 <CheckCheck className="w-3 h-3" />
               )}
@@ -382,7 +421,7 @@ export function NotificationBell() {
         <ScrollArea className="h-[320px]">
           {isLoading ? (
             <div className="flex items-center justify-center py-12">
-              <LoadingIcon className="w-4 h-4 text-muted-foreground" />
+              <LoadingIcon variant="join" className="w-4 h-4 text-muted-foreground" />
             </div>
           ) : isError ? (
             <div role="alert" className="flex flex-col items-center justify-center py-10 px-4 text-center gap-2">
@@ -397,7 +436,7 @@ export function NotificationBell() {
                 type="button"
                 onClick={() => void refetch()}
                 disabled={isFetching}
-                className="mt-1 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md border border-border bg-card text-[11px] font-mono text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50"
+                className="mt-1 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md border border-border bg-card text-[11.5px] text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50"
               >
                 <RefreshCw className={cn('w-3 h-3', isFetching && 'animate-spin')} />
                 Retry
@@ -406,8 +445,8 @@ export function NotificationBell() {
           ) : notifications.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 gap-2">
               <Bell className="w-5 h-5 text-muted-foreground/40" />
-              <p className="text-[11.5px] font-mono text-muted-foreground">
-                no notifications
+              <p className="text-[12px] text-muted-foreground">
+                No notifications
               </p>
             </div>
           ) : (
@@ -422,7 +461,7 @@ export function NotificationBell() {
                     onClick={() => handleNotificationClick(notification)}
                     className={cn(
                       'w-full text-left px-3 py-2.5 border-b border-border/60 last:border-b-0 transition-colors',
-                      'hover:bg-foreground/[0.025]',
+                      'hover:bg-card/50',
                       isUnread && 'bg-primary/[0.04]',
                     )}
                   >
@@ -455,7 +494,7 @@ export function NotificationBell() {
                           </p>
                         )}
                         <p
-                          className="text-[10.5px] font-mono text-muted-foreground/70 mt-1 tabular-nums"
+                          className="text-[11px] font-mono text-muted-foreground/70 mt-1 tabular-nums"
                           title={formatUTC(notification.created_at)}
                         >
                           {formatDistanceToNow(new Date(notification.created_at), {

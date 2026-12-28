@@ -3267,7 +3267,7 @@ async fn handle_push_events(
     }
 
     let res = tokio::task::spawn_blocking(move || {
-        let guard = inflight_guard;
+        let mut guard = inflight_guard;
         let payload_bytes = decode_grpc_frame(
             &body_bytes,
             grpc_encoding.as_deref(),
@@ -3305,6 +3305,20 @@ async fn handle_push_events(
                     "PushEvents batch contains {} events (max {MAX_VECTOR_V2_EVENTS_PER_REQUEST})",
                     push_req.events.len()
                 ),
+            ));
+        }
+
+        // Refuse now rather than after parsing when the flusher has no room (NAN-6178). Metrics go
+        // to the OTel store, so a batch of only metrics is not held back by a full log buffer.
+        let has_logs = push_req.events.iter().any(|w| {
+            worker_state.otel_store.is_none() || !matches!(w.event, Some(event_wrapper::Event::Metric(_)))
+        });
+        if has_logs
+            && !worker_state.inflight_limiter.reserve_sink_buffer(&mut guard, payload_bytes.len(), false)
+        {
+            return Err(PushError::Status(
+                GrpcStatusCode::ResourceExhausted,
+                "server is busy: ingest buffer is full".to_string(),
             ));
         }
 

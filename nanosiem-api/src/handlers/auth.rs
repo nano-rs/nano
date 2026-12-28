@@ -30,7 +30,7 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::auth::{
     AuthError, AuthResponse, CurrentSessionLogout, LoginRequest, LoginResult, PasswordResetCompletion,
-    PasswordResetRequest, RefreshTokenRequest,
+    PasswordResetRequest, RefreshTokenRequest, UserRepository,
 };
 
 use crate::handlers::AuditExt;
@@ -551,6 +551,12 @@ pub struct RefreshTokenResponse {
     pub refresh_token: String,
     pub token_type: String,
     pub expires_in: i64,
+    /// The signed-in user, exactly as `GET /api/auth/me` returns it for the new
+    /// access token, so a starting client needs one request instead of two.
+    /// Absent when it could not be read or the account is not active; the client
+    /// should then call `GET /api/auth/me`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<CurrentUserResponse>,
 }
 
 /// Refresh access token
@@ -658,7 +664,9 @@ pub async fn refresh_token(
 
     let sets_refresh_token = outcome.sets_refresh_token();
     let token_pair = outcome.tokens;
+    let user = refreshed_user(&state, &token_pair.access_token).await;
     let response = RefreshTokenResponse {
+        user,
         access_token: token_pair.access_token,
         refresh_token: token_pair.refresh_token,
         token_type: token_pair.token_type,
@@ -684,6 +692,70 @@ pub async fn refresh_token(
         );
     }
     Ok(res)
+}
+
+/// NAN-6182: the `user` of a refresh response. The tokens have already been
+/// rotated, so nothing here may fail or hold up the refresh: any error, or two
+/// seconds without an answer, leaves the field out.
+async fn refreshed_user(state: &AppState, access_token: &str) -> Option<CurrentUserResponse> {
+    let lookup = async {
+        let claims = state
+            .token_service
+            .validate_access_token_async(access_token)
+            .await
+            .map_err(|e| e.to_string())?;
+        profile_for_claims(&state.pool, &state.source_scope_resolver, claims).await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), lookup).await {
+        Ok(Ok(user)) => user,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "token refreshed without the user profile");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("token refreshed without the user profile: lookup timed out");
+            None
+        }
+    }
+}
+
+/// What `GET /api/auth/me` answers for a request carrying `claims`: permissions
+/// and data scope are resolved from the database, as the auth middleware does,
+/// never read from the token. It informs the client and grants nothing; every
+/// request is still authorized by the middleware.
+///
+/// Unlike the middleware, a failed permission lookup is an error here: an
+/// empty list would tell the client the user may do nothing. `None` for a
+/// brokered MSSP session, which has no local user to describe, and for an
+/// account that is not active, which `/api/auth/me` refuses.
+async fn profile_for_claims(
+    pool: &sqlx::PgPool,
+    source_scopes: &nanosiem_core::auth::SourceScopeResolver,
+    mut claims: nanosiem_core::auth::TokenClaims,
+) -> Result<Option<CurrentUserResponse>, String> {
+    if nanosiem_core::auth::has_mssp_role(&claims.roles) {
+        return Ok(None);
+    }
+    let users = UserRepository::new(pool.clone());
+    let user = users.get_user_by_id(claims.sub).await.map_err(|e| e.to_string())?;
+    if user.status != "active" {
+        return Ok(None);
+    }
+    claims.permissions = if claims.roles.iter().any(|r| r == "demo_analyst") {
+        nanosiem_core::auth::permissions::demo_permissions()
+    } else {
+        nanosiem_core::auth::PermissionResolver::new(pool.clone())
+            .resolve_checked(claims.sub)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let denied = source_scopes
+        .resolve_with_generation(claims.sub, &claims.roles, &claims.permissions, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut auth = AuthContext::from_jwt(claims);
+    auth.denied_sources = denied;
+    Ok(Some(local_user_profile(&users, user, &auth).await))
 }
 
 /// Audit row for one `POST /api/auth/refresh` (NAN-3460).
@@ -1088,35 +1160,33 @@ pub async fn get_current_user(
         }));
     }
 
-    // Fetch user info from database
-    let user = state
-        .user_repo
-        .get_user_by_id(auth.claims.sub)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(AuthApiError::new("user_not_found", "User not found")),
-            )
-        })?;
+    let user = state.user_repo.get_user_by_id(auth.claims.sub).await.map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(AuthApiError::new("user_not_found", "User not found")),
+        )
+    })?;
+    Ok(Json(local_user_profile(&state.user_repo, user, &auth).await))
+}
 
-    // Get user preferences
-    let prefs = state.user_repo.get_preferences(auth.claims.sub).await.ok();
-
-    let preferred_query_mode = prefs.as_ref().map(|p| p.preferred_query_mode.to_string());
-    let landing_page = prefs.as_ref().map(|p| p.landing_page.to_string());
-
-    Ok(Json(CurrentUserResponse {
+/// The `/api/auth/me` body of a user in the local `users` table.
+async fn local_user_profile(
+    user_repo: &UserRepository,
+    user: nanosiem_core::auth::User,
+    auth: &AuthContext,
+) -> CurrentUserResponse {
+    let prefs = user_repo.get_preferences(user.id).await.ok();
+    CurrentUserResponse {
         id: user.id,
         email: user.email,
         name: user.name,
         roles: auth.claims.roles.clone(),
         permissions: auth.claims.permissions.clone(),
         is_api_key: false,
-        preferred_query_mode,
-        landing_page,
-        data_scope_restricted: data_scope_restricted(&auth),
-    }))
+        preferred_query_mode: prefs.as_ref().map(|p| p.preferred_query_mode.to_string()),
+        landing_page: prefs.as_ref().map(|p| p.landing_page.to_string()),
+        data_scope_restricted: data_scope_restricted(auth),
+    }
 }
 
 /// Token validation response
@@ -1244,6 +1314,11 @@ mod logout_tests;
 #[cfg(test)]
 #[path = "auth_me_scope_tests.rs"]
 mod me_scope_tests;
+
+// NAN-6182: the refresh response's `user` is the `/api/auth/me` answer.
+#[cfg(test)]
+#[path = "auth_refresh_user_live_tests.rs"]
+mod refresh_user_live_tests;
 
 #[cfg(test)]
 mod tests {

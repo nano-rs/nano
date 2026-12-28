@@ -42,32 +42,31 @@ import { isPlatformHecProfile } from '@/lib/delivery-attention';
 import { useAuth } from '@/contexts/AuthContext';
 import { formatCompactNumber, formatRelativeCompact, formatUTC } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 
-const EYEBROW = 'font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground';
+const LABEL = 'text-[11.5px] font-medium text-muted-foreground';
 
-const STATE_TONE: Record<string, string> = {
-  active: 'text-emerald-500 border-emerald-500/40',
-  receiving: 'text-emerald-500 border-emerald-500/40',
-  pending: 'text-amber-500 border-amber-500/40',
-  idle: 'text-muted-foreground border-border',
-  paused: 'text-muted-foreground border-border',
-  failing: 'text-red-500 border-red-500/40',
+const STATE_TONE: Record<string, StatusTone> = {
+  active: 'success',
+  receiving: 'success',
+  pending: 'warning',
+  idle: 'neutral',
+  paused: 'neutral',
+  failing: 'danger',
 };
 
 function When({ at, never = 'never', testId }: { at: string | null | undefined; never?: string; testId?: string }) {
   return at ? (
-    <span className="font-mono text-[10.5px]" title={formatUTC(at)} data-testid={testId}>{formatRelativeCompact(at)}</span>
+    <span className="font-mono text-[11px]" title={formatUTC(at)} data-testid={testId}>{formatRelativeCompact(at)}</span>
   ) : (
-    <span className="font-mono text-[10.5px] text-muted-foreground" data-testid={testId}>{never}</span>
+    <span className="font-mono text-[11px] text-muted-foreground" data-testid={testId}>{never}</span>
   );
 }
 
 function StateBadge({ state }: { state: string }) {
   return (
-    <span className={cn('inline-flex items-center h-4 px-1.5 rounded-sm border font-mono text-[9.5px]', STATE_TONE[state] ?? 'text-muted-foreground border-border')}>
-      {state}
-    </span>
+    <StatusText tone={STATE_TONE[state] ?? 'neutral'}>{state}</StatusText>
   );
 }
 
@@ -141,53 +140,52 @@ export function LogSourceDelivery({
   const arriving = !!lastUsed || (health?.events_last_24h ?? 0) > 0;
 
   return (
-    <section className="rounded-md border border-border bg-card" data-testid="log-source-delivery" aria-label="Delivery">
-      <div className="flex items-center gap-2.5 px-4 py-2 border-b border-border">
-        <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Delivery</span>
-        <span className="text-[12px] font-semibold text-foreground">How events reach this source</span>
-        <span className="flex-1" />
+    <section className="min-w-0" data-testid="log-source-delivery" aria-label="Delivery">
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-b border-border pb-1.5">
+        <h2 className="text-[12.5px] font-semibold leading-5 text-foreground">Delivery</h2>
+        <span className="text-[11.5px] text-muted-foreground">How events reach this source</span>
         {errors24h > 0 && (
-          <span className="font-mono text-[10.5px] text-red-500" data-testid="delivery-errors-24h">{errors24h} collector errors 24h</span>
+          <span className="text-[11px] text-destructive tabular-nums" data-testid="delivery-errors-24h">{errors24h} collector errors 24h</span>
         )}
       </div>
 
       <table className="w-full text-left text-[11.5px]" data-testid="delivery-table">
         <thead>
-          <tr className={EYEBROW}>
-            <th className="px-4 py-1.5 font-semibold">Path</th>
-            <th className="px-4 py-1.5 font-semibold">State</th>
-            <th className="px-4 py-1.5 font-semibold">Last success</th>
-            <th className="px-4 py-1.5 font-semibold">Detail</th>
+          <tr className={cn(LABEL, 'border-b border-border')}>
+            <th className="pr-4 py-1.5 font-medium">Path</th>
+            <th className="pr-4 py-1.5 font-medium">State</th>
+            <th className="pr-4 py-1.5 font-medium">Last success</th>
+            <th className="pr-4 py-1.5 font-medium">Detail</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody className="divide-y divide-border/60">
           {pushState && (
-            <tr className="border-t border-border h-7" data-testid="delivery-row-push">
-              <td className="px-4 py-1.5 text-foreground">Push · <Term id="ingest-credential">ingest tokens</Term></td>
-              <td className="px-4 py-1.5"><StateBadge state={pushState} /></td>
-              <td className="px-4 py-1.5"><When at={lastUsed} testId="delivery-push-last" /></td>
-              <td className="px-4 py-1.5 text-muted-foreground">
-                <span className="font-mono text-[10.5px]">{tokens.length} active</span>
-                {' · '}<Term id="hec">HEC</Term> / HTTP JSON / <Term id="otlp">OTLP</Term> as <span className="font-mono text-[10.5px] text-foreground/80">source_type={detail?.route_key}</span>
-                {' · '}<Link className="text-primary hover:underline" to={INGEST_CREDENTIALS_PATH}>Credentials</Link>
+            <tr className="h-8 hover:bg-card/50" data-testid="delivery-row-push">
+              <td className="pr-4 py-1.5 text-foreground">Push: <Term id="ingest-credential">ingest tokens</Term></td>
+              <td className="pr-4 py-1.5"><StateBadge state={pushState} /></td>
+              <td className="pr-4 py-1.5"><When at={lastUsed} testId="delivery-push-last" /></td>
+              <td className="pr-4 py-1.5 text-muted-foreground">
+                <span className="tabular-nums">{tokens.length} active</span>
+                {', '}<Term id="hec">HEC</Term> / HTTP JSON / <Term id="otlp">OTLP</Term> as <span className="font-mono text-[11px] text-foreground/80">source_type={detail?.route_key}</span>
+                <Link className="ml-3 text-primary hover:underline" to={INGEST_CREDENTIALS_PATH}>Credentials</Link>
               </td>
             </tr>
           )}
           {dispatchSourceConfigId && !dispatchIsListener && (
-            <tr className="border-t border-border h-7" data-testid="delivery-row-pull">
-              <td className="px-4 py-1.5 text-foreground">
-                Pull · {config.data ? (PROVIDER_LABEL[config.data.config_type] ?? config.data.config_type) : 'source configuration'}
+            <tr className="h-8 hover:bg-card/50" data-testid="delivery-row-pull">
+              <td className="pr-4 py-1.5 text-foreground">
+                Pull: {config.data ? (PROVIDER_LABEL[config.data.config_type] ?? config.data.config_type) : 'source configuration'}
               </td>
-              <td className="px-4 py-1.5">
-                {config.data ? <StateBadge state={errors.length > 0 && config.data.enabled ? 'failing' : pullState(config.data)} /> : <span className="font-mono text-[10.5px] text-muted-foreground">—</span>}
+              <td className="pr-4 py-1.5">
+                {config.data ? <StateBadge state={errors.length > 0 && config.data.enabled ? 'failing' : pullState(config.data)} /> : <span className="font-mono text-[11px] text-muted-foreground">-</span>}
               </td>
-              <td className="px-4 py-1.5"><When at={config.data?.last_event_at ?? health?.last_event_at ?? null} /></td>
-              <td className="px-4 py-1.5 text-muted-foreground">
+              <td className="pr-4 py-1.5"><When at={config.data?.last_event_at ?? health?.last_event_at ?? null} /></td>
+              <td className="pr-4 py-1.5 text-muted-foreground">
                 {config.data ? (
                   <Link className="text-primary hover:underline" to={sourceConfigPath(config.data.id)}>{config.data.name}</Link>
                 ) : config.error ? 'unavailable' : 'loading…'}
-                {config.data && !config.data.deployed && <span className="ml-2 text-amber-500">not deployed</span>}
-                {' · '}<Link className="text-primary hover:underline" to={CLOUD_PULL_PATH}><Term nested id="cloud-pull">Cloud pull</Term></Link>
+                {config.data && !config.data.deployed && <span className="ml-2 text-warning">not deployed</span>}
+                <Link className="ml-3 text-primary hover:underline" to={CLOUD_PULL_PATH}><Term nested id="cloud-pull">Cloud pull</Term></Link>
               </td>
             </tr>
           )}
@@ -195,29 +193,29 @@ export function LogSourceDelivery({
             const hec = isPlatformHecProfile(c);
             const profileOff = !c.enabled || !c.deployed;
             return (
-              <tr key={c.id} className="border-t border-border h-7" data-testid="delivery-row-listener">
-                <td className="px-4 py-1.5 text-foreground">Push · {LISTENER_LABEL[c.config_type] ?? c.config_type}</td>
-                <td className="px-4 py-1.5">
+              <tr key={c.id} className="h-8 hover:bg-card/50" data-testid="delivery-row-listener">
+                <td className="pr-4 py-1.5 text-foreground">Push: {LISTENER_LABEL[c.config_type] ?? c.config_type}</td>
+                <td className="pr-4 py-1.5">
                   <StateBadge state={hec ? (arriving ? 'receiving' : 'idle') : pullState(c)} />
                 </td>
-                <td className="px-4 py-1.5">
+                <td className="pr-4 py-1.5">
                   <When at={c.last_event_at ?? (hec ? lastUsed ?? health?.last_event_at ?? null : null)} />
                 </td>
-                <td className="px-4 py-1.5 text-muted-foreground">
+                <td className="pr-4 py-1.5 text-muted-foreground">
                   <Link className="text-primary hover:underline" to={sourceConfigPath(c.id)}>{c.name}</Link>
                   {hec && profileOff ? (
-                    <span className="ml-2" data-testid="delivery-hec-profile-off">routing profile off · listener routes by sourcetype</span>
+                    <span className="ml-2" data-testid="delivery-hec-profile-off">routing profile off, listener routes by sourcetype</span>
                   ) : (
-                    !c.deployed && <span className="ml-2 text-amber-500">not deployed</span>
+                    !c.deployed && <span className="ml-2 text-warning">not deployed</span>
                   )}
-                  {c.id === dispatchSourceConfigId ? ' · dispatches into this source' : ' · routing rule into this source'}
+                  {c.id === dispatchSourceConfigId ? ', dispatches into this source' : ', routing rule into this source'}
                 </td>
               </tr>
             );
           })}
           {!pushState && !dispatchSourceConfigId && listenerConfigs.length === 0 && (
-            <tr className="border-t border-border h-7">
-              <td colSpan={4} className="px-4 py-1.5 text-muted-foreground">
+            <tr className="h-8 hover:bg-card/50">
+              <td colSpan={4} className="pr-4 py-1.5 text-muted-foreground">
                 No push path or source configuration feeds this source.
               </td>
             </tr>
@@ -225,8 +223,8 @@ export function LogSourceDelivery({
         </tbody>
       </table>
 
-      <div className="border-t border-border px-4 py-2 flex flex-wrap items-baseline gap-x-6 gap-y-1" data-testid="delivery-accepted">
-        <span className={EYEBROW}>Accepted</span>
+      <div className="border-t border-border/60 py-2 flex flex-wrap items-baseline gap-x-6 gap-y-1" data-testid="delivery-accepted">
+        <span className={LABEL}>Accepted</span>
         <span className="font-mono text-[11px] tabular-nums">
           <span className="text-foreground" data-testid="delivery-accepted-1h">{formatCompactNumber(health?.events_last_hour ?? 0)}</span>
           <span className="text-muted-foreground"> 1h</span>
@@ -235,17 +233,14 @@ export function LogSourceDelivery({
           <span className="text-foreground" data-testid="delivery-accepted-24h">{formatCompactNumber(health?.events_last_24h ?? 0)}</span>
           <span className="text-muted-foreground"> 24h</span>
         </span>
-        <span className="font-mono text-[11px] text-muted-foreground">
-          last event <When at={health?.last_event_at ?? null} />
-        </span>
         {(health?.parse_errors_24h ?? 0) > 0 && (
-          <span className="font-mono text-[11px] text-amber-500">{formatCompactNumber(health!.parse_errors_24h)} parse errors 24h</span>
+          <span className="font-mono text-[11px] text-warning">{formatCompactNumber(health!.parse_errors_24h)} parse errors 24h</span>
         )}
       </div>
 
       {errors.length > 0 && (
-        <div className="border-t border-border px-4 py-2 space-y-1.5" data-testid="delivery-collector-errors">
-          <div className={EYEBROW}>Collector errors</div>
+        <div className="border-t border-border/60 py-2 space-y-1.5" data-testid="delivery-collector-errors">
+          <div className={LABEL}>Collector errors</div>
           {health?.collector_error_hint && (
             <div className="text-[11.5px] text-foreground/90" data-testid="delivery-error-hint">{health.collector_error_hint}</div>
           )}
@@ -254,9 +249,9 @@ export function LogSourceDelivery({
               <li key={`${e.timestamp}-${i}`} className="grid grid-cols-[88px_minmax(0,1fr)] gap-2 text-[11px]">
                 <When at={e.timestamp} />
                 <span className="min-w-0">
-                  {e.error_code && <span className="font-mono text-[10.5px] text-red-500 mr-2" data-testid="delivery-error-code">{e.error_code}</span>}
+                  {e.error_code && <span className="font-mono text-[11px] text-destructive mr-2" data-testid="delivery-error-code">{e.error_code}</span>}
                   <span className="text-muted-foreground [overflow-wrap:anywhere]">{e.message}</span>
-                  <span className="font-mono text-[10px] text-muted-foreground/70 ml-2">{e.component_type} · {e.stage}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground/70 ml-2">{e.component_type} {e.stage}</span>
                 </span>
               </li>
             ))}

@@ -58,6 +58,8 @@ import { CHART_AXIS_LINE, CHART_AXIS_TEXT } from '@/lib/chart-colors';
 // this component) defeated that memo (NAN-5869).
 const AXIS_TICK = { fill: CHART_AXIS_TEXT };
 const BAR_TOOLTIP_CURSOR = { fill: 'color-mix(in srgb, var(--foreground) 6%, transparent)' };
+const BAR_MIN_POINT_SIZE = (value: number | undefined | null): number =>
+  typeof value === 'number' && value > 0 ? 2 : 0;
 const LINE_ACTIVE_DOT = { fill: 'var(--primary)', strokeWidth: 0, r: 5 };
 const CHART_STYLE_STATIC = { cursor: 'default' } as const;
 const CHART_STYLE_DRAG = { cursor: 'crosshair' } as const;
@@ -1429,7 +1431,7 @@ function TimelineVisualizationImpl({
 
   return (
     <Card className="search-workspace-section bg-card border border-border rounded-lg">
-      <CardContent className={collapsed ? "p-2.5 px-3.5" : "px-3.5 pt-2.5 pb-3"}>
+      <CardContent className={collapsed ? "p-2 px-3.5" : "px-3.5 pt-2 pb-2"}>
         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] tracking-[0.12em] uppercase text-muted-foreground font-semibold">
           <div className="flex items-center gap-2 cursor-pointer min-w-0" onClick={onToggleCollapsed}>
             <div className="flex items-center gap-1.5 text-primary min-w-0">
@@ -1549,7 +1551,7 @@ function TimelineVisualizationImpl({
                 <button onClick={(e) => { e.stopPropagation(); onResetZoom(); }} className="p-1 rounded-sm transition-colors text-muted-foreground hover:text-foreground hover:bg-foreground/5" title="Reset"><RotateCcw className="w-[11px] h-[11px]" /></button>
               </div>
             )}
-            {mode === 'prevalence' && isLoading && <LoadingIcon className="w-3.5 h-3.5 text-muted-foreground" />}
+            {mode === 'prevalence' && isLoading && <LoadingIcon variant="sweep" className="w-3.5 h-3.5 text-muted-foreground" />}
             {isAssetMode && assetFilterActive && onClearAssetFilter && (
               <button
                 onClick={(e) => { e.stopPropagation(); onClearAssetFilter(); }}
@@ -1559,20 +1561,20 @@ function TimelineVisualizationImpl({
                 Clear scope
               </button>
             )}
-            {/* Count label — mockup pattern: `<b>N</b> events` inline mono.
-                Shows "events" for timeline, "unique" for rarity. */}
-            <span className="font-mono text-[11px] tracking-wide font-medium text-muted-foreground normal-case ml-1">
-              <b className="text-foreground font-semibold tabular-nums">
-                {mode === 'timeline'
-                  ? eventCount.toLocaleString()
-                  : totalScatterArtifacts}
-              </b>{' '}
-              {mode === 'timeline' ? 'events' : 'unique'}
-            </span>
+            {/* Count label — only shown on Rarity (`N unique`), since Results
+                already displays the event count in its header. */}
+            {mode === 'prevalence' && (
+              <span className="font-mono text-[11px] tracking-wide font-medium text-muted-foreground normal-case ml-1">
+                <b className="text-foreground font-semibold tabular-nums">
+                  {totalScatterArtifacts}
+                </b>{' '}
+                unique
+              </span>
+            )}
           </div>
         </div>
         {!collapsed && (
-          <div className="mt-4">
+          <div className="mt-2">
             {mode === 'timeline' ? (
               <div className="select-none" style={{ userSelect: 'none' }} tabIndex={-1}>
                 {resultCount !== undefined && shouldWarnRowShortfall({ eventCount, resultCount, isAggregate }) && (
@@ -1583,7 +1585,7 @@ function TimelineVisualizationImpl({
                 {/* hl-chart: scoped target for the search-complete reveal
                     sweep (index.css, gated by .hl-wipe on the page root) */}
                 <div data-testid="timeline-chart" className="hl-chart relative">
-                <ResponsiveContainer width="100%" height={180}>
+                <ResponsiveContainer width="100%" height={132}>
                   {chartType === 'bar' ? (
                     <BarChart
                       data={plotData}
@@ -1599,7 +1601,7 @@ function TimelineVisualizationImpl({
                       <XAxis dataKey="x" type="number" domain={xDomain} ticks={xAxisTicks} tickFormatter={formatAxisLabel} stroke={CHART_AXIS_LINE} fontSize={10} tickLine={false} axisLine={false} minTickGap={50} tick={AXIS_TICK} allowDataOverflow={true} />
                       <YAxis stroke={CHART_AXIS_LINE} fontSize={10} tickLine={false} axisLine={false} width={55} tickFormatter={formatYAxisTick} tick={AXIS_TICK} />
                       <Tooltip content={tooltipContent} cursor={BAR_TOOLTIP_CURSOR} />
-                      <Bar dataKey="events" fill="var(--primary)" radius={0} minPointSize={2} />
+                      <Bar dataKey="events" fill="var(--primary)" radius={0} minPointSize={BAR_MIN_POINT_SIZE} />
                       {partialSpanAreas}
                       {dragArea}
                     </BarChart>
@@ -1679,7 +1681,7 @@ function TimelineVisualizationImpl({
                     <PrevalenceScatterPlot data={(scatterData ?? pendingScatterData)!} onArtifactClick={handleArtifactClick} onSelectionChange={handleSelectionChange} height={180} loading={isLoading} timeRange={timeRange} onMaxHostCountChange={isAssetMode ? handleMaxHostCountChange : undefined} />
                   </>
                 ) : (isLoading || artifactFetchLoading) ? (
-                  <div className="flex items-center justify-center py-8 text-muted-foreground text-sm"><LoadingIcon className="w-4 h-4 mr-2" />Loading rarity index...</div>
+                  <div className="flex items-center justify-center py-8 text-muted-foreground text-sm"><LoadingIcon variant="sweep" className="w-4 h-4 mr-2" />Loading rarity index...</div>
                 ) : (
                   <div className="flex items-center justify-center py-8 text-muted-foreground text-sm">No rarity data available</div>
                 )}

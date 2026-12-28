@@ -45,7 +45,7 @@ export function ProtectedRoute({
   if (isLoading) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
-        <LoadingIcon className="w-8 h-8 text-primary" />
+        <LoadingIcon variant="nano" className="w-8 h-8 text-primary" />
       </div>
     );
   }
@@ -87,18 +87,18 @@ function ForbiddenPage() {
   return (
     <div className="min-h-screen bg-background flex items-center justify-center p-4" data-testid="route-forbidden">
       <div className="text-center max-w-md">
-        <div className="inline-flex items-center justify-center w-16 h-16 bg-red-500/10 rounded-2xl mb-6">
-          <ShieldX className="w-10 h-10 text-red-500" />
+        <div className="mb-4 inline-flex">
+          <ShieldX className="h-6 w-6 text-destructive" strokeWidth={1.5} />
         </div>
         
-        <h1 className="text-2xl font-bold text-foreground mb-2">
+        <h1 className="text-[20px] font-semibold text-foreground mb-2">
           Access Denied
         </h1>
         
-        <p className="text-muted-foreground mb-6">
+        <p className="text-[13px] text-muted-foreground mb-6">
           You don't have permission to access this page.
           {user && (
-            <span className="block mt-2 text-sm">
+            <span className="block mt-2 text-[12px]">
               Signed in as <span className="text-foreground">{user.email}</span>
             </span>
           )}

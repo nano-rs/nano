@@ -14,6 +14,7 @@ import { buildSecondaryPrefs, SEQUENCE_SECONDARY_BASE } from '@/lib/secondary-id
 import { formatVendorField, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 import { FieldName } from '@/components/ui/field-label';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
 
 // ─────────────────────────── types ───────────────────────────
 
@@ -726,15 +727,14 @@ export function SequenceView({
 
       {/* Toolbar */}
       <div className="flex items-center gap-2 px-3 py-1.5 border-b border-border bg-muted/30">
-        <div className="relative">
-          <SearchIcon className="w-[11px] h-[11px] absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
+        <InputGroup icon={SearchIcon} size="sm">
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={`Filter by ${byKeyLabel}`}
-            className="bg-transparent outline-none text-[11px] pl-7 pr-2 py-1 rounded border border-border focus:border-primary/60 placeholder:text-muted-foreground w-[220px]"
+            className="bg-transparent outline-none text-[11px] pr-2 py-1 rounded border border-border focus:border-primary/60 placeholder:text-muted-foreground w-[220px]"
           />
-        </div>
+        </InputGroup>
         <span className="flex-1" aria-hidden />
         <span className="text-muted-foreground font-mono text-[10px] uppercase tracking-[0.12em]">
           sort

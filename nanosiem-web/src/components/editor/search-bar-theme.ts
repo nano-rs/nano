@@ -32,7 +32,7 @@ export const searchBarTheme = EditorView.theme({
     maxHeight: 'inherit',
   },
   '.cm-content': {
-    padding: '7px 12px',
+    padding: '6px 12px',
     caretColor: 'var(--foreground)',
     minHeight: '19px',
   },

@@ -41,7 +41,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub use caps::BehaviorLedgerBudget;
+pub use caps::{BehaviorDeltaFoldBudget, BehaviorLedgerBudget};
 pub use cgroup::{
     cgroup_controller_candidate_paths, cgroup_memory_limit_candidate_paths,
     cgroup_memory_usage_candidate_paths, read_cgroup_cpu_limit, read_cgroup_memory_limit_bytes,
@@ -343,8 +343,16 @@ impl RuntimeResourceBudget {
             view_memory_global_bytes = self.view_memory_global_bytes(),
             view_memory_request_bytes = self.view_memory_request_bytes(),
             compactor_workers = self.compactor_workers(),
+            distributed_compactor_workers = self.distributed_compactor_workers(),
+            distributed_compactor_max_chunks_per_cycle = self.distributed_compactor_max_chunks_per_cycle(),
             compactor_max_batch_raw_bytes = self.compactor_max_batch_raw_bytes(),
+            compactor_max_batch_wire_bytes = self.compactor_max_batch_wire_bytes(),
+            compactor_max_batch_rows = self.compactor_max_batch_rows(),
+            compactor_l2_compact_threshold = self.compactor_l2_compact_threshold(),
             ingest_flusher_buffer_bytes = self.ingest_flusher_buffer_bytes(),
+            multivm_ingest_buffer_bytes = self.multivm_ingest_buffer_bytes(),
+            ingest_max_adaptive_flush_rows = self.ingest_max_adaptive_flush_rows(),
+            ingest_hot_tail_max_adaptive_flush_secs = self.ingest_hot_tail_max_adaptive_flush_secs(),
             ingest_max_inflight_bytes = self.ingest_max_inflight_bytes(),
             ingest_idempotency_max_keys = self.ingest_idempotency_max_keys(),
             ram_range_cache_bytes = self.ram_range_cache_bytes(),
@@ -451,11 +459,15 @@ mod tests {
         assert_eq!(b4.view_memory_request_bytes(), b4.view_memory_global_bytes() / 3);
         assert_eq!(b4.compactor_workers(), 1);
         assert_eq!(b4.compactor_max_batch_raw_bytes(), 64 * MIB);
+        assert_eq!(b4.compactor_max_batch_wire_bytes(), 16 * MIB);
+        assert_eq!(b4.compactor_max_batch_rows(), 131_072);
+        assert_eq!(b4.compactor_l2_compact_threshold(), 4);
         assert_eq!(b4.compactor_max_chunks_per_cycle(), 64);
         assert_eq!(b4.compactor_max_cold_per_cycle(), 128);
         assert_eq!(b4.compactor_max_tombstones_per_cycle(), 1_000);
         assert_eq!(b4.compactor_tombstone_gc_concurrency(), 16);
         assert_eq!(b4.ingest_flusher_buffer_bytes(), 512 * MIB_U);
+        assert_eq!(b4.ingest_max_adaptive_flush_rows(), 65_536);
         assert_eq!(b4.ingest_max_inflight_bytes(), 256 * MIB_U);
         assert_eq!(b4.ingest_max_inflight_batches(), 32);
         assert_eq!(b4.ingest_idempotency_max_keys(), 65_536);
@@ -467,7 +479,7 @@ mod tests {
         assert_eq!(b4.local_max_open_readers(), 512);
         assert_eq!(b4.gear1_max_groups(), 131_072);
         assert_eq!(b4.gear1_agg_heap_budget_bytes(), 64 * MIB_U);
-        assert_eq!(b4.gear1_agg_global_heap_budget_bytes(), GIB_U);
+        assert_eq!(b4.gear1_agg_global_heap_budget_bytes(), 512 * MIB_U);
         assert_eq!(b4.lookup_cache_max_bytes(), (4 * GIB as u128 * 5 / 100) as usize);
         assert_eq!(b4.risk_aggregate_max_bytes(), (4 * GIB as u128 * 4 / 100) as usize);
         assert_eq!(b4.search_worker_threads(), 4);
@@ -497,11 +509,15 @@ mod tests {
         assert_eq!(b16.view_memory_request_bytes(), b16.view_memory_global_bytes() / 3);
         assert_eq!(b16.compactor_workers(), 4);
         assert_eq!(b16.compactor_max_batch_raw_bytes(), 256 * MIB);
+        assert_eq!(b16.compactor_max_batch_wire_bytes(), 64 * MIB);
+        assert_eq!(b16.compactor_max_batch_rows(), 262_144);
+        assert_eq!(b16.compactor_l2_compact_threshold(), 8);
         assert_eq!(b16.compactor_max_chunks_per_cycle(), 128);
         assert_eq!(b16.compactor_max_cold_per_cycle(), 256);
         assert_eq!(b16.compactor_max_tombstones_per_cycle(), 4_000);
         assert_eq!(b16.compactor_tombstone_gc_concurrency(), 32);
         assert_eq!(b16.ingest_flusher_buffer_bytes(), 2 * GIB_U);
+        assert_eq!(b16.ingest_max_adaptive_flush_rows(), 131_072);
         assert_eq!(b16.ingest_max_inflight_bytes(), GIB_U);
         assert_eq!(b16.ingest_max_inflight_batches(), 32);
         assert_eq!(b16.ingest_idempotency_max_keys(), 262_144);
@@ -513,7 +529,7 @@ mod tests {
         assert_eq!(b16.local_max_open_readers(), 1_024);
         assert_eq!(b16.gear1_max_groups(), 524_288);
         assert_eq!(b16.gear1_agg_heap_budget_bytes(), 256 * MIB_U);
-        assert_eq!(b16.gear1_agg_global_heap_budget_bytes(), 4 * GIB_U);
+        assert_eq!(b16.gear1_agg_global_heap_budget_bytes(), 2 * GIB_U);
         assert_eq!(b16.lookup_cache_max_bytes(), (16 * GIB as u128 * 5 / 100) as usize);
         assert_eq!(b16.risk_aggregate_max_bytes(), (16 * GIB as u128 * 4 / 100) as usize);
         assert_eq!(b16.search_worker_threads(), 8);
@@ -542,12 +558,16 @@ mod tests {
         assert_eq!(b64.view_memory_global_bytes(), (64 * GIB as u128 * 35 / 100) as usize);
         assert_eq!(b64.view_memory_request_bytes(), 4 * GIB_U);
         assert_eq!(b64.compactor_workers(), 16);
-        assert_eq!(b64.compactor_max_batch_raw_bytes(), 512 * MIB);
+        assert_eq!(b64.compactor_max_batch_raw_bytes(), 768 * MIB);
+        assert_eq!(b64.compactor_max_batch_wire_bytes(), 192 * MIB);
+        assert_eq!(b64.compactor_max_batch_rows(), 524_288);
+        assert_eq!(b64.compactor_l2_compact_threshold(), 8);
         assert_eq!(b64.compactor_max_chunks_per_cycle(), 512);
         assert_eq!(b64.compactor_max_cold_per_cycle(), 1_024);
         assert_eq!(b64.compactor_max_tombstones_per_cycle(), 16_000);
         assert_eq!(b64.compactor_tombstone_gc_concurrency(), 128);
         assert_eq!(b64.ingest_flusher_buffer_bytes(), 8 * GIB_U);
+        assert_eq!(b64.ingest_max_adaptive_flush_rows(), 262_144);
         assert_eq!(b64.ingest_max_inflight_bytes(), 2 * GIB_U);
         assert_eq!(b64.ingest_max_inflight_batches(), 96);
         assert_eq!(b64.ingest_idempotency_max_keys(), 1_048_576);
@@ -559,7 +579,7 @@ mod tests {
         assert_eq!(b64.local_max_open_readers(), 4_096);
         assert_eq!(b64.gear1_max_groups(), 2_000_000);
         assert_eq!(b64.gear1_agg_heap_budget_bytes(), 512 * MIB_U);
-        assert_eq!(b64.gear1_agg_global_heap_budget_bytes(), 8 * GIB_U);
+        assert_eq!(b64.gear1_agg_global_heap_budget_bytes(), 4 * GIB_U);
         assert_eq!(b64.lookup_cache_max_bytes(), (64 * GIB as u128 * 5 / 100) as usize);
         assert_eq!(b64.risk_aggregate_max_bytes(), 2 * GIB_U);
         assert_eq!(b64.search_worker_threads(), 32);
@@ -588,12 +608,16 @@ mod tests {
         assert_eq!(b256.view_memory_global_bytes(), (256 * GIB as u128 * 35 / 100) as usize);
         assert_eq!(b256.view_memory_request_bytes(), 4 * GIB_U);
         assert_eq!(b256.compactor_workers(), 32);
-        assert_eq!(b256.compactor_max_batch_raw_bytes(), 512 * MIB);
+        assert_eq!(b256.compactor_max_batch_raw_bytes(), 768 * MIB);
+        assert_eq!(b256.compactor_max_batch_wire_bytes(), 192 * MIB);
+        assert_eq!(b256.compactor_max_batch_rows(), 524_288);
+        assert_eq!(b256.compactor_l2_compact_threshold(), 8);
         assert_eq!(b256.compactor_max_chunks_per_cycle(), 512);
         assert_eq!(b256.compactor_max_cold_per_cycle(), 1_024);
         assert_eq!(b256.compactor_max_tombstones_per_cycle(), 20_000);
         assert_eq!(b256.compactor_tombstone_gc_concurrency(), 128);
         assert_eq!(b256.ingest_flusher_buffer_bytes(), 16 * GIB_U);
+        assert_eq!(b256.ingest_max_adaptive_flush_rows(), 262_144);
         assert_eq!(b256.ingest_max_inflight_bytes(), 2 * GIB_U);
         assert_eq!(b256.ingest_max_inflight_batches(), 96);
         assert_eq!(b256.ingest_idempotency_max_keys(), 2_097_152);
@@ -605,7 +629,7 @@ mod tests {
         assert_eq!(b256.local_max_open_readers(), 4_096);
         assert_eq!(b256.gear1_max_groups(), 2_000_000);
         assert_eq!(b256.gear1_agg_heap_budget_bytes(), 512 * MIB_U);
-        assert_eq!(b256.gear1_agg_global_heap_budget_bytes(), 8 * GIB_U);
+        assert_eq!(b256.gear1_agg_global_heap_budget_bytes(), 4 * GIB_U);
         assert_eq!(b256.lookup_cache_max_bytes(), 4 * GIB_U);
         assert_eq!(b256.risk_aggregate_max_bytes(), 2 * GIB_U);
         assert_eq!(b256.search_worker_threads(), 32);
@@ -631,7 +655,11 @@ mod tests {
         assert_eq!(b_tiny.view_memory_global_bytes(), (512 * MIB as u128 * 35 / 100) as usize);
         assert_eq!(b_tiny.compactor_workers(), 1);
         assert_eq!(b_tiny.compactor_max_batch_raw_bytes(), 32 * MIB);
+        assert_eq!(b_tiny.compactor_max_batch_wire_bytes(), 16 * MIB);
+        assert_eq!(b_tiny.compactor_max_batch_rows(), 131_072);
+        assert_eq!(b_tiny.compactor_l2_compact_threshold(), 4);
         assert_eq!(b_tiny.ingest_flusher_buffer_bytes(), 64 * MIB_U);
+        assert_eq!(b_tiny.ingest_max_adaptive_flush_rows(), 65_536);
         assert_eq!(b_tiny.ingest_max_inflight_bytes(), 64 * MIB_U);
         assert_eq!(b_tiny.ingest_max_inflight_batches(), 32);
         assert_eq!(b_tiny.ingest_flush_concurrency(), 4);
@@ -641,7 +669,7 @@ mod tests {
         assert_eq!(b_tiny.local_max_open_readers(), 512);
         assert_eq!(b_tiny.gear1_max_groups(), 65_536);
         assert_eq!(b_tiny.gear1_agg_heap_budget_bytes(), 64 * MIB_U);
-        assert_eq!(b_tiny.gear1_agg_global_heap_budget_bytes(), 256 * MIB_U);
+        assert_eq!(b_tiny.gear1_agg_global_heap_budget_bytes(), 64 * MIB_U);
         assert_eq!(b_tiny.lookup_cache_max_bytes(), 32 * MIB_U);
         assert_eq!(b_tiny.risk_aggregate_max_bytes(), 64 * MIB_U);
         assert_eq!(b_tiny.search_worker_threads(), 2);
@@ -947,15 +975,22 @@ mod tests {
         assert_eq!(parse_human_memory_bytes_u64("16GB"), Some(16 * GIB));
         assert_eq!(parse_human_memory_bytes_u64("4096MB"), Some(4 * GIB));
         assert_eq!(parse_human_memory_bytes_u64("1.5GiB"), Some(1536 * MIB));
+        assert_eq!(parse_human_memory_bytes_u64("512Ki"), Some(512 * KIB));
+        assert_eq!(parse_human_memory_bytes_u64("64Mi"), Some(64 * MIB));
+        assert_eq!(parse_human_memory_bytes_u64("2Gi"), Some(2 * GIB));
+        assert_eq!(parse_human_memory_bytes_u64("1Ti"), Some(TIB));
         assert_eq!(parse_human_memory_bytes_u64("67108864"), Some(67_108_864));
         assert_eq!(parse_human_memory_bytes_u64("auto"), None);
         assert_eq!(parse_human_memory_bytes_u64("0"), None);
         assert_eq!(parse_human_memory_bytes_u64("0GB"), None);
         assert_eq!(parse_human_memory_bytes_u64("-4GB"), None);
+        assert_eq!(parse_human_memory_bytes_u64("32mebibytes"), None);
         assert_eq!(parse_human_memory_bytes_u64("bogus"), None);
 
         assert_eq!(parse_human_memory_bytes("128MiB"), Some(128 * MIB_U));
+        assert_eq!(parse_human_memory_bytes("128Mi"), Some(128 * MIB_U));
         assert_eq!(parse_human_memory_mib("256MB"), Some(256));
+        assert_eq!(parse_human_memory_mib("256Mi"), Some(256));
         assert_eq!(parse_human_memory_mib("1.5GB"), Some(1_536));
         assert_eq!(parse_human_memory_mib("auto"), None);
     }
@@ -1020,9 +1055,27 @@ mod tests {
             available_bytes: 3 * TIB,
         };
         assert_eq!(d_huge.wal_cap_bytes(), 64 * GIB);
-        assert_eq!(d_huge.nvme_cache_cap_bytes(), 2 * TIB);
+        // NAN-6210: 16 TiB hard cap lets 4 TiB / AKS L32s_v3 / L64s_v3 NVMe disks use full 75%.
+        assert_eq!(d_huge.nvme_cache_cap_bytes(), 3 * TIB);
         assert_eq!(d_huge.prevalence_disk_cap_bytes(), 256 * GIB);
         assert_eq!(d_huge.duckdb_scratch_cap_bytes(), 512 * GIB);
+
+        // AKS L64s_v3 (~7.6 TiB local NVMe) gets full 75% instead of being capped at 2 TiB.
+        let d_aks_l64 = DiskBudget {
+            total_bytes: 7_600 * GIB,
+            available_bytes: 7_000 * GIB,
+        };
+        assert_eq!(d_aks_l64.nvme_cache_cap_bytes(), (7_600 * GIB * 75) / 100);
+
+        // Very large 32 TiB volume hits the 16 TiB hard ceiling cleanly.
+        let d_massive = DiskBudget {
+            total_bytes: 32 * TIB,
+            available_bytes: 30 * TIB,
+        };
+        assert_eq!(d_massive.nvme_cache_cap_bytes(), 16 * TIB);
+        assert!(d_mid.nvme_cache_cap_bytes() < d_huge.nvme_cache_cap_bytes());
+        assert!(d_huge.nvme_cache_cap_bytes() < d_aks_l64.nvme_cache_cap_bytes());
+        assert!(d_aks_l64.nvme_cache_cap_bytes() < d_massive.nvme_cache_cap_bytes());
     }
 
     #[test]
@@ -1052,18 +1105,27 @@ mod tests {
         let shared_tight = d_tight.shared_volume_caps();
         assert!(shared_tight.total_allocated_bytes() <= 30 * GIB);
 
-        // Huge 10 TiB shared disk: solo ceilings (64 GiB + 2 TiB + 256 GiB + 512 GiB) already fit
-        // under 85% (8.5 TiB), so each consumer receives its full solo cap without shrinking.
+        // Huge 10 TiB shared disk: solo ceilings (64 GiB + 7.5 TiB + 256 GiB + 512 GiB = 8.3125 TiB)
+        // fit under 85% (8.5 TiB), so each consumer receives its full solo cap without shrinking.
         let d10t = DiskBudget {
             total_bytes: 10 * TIB,
             available_bytes: 10 * TIB,
         };
         let shared_huge = d10t.shared_volume_caps();
         assert_eq!(shared_huge.wal_bytes, 64 * GIB);
-        assert_eq!(shared_huge.nvme_cache_bytes, 2 * TIB);
+        assert_eq!(shared_huge.nvme_cache_bytes, (10 * TIB * 75) / 100);
         assert_eq!(shared_huge.prevalence_bytes, 256 * GIB);
         assert_eq!(shared_huge.duckdb_scratch_bytes, 512 * GIB);
         assert!(shared_huge.total_allocated_bytes() <= (10 * TIB * SHARED_VOLUME_MAX_PCT) / 100);
+
+        // 30 TiB shared disk: NVMe cache hits the 16 TiB hard ceiling while sum stays <= 85%.
+        let d30t = DiskBudget {
+            total_bytes: 30 * TIB,
+            available_bytes: 30 * TIB,
+        };
+        let shared_30t = d30t.shared_volume_caps();
+        assert_eq!(shared_30t.nvme_cache_bytes, 16 * TIB);
+        assert!(shared_30t.total_allocated_bytes() <= (30 * TIB * SHARED_VOLUME_MAX_PCT) / 100);
 
         // Real filesystem `st_dev` grouping: four sibling subdirs under temp_dir share one volume
         // and their resolved caps must sum <= min(85% * total, available).
@@ -1264,7 +1326,8 @@ mod tests {
     #[test]
     fn all_caps_are_monotonic_across_memory_and_cpu_tiers() {
         let tiers = [
-            (512 * MIB, 1usize),
+            (256 * MIB, 1usize),
+            (512 * MIB, 1),
             (GIB, 1),
             (2 * GIB, 2),
             (4 * GIB, 4),
@@ -1276,6 +1339,8 @@ mod tests {
             (256 * GIB, 64),
         ];
         let mut prev = RuntimeResourceBudget::for_testing(tiers[0].0, tiers[0].1);
+        assert!(prev.view_memory_request_bytes() <= prev.view_memory_global_bytes());
+        assert!(prev.gear1_agg_heap_budget_bytes() <= prev.gear1_agg_global_heap_budget_bytes());
         for &(mem, cpus) in &tiers[1..] {
             let cur = RuntimeResourceBudget::for_testing(mem, cpus);
             assert!(cur.scale_tier_multiplier() >= prev.scale_tier_multiplier());
@@ -1301,6 +1366,9 @@ mod tests {
             assert!(cur.view_memory_request_bytes() <= cur.view_memory_global_bytes());
             assert!(cur.compactor_workers() >= prev.compactor_workers());
             assert!(cur.compactor_max_batch_raw_bytes() >= prev.compactor_max_batch_raw_bytes());
+            assert!(cur.compactor_max_batch_wire_bytes() >= prev.compactor_max_batch_wire_bytes());
+            assert!(cur.compactor_max_batch_rows() >= prev.compactor_max_batch_rows());
+            assert!(cur.compactor_l2_compact_threshold() >= prev.compactor_l2_compact_threshold());
             assert!(cur.compactor_max_chunks_per_cycle() >= prev.compactor_max_chunks_per_cycle());
             assert!(cur.compactor_max_cold_per_cycle() >= prev.compactor_max_cold_per_cycle());
             assert!(
@@ -1310,6 +1378,8 @@ mod tests {
                 cur.compactor_tombstone_gc_concurrency() >= prev.compactor_tombstone_gc_concurrency()
             );
             assert!(cur.ingest_flusher_buffer_bytes() >= prev.ingest_flusher_buffer_bytes());
+            assert!(cur.multivm_ingest_buffer_bytes() >= prev.multivm_ingest_buffer_bytes());
+            assert!(cur.ingest_max_adaptive_flush_rows() >= prev.ingest_max_adaptive_flush_rows());
             assert!(cur.ingest_max_inflight_bytes() >= prev.ingest_max_inflight_bytes());
             assert!(cur.ingest_max_inflight_batches() >= prev.ingest_max_inflight_batches());
             assert!(cur.ingest_idempotency_max_keys() >= prev.ingest_idempotency_max_keys());

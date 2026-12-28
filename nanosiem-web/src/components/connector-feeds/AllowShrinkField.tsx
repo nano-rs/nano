@@ -45,7 +45,7 @@ export function AllowShrinkField({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex items-start gap-2.5 rounded-md border border-border px-3 py-2.5">
+    <div className="flex items-start gap-2.5">
       <Checkbox
         id={id}
         checked={checked}
@@ -57,7 +57,7 @@ export function AllowShrinkField({
         <Label htmlFor={id} className="text-[12px] font-medium leading-snug cursor-pointer">
           Allow a full sync to drop more than half the directory
         </Label>
-        <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+        <p className="text-[11px] text-muted-foreground leading-relaxed">
           Off by default: a full run that would leave fewer than half the previous users, or none, is refused and
           the directory stays unchanged. Sent as <span className="font-mono">{ALLOW_SHRINK}</span>.
         </p>

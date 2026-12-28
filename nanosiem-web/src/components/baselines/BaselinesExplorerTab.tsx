@@ -14,6 +14,12 @@ import type {
 } from '@/lib/api/baselines';
 import { Button } from '@/components/ui/button';
 import {
+  InspectorCard,
+  InspectorFactGrid,
+  InspectorField,
+  MasterDetailLayout,
+} from '@/components/ui/inspector-card';
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -313,7 +319,7 @@ function EntityTagDialog({
               data-testid="entity-tag-save-btn"
               className="h-7 text-[11.5px]"
             >
-              {upsertMutation.isPending && <LoadingIcon className="h-3 w-3" />}
+              {upsertMutation.isPending && <LoadingIcon variant="sweep" className="h-3 w-3" />}
               Save tag
             </Button>
           </DialogFooter>
@@ -342,7 +348,7 @@ function EntityBaselineResults({
         <div
           role="status"
           data-testid={`coverage-banner-${normalizedCov}`}
-          className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/[0.05] px-3 py-1.5 text-[12px] text-amber-800 dark:text-amber-300"
+          className="flex items-center gap-2 rounded-md bg-warning/10 px-3 py-1.5 text-[12px] text-warning"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
           <span>
@@ -368,7 +374,7 @@ function EntityBaselineResults({
                 currentTier === 'tier0'
                   ? 'font-medium text-destructive'
                   : currentTier === 'tier1'
-                    ? 'font-medium text-amber-600 dark:text-amber-400'
+                    ? 'font-medium text-warning'
                     : 'text-muted-foreground',
               )}
             >
@@ -428,7 +434,7 @@ function EntityBaselineResults({
             className={cn(
               'font-mono tabular-nums',
               data.privileged_budget_saturated || data.privileged_budget_30d >= 48
-                ? 'text-amber-600 dark:text-amber-400'
+                ? 'text-warning'
                 : 'text-foreground',
             )}
           >
@@ -507,7 +513,7 @@ function EntityBaselineResults({
                     {edge.unreviewed_days > 0 ? (
                       <span
                         title="Unreviewed privileged or recent days (never auto-aged into trusted)"
-                        className="text-amber-600 dark:text-amber-400"
+                        className="text-warning"
                       >
                         Unreviewed ({edge.unreviewed_days}d)
                       </span>
@@ -534,85 +540,63 @@ function RouteInspectorCard({
 }) {
   const methods = decodeMethodMask(route.method_mask);
   return (
-    <aside
-      aria-label={`Route details for ${route.route_template}`}
+    <InspectorCard
+      title={route.route_template}
+      titleMono
+      titleTooltip={route.route_template}
+      ariaLabel={`Route details for ${route.route_template}`}
+      onClose={onClose}
+      closeLabel="Close route details"
+      closeTestId="route-inspector-close"
       data-testid="route-inspector-card"
-      className="w-full shrink-0 rounded-lg border border-border bg-card/70 p-4 lg:w-[310px] xl:w-[340px]"
     >
-      <div className="flex items-start justify-between gap-2 border-b border-border/60 pb-3">
-        <h3
-          className="min-w-0 break-all font-mono text-[13px] font-semibold leading-snug text-foreground"
-          title={route.route_template}
-        >
-          {route.route_template}
-        </h3>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close route details"
-          data-testid="route-inspector-close"
-          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-        </button>
-      </div>
-
-      <dl className="mt-3 grid grid-cols-[112px_1fr] gap-y-2 text-[12px]">
-        <dt className="text-muted-foreground">State</dt>
-        <dd className="text-foreground">{route.admitted ? 'Admitted' : 'Shadow'}</dd>
-
-        <dt className="text-muted-foreground">Methods</dt>
-        <dd className="font-mono text-[11.5px] text-foreground">
-          {methods.length > 0 ? methods.join(', ') : '-'}
-        </dd>
-
-        <dt className="text-muted-foreground">Requests</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {route.request_count.toLocaleString()}
-        </dd>
-
-        <dt className="text-muted-foreground">Clients</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {route.distinct_clients_est.toLocaleString()}
-        </dd>
-
-        <dt className="text-muted-foreground">2xx / 4xx / 5xx</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {route.status_2xx.toLocaleString()} / {route.status_4xx.toLocaleString()} /{' '}
-          {route.status_5xx.toLocaleString()}
-        </dd>
-
-        <dt className="text-muted-foreground">Discarded IDs</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {route.discarded_id_cardinality_est.toLocaleString()}
-        </dd>
-
-        <dt className="text-muted-foreground">Catch-all 404s</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {route.catch_all_404s.toLocaleString()}
-        </dd>
-
-        <dt className="text-muted-foreground">WAF blocked</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {formatPct(route.waf_blocked_ratio)}
-        </dd>
-
-        <dt className="text-muted-foreground">Low bot score</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {route.bot_score_observed > 0 ? formatPct(route.low_bot_score_ratio) : '-'}
-        </dd>
-
-        <dt className="text-muted-foreground">EWMA peak</dt>
-        <dd className="font-mono tabular-nums text-foreground">
-          {formatMetric(route.fast_lane_ewma_peak)}
-        </dd>
-
-        <dt className="text-muted-foreground">Query params</dt>
-        <dd className="min-w-0 break-words font-mono text-[11.5px] text-foreground">
-          {route.query_param_names.length > 0 ? route.query_param_names.join(', ') : 'None'}
-        </dd>
-      </dl>
-    </aside>
+      <InspectorFactGrid labelWidth="wide">
+        <InspectorField label="State" value={route.admitted ? 'Admitted' : 'Shadow'} />
+        <InspectorField
+          label="Methods"
+          mono
+          value={methods.length > 0 ? methods.join(', ') : '-'}
+        />
+        <InspectorField label="Requests" mono value={route.request_count.toLocaleString()} />
+        <InspectorField
+          label="Clients"
+          mono
+          value={route.distinct_clients_est.toLocaleString()}
+        />
+        <InspectorField
+          label="2xx / 4xx / 5xx"
+          mono
+          value={`${route.status_2xx.toLocaleString()} / ${route.status_4xx.toLocaleString()} / ${route.status_5xx.toLocaleString()}`}
+        />
+        <InspectorField
+          label="Discarded IDs"
+          mono
+          value={route.discarded_id_cardinality_est.toLocaleString()}
+        />
+        <InspectorField
+          label="Catch-all 404s"
+          mono
+          value={route.catch_all_404s.toLocaleString()}
+        />
+        <InspectorField label="WAF blocked" mono value={formatPct(route.waf_blocked_ratio)} />
+        <InspectorField
+          label="Low bot score"
+          mono
+          value={route.bot_score_observed > 0 ? formatPct(route.low_bot_score_ratio) : '-'}
+        />
+        <InspectorField
+          label="EWMA peak"
+          mono
+          value={formatMetric(route.fast_lane_ewma_peak)}
+        />
+        <InspectorField
+          label="Query params"
+          mono
+          valueClassName="break-words"
+          value={route.query_param_names.length > 0 ? route.query_param_names.join(', ') : 'None'}
+        />
+      </InspectorFactGrid>
+    </InspectorCard>
   );
 }
 
@@ -631,6 +615,8 @@ function HostRoutesResults({ data }: { data: HostRoutesBaselineSummary }) {
     [data.routes, selectedRouteTemplate],
   );
 
+  const routeTemplates = useMemo(() => data.routes.map((r) => r.route_template), [data.routes]);
+
   return (
     <div className="flex flex-col gap-4" data-testid="host-routes-results">
       {/* Calm host header */}
@@ -642,7 +628,7 @@ function HostRoutesResults({ data }: { data: HostRoutesBaselineSummary }) {
               {data.routes.length} of {data.route_cap} routes
             </span>
             {data.overflow_active && (
-              <span className="text-amber-600 dark:text-amber-400">Route cap overflow</span>
+              <span className="text-warning">Route cap overflow</span>
             )}
           </div>
         </div>
@@ -666,8 +652,20 @@ function HostRoutesResults({ data }: { data: HostRoutesBaselineSummary }) {
           No routes recorded for {data.host}.
         </div>
       ) : (
-        <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
-          <div className="min-w-0 flex-1">
+        <MasterDetailLayout
+          itemIds={routeTemplates}
+          selectedId={selectedRouteTemplate}
+          onSelectId={setSelectedRouteTemplate}
+          onCloseInspector={() => setSelectedRouteTemplate(null)}
+          inspector={
+            selectedRoute ? (
+              <RouteInspectorCard
+                route={selectedRoute}
+                onClose={() => setSelectedRouteTemplate(null)}
+              />
+            ) : null
+          }
+        >
             <div
               className="overflow-x-auto"
               tabIndex={0}
@@ -763,15 +761,7 @@ function HostRoutesResults({ data }: { data: HostRoutesBaselineSummary }) {
               </span>
               <span>Click a route to inspect full telemetry</span>
             </div>
-          </div>
-
-          {selectedRoute && (
-            <RouteInspectorCard
-              route={selectedRoute}
-              onClose={() => setSelectedRouteTemplate(null)}
-            />
-          )}
-        </div>
+        </MasterDetailLayout>
       )}
     </div>
   );
@@ -860,10 +850,10 @@ export function BaselinesExplorerTab({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="entity" className="text-[12px]">
+            <SelectItem value="entity">
               Entity baseline
             </SelectItem>
-            <SelectItem value="routes" className="text-[12px]">
+            <SelectItem value="routes">
               Web &amp; API routes
             </SelectItem>
           </SelectContent>
@@ -927,7 +917,7 @@ export function BaselinesExplorerTab({
           </div>
         ) : entityQuery.isLoading ? (
           <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-muted-foreground">
-            <LoadingIcon className="h-4 w-4" />
+            <LoadingIcon variant="sweep" className="h-4 w-4" />
             Loading baseline for {activeSubject}...
           </div>
         ) : entityQuery.isError ? (
@@ -952,7 +942,7 @@ export function BaselinesExplorerTab({
         </div>
       ) : routesQuery.isLoading ? (
         <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-muted-foreground">
-          <LoadingIcon className="h-4 w-4" />
+          <LoadingIcon variant="sweep" className="h-4 w-4" />
           Loading routes for {activeHost}...
         </div>
       ) : routesQuery.isError ? (

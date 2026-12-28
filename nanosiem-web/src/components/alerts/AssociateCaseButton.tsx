@@ -1,24 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// AssociateCaseButton — opt-in "Add to case" affordance for an alert.
-//
-// The case_alerts link + backend route (POST is wrapped by api.addAlertToCase)
-// already exist and were only reachable FROM a case ("pull an alert in"). This
-// adds the reverse entry point FROM an alert, kind-agnostic: it just links
-// `alert_id`, so it serves detection AND observability monitor alerts (a monitor
-// alert has no rule/entities, which doesn't matter for a plain link).
+// AssociateCaseButton — opt-in "Add to case" affordance for one or more alerts.
 //
 // Cases is an enterprise capability — the component self-gates on
-// `capabilities.cases` and renders nothing on open builds (where the backing
-// route is 404 anyway). It also needs `cases:edit` (the link mutates the case)
-// and `alerts:view`; without them the button is hidden rather than failing
-// with a 403 after the analyst picked a case. The picker lists every
-// non-closed case the analyst can see (server-searched), not only theirs. Manual association only links the alert; it does NOT
-// trigger the security shadow-investigation (that fires on case creation /
-// auto-grouping, not on a manual attach).
+// `capabilities.cases` and renders nothing on open builds. It also requires
+// `cases:edit` and `alerts:view` so analysts without permission never hit a 403.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderPlus, Search as SearchIcon } from 'lucide-react';
+import { Search as SearchIcon } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { api, type CaseSummary } from '@/lib/api';
@@ -34,17 +23,27 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { InputGroup } from '@/components/ui/input-group';
 
 interface AssociateCaseButtonProps {
-  alertId: string;
+  /** Single alert ID to attach (backwards-compatible with existing callers). */
+  alertId?: string;
+  /** Multiple alert IDs to attach in one pick (bulk selection bar). */
+  alertIds?: string[];
+  /** Visual style for the trigger button. */
+  variant?: 'default' | 'outline' | 'link';
+  /** Custom button label (defaults to "Add to case"). */
+  label?: string;
+  className?: string;
+  disabled?: boolean;
   /** Called after a successful association so the page can refetch. */
-  onAssociated?: () => void;
+  onAssociated?: (caseInfo?: { id: string; caseNumber: number }) => void;
 }
 
 const SEV_TONE: Record<CaseSummary['severity'], string> = {
   critical: 'text-destructive',
   high: 'text-warning',
-  medium: 'text-warning',
+  medium: 'text-muted-foreground',
   low: 'text-muted-foreground',
   informational: 'text-muted-foreground',
 };
@@ -53,11 +52,24 @@ const SEV_TONE: Record<CaseSummary['severity'], string> = {
 const ATTACHABLE_STATUSES: CaseSummary['status'][] = ['open', 'in_progress', 'pending'];
 const CASE_PICKER_LIMIT = 100;
 
-export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButtonProps) {
+export function AssociateCaseButton({
+  alertId,
+  alertIds,
+  variant = 'outline',
+  label = 'Add to case',
+  className,
+  disabled = false,
+  onAssociated,
+}: AssociateCaseButtonProps) {
   const { capabilities } = useCapabilities();
   const { hasPermission } = useAuth();
   const { toast } = useToast();
   const allowed = capabilities.cases && hasPermission('cases:edit') && hasPermission('alerts:view');
+
+  const targetIds = useMemo(() => {
+    if (alertIds && alertIds.length > 0) return alertIds;
+    return alertId ? [alertId] : [];
+  }, [alertId, alertIds]);
 
   const [open, setOpen] = useState(false);
   const [cases, setCases] = useState<CaseSummary[] | null>(null);
@@ -101,8 +113,6 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
     [toast],
   );
 
-  // Search server-side (debounced) so a case outside the first page is
-  // still reachable.
   useEffect(() => {
     if (!open) return;
     const t = setTimeout(() => void loadCases(query.trim()), query ? 300 : 0);
@@ -116,19 +126,41 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
 
   const associate = useCallback(
     async (c: CaseSummary) => {
+      if (targetIds.length === 0) return;
       setBusyId(c.id);
-      try {
-        await api.addAlertToCase(c.id, { alert_id: alertId });
-        toast({ title: `Added to case #${c.case_number}` });
-        setOpen(false);
-        onAssociated?.();
-      } catch {
-        toast({ title: 'Could not add to case', variant: 'destructive' });
-      } finally {
-        setBusyId(null);
+      let ok = 0;
+      let failed = 0;
+      for (const id of targetIds) {
+        try {
+          await api.addAlertToCase(c.id, { alert_id: id });
+          ok += 1;
+        } catch {
+          failed += 1;
+        }
       }
+      if (failed > 0 && ok === 0) {
+        toast({ title: 'Could not add to case', variant: 'destructive' });
+      } else if (failed > 0) {
+        toast({
+          title: `Added ${ok} of ${targetIds.length} alerts to CASE-${c.case_number}`,
+          description: `${failed} could not be linked.`,
+          variant: 'destructive',
+        });
+        setOpen(false);
+        onAssociated?.({ id: c.id, caseNumber: c.case_number });
+      } else {
+        toast({
+          title:
+            targetIds.length === 1
+              ? `Added to CASE-${c.case_number}`
+              : `Added ${ok} alerts to CASE-${c.case_number}`,
+        });
+        setOpen(false);
+        onAssociated?.({ id: c.id, caseNumber: c.case_number });
+      }
+      setBusyId(null);
     },
-    [alertId, onAssociated, toast],
+    [targetIds, onAssociated, toast],
   );
 
   const filtered = useMemo(() => {
@@ -136,52 +168,63 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
     const list = cases ?? [];
     if (!q) return list;
     return list.filter(
-      (c) => c.title.toLowerCase().includes(q) || String(c.case_number).includes(q),
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        String(c.case_number).includes(q) ||
+        `case-${c.case_number}`.includes(q),
     );
   }, [cases, query]);
 
-  // Enterprise-only — Cases doesn't exist on open builds — and only for an
-  // analyst who may edit cases and view alerts.
-  if (!allowed) return null;
+  if (!allowed || targetIds.length === 0) return null;
+
+  const triggerClass =
+    variant === 'default'
+      ? 'h-8 px-3 rounded-md bg-primary text-primary-foreground text-[13px] font-medium hover:bg-primary/90 inline-flex items-center justify-center disabled:opacity-50'
+      : variant === 'link'
+        ? 'min-h-7 p-0 border-0 bg-transparent text-[12.5px] text-primary hover:underline inline-flex items-center disabled:opacity-50'
+        : 'h-8 px-3 rounded-md border border-border bg-transparent text-[13px] text-foreground hover:bg-accent inline-flex items-center justify-center disabled:opacity-50';
 
   return (
     <>
       <button
         type="button"
         data-testid="add-to-case"
+        disabled={disabled}
         onClick={() => onOpenChange(true)}
-        className="h-7 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 inline-flex items-center gap-1.5"
+        className={cn(triggerClass, className)}
       >
-        <FolderPlus className="w-3.5 h-3.5" strokeWidth={2} />
-        Add to case
+        {label}
       </button>
 
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent className="sm:max-w-[460px]">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">Add alert to case</DialogTitle>
-            <DialogDescription className="text-[11.5px]">
-              Links only; no auto-investigation runs.
+            <DialogTitle className="text-[14px]">
+              {targetIds.length === 1
+                ? 'Add alert to case'
+                : `Add ${targetIds.length} alerts to case`}
+            </DialogTitle>
+            <DialogDescription className="text-[12px]">
+              Links the selected alert{targetIds.length === 1 ? '' : 's'} to an existing case without running auto-investigation.
             </DialogDescription>
           </DialogHeader>
 
-          <div className="relative mt-1">
-            <SearchIcon className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+          <InputGroup icon={SearchIcon} className="mt-1">
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search cases…"
-              className="h-8 w-full pl-8 pr-3 rounded-md border border-border bg-transparent text-[11.5px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary/60"
+              placeholder="Search cases..."
+              className="h-8 w-full pr-3 rounded-md border border-border bg-transparent text-[12px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary/60"
             />
-          </div>
+          </InputGroup>
 
           <div className="mt-2 max-h-[320px] overflow-y-auto rounded-md border border-border divide-y divide-border/60">
             {loading ? (
               <div className="py-8 flex items-center justify-center">
-                <LoadingIcon className="w-4 h-4 text-muted-foreground" />
+                <LoadingIcon variant="join" className="w-4 h-4 text-muted-foreground" />
               </div>
             ) : filtered.length === 0 ? (
-              <div className="py-8 text-center text-[11.5px] text-muted-foreground">
+              <div className="py-8 text-center text-[12px] text-muted-foreground">
                 {(cases ?? []).length === 0 ? 'No open cases.' : 'No cases match your search.'}
               </div>
             ) : (
@@ -193,22 +236,17 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
                   data-case-id={c.id}
                   disabled={busyId != null}
                   onClick={() => associate(c)}
-                  className="w-full text-left px-3 py-2 flex items-center gap-2.5 hover:bg-foreground/[0.03] disabled:opacity-50"
+                  className="w-full text-left px-3 py-2 flex items-center gap-2.5 hover:bg-muted/50 disabled:opacity-50"
                 >
-                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0">
-                    #{c.case_number}
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums shrink-0">
+                    CASE-{c.case_number}
                   </span>
                   <span className="text-[12px] text-foreground truncate flex-1">{c.title}</span>
-                  <span
-                    className={cn(
-                      'font-mono text-[9.5px] uppercase tracking-wider shrink-0',
-                      SEV_TONE[c.severity],
-                    )}
-                  >
+                  <span className={cn('text-[11px] capitalize shrink-0', SEV_TONE[c.severity])}>
                     {c.severity}
                   </span>
                   {busyId === c.id && (
-                    <LoadingIcon className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                    <LoadingIcon variant="join" className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
                   )}
                 </button>
               ))
@@ -220,7 +258,7 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
               variant="ghost"
               size="sm"
               onClick={() => setOpen(false)}
-              className="h-8 text-[11.5px]"
+              className="h-8 text-[12px]"
             >
               Cancel
             </Button>

@@ -149,7 +149,7 @@ describe('Search page when AI is not set up (NAN-5877)', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Type and run' })); });
     await waitFor(() => expect(net.correctQuery).toHaveBeenCalledTimes(1));
     expect((await screen.findByTestId('search-ai-not-configured')).textContent).toContain(
-      "AI fix suggestions are off because AI isn't set up.",
+      "pivt fix suggestions are off because pivt isn't set up.",
     );
     expect(consoleError.mock.calls.some((c) => String(c[0]).includes('[QueryCorrection]'))).toBe(false);
 

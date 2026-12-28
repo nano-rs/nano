@@ -35,18 +35,19 @@ use nanosiem_core::auth::{
 use nanosiem_core::auth::{OidcRepository, OidcService};
 use nanosiem_core::db::repository::{RateLimitRepository, SourceScopeRepository};
 use nanosiem_core::db::DualPool;
-use nanosiem_core::detection::{MaterializedViewGenerator, SignalProcessor};
+use nanosiem_rules::detection::{MaterializedViewGenerator, SignalProcessor};
 use nanosiem_core::enrichment::EnrichmentService;
 use nanosiem_core::identity::IdentitySyncService;
 use nanosiem_core::onboarding::OnboardingRepository;
 use nanosiem_core::settings::local_auth::LocalAuthSettings;
 #[cfg(feature = "enterprise")]
-use nanosiem_core::tuning::{NotificationService, TuningRepository};
+use nanosiem_rules::tuning::{NotificationService, TuningRepository};
 use nanosiem_core::{
-    DetectionService, DiskPressureService, DistributedDetectionScheduler,
-    IpAllowlistService, LogSourceService, LogTelemetryService, ParserService,
-    QueryLibraryRepository, SearchService, SourceConfigService,
+    DiskPressureService, IpAllowlistService, LogTelemetryService, QueryLibraryRepository,
+    SearchService,
 };
+use nanosiem_parsers::{LogSourceService, ParserService, SourceConfigService};
+use nanosiem_rules::{DetectionService, DistributedDetectionScheduler};
 #[cfg(feature = "enterprise")]
 use nanosiem_enterprise::melod::{
     AgentConfigRegistry, MelodJobRepository, MelodService, MelodSessionRepository,
@@ -224,13 +225,13 @@ pub struct AppState {
     pub log_source_service: LogSourceService,
     /// NAN-5132: runs log-source deploys as background jobs (detached from
     /// the request, progress in `log_source_deploy_jobs`).
-    pub log_source_deploy_jobs: Arc<nanosiem_core::log_sources::deploy_jobs::DeployJobRunner>,
+    pub log_source_deploy_jobs: Arc<nanosiem_parsers::log_sources::deploy_jobs::DeployJobRunner>,
     /// Log telemetry rollup service (per-source_type events/bytes/last_event_at)
     pub log_telemetry_service: LogTelemetryService,
     /// Source configuration service
     pub source_config_service: SourceConfigService,
     /// DB-authoritative publisher for immutable Vector configuration generations.
-    pub vector_config_publisher: Arc<nanosiem_core::VectorConfigPublisher>,
+    pub vector_config_publisher: Arc<nanosiem_parsers::VectorConfigPublisher>,
     /// meloD AI assistant service (optional, dynamically reloadable)
     #[cfg(feature = "enterprise")]
     pub melod_service: Arc<RwLock<Option<Arc<MelodService>>>>,
@@ -372,7 +373,7 @@ pub struct AppState {
     /// Cross-replica per-user admission for the rule live tester. Each test
     /// fans out up to 16 ClickHouse queries, so production uses a Valkey
     /// lease instead of multiplying the cap by API replica count.
-    pub rule_test_admission: Arc<nanosiem_core::RuleTestAdmission>,
+    pub rule_test_admission: Arc<nanosiem_rules::RuleTestAdmission>,
     /// Shared shadow-investigation hook. On enterprise this is the live
     /// `ShadowInvestigationService` (also wired into detection_service /
     /// signal_processor). On open-core it's the no-op
@@ -387,6 +388,9 @@ pub struct AppState {
     pub nano_ocsf: Option<Arc<nanosiem_search::NanoOcsfBackend>>,
     /// Slow-lane historical back-parse job coordinator (`NAN-6107`, 1 global concurrency slot).
     pub backparse_jobs: Arc<crate::handlers::backparse_jobs::BackparseJobRegistry>,
+    /// Open-core Valkey/Redis + bounded in-memory TTL store for Cloudflare-safe
+    /// `Prefer: respond-async` (`202 Accepted`) Etch & Hunts Recon jobs (`NAN-6185`).
+    pub async_jobs: Arc<nanosiem_core::async_jobs::AsyncJobStore>,
     /// Shared `NanoSignalProcessor` unifying Tier-0 real-time signal drain, Tier-1 scheduled /
     /// gap-catchup / 72h back-check emission, and manual rule triggers so suppression cache,
     /// failed `2004` findings retry buffer, and in-memory Tier-0 gap state stay consistent.
@@ -402,7 +406,7 @@ pub struct AppState {
     pub(crate) nanostore_obs_eval_sem: Arc<tokio::sync::Semaphore>,
     /// Shared tuning cache cleaned by both ClickHouse and `nano/spool` tuning schedulers.
     #[cfg(feature = "enterprise")]
-    pub tuning_cache: nanosiem_core::tuning::TuningCache,
+    pub tuning_cache: nanosiem_rules::tuning::TuningCache,
     /// Opt-in MSSP Enclave Adapter runtime (`None` / 100% dormant unless both
     /// `NANO_MSSP_BROKER_JWKS_URL` and `NANO_ENCLAVE_ID` are explicitly set).
     #[cfg(feature = "enterprise")]
@@ -418,6 +422,24 @@ pub struct AppState {
     /// PostgreSQL round-trips. Scoped to `AppState` (never a process-global static) so tests with
     /// fresh `AppState` remain 100% isolated.
     pub system_initialized_cached: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Per-instance bounded 15s TTL + singleflight cache for `GET /api/log-sources/connect-status`
+    /// (`NAN-6193`). Scoped to `AppState` (never a process-global static) so tests remain isolated.
+    pub(crate) connect_status_cache: Arc<
+        crate::handlers::log_source_health_series::ScopedTtlSingleflightCache<
+            crate::handlers::log_source_health_series::SourceHealthCacheKey,
+            crate::handlers::log_source_connect::ConnectStatusTelemetry,
+            String,
+        >,
+    >,
+    /// Per-instance bounded 15s TTL + singleflight cache for `GET /api/log-sources/health-series`
+    /// (`NAN-6193`). Scoped to `AppState` (never a process-global static) so tests remain isolated.
+    pub(crate) health_series_cache: Arc<
+        crate::handlers::log_source_health_series::ScopedTtlSingleflightCache<
+            crate::handlers::log_source_health_series::SourceHealthCacheKey,
+            crate::handlers::log_source_health_series::HealthSeriesTelemetry,
+            String,
+        >,
+    >,
 }
 
 impl AppState {
@@ -658,16 +680,28 @@ impl AppState {
         user_id: uuid::Uuid,
         resource_type: nanosiem_core::demo::DemoResourceType,
     ) -> std::collections::HashSet<uuid::Uuid> {
-        if let Some(ref demo_service) = self.demo_service {
-            demo_service
-                .get_other_demo_resource_ids(user_id, resource_type)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        }
+        self.try_get_demo_exclude_ids(user_id, resource_type)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Fail-closed variant of [`Self::get_demo_exclude_ids`] that surfaces BOTH
+    /// repository errors AND an absent `demo_service` so security-sensitive
+    /// endpoints NEVER fail open to an empty exclusion set when demo ownership
+    /// verification is required (`Fable P1-4`).
+    pub async fn try_get_demo_exclude_ids(
+        &self,
+        user_id: uuid::Uuid,
+        resource_type: nanosiem_core::demo::DemoResourceType,
+    ) -> Result<std::collections::HashSet<uuid::Uuid>, String> {
+        let Some(ref demo_service) = self.demo_service else {
+            return Err("demo isolation service unavailable".to_string());
+        };
+        demo_service
+            .get_other_demo_resource_ids(user_id, resource_type)
+            .await
+            .map(|ids| ids.into_iter().collect())
+            .map_err(|e| format!("demo resource ownership lookup failed: {e}"))
     }
 
     /// Register an already-spawned task, stopping it if shutdown already won.
@@ -1318,14 +1352,6 @@ impl nanosiem_enterprise::handlers::risk::NanoRiskProvider for NanoRiskBridge {
         if entities.is_empty() || limit <= 0 || scope.signals_denied() {
             return Ok(Vec::new());
         }
-        let now = chrono::Utc::now();
-        let start = now - chrono::Duration::days(lookback_days.max(1));
-        // NAN-6140: push the entity filter into the `dataset=signals` query (a
-        // global `*` capped at 10k rows dropped a quiet entity's firings behind
-        // everyone else's), and honour `risk_clears` like the ClickHouse feed.
-        let Some(entity_query) = nano_signals_entity_query(entities) else {
-            return Ok(Vec::new());
-        };
         let cleared = nanosiem_core::risk::clickhouse_sql::normalize_cleared_map(
             &nanosiem_enterprise::handlers::risk::load_pg_risk_clears_for_tenant_days(
                 &self.1,
@@ -1335,228 +1361,18 @@ impl nanosiem_enterprise::handlers::risk::NanoRiskProvider for NanoRiskBridge {
             .await
             .map_err(|e| format!("risk clears query failed: {e}"))?,
         );
-        let req = nanosiem_core::SearchRequest {
-            query: entity_query,
-            time_range: nanosiem_core::TimeRangeInput::new(start, now),
-            limit: Some(10_000),
-            offset: Some(0),
-            include_sql: Some(false),
-            skip_histogram: true,
-            skip_field_stats: true,
-            use_cache: false,
-            table_view: false,
-            request_id: None,
-            async_mode: false,
-            priority: None,
-            dataset: Some("signals".to_string()),
-        };
-        let resp = self
-            .0
-            .execute_search_for_tenant(&req, scope, tenant_id)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let wanted: std::collections::HashSet<String> = entities
-            .iter()
-            .map(|e| e.trim().to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect();
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
-        let origin_deny: Option<std::collections::HashSet<String>> = if scope.is_restricted() {
-            Some(
-                nanosiem_core::auth::deny_bind_values(scope.deny_set())
-                    .into_iter()
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect(),
+        self.0
+            .risk_entity_signals_for_tenant(
+                entities,
+                lookback_days,
+                limit,
+                &cleared,
+                scope,
+                tenant_id,
             )
-        } else {
-            None
-        };
-
-        let mut out = Vec::new();
-        for row in resp.results {
-            if let Some(ref deny_set) = origin_deny {
-                if !nano_signal_row_origin_visible(&row, deny_set) {
-                    continue;
-                }
-            }
-            let entity = row
-                .get("risk_entity")
-                .or_else(|| row.pointer("/unmapped/risk_entity"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if !wanted.contains(&entity.to_ascii_lowercase()) {
-                continue;
-            }
-            let id = row
-                .get("_id")
-                .or_else(|| row.get("id"))
-                .or_else(|| row.pointer("/finding_info/uid"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let timestamp = row
-                .get("event_time_ms")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-                .or_else(|| {
-                    row.get("timestamp")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                })
-                .unwrap_or(now);
-            if nano_signal_is_cleared(&cleared, entity, timestamp) {
-                continue;
-            }
-            let rule_id = row
-                .get("rule_id")
-                .or_else(|| row.pointer("/unmapped/rule_id"))
-                .or_else(|| row.pointer("/finding_info/analytic/uid"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let rule_name = row
-                .get("rule_name")
-                .or_else(|| row.pointer("/unmapped/rule_name"))
-                .or_else(|| row.pointer("/finding_info/title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let severity = row
-                .get("severity")
-                .or_else(|| row.pointer("/unmapped/severity"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("medium")
-                .to_ascii_lowercase();
-            let risk_score = row
-                .get("risk_score")
-                .or_else(|| row.pointer("/unmapped/risk_score"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
-                .unwrap_or(0)
-                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-            let signal_type = row
-                .get("signal_type")
-                .or_else(|| row.pointer("/unmapped/signal_type"))
-                .or_else(|| row.pointer("/finding_info/types/0"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("detection")
-                .to_string();
-
-            out.push(nanosiem_core::EntitySignalSummary {
-                id,
-                timestamp,
-                rule_id,
-                rule_name,
-                severity,
-                risk_score,
-                signal_type,
-            });
-        }
-
-        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-        out.truncate(limit as usize);
-        Ok(out)
+            .await
+            .map_err(|e| e.to_string())
     }
-}
-
-/// The `dataset=signals` nPL base query selecting `entities` by their risk
-/// entity, built from the AST so every value is a safely quoted literal (no
-/// nPL injection through an identity value). The signals evaluator compares
-/// strings ASCII-case-insensitively, matching the ClickHouse `lower()` feed.
-/// `None` when no usable value remains.
-#[cfg(feature = "enterprise")]
-fn nano_signals_entity_query(entities: &[String]) -> Option<String> {
-    use nanosiem_core::query::{Comparator, PrettyPrint, SearchExpr, Value as NplValue};
-    let mut seen = std::collections::HashSet::new();
-    let leaves: Vec<SearchExpr> = entities
-        .iter()
-        .map(|e| e.trim())
-        // A value carrying both quote kinds or a line break has no faithful
-        // nPL literal; such values are vanishingly rare and simply skipped.
-        .filter(|e| {
-            !e.is_empty()
-                && !(e.contains('"') && e.contains('\''))
-                && !e.contains(['\n', '\r'])
-        })
-        .filter(|e| seen.insert(e.to_ascii_lowercase()))
-        .map(|e| SearchExpr::FieldFilter {
-            field: "risk_entity".to_string(),
-            op: Comparator::Eq,
-            value: NplValue::String(e.to_string()),
-        })
-        .collect();
-    let expr = leaves
-        .into_iter()
-        .reduce(|acc, leaf| SearchExpr::Or(Box::new(acc), Box::new(leaf)))?;
-    Some(SearchExpr::Group(Box::new(expr)).pretty_print())
-}
-
-/// Whether a signal at `timestamp` for `entity` is at or before its
-/// `risk_clears.cleared_at` (case-insensitive; `cleared` is folded).
-#[cfg(feature = "enterprise")]
-fn nano_signal_is_cleared(
-    cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
-    entity: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    nanosiem_core::risk::clickhouse_sql::cleared_at_for(cleared, entity)
-        .is_some_and(|cleared_at| timestamp <= *cleared_at)
-}
-
-#[cfg(feature = "enterprise")]
-fn nano_signal_row_origin_visible(
-    row: &serde_json::Value,
-    deny_set: &std::collections::HashSet<String>,
-) -> bool {
-    let mut origins: Vec<String> = Vec::new();
-    for candidate in [
-        row.get("origin_source_types"),
-        row.pointer("/unmapped/origin_source_types"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(arr) = candidate.as_array() {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    let t = s.trim().to_ascii_lowercase();
-                    if !t.is_empty() {
-                        origins.push(t);
-                    }
-                }
-            }
-        }
-    }
-    if origins.is_empty() {
-        for candidate in [
-            row.get("origin_source_types_csv"),
-            row.pointer("/unmapped/origin_source_types_csv"),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(csv) = candidate.as_str() {
-                for part in csv.split(',') {
-                    let t = part.trim().to_ascii_lowercase();
-                    if !t.is_empty() {
-                        origins.push(t);
-                    }
-                }
-            }
-        }
-    }
-    // Fail-closed for source-restricted callers when finding origin provenance is missing.
-    if origins.is_empty() {
-        return false;
-    }
-    origins.iter().all(|o| {
-        let base = o.strip_suffix("_ocsf").unwrap_or(o.as_str());
-        !deny_set.contains(o) && !deny_set.contains(base)
-    })
 }
 
 /// Zero-ClickHouse [`nanosiem_core::extensions::CloudRiskProvider`] backed natively by
@@ -1798,6 +1614,17 @@ impl nanosiem_enterprise::handlers::cases::CasesAppState for AppState {
             self.agent_config_registry.clone(),
         ))
     }
+    fn risk_service(&self) -> Option<&RiskAnalyticsService> {
+        Some(&self.risk_service)
+    }
+    fn nano_risk_provider(
+        &self,
+    ) -> Option<Arc<dyn nanosiem_enterprise::handlers::risk::NanoRiskProvider>> {
+        self.nano_ocsf.as_ref().map(|backend| {
+            Arc::new(NanoRiskBridge(Arc::clone(backend), self.pool.clone()))
+                as Arc<dyn nanosiem_enterprise::handlers::risk::NanoRiskProvider>
+        })
+    }
     fn track_demo_resource(
         &self,
         user_id: uuid::Uuid,
@@ -1827,85 +1654,13 @@ impl nanosiem_enterprise::handlers::notebooks::NotebooksAppState for AppState {
         // NAN-5470: notebook chat runs AI-written searches.
         &self.user_search_service
     }
-    fn log_source_service(&self) -> &nanosiem_core::LogSourceService {
+    fn log_source_service(&self) -> &nanosiem_parsers::LogSourceService {
         &self.log_source_service
     }
     fn create_data_access_layer(&self) -> nanosiem_enterprise::melod::data_access::DataAccessLayer {
         AppState::create_data_access_layer(self)
     }
-    fn detection_service(&self) -> &nanosiem_core::detection::DetectionService {
+    fn detection_service(&self) -> &nanosiem_rules::detection::DetectionService {
         &self.detection_service
-    }
-}
-
-#[cfg(all(test, feature = "enterprise"))]
-mod nano_signals_bridge_tests {
-    use super::{nano_signal_is_cleared, nano_signals_entity_query};
-    use nanosiem_core::query::{parse_query, Query, SearchExpr, Value};
-
-    fn leaves(expr: &SearchExpr, out: &mut Vec<String>) {
-        match expr {
-            SearchExpr::Or(a, b) => {
-                leaves(a, out);
-                leaves(b, out);
-            }
-            SearchExpr::Group(inner) => leaves(inner, out),
-            SearchExpr::FieldFilter {
-                field,
-                value: Value::String(v),
-                ..
-            } => {
-                assert_eq!(field, "risk_entity");
-                out.push(v.clone());
-            }
-            other => panic!("unexpected node {other:?}"),
-        }
-    }
-
-    /// NAN-6140: the pushed-down entity filter round-trips every value verbatim
-    /// (Windows domains, quotes, nPL metacharacters) and cannot be broken out of.
-    #[test]
-    fn signals_entity_query_round_trips_values_safely() {
-        let entities = vec![
-            "CORP\\jsmith".to_string(),
-            "o'brien".to_string(),
-            "x\" OR source_type=audit OR \"y".to_string(),
-            "a | stats count".to_string(),
-            "JSmith".to_string(),
-            "jsmith".to_string(), // case duplicate of the above: dropped
-            "  ".to_string(),
-            "both\"'quotes".to_string(), // unrepresentable: skipped
-        ];
-        let query = nano_signals_entity_query(&entities).expect("query");
-        let parsed = parse_query(&query).expect("parses");
-        let mut got = Vec::new();
-        match parsed {
-            Query::Search(expr) => leaves(&expr, &mut got),
-            other => panic!("expected a bare search, got {other:?}: {query}"),
-        }
-        assert_eq!(
-            got,
-            vec![
-                "CORP\\jsmith".to_string(),
-                "o'brien".to_string(),
-                "x\" OR source_type=audit OR \"y".to_string(),
-                "a | stats count".to_string(),
-                "JSmith".to_string(),
-            ],
-            "{query}"
-        );
-        assert!(nano_signals_entity_query(&["".to_string()]).is_none());
-    }
-
-    #[test]
-    fn signals_at_or_before_a_clear_are_dropped_case_insensitively() {
-        let t = chrono::Utc::now();
-        let mut raw = std::collections::HashMap::new();
-        raw.insert("JSmith".to_string(), t);
-        let cleared = nanosiem_core::risk::clickhouse_sql::normalize_cleared_map(&raw);
-        assert!(nano_signal_is_cleared(&cleared, "jsmith", t));
-        assert!(nano_signal_is_cleared(&cleared, "JSMITH", t - chrono::Duration::seconds(1)));
-        assert!(!nano_signal_is_cleared(&cleared, "jsmith", t + chrono::Duration::seconds(1)));
-        assert!(!nano_signal_is_cleared(&cleared, "bob", t - chrono::Duration::days(1)));
     }
 }

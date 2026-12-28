@@ -183,3 +183,65 @@ tester.run('no-uppercase-eyebrow', plugin.rules['no-uppercase-eyebrow'], {
     },
   ],
 });
+
+tester.run('no-raw-button', plugin.rules['no-raw-button'], {
+  valid: [
+    { code: 'const A = () => <Button size="xs">Copy</Button>;' },
+    { code: 'const A = () => <div>{/* deslop-allow: raw-button - whole row opens the case */}\n<button className="w-full" /></div>;' },
+    {
+      code: 'const A = () => <div><button /><button /></div>;',
+      filename: 'src/pages/Legacy.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 2 } }],
+    },
+  ],
+  invalid: [
+    { code: 'const A = () => <button type="button">Copy</button>;', errors: [{ messageId: 'noRawButton' }] },
+    {
+      code: 'const A = () => <div><button /><button /><button /></div>;',
+      filename: '/repo/nanosiem-web/src/pages/Legacy.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 2 } }],
+      errors: [{ messageId: 'noRawButton', data: { count: '3', max: '2' } }],
+    },
+    {
+      // A cap belongs to one file; it does not leak to others.
+      code: 'const A = () => <button />;',
+      filename: 'src/pages/New.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 2 } }],
+      errors: [{ messageId: 'noRawButton' }],
+    },
+  ],
+});
+
+tester.run('no-fixed-palette-color', plugin.rules['no-fixed-palette-color'], {
+  valid: [
+    { code: 'const A = () => <span className="text-success bg-warning/10 border-border" />;' },
+    { code: 'const A = () => <span className="text-accent-purple gap-500 z-50" />;' },
+    { code: "import x from './text-red-500';" },
+    { code: '/* deslop-allow: palette - brand logo */\nconst c = "text-red-500";' },
+    {
+      code: 'const c = "text-red-500";',
+      filename: 'src/pages/Legacy.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 1 } }],
+    },
+  ],
+  invalid: [
+    {
+      code: 'const A = () => <span className="text-red-500 dark:hover:bg-violet-500/10" />;',
+      errors: [
+        { messageId: 'noFixedPaletteColor', data: { name: 'text-red-500', count: '2', max: '0' } },
+        { messageId: 'noFixedPaletteColor', data: { name: 'bg-violet-500', count: '2', max: '0' } },
+      ],
+    },
+    {
+      code: 'const c = `border-l-sky-950 ${x}`;',
+      errors: [{ messageId: 'noFixedPaletteColor' }],
+    },
+    {
+      // Counted per class, so an allowed string cannot quietly grow.
+      code: 'const c = "text-red-500 bg-red-50";',
+      filename: 'src/pages/Legacy.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 1 } }],
+      errors: [{ messageId: 'noFixedPaletteColor' }],
+    },
+  ],
+});

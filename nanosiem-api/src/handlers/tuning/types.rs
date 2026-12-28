@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use nanosiem_core::tuning::{ProposalType, TuningStatus};
+use nanosiem_rules::tuning::{ProposalType, TuningStatus};
 
 /// Query parameters for listing proposals
 #[derive(Debug, Deserialize, Default, utoipa::IntoParams)]

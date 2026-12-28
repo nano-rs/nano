@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -21,9 +22,10 @@ function rule(mode = mock.mode): DetectionRule {
   return {
     id: 'rule_one',
     name: 'lifecycle_rule',
-    query: 'source_type="test"',
+    query: 'metadata.log_source="test"',
     severity: 'high',
     mode,
+    schedule_cron: '*/5 * * * *',
     mitre_tactics: [],
     mitre_techniques: [],
     tags: [],
@@ -35,49 +37,30 @@ function rule(mode = mock.mode): DetectionRule {
 
 vi.mock('@/hooks/use-api', () => ({
   useDetection: () => ({ data: rule(), loading: false, error: null, refetch: mock.refetch }),
-  useDetectionMatches: () => ({ data: { matches: [], total: 0 }, loading: false }),
+  useDetectionMatches: () => ({ data: { matches: [], total: 0 }, loading: false, error: null }),
   useAlerts: () => ({ data: [] }),
   useDetectionStats: () => ({ data: {} }),
   useTodayCounts: () => ({ data: {} }),
+  useRuleDispositionStats: () => ({ data: null }),
   usePauseDetection: () => ({ mutate: mock.pause, loading: false }),
   useResumeDetection: () => ({ mutate: mock.resume, loading: false }),
   usePromoteDetection: () => ({ mutate: mock.promote, loading: mock.lifecyclePending }),
   useDemoteDetection: () => ({ mutate: mock.demote, loading: false }),
 }));
 vi.mock('@/hooks/useDocumentTitle', () => ({ useDocumentTitle: () => {} }));
+vi.mock('@/hooks/useBreadcrumbTitle', () => ({ useBreadcrumbTitle: () => {} }));
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ hasPermission: () => true }) }));
+vi.mock('@/hooks/use-capabilities', () => ({
+  useCapabilities: () => ({ capabilities: { cases: false } }),
+}));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mock.toast }) }));
 vi.mock('@/hooks/useSchemaEntityMap', () => ({
   useSchemaEntityMap: () => ({ schema: 'ocsf', resolveEntityType: vi.fn() }),
 }));
-vi.mock('@/components/matches/MatchesHero', () => ({
-  MatchesHero: (props: {
-    rule: DetectionRule;
-    onTogglePause: () => void;
-    onToggleAlerting: () => void;
-    lifecyclePending: boolean;
-  }) => (
-    <>
-      <button
-        type="button"
-        onClick={props.onTogglePause}
-        disabled={props.lifecyclePending}
-      >
-        toggle pause from {props.rule.mode}
-      </button>
-      <button
-        type="button"
-        onClick={props.onToggleAlerting}
-        disabled={props.lifecyclePending}
-      >
-        transition from {props.rule.mode}
-      </button>
-    </>
-  ),
+vi.mock('@/contexts/pivt-page', () => ({
+  definePivtAction: (spec: unknown) => spec,
+  usePivtPage: vi.fn(),
 }));
-vi.mock('@/components/matches/MatchesList', () => ({ MatchesList: () => null }));
-vi.mock('@/components/matches/MatchesDetail', () => ({ MatchesDetail: () => null }));
-vi.mock('@/components/matches/LogicTab', () => ({ LogicTab: () => null }));
 
 function renderMatches() {
   render(
@@ -104,16 +87,16 @@ afterEach(cleanup);
 
 describe('Matches lifecycle consumer', () => {
   it.each([
-    ['live', 'pause'],
-    ['alerting', 'pause'],
-    ['paused', 'resume'],
-  ] as const)('guards %s -> %s with the rendered source mode', async (from, action) => {
+    ['live', 'Pause', 'pause'],
+    ['alerting', 'Pause', 'pause'],
+    ['paused', 'Set live', 'resume'],
+  ] as const)('guards %s -> %s with the rendered source mode', async (from, btnLabel, action) => {
     mock.mode = from;
     const mutation = action === 'resume' ? mock.resume : mock.pause;
     mutation.mockResolvedValue(rule(action === 'resume' ? 'live' : 'paused'));
     renderMatches();
 
-    fireEvent.click(screen.getByRole('button', { name: `toggle pause from ${from}` }));
+    fireEvent.click(screen.getByRole('button', { name: btnLabel }));
 
     await waitFor(() =>
       expect(mutation).toHaveBeenCalledWith({ id: 'rule_one', expectedMode: from }),
@@ -121,24 +104,43 @@ describe('Matches lifecycle consumer', () => {
   });
 
   it.each([
-    ['staging', 'live'],
-    ['live', 'alerting'],
-  ] as const)('promotes %s with an expected-mode guard and reports returned %s mode', async (from, to) => {
-    mock.mode = from;
-    mock.promote.mockResolvedValue(rule(to));
+    ['staging', 'Set live', 'live'],
+    ['live', 'Start alerting', 'alerting'],
+  ] as const)(
+    'promotes %s with an expected-mode guard and reports returned %s mode',
+    async (from, btnLabel, to) => {
+      mock.mode = from;
+      mock.promote.mockResolvedValue(rule(to));
+      renderMatches();
+
+      fireEvent.click(screen.getByRole('button', { name: btnLabel }));
+
+      await waitFor(() =>
+        expect(mock.promote).toHaveBeenCalledWith({ id: 'rule_one', expectedMode: from }),
+      );
+      expect(mock.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: `Rule mode: ${to}` }),
+      );
+    },
+  );
+
+  it('demotes alerting via Stop alerting', async () => {
+    mock.mode = 'alerting';
+    mock.demote.mockResolvedValue(rule('live'));
     renderMatches();
 
-    fireEvent.click(screen.getByRole('button', { name: `transition from ${from}` }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop alerting' }));
 
     await waitFor(() =>
-      expect(mock.promote).toHaveBeenCalledWith({ id: 'rule_one', expectedMode: from }),
+      expect(mock.demote).toHaveBeenCalledWith({ id: 'rule_one', expectedMode: 'alerting' }),
     );
-    expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({ title: `Rule mode: ${to}` }));
   });
 
   it('disables the lifecycle action while the guarded request is pending', () => {
     mock.lifecyclePending = true;
     renderMatches();
-    expect((screen.getByRole('button', { name: 'transition from staging' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'Set live' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });

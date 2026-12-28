@@ -538,10 +538,14 @@ const logSourcesFlow = {
       const api = await c.api.post('/api/log-sources/test-vrl', { vrl_code: '. = parse_json!(.message)', sample_log: '{"message":"{\\"a\\":1}"}', extension_vrl: null });
       c.must(api.status === 200, `test-vrl API -> ${api.status} ${j(api.body)}`);
       await ui.goto(c, `/ingestion/log-sources/${id}?tab=vrl`);
-      await ui.click(c, { role: 'tab', name: 'Test events' }).catch(() => ui.click(c, { role: 'button', name: 'Test events' }));
-      await ui.fill(c, { placeholder: 'Paste 1+ raw events, one per line. Cmd/Ctrl+Enter to run.' }, '{"message":"hello"}');
+      await ui.click(c, { testid: 'parser-panel-tab-events' });
+      if (!await ui.count(c, { testid: 'parser-paste-textarea' })) {
+        await ui.click(c, { testid: 'parser-source-select' });
+        await ui.click(c, { role: 'option', name: 'Paste raw logs', exact: true });
+      }
+      await ui.fill(c, { testid: 'parser-paste-textarea' }, '{"message":"hello"}');
       const t0 = now();
-      await ui.click(c, { role: 'button', name: 'Test', exact: true });
+      await ui.click(c, { testid: 'parser-paste-test-btn' });
       const r = await ui.req(c, 'POST', /^\/api\/log-sources\/(test-vrl|[^/]+\/test.*)$/, t0);
       c.must(r.status === 200, `UI test -> ${r.status}`);
     });

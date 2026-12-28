@@ -8,14 +8,18 @@
  * the QueryBlock footer. Polls every 3s while there's an active job, 15s
  * otherwise.
  */
-import { useEffect } from 'react';
+import { useRef, type SVGProps } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { X, CircleCheck, XCircle, Clock, Play } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { api } from '@/lib/api';
 import type { SearchJobSummary } from '@/lib/api';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { useReturnFocus } from '@/hooks/use-return-focus';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
+import { Kbd } from '@/components/ui/kbd';
 
 interface SearchJobsModalProps {
   open: boolean;
@@ -24,13 +28,17 @@ interface SearchJobsModalProps {
   onCancelJob?: (jobId: string) => void;
 }
 
+function TailLoadingIcon(props: SVGProps<SVGSVGElement>) {
+  return <LoadingIcon variant="tail" {...props} />;
+}
+
 const STATUS_META: Record<
   string,
-  { label: string; icon: typeof Clock; color: string }
+  { label: string; icon: React.ComponentType<SVGProps<SVGSVGElement>>; color: string }
 > = {
-  queued: { label: 'Queued', icon: Clock, color: 'text-amber-400' },
-  running: { label: 'Running', icon: LoadingIcon, color: 'text-primary' },
-  completed: { label: 'Done', icon: CircleCheck, color: 'text-emerald-400' },
+  queued: { label: 'Queued', icon: Clock, color: 'text-warning' },
+  running: { label: 'Running', icon: TailLoadingIcon, color: 'text-primary' },
+  completed: { label: 'Done', icon: CircleCheck, color: 'text-success' },
   failed: { label: 'Failed', icon: XCircle, color: 'text-destructive' },
   cancelled: { label: 'Cancelled', icon: X, color: 'text-muted-foreground' },
 };
@@ -85,28 +93,32 @@ function JobRow({
         <span className="font-mono text-[9.5px] text-muted-foreground/70 tabular-nums flex-1 truncate">
           {job.job_id}
         </span>
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+        <div className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
           {onLoadJob && (job.status === 'completed' || (job.durable && isActive)) && (
-            <button
+            <Button
               type="button"
               onClick={() => onLoadJob(job.job_id)}
-              className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:text-foreground"
               title={job.status === 'completed' ? 'Load results' : 'Attach to running search'}
               aria-label={job.status === 'completed' ? 'Load job results' : 'Attach to running search'}
             >
               <Play className="w-[11px] h-[11px]" />
-            </button>
+            </Button>
           )}
           {onCancelJob && isActive && (
-            <button
+            <Button
               type="button"
               onClick={() => onCancelJob(job.job_id)}
-              className="p-1 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
               title="Cancel job"
               aria-label="Cancel job"
             >
               <X className="w-[11px] h-[11px]" />
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -126,48 +138,44 @@ export function SearchJobsModal({ open, onOpenChange, onLoadJob, onCancelJob }: 
     },
   });
 
-  // Close on Escape
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onOpenChange(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onOpenChange]);
-
-  if (!open) return null;
+  // Not the glossary term in the title: focusing it opens its tooltip, which
+  // then takes the first Escape.
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const returnFocus = useReturnFocus(() => closeRef.current);
 
   const active = jobs.filter(j => j.status === 'queued' || j.status === 'running');
   const recent = jobs.filter(j => j.status !== 'queued' && j.status !== 'running').slice(0, 10);
 
   return (
-    <div
-      className="fixed inset-0 z-[100] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-[2px]"
-      onClick={() => onOpenChange(false)}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-[520px] max-w-[92%] max-h-[70vh] bg-card border border-border rounded-xl shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden flex flex-col"
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        data-testid="search-jobs-dialog"
+        hideClose
+        className="flex max-h-[70vh] max-w-[520px] flex-col gap-0 overflow-hidden p-0"
+        {...returnFocus}
       >
         {/* Header */}
         <div className="px-4 py-3 border-b border-border flex items-center gap-2">
-          <div className="font-mono text-[10px] tracking-[0.16em] uppercase text-muted-foreground font-semibold">
+          <DialogTitle className="font-mono text-[10px] font-semibold uppercase leading-normal tracking-[0.16em] text-muted-foreground">
             <Term id="search-job">Search jobs</Term>
-          </div>
+          </DialogTitle>
+          <DialogDescription className="sr-only">Searches running now and the last few that finished.</DialogDescription>
           {active.length > 0 && (
             <span className="rounded-sm bg-primary/15 text-primary text-[9.5px] px-1 font-semibold tabular-nums">
               {active.length} active
             </span>
           )}
-          <button
+          <Button
+            ref={closeRef}
             type="button"
             onClick={() => onOpenChange(false)}
-            className="ml-auto w-6 h-6 flex items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors"
+            variant="ghost"
+            size="icon-xs"
+            className="ml-auto text-muted-foreground hover:text-foreground"
             aria-label="Close"
           >
             <X className="w-3.5 h-3.5" />
-          </button>
+          </Button>
         </div>
 
         {/* Body */}
@@ -207,10 +215,10 @@ export function SearchJobsModal({ open, onOpenChange, onLoadJob, onCancelJob }: 
         <div className="border-t border-border px-3 py-2 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
           <span>Polls every 3s while active · 15s idle</span>
           <span className="inline-flex items-center gap-1">
-            <kbd className="px-1 rounded border border-border bg-foreground/5">esc</kbd> close
+            <Kbd>esc</Kbd> close
           </span>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

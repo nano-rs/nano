@@ -28,7 +28,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::ingest::forge_bridge::sanitize_tenant_dir;
 use crate::ingest::registry::{
-    compile_vrl, is_privileged_internal_source_type, CompileFailure, ParserRegistry,
+    compile_vrl_program, is_privileged_internal_source_type, CompileFailure, ParserRegistry,
 };
 use crate::ingest::server::{internal_unauthorized_response, ServerState};
 
@@ -492,7 +492,7 @@ impl PipelineControlStore {
 
         // Compile BEFORE acquiring per-key lock or mutating disk/registry so invalid VRL leaves
         // existing pipelines 100% untouched.
-        let compiled = compile_vrl(&req.vrl_source).map_err(|err| {
+        let compiled = compile_vrl_program(&req.vrl_source).map_err(|err| {
             PipelineControlError::BadRequest(format!("pipeline VRL compile failed: {err}"))
         })?;
 
@@ -627,7 +627,7 @@ impl PipelineControlStore {
             })?;
         }
 
-        let generation = match registry.hot_swap_pipeline_parser(
+        let generation = match registry.hot_swap_pipeline_compiled_parser(
             &tenant_id,
             &name,
             compiled,
@@ -1007,7 +1007,7 @@ impl PipelineControlStore {
             } else {
                 doc.ocsf_version.trim().to_string()
             };
-            let program = match compile_vrl(&doc.vrl_source) {
+            let program = match compile_vrl_program(&doc.vrl_source) {
                 Ok(p) => p,
                 Err(err) => {
                     failures.push(CompileFailure {
@@ -1049,7 +1049,7 @@ impl PipelineControlStore {
                 }
             };
             let vrl_sha256 = sha256_hex(doc.vrl_source.as_bytes());
-            if let Err(err) = registry.hot_swap_pipeline_parser(
+            if let Err(err) = registry.hot_swap_pipeline_compiled_parser(
                 &tenant_id,
                 &name,
                 program,

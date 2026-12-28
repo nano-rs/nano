@@ -61,14 +61,14 @@ export function InProgressSetups() {
   };
 
   return (
-    <div className="border-b border-border px-4 py-3" data-testid="in-progress-setups">
+    <div className="pt-2 pb-4" data-testid="in-progress-setups">
       <SectionLabel as="div" className="mb-1.5">In progress</SectionLabel>
-      <ul className="divide-y divide-border rounded-md border border-border">
+      <ul className="divide-y divide-border/60 border-y border-border">
         {own.map((s) => (
-          <li key={s.id} className="flex items-center gap-3 px-3 h-7 text-[12px]" data-testid="in-progress-own">
-            <span className="font-mono text-foreground truncate min-w-0 flex-1">{s.title || 'Untitled source'}</span>
-            <span className="text-[10.5px] text-muted-foreground whitespace-nowrap">Stopped on {STAGE_LABEL[s.step] ?? s.step}</span>
-            <span className="text-[10.5px] font-mono text-muted-foreground whitespace-nowrap">{formatRelativeCompact(s.updated_at)}</span>
+          <li key={s.id} className="flex items-center gap-4 h-8 text-[12px]" data-testid="in-progress-own">
+            <span className="font-mono text-foreground truncate min-w-0">{s.title || 'Untitled source'}</span>
+            <span className="text-[11px] text-muted-foreground whitespace-nowrap">Stopped on {STAGE_LABEL[s.step] ?? s.step}</span>
+            <span className="text-[11px] font-mono text-muted-foreground whitespace-nowrap">{formatRelativeCompact(s.updated_at)}</span>
             {canFinishEarly && (
               <Link to={resumeHref(s)} className="text-[11.5px] text-primary hover:underline whitespace-nowrap">
                 Finish setup →
@@ -82,11 +82,11 @@ export function InProgressSetups() {
           </li>
         ))}
         {others.map((s) => (
-          <li key={s.id} className="flex items-center gap-3 px-3 h-7 text-[12px]" data-testid="in-progress-other">
-            <span className="font-mono text-foreground truncate min-w-0 flex-1">{s.log_source_name || s.title || 'Untitled source'}</span>
-            <span className="text-[10.5px] text-muted-foreground whitespace-nowrap">{s.user_name ?? 'Another user'}</span>
-            <span className="text-[10.5px] text-muted-foreground whitespace-nowrap">Stopped on {STAGE_LABEL[s.step] ?? s.step}</span>
-            <span className="text-[10.5px] font-mono text-muted-foreground whitespace-nowrap">{formatRelativeCompact(s.updated_at)}</span>
+          <li key={s.id} className="flex items-center gap-4 h-8 text-[12px]" data-testid="in-progress-other">
+            <span className="font-mono text-foreground truncate min-w-0">{s.log_source_name || s.title || 'Untitled source'}</span>
+            <span className="text-[11px] text-muted-foreground whitespace-nowrap">{s.user_name ?? 'Another user'}</span>
+            <span className="text-[11px] text-muted-foreground whitespace-nowrap">Stopped on {STAGE_LABEL[s.step] ?? s.step}</span>
+            <span className="text-[11px] font-mono text-muted-foreground whitespace-nowrap">{formatRelativeCompact(s.updated_at)}</span>
             <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => setToDiscard(s)}>
               Discard
             </Button>

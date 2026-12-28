@@ -4,7 +4,7 @@
 //! burns CPU, is stopped by the worker's bounds and this (parent) process
 //! carries on serving tests.
 
-use nanosiem_core::parsers::{
+use nanosiem_parsers::parsers::{
     test_sandbox::{
         register_worker_executable, run_with_executable, Outcome, ParserTestJob,
         ParserTestSandboxError, Work, WORKER_ARGUMENT,

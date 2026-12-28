@@ -48,7 +48,6 @@ export interface RepoView {
   name: string;
   url: string;
   branch: string;
-  visibility: 'public' | 'private';
   total: number;
   counts: {
     available: number;
@@ -84,7 +83,7 @@ export function deriveSlug(repo: RuleRepository): { slug: string; org: string; n
 }
 
 function shortSha(sha: string | null | undefined): string {
-  return (sha || '').slice(0, 7) || '—';
+  return (sha || '').slice(0, 7) || '-';
 }
 
 function formatRelative(ts: string | null | undefined, nowMs = Date.now()): string {
@@ -109,9 +108,9 @@ function cadenceFromHours(hours: number | null | undefined): RepoView['autoSync'
 }
 
 function nextSyncIn(repo: RuleRepository, nowMs = Date.now()): string {
-  if (!repo.auto_sync_enabled || !repo.last_synced_at) return '—';
+  if (!repo.auto_sync_enabled || !repo.last_synced_at) return '-';
   const last = Date.parse(repo.last_synced_at);
-  if (Number.isNaN(last)) return '—';
+  if (Number.isNaN(last)) return '-';
   const next = last + (repo.sync_interval_hours || 1) * 3600 * 1000;
   const diff = Math.max(0, next - nowMs);
   const min = Math.floor(diff / 60000);
@@ -151,9 +150,6 @@ export function buildRepoView(
     name,
     url: repo.url,
     branch: repo.branch || 'main',
-    // The API doesn't surface visibility yet; private GitHub URLs are still
-    // treated as public from the UI's POV until that lands.
-    visibility: 'public',
     total: repo.rule_count || rules.length,
     counts: {
       available,
@@ -196,7 +192,7 @@ export function buildRuleView(
         ? 'DRIFT'
         : 'IMPORTED'
       : 'AVAILABLE';
-  const source = rule.requires_source_types?.[0] || '—';
+  const source = rule.requires_source_types?.[0] || '-';
   const mitre: string[] = [
     ...(rule.mitre_techniques || []),
     ...(rule.mitre_tactics || []),
@@ -205,7 +201,7 @@ export function buildRuleView(
   return {
     id: rule.id,
     name,
-    desc: rule.description?.trim() || '—',
+    desc: rule.description?.trim() || '',
     path: rule.file_path,
     status,
     severity: normalizeSeverity(rule.severity),
@@ -258,7 +254,7 @@ export function categoryCounts(rules: RepoRuleView[]): CategoryCount[] {
   return [
     { id: 'all', label: 'All', count: rules.length },
     { id: 'new', label: 'New', count: byStatus('NEW') },
-    { id: 'updated', label: 'Updates', count: byStatus('UPDATED') },
+    { id: 'updated', label: 'Updated', count: byStatus('UPDATED') },
     { id: 'imported', label: 'Imported', count: byStatus('IMPORTED') },
     { id: 'drift', label: 'Drift', count: byStatus('DRIFT') },
     { id: 'deleted', label: 'Removed', count: byStatus('DELETED') },

@@ -247,9 +247,9 @@ parser_vrl: |
       # ---- source endpoint ----
       src_ip = string(p.actor_ip) ?? ""
       src_ep = {}
-      if src_ip != "" { src_ep = set!(src_ep, ["ip"], downcase(src_ip)) }
+      if src_ip != "" { src_ep.ip = downcase(src_ip) }
       cc = string(actor_loc.country_code) ?? ""
-      if cc != "" { src_ep = set!(src_ep, ["location"], { "country": cc }) }
+      if cc != "" { src_ep.location = { "country": cc } }
       if length(src_ep) == 0 { src_ep = { "hostname": "unknown" } }
       ocsf.src_endpoint = src_ep
 
@@ -289,11 +289,8 @@ parser_vrl: |
           "oauth_application_id": to_string(p.oauth_application_id) ?? "",
           "geo_country": cc
       }
-      unmapped = {}
-      for_each(cand) -> |k, v| {
-          if v != "" { unmapped = set!(unmapped, [k], v) }
-      }
-      if is_boolean(p.repository_public) { unmapped = set!(unmapped, ["repository_public"], bool!(p.repository_public)) }
+      unmapped = compact(cand, null: false, array: false, object: false, string: true)
+      if is_boolean(p.repository_public) { unmapped.repository_public = bool!(p.repository_public) }
       if length(unmapped) > 0 { ocsf.unmapped = unmapped }
 
       . = ocsf

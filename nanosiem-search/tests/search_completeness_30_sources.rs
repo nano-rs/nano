@@ -1725,7 +1725,6 @@ const BASELINE_BARE_UNMAPPED_COLLISIONS: &[(&str, &str)] = &[
     ("microsoft_365", "object_id"),
     ("microsoft_365", "record_type"),
     ("microsoft_365", "user_type"),
-    ("nano-platform-api", "service_name"),
     ("nano_operational", "service_name"),
     ("nano_operational", "source"),
     ("nano_operational", "trace_id"),

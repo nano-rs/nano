@@ -6,7 +6,9 @@ import {
   extractTestEventTime,
   formatTestValue,
   formatUtc,
+  formatUtcRange,
   getFieldValue,
+  groupTestEvents,
 } from './test-drawer-format';
 
 describe('buildPreviewKeys', () => {
@@ -181,9 +183,104 @@ describe('expandTestDetailEntries', () => {
       false,
     );
     expect(udm.flat).toEqual([]);
+    expect(udm.ocsfFlat).toEqual([]);
+    expect(udm.unmappedFlat).toEqual([]);
     expect(udm.nested).toEqual([
       ['event', { code: 1 }],
       ['ext', { raw: 'x' }],
+    ]);
+  });
+
+  it('cleanly separates OCSF fields from unmapped.* vendor fields while preserving flat order', () => {
+    const { flat, ocsfFlat, unmappedFlat, nested } = expandTestDetailEntries(
+      [
+        ['actor.user.name', 'dan@nano.rs'],
+        ['class_uid', 6003],
+        ['api.operation', 'dns_record_delete'],
+        [
+          'unmapped',
+          {
+            newValue: { proxied: true, ttl: 1 },
+            oldValue: { proxied: false, ttl: 300 },
+          },
+        ],
+      ],
+      true,
+    );
+
+    expect(ocsfFlat).toEqual([
+      ['actor.user.name', 'dan@nano.rs'],
+      ['api.operation', 'dns_record_delete'],
+      ['class_uid', 6003],
+    ]);
+    expect(unmappedFlat).toEqual([
+      ['unmapped.newValue.proxied', true],
+      ['unmapped.newValue.ttl', 1],
+      ['unmapped.oldValue.proxied', false],
+      ['unmapped.oldValue.ttl', 300],
+    ]);
+    expect(flat).toEqual([...ocsfFlat, ...unmappedFlat]);
+    expect(nested).toEqual([]);
+  });
+});
+
+describe('groupTestEvents', () => {
+  it('groups events by primary entity and sorts by count desc then latest time desc', () => {
+    const events: Record<string, unknown>[] = [
+      {
+        time: 1764892800000,
+        'actor.user.name': 'bob@corp.io',
+        activity_name: 'zone_delete',
+      },
+      {
+        time: 1764892860000,
+        'actor.user.name': 'alice@corp.io',
+        activity_name: 'token_revoke',
+      },
+      {
+        time: 1764892920000,
+        'actor.user.name': 'alice@corp.io',
+        activity_name: 'dns_record_delete',
+      },
+      {
+        time: 1764892980000,
+        'actor.user.name': 'carol@corp.io',
+        activity_name: 'policy_delete',
+      },
+    ];
+
+    const groups = groupTestEvents(events);
+    expect(groups.map((g) => [g.entity.label, g.count])).toEqual([
+      ['alice@corp.io', 2],
+      ['carol@corp.io', 1],
+      ['bob@corp.io', 1],
+    ]);
+    expect(groups[0].items.map((item) => item.index)).toEqual([1, 2]);
+    expect(groups[0].actionSummary).toBe('token_revoke, dns_record_delete');
+    expect(formatUtcRange(groups[0].earliestTime, groups[0].latestTime)).toBe(
+      '2025-12-05 00:01:00 – 00:02:00 UTC',
+    );
+  });
+
+  it('derives clean group headers for aggregate rows without standard entity columns', () => {
+    const groups = groupTestEvents([
+      { 'api.operation': 'zone_delete', count: 14 },
+      { 'api.operation': 'token_revoke', count: 3 },
+    ]);
+    expect(groups.map((g) => [g.groupField, g.entity.label])).toEqual([
+      ['api.operation', 'token_revoke'],
+      ['api.operation', 'zone_delete'],
+    ]);
+  });
+
+  it('supports aliased aggregate measures like stats count as failures by <field>', () => {
+    const groups = groupTestEvents([
+      { 'api.operation': 'zone_delete', failures: 14 },
+      { 'api.operation': 'token_revoke', failures: '3' },
+    ]);
+    expect(groups.map((g) => [g.groupField, g.entity.label])).toEqual([
+      ['api.operation', 'token_revoke'],
+      ['api.operation', 'zone_delete'],
     ]);
   });
 });

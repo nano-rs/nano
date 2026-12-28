@@ -21,6 +21,12 @@ interface RankedBarChartProps {
   fieldsCollapsed?: boolean;
   fieldsCount?: number;
   onExpandFields?: () => void;
+  /** Bar orientation (default: 'horizontal'). */
+  orientation?: 'horizontal' | 'vertical';
+  /** Whether to show percentage readouts (default: true). */
+  showPercent?: boolean;
+  /** Initial expanded state for the backing table (default: true on Search, false in compact dashboard panels). */
+  defaultTableOpen?: boolean;
 }
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -44,26 +50,22 @@ function niceStep(v: number): number {
   return n * mag;
 }
 
-/** Brightest at rank 0, darker toward last. Keeps brand hue. */
+/** Theme-aware ramp: brightest brand accent at rank 0, stepping down toward muted. */
 function topColor(rank: number, n: number): string {
   const denom = Math.max(1, n - 1);
   const t = rank / denom;
-  const L = 72 - t * 22;
-  const C = 0.14 - t * 0.05;
-  const H = 202 - t * 4;
-  return `oklch(${L.toFixed(1)}% ${C.toFixed(3)} ${H.toFixed(0)})`;
+  const weight = Math.round(100 - t * 48);
+  return `color-mix(in srgb, var(--primary) ${weight}%, var(--muted-foreground))`;
 }
-/** Warm red signal at rank 0 (rarest), fading toward muted. */
+/** Theme-aware rare signal ramp: strongest destructive accent at rank 0, fading toward muted. */
 function rareColor(rank: number, n: number): string {
   const denom = Math.max(1, n - 1);
   const t = rank / denom;
-  const L = 64 + t * 10;
-  const C = 0.18 - t * 0.12;
-  const H = 25 + t * 10;
-  return `oklch(${L.toFixed(1)}% ${C.toFixed(3)} ${H.toFixed(0)})`;
+  const weight = Math.round(100 - t * 48);
+  return `color-mix(in srgb, var(--destructive) ${weight}%, var(--muted-foreground))`;
 }
 
-const RARE_ACCENT = 'oklch(60% 0.18 25)';
+const RARE_ACCENT = 'var(--destructive)';
 
 type Kind = 'top' | 'rare';
 
@@ -94,6 +96,7 @@ interface Transformed {
   countKey: string | null;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components -- pure transform exported for CSV & unit tests
 export function transform(results: SearchResult[]): Transformed {
   if (!results.length) return { rows: [], labelKeys: [], max: 0, countKey: null };
 
@@ -148,6 +151,7 @@ export function transform(results: SearchResult[]): Transformed {
  * The top/rare table as CSV (NAN-5699): the label column(s), the count, and
  * the percent the table shows (of the values returned), in ranked order.
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure CSV serializer exported for tests
 export function rankedCsv({ rows, labelKeys, countKey }: Pick<Transformed, 'rows' | 'labelKeys' | 'countKey'>): string {
   const header = [...labelKeys, countKey ?? 'count', 'percent'];
   const body = rows.map((r) => [...r.parts, r.count, Number(r.pct.toFixed(2))]);
@@ -156,20 +160,34 @@ export function rankedCsv({ rows, labelKeys, countKey }: Pick<Transformed, 'rows
 
 // ───────────────────────────── bars ─────────────────────────────────
 
-const GRID_COLS = '28px minmax(120px, 280px) 1fr';
+function buildRowFilters(labelKeys: string[], parts: string[]): Record<string, unknown> {
+  const filters: Record<string, unknown> = {};
+  labelKeys.forEach((k, i) => {
+    filters[k] = parts[i];
+  });
+  return filters;
+}
 
 function BarChart({
   rows,
+  labelKeys,
   kind,
   hoverRank,
   setHoverRank,
   colorFor,
+  orientation,
+  showPercent,
+  onDrilldown,
 }: {
   rows: Row[];
+  labelKeys: string[];
   kind: Kind;
   hoverRank: number | null;
   setHoverRank: (r: number | null) => void;
   colorFor: (rank: number) => string;
+  orientation: 'horizontal' | 'vertical';
+  showPercent: boolean;
+  onDrilldown?: (filters: Record<string, unknown>) => void;
 }) {
   const max = rows.reduce((m, r) => Math.max(m, r.count), 0);
   const tickStep = niceStep(max / 4);
@@ -177,9 +195,81 @@ function BarChart({
   for (let v = 0; v <= max; v += tickStep) ticks.push(v);
   if (ticks.length && ticks[ticks.length - 1] < max) ticks.push(max);
 
+  const handleRowActivate = (r: Row) => {
+    if (!onDrilldown || !labelKeys.length) return;
+    if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
+    onDrilldown(buildRowFilters(labelKeys, r.parts));
+  };
+
+  if (orientation === 'vertical') {
+    return (
+      <div className="min-h-0 overflow-auto">
+        <div className="px-3 py-2.5 h-full flex flex-col justify-end min-h-[150px]">
+          <div className="flex-1 flex items-end gap-2 min-h-[110px]">
+            {rows.map((r) => {
+              const isHover = hoverRank === r.rank;
+              const clr = colorFor(r.rank);
+              const pctHeight = max > 0 ? Math.max(2, (r.count / max) * 100) : 0;
+              return (
+                <div
+                  key={r.rank}
+                  role={onDrilldown ? 'button' : undefined}
+                  tabIndex={onDrilldown ? 0 : undefined}
+                  data-testid={`ranked-bar-item-${r.rank}`}
+                  onMouseEnter={() => setHoverRank(r.rank)}
+                  onMouseLeave={() => setHoverRank(null)}
+                  onClick={() => handleRowActivate(r)}
+                  onKeyDown={(e) => {
+                    if (onDrilldown && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      handleRowActivate(r);
+                    }
+                  }}
+                  className={cn(
+                    'flex-1 min-w-[44px] h-full flex flex-col items-center justify-end gap-1 rounded-sm px-1 py-0.5 transition-colors',
+                    onDrilldown && 'cursor-pointer',
+                    isHover ? 'bg-primary/8' : hoverRank !== null && 'opacity-60',
+                  )}
+                  title={`${r.composite}: ${r.count.toLocaleString()}${showPercent ? ` (${r.pct < 0.1 ? '<0.1%' : `${r.pct.toFixed(1)}%`})` : ''}`}
+                >
+                  <span
+                    className="font-mono text-[10.5px] tabular-nums font-semibold whitespace-nowrap"
+                    style={{ color: isHover ? 'var(--primary)' : 'var(--foreground)' }}
+                  >
+                    {formatNum(r.count)}
+                  </span>
+                  {showPercent && (
+                    <span className="font-mono text-[9.5px] text-muted-foreground tabular-nums whitespace-nowrap">
+                      {r.pct < 0.1 ? '<0.1%' : `${r.pct.toFixed(1)}%`}
+                    </span>
+                  )}
+                  <div className="w-full flex-1 flex items-end justify-center min-h-[40px]">
+                    <div
+                      className="w-full max-w-[36px] rounded-t-[3px] transition-[height]"
+                      style={{ height: `${pctHeight}%`, background: clr, minHeight: 2 }}
+                    />
+                  </div>
+                  <span className="w-full font-mono text-[10.5px] text-foreground text-center truncate">
+                    {r.composite}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Dedicated 4th column for count + optional % ensures a 100%-width rank-0 bar
+  // never pushes the numeric readout past the panel edge, even on narrow w=4 cards.
+  const gridCols = showPercent
+    ? '22px minmax(80px, 200px) minmax(50px, 1fr) 92px'
+    : '22px minmax(80px, 200px) minmax(50px, 1fr) 52px';
+
   return (
     <div className="min-h-0 overflow-auto">
-      <div className="px-4 py-3">
+      <div className="px-3 py-2">
         <div className="flex flex-col">
           {rows.map((r) => {
             const isHover = hoverRank === r.rank;
@@ -188,63 +278,79 @@ function BarChart({
             return (
               <div
                 key={r.rank}
+                role={onDrilldown ? 'button' : undefined}
+                tabIndex={onDrilldown ? 0 : undefined}
+                data-testid={`ranked-bar-item-${r.rank}`}
                 onMouseEnter={() => setHoverRank(r.rank)}
                 onMouseLeave={() => setHoverRank(null)}
+                onClick={() => handleRowActivate(r)}
+                onKeyDown={(e) => {
+                  if (onDrilldown && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    handleRowActivate(r);
+                  }
+                }}
                 className={cn(
-                  'grid items-center gap-4 h-[24px] rounded-sm px-1 transition-colors',
+                  'grid items-center gap-2.5 h-[24px] rounded-sm px-1 transition-colors',
+                  onDrilldown && 'cursor-pointer',
                   isHover ? 'bg-primary/8' : hoverRank !== null && 'opacity-60',
                 )}
-                style={{ gridTemplateColumns: GRID_COLS }}
+                style={{ gridTemplateColumns: gridCols }}
               >
-                <span className="font-mono text-[9.5px] text-muted-foreground/70 tabular-nums text-right">
+                <span className="font-mono text-[10px] text-muted-foreground tabular-nums text-right">
                   {String(r.rank + 1).padStart(2, '0')}
                 </span>
                 <span
-                  className="font-mono text-[11.5px] text-foreground text-right truncate"
+                  className="font-mono text-[11.5px] text-foreground text-left truncate"
                   title={r.composite}
                 >
                   {r.composite}
                 </span>
-                <div className="relative h-full flex items-center">
+                <div className="relative h-full min-w-0 flex items-center">
                   <div
                     className="h-[11px] rounded-[3px] transition-[width]"
                     style={{ width: `${pctWidth}%`, background: clr, minWidth: 2 }}
                   />
+                </div>
+                <div className="flex items-center justify-end gap-1.5 min-w-0">
                   <span
-                    className="font-mono text-[11px] tabular-nums font-semibold pl-2 whitespace-nowrap"
+                    className="font-mono text-[11px] tabular-nums font-semibold whitespace-nowrap"
                     style={{ color: isHover ? 'var(--primary)' : 'var(--foreground)' }}
                   >
                     {formatNum(r.count)}
                   </span>
-                  <span className="font-mono text-[9.5px] text-muted-foreground/70 tabular-nums pl-1.5 whitespace-nowrap">
-                    {r.pct < 0.1 ? '<0.1%' : r.pct.toFixed(1) + '%'}
-                  </span>
+                  {showPercent && (
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums whitespace-nowrap">
+                      {r.pct < 0.1 ? '<0.1%' : `${r.pct.toFixed(1)}%`}
+                    </span>
+                  )}
                 </div>
               </div>
             );
           })}
         </div>
 
-        {/* X axis */}
+        {/* X axis aligned directly with the bar track column */}
         <div
-          className="grid items-center gap-4 mt-2 pt-1.5 border-t border-border/60"
-          style={{ gridTemplateColumns: GRID_COLS }}
+          className="grid items-center gap-2.5 mt-1.5 pt-1.5 border-t border-border/60 px-1"
+          style={{ gridTemplateColumns: gridCols }}
         >
           <span />
-          <span className="font-mono text-[9px] text-muted-foreground/70 text-right uppercase tracking-[0.14em]">
+          <span className="font-mono text-[10px] text-muted-foreground text-left">
             {kind === 'rare' ? '← rarer' : 'count →'}
           </span>
-          <div className="relative h-[14px]">
+          <div className="relative h-[14px] min-w-0">
             {ticks.map((t, i) => (
               <span
                 key={i}
-                className="absolute -translate-x-1/2 font-mono text-[9px] text-muted-foreground/70 tabular-nums top-0"
+                className="absolute -translate-x-1/2 font-mono text-[9.5px] text-muted-foreground tabular-nums top-0"
                 style={{ left: `${max > 0 ? (t / max) * 100 : 0}%`, display: t === 0 ? 'none' : undefined }}
               >
                 {formatNum(t)}
               </span>
             ))}
           </div>
+          <span />
         </div>
       </div>
     </div>
@@ -262,6 +368,8 @@ function RankedTable({
   onDrilldown,
   knownSchemaFields,
   isOcsf,
+  showPercent,
+  compact,
 }: {
   rows: Row[];
   labelKeys: string[];
@@ -271,16 +379,23 @@ function RankedTable({
   onDrilldown?: (filters: Record<string, unknown>) => void;
   knownSchemaFields?: ReadonlySet<string>;
   isOcsf: boolean;
+  showPercent: boolean;
+  compact: boolean;
 }) {
   const max = rows.reduce((m, r) => Math.max(m, r.count), 0);
   return (
-    <div className="border-t border-border max-h-[60vh] min-h-[240px] overflow-auto bg-muted/20">
+    <div
+      className={cn(
+        'border-t border-border overflow-auto bg-muted/20',
+        compact ? 'max-h-[45%] min-h-[80px]' : 'max-h-[60vh] min-h-[160px]',
+      )}
+    >
       <table className="w-full font-mono text-[11px] border-collapse">
         <thead className="sticky top-0 z-10 bg-card">
           <tr className="border-b border-border text-muted-foreground">
-            <th className="py-2 px-3 text-right font-semibold uppercase tracking-[0.12em] text-[10px] w-[44px]">#</th>
+            <th className="py-1.5 px-2.5 text-right font-medium text-[11px] w-[40px]">#</th>
             {labelKeys.map((f) => (
-              <th key={f} className="py-2 px-3 text-left font-semibold uppercase tracking-[0.12em] text-[10px]">
+              <th key={f} className="py-1.5 px-2.5 text-left font-medium text-[11px]">
                 <div className="flex items-center min-w-0">
                   <FieldName
                     name={f}
@@ -292,9 +407,11 @@ function RankedTable({
                 </div>
               </th>
             ))}
-            <th className="py-2 px-3 text-right font-semibold uppercase tracking-[0.12em] text-[10px] w-[80px]">Count</th>
-            <th className="py-2 px-3 text-right font-semibold uppercase tracking-[0.12em] text-[10px] w-[64px]">%</th>
-            <th className="py-2 px-3 text-left font-semibold uppercase tracking-[0.12em] text-[10px] w-[28%]">Share</th>
+            <th className="py-1.5 px-2.5 text-right font-medium text-[11px] w-[76px]">Count</th>
+            {showPercent && (
+              <th className="py-1.5 px-2.5 text-right font-medium text-[11px] w-[60px]">%</th>
+            )}
+            <th className="py-1.5 px-2.5 text-left font-medium text-[11px] w-[26%]">Share</th>
           </tr>
         </thead>
         <tbody>
@@ -307,10 +424,9 @@ function RankedTable({
                 onMouseEnter={() => setHoverRank(r.rank)}
                 onMouseLeave={() => setHoverRank(null)}
                 onClick={() => {
+                  if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
                   if (onDrilldown && labelKeys.length) {
-                    const filters: Record<string, unknown> = {};
-                    labelKeys.forEach((k, i) => { filters[k] = r.parts[i]; });
-                    onDrilldown(filters);
+                    onDrilldown(buildRowFilters(labelKeys, r.parts));
                   }
                 }}
                 className={cn(
@@ -319,11 +435,11 @@ function RankedTable({
                   isHover ? 'bg-primary/8' : 'hover:bg-foreground/[0.03]',
                 )}
               >
-                <td className="py-1.5 px-3 text-right text-muted-foreground tabular-nums">
+                <td className="py-1 px-2.5 text-right text-muted-foreground tabular-nums">
                   {String(r.rank + 1).padStart(2, '0')}
                 </td>
                 {r.parts.map((p, i) => (
-                  <td key={i} className="py-1.5 px-3 text-foreground truncate max-w-[220px]">
+                  <td key={i} className="py-1 px-2.5 text-foreground truncate max-w-[220px]">
                     {i === 0 && (
                       <span
                         className="inline-block w-1.5 h-1.5 rounded-full mr-2 align-middle"
@@ -333,13 +449,15 @@ function RankedTable({
                     {p}
                   </td>
                 ))}
-                <td className="py-1.5 px-3 text-right text-foreground tabular-nums font-semibold">
+                <td className="py-1 px-2.5 text-right text-foreground tabular-nums font-semibold">
                   {formatNum(r.count)}
                 </td>
-                <td className="py-1.5 px-3 text-right text-foreground/85 tabular-nums">
-                  {r.pct < 0.1 ? '<0.1%' : r.pct.toFixed(1) + '%'}
-                </td>
-                <td className="py-1.5 px-3">
+                {showPercent && (
+                  <td className="py-1 px-2.5 text-right text-foreground/85 tabular-nums">
+                    {r.pct < 0.1 ? '<0.1%' : r.pct.toFixed(1) + '%'}
+                  </td>
+                )}
+                <td className="py-1 px-2.5">
                   <div className="h-1.5 rounded-full bg-foreground/10 overflow-hidden">
                     <div
                       className="h-full rounded-full"
@@ -365,6 +483,9 @@ export function RankedBarChart({
   fieldsCollapsed,
   fieldsCount,
   onExpandFields,
+  orientation = 'horizontal',
+  showPercent = true,
+  defaultTableOpen = true,
 }: RankedBarChartProps) {
   const isOcsf = useIsOcsfOptional();
   const knownSchemaFields = useKnownSchemaFieldsOptional();
@@ -376,8 +497,7 @@ export function RankedBarChart({
   const limit = parseLimit(query);
 
   const [hoverRank, setHoverRank] = React.useState<number | null>(null);
-  // Default open to match Timechart convention; user can collapse.
-  const [tableOpen, setTableOpen] = React.useState(true);
+  const [tableOpen, setTableOpen] = React.useState(defaultTableOpen);
 
   const colorFor = React.useCallback(
     (rank: number) => (isRare ? rareColor(rank, rows.length) : topColor(rank, rows.length)),
@@ -387,7 +507,7 @@ export function RankedBarChart({
   if (!rows.length) {
     return (
       <div className="flex flex-col min-h-0 min-w-0 overflow-hidden">
-        <div className="py-2 px-3 border-b border-border flex items-center gap-2 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold">
+        <div className="py-1.5 px-3 border-b border-border flex items-center gap-2 font-mono text-[11px] text-muted-foreground font-medium">
           {isRare ? (
             <TrendingDown className="w-[12px] h-[12px]" style={{ color: RARE_ACCENT }} />
           ) : (
@@ -403,9 +523,9 @@ export function RankedBarChart({
   }
 
   return (
-    <div className="flex flex-col min-h-0 overflow-hidden">
+    <div className="h-full flex flex-col min-h-0 overflow-hidden">
       {/* header */}
-      <div className="py-2 px-3 border-b border-border flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground">
+      <div className="py-1.5 px-3 border-b border-border flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground shrink-0">
         <span className="flex items-center gap-2 shrink-0">
           {isRare ? (
             <TrendingDown className="w-3 h-3" style={{ color: RARE_ACCENT }} strokeWidth={1.5} />
@@ -433,15 +553,8 @@ export function RankedBarChart({
           </span>
         </span>
         {isRare && (
-          <span
-            className="inline-flex items-center px-1.5 py-[1px] rounded-sm text-[9px] font-bold tracking-[0.14em]"
-            style={{
-              background: 'oklch(60% 0.18 25 / 0.14)',
-              color: RARE_ACCENT,
-              border: '1px solid oklch(60% 0.18 25 / 0.35)',
-            }}
-          >
-            LOW‑FREQ SIGNAL
+          <span className="inline-flex items-center px-1.5 py-[1px] rounded-sm text-[10px] font-medium bg-destructive/10 text-destructive border border-destructive/30">
+            Low-freq signal
           </span>
         )}
         {limit !== null && (
@@ -492,10 +605,14 @@ export function RankedBarChart({
       <div className="flex-1 min-h-0 grid grid-rows-[minmax(0,1fr)_auto] overflow-hidden">
         <BarChart
           rows={rows}
+          labelKeys={labelKeys}
           kind={kind}
           hoverRank={hoverRank}
           setHoverRank={setHoverRank}
           colorFor={colorFor}
+          orientation={orientation}
+          showPercent={showPercent}
+          onDrilldown={onDrilldown}
         />
         {tableOpen && (
           <RankedTable
@@ -507,6 +624,8 @@ export function RankedBarChart({
             onDrilldown={onDrilldown}
             knownSchemaFields={knownSchemaFields}
             isOcsf={isOcsf}
+            showPercent={showPercent}
+            compact={!defaultTableOpen}
           />
         )}
       </div>

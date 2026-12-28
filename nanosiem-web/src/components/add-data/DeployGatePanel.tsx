@@ -37,7 +37,7 @@ function GateIcon({ check, acknowledged }: { check: GateCheck; acknowledged: boo
       ) : check.status === 'block' ? (
         <X className="w-2 h-2" />
       ) : check.status === 'pending' ? (
-        <LoadingIcon className="w-2 h-2" />
+        <LoadingIcon variant="parse" className="w-2 h-2" />
       ) : (
         <AlertTriangle className="w-2 h-2" />
       )}
@@ -66,30 +66,30 @@ export function DeployGatePanel({
 }) {
   const verb = 'Publish';
   return (
-    <div className="rounded-md border border-border bg-background overflow-hidden" data-testid="deploy-gate">
-      <div className="px-3 py-2 border-b border-border bg-card/40">
+    <div className="rounded-md border border-border bg-card overflow-hidden" data-testid="deploy-gate">
+      <div className="px-4 py-2.5 border-b border-border bg-card/40">
         <SectionLabel as="div">Validation gate</SectionLabel>
       </div>
-      <div className="px-3 py-3 space-y-2.5">
+      <div className="px-4 py-3 space-y-2.5">
         {gate.checks.map((check) => (
           <div key={check.id} data-testid={`gate-${check.id}`} data-status={check.status}>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               <GateIcon check={check} acknowledged={acknowledged} />
-              <span className="text-[11px] text-foreground/80">{check.label}</span>
+              <span className="text-[12px] text-foreground/90">{check.label}</span>
               {check.action && (check.status === 'block' || check.action === 'connect') && (
                 <button
                   type="button"
                   onClick={() => onAction(check.action!)}
-                  className="ml-auto text-[10.5px] font-mono text-primary hover:underline shrink-0"
+                  className="ml-auto text-[11.5px] font-medium text-primary hover:underline shrink-0"
                 >
                   {actionLabels?.[check.action] ?? (check.action === 'step2' ? `Go to step ${parserStep}` : ACTION_LABEL[check.action])}
                 </button>
               )}
             </div>
             {check.status === 'warn' && check.details && check.details.length > 0 && (
-              <ul className="mt-1 ml-[22px] space-y-0.5">
+              <ul className="mt-1 ml-[24px] space-y-0.5">
                 {check.details.map((d, i) => (
-                  <li key={i} className="text-[10.5px] text-muted-foreground leading-relaxed break-words">
+                  <li key={i} className="text-[11.5px] text-muted-foreground leading-relaxed break-words">
                     {d}
                   </li>
                 ))}
@@ -100,7 +100,7 @@ export function DeployGatePanel({
       </div>
       {children}
       {gate.warnings.length > 0 && (
-        <div className="px-3 py-3 border-t border-border bg-warning/[0.04]">
+        <div className="px-4 py-3 border-t border-border bg-warning/[0.04]">
           <label className="flex items-start gap-2.5 cursor-pointer">
             <Checkbox
               checked={acknowledged}
@@ -109,21 +109,21 @@ export function DeployGatePanel({
               aria-label={`${verb} anyway with these warnings`}
             />
             <div>
-              <div className="text-[11.5px] text-foreground leading-snug">
+              <div className="text-[12px] text-foreground leading-snug">
                 {verb} anyway with <span className="text-warning font-medium">these warnings</span>
               </div>
-              <div className="text-[10.5px] text-muted-foreground mt-0.5 leading-relaxed">
+              <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
                 {gate.warnings.map((w) => w.label).join(', ')}
               </div>
             </div>
           </label>
         </div>
       )}
-      <div className="px-3 py-2 border-t border-border bg-card/40 flex items-center gap-2">
+      <div className="px-4 py-2.5 border-t border-border bg-card/40 flex items-center gap-2">
         <StatusText
           data-testid="gate-status"
           tone={gate.canDeploy ? 'success' : 'warning'}
-          className="font-mono text-[10.5px]"
+          className="font-mono text-[11.5px]"
         >
           {gate.status}
         </StatusText>

@@ -15,15 +15,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Search as SearchIcon,
-  Plus,
-  Shield,
-  Copy,
-  PencilLine,
-  Check,
-  AlertCircle,
-  } from 'lucide-react';
+import { Search as SearchIcon, Plus, Shield, Copy, PencilLine, Check } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 import { formatUTCDate } from '@/lib/date-utils';
@@ -45,6 +37,7 @@ import { CANONICAL_ACTIONS, buildMatrix, type MatrixRow } from './role-matrix';
 import { categoryDisplayName } from '@/lib/permissions';
 import { UNGRANTABLE_HINT } from '@/lib/grantable-permissions';
 import { Term } from '@/components/ui/term';
+import { Notice } from '@/components/ui/notice';
 
 function rolePermCount(role: RoleDetail): number {
   return role.permissions.length;
@@ -118,31 +111,21 @@ function RoleListItem({ role, memberCount, selected, onSelect }: RoleListItemPro
       onClick={() => onSelect(role.id)}
       className={cn(
         'w-full text-left px-3 py-2.5 border-b border-border/60 flex items-start gap-2.5 transition-colors',
-        selected ? 'bg-foreground/[0.04]' : 'hover:bg-foreground/[0.025]',
+        selected ? 'bg-foreground/[0.04]' : 'hover:bg-card/50',
       )}
     >
-      <div
-        className={cn(
-          'w-6 h-6 rounded-md border flex items-center justify-center shrink-0',
-          role.is_system
-            ? 'bg-primary/10 border-primary/30 text-primary'
-            : 'bg-card border-border text-muted-foreground',
-        )}
-      >
-        <Shield className="w-[12px] h-[12px]" />
-      </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <div className="text-[12.5px] text-foreground font-medium truncate leading-tight">{role.name}</div>
           {role.is_system && (
-            <span className="text-[10.5px] font-medium text-primary">System</span>
+            <span className="text-[11px] text-muted-foreground">System</span>
           )}
         </div>
         {role.description && (
           <div className="text-[11px] text-muted-foreground truncate mt-0.5">{role.description}</div>
         )}
         <MetaRow
-          className="mt-1 gap-x-3 text-[10.5px] tabular-nums"
+          className="mt-1 gap-x-3 text-[11px] tabular-nums"
           items={[
             memberCount !== null && `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`,
             `${perms} perms`,
@@ -197,36 +180,26 @@ function RoleDetailView({
       {/* Header */}
       <div className="px-6 pt-5 pb-4 border-b border-border">
         <div className="flex items-center gap-3">
-          <div
-            className={cn(
-              'w-9 h-9 rounded-lg border flex items-center justify-center',
-              locked
-                ? 'bg-primary/10 border-primary/30 text-primary'
-                : 'bg-card border-border text-muted-foreground',
-            )}
-          >
-            <Shield className="w-[16px] h-[16px]" />
-          </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <div className="text-[17px] font-semibold text-foreground tracking-tight leading-none">{role.name}</div>
+              <div className="text-[16px] font-semibold text-foreground leading-tight">{role.name}</div>
               {locked && (
-                <span className="text-[11px] font-medium text-primary">System</span>
+                <span className="text-[11px] text-muted-foreground">System</span>
               )}
             </div>
             {role.description && (
-              <div className="text-[12px] text-muted-foreground mt-1 max-w-[540px]">{role.description}</div>
+              <div className="text-[12px] text-muted-foreground mt-1">{role.description}</div>
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {canEdit && !locked && (
-              <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={onEdit}>
+              <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={onEdit}>
                 <PencilLine className="w-[11px] h-[11px]" />
                 Rename
               </Button>
             )}
             {canCreate && (
-              <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={onDuplicate}>
+              <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={onDuplicate}>
                 <Copy className="w-[11px] h-[11px]" />
                 Duplicate
               </Button>
@@ -235,27 +208,24 @@ function RoleDetailView({
         </div>
       </div>
 
-      <div className="px-6 py-5 flex flex-col gap-6">
-        <div className="grid grid-cols-4 gap-6">
+      <div className="px-6 pt-5 pb-6 flex flex-col gap-6">
+        <div className="flex flex-wrap gap-x-10 gap-y-4">
           <Labeled label="Members">
-            <span className="font-mono tabular-nums">{members.length}</span>
+            <span className="tabular-nums">{members.length}</span>
           </Labeled>
           <Labeled label="Permissions">
-            <span className="font-mono tabular-nums">{role.permissions.length}</span>
+            <span className="tabular-nums">{role.permissions.length}</span>
           </Labeled>
           <Labeled label="Type">{locked ? 'System' : 'Custom'}</Labeled>
           <Labeled label="Last modified" mono>
-            {locked ? '—' : formatUTCDate(role.updated_at)}
+            {locked ? '-' : formatUTCDate(role.updated_at)}
           </Labeled>
         </div>
 
         {locked && (
-          <div className="rounded-md border border-primary/25 bg-primary/5 p-3 flex items-center gap-3">
-            <Shield className="w-[13px] h-[13px] text-primary shrink-0" />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
-              System role for internal services. Permissions cannot be edited.
-            </div>
-          </div>
+          <Notice icon={<Shield className="h-3.5 w-3.5" strokeWidth={1.5} />}>
+            System role for internal services. Permissions cannot be edited.
+          </Notice>
         )}
 
         {/* Members chip strip */}
@@ -266,17 +236,17 @@ function RoleDetailView({
               <span className="text-[11px] text-muted-foreground tabular-nums">{members.length}</span>
             </div>
             {members.length === 0 ? (
-              <div className="text-[11.5px] text-muted-foreground italic">
+              <div className="text-[12px] text-muted-foreground">
                 No direct members. Roles are usually given through a group.
               </div>
             ) : (
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-x-4 gap-y-1 flex-wrap">
                 {members.slice(0, 12).map(u => (
                   <div
                     key={u.id}
-                    className="flex items-center gap-1.5 h-6 px-2 rounded-sm border border-border bg-card"
+                    className="flex items-center gap-1.5"
                   >
-                    <div className="w-4 h-4 rounded-full bg-primary/15 text-primary flex items-center justify-center font-mono font-semibold text-[8.5px]">
+                    <div className="w-5 h-5 rounded-full bg-muted text-muted-foreground flex items-center justify-center font-medium text-[10.5px]">
                       {u.name.split(' ').map(s => s[0]).slice(0, 2).join('').toUpperCase()}
                     </div>
                     <span className="text-[11px] text-foreground/80 truncate max-w-[120px]">{u.name}</span>
@@ -299,7 +269,7 @@ function RoleDetailView({
             </span>
             {saving && <LoadingIcon className="w-3 h-3 text-muted-foreground" />}
             <div className="flex-1" />
-            <div className="flex items-center gap-3 text-[10.5px] text-muted-foreground">
+            <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-sm bg-primary/15 border border-primary/40" /> Allowed
               </span>
@@ -309,39 +279,39 @@ function RoleDetailView({
             </div>
           </div>
           {permissions.length === 0 ? (
-            <div className="rounded-md border border-border px-4 py-6 text-center text-[12px] text-muted-foreground">
+            <div className="px-4 py-6 text-center text-[12px] text-muted-foreground">
               Loading permission catalog…
             </div>
           ) : (
-            <div className="rounded-md border border-border overflow-hidden">
-              <div className="grid grid-cols-[minmax(200px,1.6fr)_repeat(5,80px)] gap-2 px-3 py-2 bg-card/70 border-b border-border">
-                <div className="text-[11px] text-muted-foreground font-medium">Resource</div>
+            <div>
+              <div className="grid grid-cols-[minmax(200px,1.6fr)_repeat(5,80px)] gap-2 px-3 py-2 border-b border-border">
+                <div className="text-[11.5px] text-muted-foreground font-medium">Resource</div>
                 {[...CANONICAL_ACTIONS, 'special'].map(a => (
-                  <div key={a} className="text-[11px] text-muted-foreground font-medium text-center">
+                  <div key={a} className="text-[11.5px] text-muted-foreground font-medium text-center">
                     {a === 'special' ? 'Special' : a.charAt(0).toUpperCase() + a.slice(1)}
                   </div>
                 ))}
               </div>
               {Object.entries(matrixByCategory).map(([cat, rows]) => (
                 <div key={cat}>
-                  <div className="px-3 py-1.5 bg-card/30 border-b border-border/60 text-[11px] text-muted-foreground font-medium">
+                  <div className="px-3 py-1.5 border-b border-border/60 text-[11.5px] text-foreground font-medium">
                     {categoryDisplayName(cat)}
                   </div>
                   {rows.map(r => (
                     <div
                       key={r.resource}
-                      className="grid grid-cols-[minmax(200px,1.6fr)_repeat(5,80px)] gap-2 items-center px-3 py-1.5 border-b border-border/60 last:border-b-0 hover:bg-foreground/[0.025] transition-colors"
+                      className="grid grid-cols-[minmax(200px,1.6fr)_repeat(5,80px)] gap-2 items-center px-3 py-1.5 border-b border-border/60 last:border-b-0 hover:bg-card/50 transition-colors"
                     >
                       <div className="min-w-0">
                         <div className="text-[12px] text-foreground truncate">{r.label}</div>
-                        <div className="text-[10px] text-muted-foreground/70 font-mono truncate">{r.resource}</div>
+                        <div className="text-[11px] text-muted-foreground/70 font-mono truncate">{r.resource}</div>
                       </div>
                       {CANONICAL_ACTIONS.map(action => {
                         const perm = r.actions.get(action);
                         if (!perm) {
                           return (
-                            <div key={action} className="h-7 flex items-center justify-center text-[10px] text-muted-foreground/50">
-                              —
+                            <div key={action} className="h-7 flex items-center justify-center text-[11px] text-muted-foreground/50">
+                              -
                             </div>
                           );
                         }
@@ -367,7 +337,7 @@ function RoleDetailView({
                           onToggle={() => onPermissionToggle(r.specialAction!.permission.id)}
                         />
                       ) : (
-                        <div className="h-7 flex items-center justify-center text-[10px] text-muted-foreground/50">—</div>
+                        <div className="h-7 flex items-center justify-center text-[11px] text-muted-foreground/50">-</div>
                       )}
                     </div>
                   ))}
@@ -379,12 +349,11 @@ function RoleDetailView({
 
         {/* Danger zone */}
         {canDelete && !locked && (
-          <div className="rounded-md border border-destructive/25 bg-destructive/5 p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-destructive shrink-0" strokeWidth={1.5} />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
+          <div className="border-t border-border pt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
+            <div className="text-[12px] text-muted-foreground">
               Deleting this role strips its permissions from anyone holding it. Group default-role assignments stay intact.
             </div>
-            <button onClick={onDelete} className="text-[11px] text-destructive hover:underline shrink-0">
+            <button onClick={onDelete} className="text-[12px] text-destructive hover:underline shrink-0">
               Delete role
             </button>
           </div>
@@ -537,19 +506,19 @@ export function RolesView() {
           style={{ background: 'var(--panel)' }}
         >
           <div className="shrink-0 px-3 py-3 flex items-center gap-2 border-b border-border">
-            <div className="h-7 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
+            <div className="h-8 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
               <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
               <input
                 value={query}
                 onChange={e => setQuery(e.target.value)}
                 placeholder="Filter roles…"
-                className="flex-1 bg-transparent outline-none text-[11.5px] text-foreground placeholder:text-muted-foreground/70"
+                className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
               />
             </div>
             {canCreate && (
               <button
                 onClick={() => setShowCreate(true)}
-                className="h-7 w-7 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
+                className="h-8 w-8 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
                 title="New role"
               >
                 <Plus className="w-[12px] h-[12px]" />
@@ -579,7 +548,7 @@ export function RolesView() {
           </div>
           <div className="shrink-0 h-8 px-3 border-t border-border flex items-center">
             <MetaRow
-              className="gap-x-3 text-[10.5px] tabular-nums"
+              className="gap-x-3 text-[11px] tabular-nums"
               items={[
                 `${roles.filter(r => r.is_system).length} system`,
                 `${roles.filter(r => !r.is_system).length} custom`,

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { ReactNode } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Info } from 'lucide-react';
+import { AlertCircle, Info } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { CodeBlock } from '@/components/ui/code-block';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { StatusText } from '@/components/ui/status-text';
 import { cn } from '@/lib/utils';
 
 export function PipelineNotice({
@@ -67,31 +68,18 @@ export function PipelineStateBadge({ state }: { state: string }) {
     'capturing',
     'connecting',
   ].includes(state);
-  const Icon = pending
-    ? LoadingIcon
-    : live
-      ? CheckCircle2
-      : failed
-        ? AlertCircle
-        : Clock;
+  const label = state.replaceAll('_', ' ');
+  if (pending)
+    return (
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] font-medium leading-4 text-muted-foreground">
+        <LoadingIcon variant="parse" className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+        {label}
+      </span>
+    );
   return (
-    <span
-      className={cn(
-        'inline-flex h-5 items-center gap-1 rounded-sm border px-1.5 text-[10.5px]',
-        live
-          ? 'border-success/20 bg-success/10 text-success'
-          : failed
-            ? 'border-destructive/20 bg-destructive/10 text-destructive'
-            : 'border-border bg-card text-muted-foreground'
-      )}
-    >
-      <Icon
-        className="h-3 w-3"
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-      {state.replaceAll('_', ' ')}
-    </span>
+    <StatusText tone={live ? 'success' : failed ? 'danger' : 'neutral'}>
+      {label}
+    </StatusText>
   );
 }
 
@@ -100,20 +88,22 @@ export function PipelinePageHeader({
   description,
   meta,
   actions,
+  className,
 }: {
   title: ReactNode;
   description?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
+  className?: string;
 }) {
   return (
-    <div className="shrink-0 border-b border-border bg-background px-4 pb-3 pt-3">
+    <div className={cn('shrink-0', className)}>
       <PageHeader
         title={title}
         description={description}
         meta={
           meta ? (
-            <MetaRow className="gap-x-3 font-mono text-[10.5px]">
+            <MetaRow className="text-[11.5px]">
               {meta}
             </MetaRow>
           ) : undefined
@@ -155,7 +145,7 @@ export function PipelineLoading({
       role="status"
       className="flex items-center gap-2 p-4 text-[12px] text-muted-foreground"
     >
-      <LoadingIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
+      <LoadingIcon variant="parse" className="h-3.5 w-3.5" strokeWidth={1.5} />
       {label}
     </div>
   );
@@ -171,11 +161,11 @@ export function PipelineField({
   hint?: string;
 }) {
   return (
-    <label className="block text-[11px] font-medium text-muted-foreground">
+    <label className="block text-[11.5px] font-medium text-muted-foreground">
       <span className="mb-1 block">{label}</span>
       {children}
       {hint && (
-        <span className="mt-1 block text-[10.5px] font-normal">{hint}</span>
+        <span className="mt-1 block text-[11px] font-normal">{hint}</span>
       )}
     </label>
   );

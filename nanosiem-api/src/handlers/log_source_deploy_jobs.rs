@@ -24,12 +24,12 @@ use axum::{
     Extension, Json,
 };
 use futures::FutureExt;
-use nanosiem_core::log_sources::deploy_jobs::{
+use nanosiem_parsers::log_sources::deploy_jobs::{
     DeployJob, DeployJobError, DeployJobKind, DeployJobState, DeployPhase, DeployProgress,
     JobOutcome, NewDeployJob,
 };
-use nanosiem_core::log_sources::health_series::source_route_keys;
-use nanosiem_core::log_sources::{DeploymentResult, LogSource};
+use nanosiem_parsers::log_sources::health_series::source_route_keys;
+use nanosiem_parsers::log_sources::{DeploymentResult, LogSource};
 use nanosiem_core::typeid::{self, TypeIdParam};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -80,7 +80,7 @@ pub(crate) fn with_reload_status(mut job: DeployJob) -> DeployJob {
     if job.state == DeployJobState::Running
         && matches!(job.phase, DeployPhase::Reloading | DeployPhase::Activating)
     {
-        if let Some(status) = nanosiem_core::parsers::current_reload_wait() {
+        if let Some(status) = nanosiem_parsers::parsers::current_reload_wait() {
             job.message = Some(status.describe());
         }
     }
@@ -429,7 +429,7 @@ mod job_message_tests {
     /// NAN-5889 review: a failed OCSF sample reads as the reason, once.
     #[test]
     fn a_refusal_is_the_reason_without_the_wrapper() {
-        let error = ApiError::from(nanosiem_core::LogSourceServiceError::OcsfValidationFailed(
+        let error = ApiError::from(nanosiem_parsers::LogSourceServiceError::OcsfValidationFailed(
             "sample event 1 (1,2026/11/24) did not pass: missing class_uid".into(),
         ));
         assert_eq!(error.status_code().as_u16(), 422);
@@ -473,7 +473,9 @@ mod job_message_tests {
             validation_error: None,
             deployed: true,
             deployed_at: Some(now),
+            first_deployed_at: Some(now),
             enabled: true,
+            auto_heal_enabled: true,
             lifecycle_status: "active".to_string(),
             stale_alert_enabled: false,
             stale_threshold_minutes: 60,
@@ -489,6 +491,7 @@ mod job_message_tests {
             source_parser_linked: false,
             created_at: now,
             updated_at: now,
+            pipeline_updated_at: None,
         };
         let make_job = |source_id: Option<Uuid>, kind: DeployJobKind| DeployJob {
             id: Uuid::now_v7(),

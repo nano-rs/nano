@@ -93,7 +93,7 @@ pub struct ExportRulesQuery {
     pub format: Option<RuleTransferFormat>,
 }
 
-pub use nanosiem_core::detection::rule_transfer::RuleTransferFormat;
+pub use nanosiem_rules::detection::rule_transfer::RuleTransferFormat;
 
 /// Response for import operation
 #[derive(Debug, Serialize, ToSchema)]

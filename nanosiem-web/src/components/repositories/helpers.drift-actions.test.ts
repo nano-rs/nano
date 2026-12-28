@@ -29,7 +29,7 @@ describe('DRIFT row actions (NAN-5716)', () => {
       resolve(__dirname, '../../../../nanosiem-api/src/handlers/rule_repositories/batch.rs'),
       'utf8',
     );
-    expect(batch).toContain('import_type: nanosiem_core::ImportType::Linked,');
+    expect(batch).toContain('import_type: nanosiem_rules::ImportType::Linked,');
     expect(batch).not.toContain('ImportType::Forked');
   });
 });

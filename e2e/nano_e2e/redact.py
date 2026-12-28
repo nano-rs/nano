@@ -17,7 +17,7 @@ sees it:
   of the line in a raw header;
 - tokens nano issues become `<redacted>` by shape even when no registry
   lists them: ingest tokens `nit_` (nanosiem-core/src/ingest_tokens/mod.rs
-  TOKEN_MARKER), Agent Lane tokens `nal_` (nanosiem-enterprise/src/agentlane/
+  TOKEN_MARKER), Agent Lane tokens `nal_` (nanosiem-melod/src/agentlane/
   token.rs TOKEN_PREFIX) and SCIM tokens `nscim_` (nanosiem-enterprise/src/
   scim/token.rs TOKEN_PREFIX); plus `nsk_` (the API-key shape the e2e fixtures
   and docs use) and Sentry auth tokens `sntrys_` / `sntryu_` (the e2e Sentry

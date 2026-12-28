@@ -8,6 +8,7 @@ import {
   useMarkdownTransform,
   type MarkdownTransform,
 } from '@/components/ui/markdown-transform-context';
+import { copyText } from '@/lib/clipboard';
 
 interface MarkdownProps {
   children: string;
@@ -131,7 +132,7 @@ function CodeBlock({
   const showRun = onRunQuery && isQueryLang(lang);
 
   const handleCopy = useCallback(() => {
-    navigator.clipboard.writeText(text);
+    void copyText(text);
   }, [text]);
 
   const handleRun = useCallback(() => {

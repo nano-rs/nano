@@ -190,3 +190,36 @@ export function resolveRequiredSourceState(
 ): TelemetryFlowState {
   return index.get(sourceKey.toLowerCase())?.telemetry.state ?? 'missing';
 }
+
+export type WizardStep = 'vendor' | 'connect' | 'rules' | 'review' | 'tracker';
+
+export const WIZARD_STEP_ORDER: readonly WizardStep[] = [
+  'vendor',
+  'connect',
+  'rules',
+  'review',
+  'tracker',
+];
+
+export type ReviewBucket = 'check' | 'ready' | 'failed';
+
+export function classifyReviewBucket(
+  record: ConvertedRuleRecordResponse,
+  acceptedIds: ReadonlySet<string>,
+  nplOverrides: Readonly<Record<string, string>>,
+): ReviewBucket {
+  const { outcome } = record;
+  const g1Passed = outcome.proofBundle.gate1Compile.passed;
+  const hasOverride = Boolean(nplOverrides[record.conversionId]?.trim());
+
+  if (!g1Passed && !hasOverride) {
+    return 'failed';
+  }
+  if (outcome.classification === 'verified_exact' && allProofGatesPassed(record)) {
+    return 'ready';
+  }
+  if (acceptedIds.has(record.conversionId)) {
+    return 'ready';
+  }
+  return 'check';
+}

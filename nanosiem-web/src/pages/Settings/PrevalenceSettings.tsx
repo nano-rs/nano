@@ -17,6 +17,7 @@ import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { useToast } from '@/hooks/use-toast';
 import { Term } from '@/components/ui/term';
 import { SettingsGroup, SettingsPageHeader, SettingsRow } from '@/components/settings/SettingsForm';
+import { Notice } from '@/components/ui/notice';
 
 const DEFAULTS = {
   rarity_threshold: 3,
@@ -146,22 +147,24 @@ export function PrevalenceSettings() {
 
   if (loadError) {
     return (
-      <div className="px-6 py-5">
-        <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-4 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />
-          <div className="flex-1 min-w-0">
-            <div className="text-[12.5px] font-medium text-destructive">Failed to load settings</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">{loadError.message}</div>
+      <div className="w-full px-6 pt-5 pb-6">
+        <Notice
+          tone="danger"
+          title="Failed to load settings"
+          icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+          actions={
             <Button
-              onClick={() => refetch()}
-              variant="outline"
-              size="sm"
-              className="h-7 text-[11.5px] px-2.5 mt-2 border-destructive/30 text-destructive"
-            >
-              Try again
-            </Button>
-          </div>
-        </div>
+          onClick={() => refetch()}
+          variant="outline"
+          size="sm"
+          className="h-8 text-[12px] px-2.5"
+        >
+          Try again
+        </Button>
+          }
+        >
+          {loadError.message}
+        </Notice>
       </div>
     );
   }
@@ -179,7 +182,7 @@ export function PrevalenceSettings() {
   };
 
   return (
-    <div className="px-6 py-5 space-y-7">
+    <div className="w-full px-6 pt-5 pb-6 space-y-7">
       <SettingsPageHeader
         title={<Term id="rarity-threshold">Rarity Thresholds</Term>}
         description={
@@ -210,7 +213,7 @@ export function PrevalenceSettings() {
               aria-describedby={rarityDescId}
               className="h-8 w-[80px] text-center font-mono text-[12px]"
             />
-            <span className="font-mono text-[10.5px] text-muted-foreground">hosts</span>
+            <span className="font-mono text-[11px] text-muted-foreground">hosts</span>
           </SettingsRow>
         </div>
       </SettingsGroup>
@@ -258,7 +261,7 @@ export function PrevalenceSettings() {
             >
               {settings?.retention_days ?? DEFAULTS.retention_days}
             </span>
-            <span className="font-mono text-[10.5px] text-muted-foreground">days</span>
+            <span className="font-mono text-[11px] text-muted-foreground">days</span>
           </SettingsRow>
           {!isNanoSpool && (
             <SettingsRow
@@ -281,7 +284,7 @@ export function PrevalenceSettings() {
                 aria-describedby={cacheDescId}
                 className="h-8 w-[80px] text-center font-mono text-[12px]"
               />
-              <span className="font-mono text-[10.5px] text-muted-foreground">sec</span>
+              <span className="font-mono text-[11px] text-muted-foreground">sec</span>
             </SettingsRow>
           )}
         </div>
@@ -295,7 +298,7 @@ export function PrevalenceSettings() {
           variant="ghost"
           size="sm"
           onClick={handleReset}
-          className="h-7 text-[11.5px] px-2.5"
+          className="h-8 text-[12px] px-2.5"
         >
           <RotateCcw className="w-3 h-3" />
           Reset to defaults
@@ -304,7 +307,7 @@ export function PrevalenceSettings() {
           onClick={handleSave}
           disabled={saving || !hasChanges}
           size="sm"
-          className="h-7 text-[11.5px] px-2.5"
+          className="h-8 text-[12px] px-2.5"
         >
           {saving ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
           Save changes

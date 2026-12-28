@@ -23,16 +23,22 @@
 use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use chrono::{DateTime, Utc};
 use nano_spool::ingest::forge_control::FORGE_REVISION_HEADER;
 use nano_spool::ingest::DriftPolicy;
+use nanosiem_api_lib::ai_request::prefers_async;
+use nanosiem_core::async_jobs::{
+    AsyncJobError, AsyncJobGuard, AsyncJobOwner, AsyncJobPermissionCheck, AsyncJobPrincipalKind,
+    AsyncJobRecord, AsyncJobStartResponse, AsyncJobStatus, AsyncJobStatusResponse, AsyncJobStore,
+};
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext};
 use nanosiem_core::auth::{permissions, ScopeSet};
-use nanosiem_core::log_sources::{
-    LogSource, LogSourceRepositoryError, LogSourceService, LogSourceServiceError,
+use nanosiem_parsers::log_sources::{
+    LogSource, LogSourceRepositoryError, LogSourceService, LogSourceServiceError, LogSourceVersion,
 };
 use ocsf_forge::backend::{AutoBackend, DeterministicBackend, SynthesisBackend};
 use ocsf_forge::cegis::{parse_parser_yaml, ForgeConfig, ForgeEngine};
@@ -67,9 +73,15 @@ use crate::middleware::{ensure_permission, AuthContext};
 use crate::state::AppState;
 
 const MAX_FORGE_SAMPLES: usize = 500;
-const MAX_FORGE_SAMPLE_BYTES: usize = 64 * 1024;
-const MAX_FORGE_TOTAL_BYTES: usize = 1024 * 1024;
-const MAX_PARSER_YAML_BYTES: usize = 512 * 1024;
+const MAX_FORGE_SAMPLE_BYTES: usize = 128 * 1024;
+const MAX_FORGE_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PARSER_YAML_BYTES: usize = 2 * 1024 * 1024;
+/// Transport-layer body cap for `/api/parsers/forge/*` routes (6 MiB; matches
+/// `nano_spool::ingest::MAX_INTERNAL_CONTROL_BODY_BYTES` so JSON-escaped 2 MiB `parser_yaml`
+/// plus up to 2 MiB of samples clears Axum's default 2 MiB `DefaultBodyLimit`).
+pub const MAX_FORGE_HTTP_BODY_BYTES: usize = 6 * 1024 * 1024;
+const MAX_FORGE_IR_BRANCHES: usize = 256;
+const MAX_FORGE_IR_TOTAL_BINDINGS: usize = 4096;
 const MAX_MERGED_DRIFT_SAMPLES: usize = 50;
 const MAX_MERGED_QUARANTINE_SAMPLES: usize = 20;
 pub(crate) const PROXY_FAST_TIMEOUT_SECS: u64 = 20;
@@ -77,15 +89,15 @@ pub(crate) const PROXY_FAST_TIMEOUT_SECS: u64 = 20;
 // allow 90s so large multi-branch parsers never time out at the 20s control-plane fast timeout
 // (unreachable nodes still fail fast on TCP connect refusal).
 const PROXY_PROMOTE_TIMEOUT_SECS: u64 = 90;
-// Carbon-19 P1-3: match `FORGE_SYNTH_TIMEOUT_SECS` (180s) + 5s transport headroom so
-// proxied multi-round synth/repair never times out prematurely at 120s.
-const PROXY_SYNTH_TIMEOUT_SECS: u64 = 185;
+// NAN-6222: match `FORGE_SYNTH_TIMEOUT_SECS` (360s) + 5s transport headroom so
+// proxied multi-round synth/repair on complex webhooks never times out prematurely.
+const PROXY_SYNTH_TIMEOUT_SECS: u64 = 365;
 /// Maximum concurrent in-process Parser Forge LLM syntheses / drift repairs (B11).
 const MAX_CONCURRENT_FORGE_SYNTHS: usize = 4;
 /// Maximum time (milliseconds) a caller waits for a concurrency slot before returning HTTP 429 (B11).
 const FORGE_SYNTH_QUEUE_WAIT_MS: u64 = 5_000;
-/// Overall wall-clock timeout (seconds) for an in-process Parser Forge synthesis/repair run (B11).
-const FORGE_SYNTH_TIMEOUT_SECS: u64 = 180;
+/// Overall wall-clock timeout (seconds) for an in-process Parser Forge synthesis/repair run (B11, NAN-6222).
+const FORGE_SYNTH_TIMEOUT_SECS: u64 = 360;
 
 fn forge_synth_semaphore() -> &'static tokio::sync::Semaphore {
     static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
@@ -185,6 +197,28 @@ fn default_backparse_recent() -> bool {
     true
 }
 
+/// Evolution strategy for `POST /api/parsers/forge/synth` when an active forged parser already exists:
+/// - `auto` (default): evolve an active declarative-IR parser additively (preserving all prior rules & goldens), create a new parser if none exists, or fail closed with `409 Conflict` if an active custom VRL parser without declarative IR exists.
+/// - `additive`: request additive evolution against an active declarative-IR parser (falls back to `"create"` when none exists; fails closed with `409 Conflict` against an active IR-less custom VRL parser).
+/// - `replace`: rebuild the parser from scratch, replacing prior rules (including custom VRL parsers without declarative IR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeMergeMode {
+    /// Default: evolve an existing active forged parser with declarative IR additively
+    /// (preserving all prior rules and goldens), create a new parser if none exists, or fail
+    /// closed with `409 Conflict` if an active custom VRL parser without declarative IR exists
+    /// (requiring explicit `replace` or `/api/parsers/forge/repair`).
+    #[default]
+    Auto,
+    /// Explicitly request additive evolution against an existing active forged parser with
+    /// declarative IR (falls back to `"create"` when no prior parser exists; fails closed with
+    /// `409 Conflict` when an active custom VRL parser without declarative IR exists).
+    Additive,
+    /// Rebuild the parser from scratch, replacing prior rules (including custom VRL parsers
+    /// without declarative IR).
+    Replace,
+}
+
 /// Request body for `POST /api/parsers/forge/synth`.
 ///
 /// Tenant scope is derived strictly server-side from `AuthContext` (never client-supplied).
@@ -219,6 +253,10 @@ pub struct ParsersForgeSynthRequest {
     /// unparsed (`class_uid = 0`) segments for this source.
     #[serde(default)]
     pub backparse_all_historical: bool,
+    /// Evolution strategy when an active forged parser already exists (`auto` additive default,
+    /// `additive`, or `replace` to rebuild from scratch).
+    #[serde(default)]
+    pub merge_mode: ForgeMergeMode,
 }
 
 /// Request body for `POST /api/parsers/forge/validate`.
@@ -379,6 +417,10 @@ pub struct PersistedForgedParserSummary {
     pub source_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_source_id: Option<String>,
+    /// True when the active revision carries declarative IR (`ir_json IS NOT NULL`) and supports
+    /// guaranteed-by-construction additive evolution; false for custom hand-written VRL parsers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_ir: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -431,8 +473,8 @@ pub struct ParsersForgeJsonResponse {
 // Postgres Durable Forged Parser Registry Store (NAN-6098)
 // =============================================================================
 
-/// Maximum number of structural fingerprints persisted per forged parser revision (`P1-09`).
-pub const MAX_PERSISTED_PARSER_FINGERPRINTS: usize = 64;
+/// Maximum number of structural fingerprints persisted per forged parser revision (`NAN-6205`).
+pub const MAX_PERSISTED_PARSER_FINGERPRINTS: usize = 256;
 
 /// Canonicalize a forged parser name identically to `nano/spool`'s ingest registry
 /// (`sanitized_parser_name`: e.g., `acme.vpn_ocsf` -> `acme_vpn_ocsf`) so API, Postgres,
@@ -515,11 +557,11 @@ pub(crate) fn check_expected_forge_row_state(
     match (expected, existing) {
         (ExpectedForgeRowState::MustNotExist, None) => Ok(()),
         (ExpectedForgeRowState::MustNotExist, Some(cur)) => Err(ApiError::Conflict(format!(
-            "stale auto-heal aborted for `{parser_name}`: parser was created concurrently (rev {}, status `{}`)",
+            "stale parser update aborted for `{parser_name}`: parser was created concurrently (rev {}, status `{}`)",
             cur.current_revision, cur.status
         ))),
         (ExpectedForgeRowState::MustMatch { .. }, None) => Err(ApiError::Conflict(format!(
-            "stale auto-heal aborted for `{parser_name}`: parser was deleted concurrently"
+            "stale parser update aborted for `{parser_name}`: parser was deleted concurrently"
         ))),
         (
             ExpectedForgeRowState::MustMatch {
@@ -535,7 +577,7 @@ pub(crate) fn check_expected_forge_row_state(
                 || cur_sha != *expected_yaml_sha256
             {
                 return Err(ApiError::Conflict(format!(
-                    "stale auto-heal aborted for `{parser_name}`: expected rev {expected_revision} status `{expected_status}`, found rev {} status `{}`",
+                    "stale parser update aborted for `{parser_name}`: expected rev {expected_revision} status `{expected_status}`, found rev {} status `{}`",
                     cur.current_revision, cur.status
                 )));
             }
@@ -2079,7 +2121,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
     ) -> Result<Vec<PersistedForgedParserSummary>, ApiError> {
         let rows = sqlx::query(
             "SELECT tenant_id, name, current_revision, status, fingerprint, source_hint, \
-                    log_source_id, updated_by, created_at, updated_at \
+                    log_source_id, (ir_json IS NOT NULL) AS has_ir, updated_by, created_at, updated_at \
              FROM forged_parsers \
              WHERE lower(tenant_id) = lower($1) \
              ORDER BY updated_at DESC, name ASC",
@@ -2096,6 +2138,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
             };
             let name: String = row.try_get("name").map_err(map_err)?;
             let log_source_uuid: Option<Uuid> = row.try_get("log_source_id").map_err(map_err)?;
+            let has_ir: bool = row.try_get("has_ir").map_err(map_err)?;
             out.push(PersistedForgedParserSummary {
                 parser_name: name.clone(),
                 name,
@@ -2107,6 +2150,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                 log_source_id: log_source_uuid.map(|id| {
                     nanosiem_core::typeid::encode(nanosiem_core::typeid::log_source::PREFIX, &id)
                 }),
+                has_ir: Some(has_ir),
                 updated_by: row.try_get("updated_by").map_err(map_err)?,
                 created_at: row.try_get("created_at").map_err(map_err)?,
                 updated_at: row.try_get("updated_at").map_err(map_err)?,
@@ -3848,27 +3892,7 @@ pub(crate) async fn forge_compile_ir_inner(
             )));
         }
     }
-    if req.samples.len() > MAX_FORGE_SAMPLES {
-        return Err(ApiError::BadRequest(format!(
-            "too many samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
-            req.samples.len()
-        )));
-    }
-    let mut total_sample_bytes = 0usize;
-    for s in &req.samples {
-        let len = s.trim().len();
-        if len > MAX_FORGE_SAMPLE_BYTES {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "single sample exceeds maximum allowed size of {MAX_FORGE_SAMPLE_BYTES} bytes"
-            )));
-        }
-        total_sample_bytes = total_sample_bytes.saturating_add(len);
-        if total_sample_bytes > MAX_FORGE_TOTAL_BYTES {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "total sample payload exceeds maximum allowed size of {MAX_FORGE_TOTAL_BYTES} bytes"
-            )));
-        }
-    }
+    let sanitized_samples = sanitize_optional_samples(req.samples)?;
     let min_cov = validate_and_clamp_min_entity_coverage(req.min_entity_coverage)?;
 
     let response = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
@@ -3910,16 +3934,16 @@ pub(crate) async fn forge_compile_ir_inner(
             }
         }
 
-        if ir.router.branches.len() > 64 {
+        if ir.router.branches.len() > MAX_FORGE_IR_BRANCHES {
             return Err(ApiError::BadRequest(format!(
-                "IR exceeds maximum allowed branch count (64, got {})",
+                "IR exceeds maximum allowed branch count ({MAX_FORGE_IR_BRANCHES}, got {})",
                 ir.router.branches.len()
             )));
         }
         let total_bindings: usize = ir.router.branches.iter().map(|b| b.bindings.len()).sum();
-        if total_bindings > 1024 {
+        if total_bindings > MAX_FORGE_IR_TOTAL_BINDINGS {
             return Err(ApiError::BadRequest(format!(
-                "IR exceeds maximum allowed total field bindings (1024, got {total_bindings})"
+                "IR exceeds maximum allowed total field bindings ({MAX_FORGE_IR_TOTAL_BINDINGS}, got {total_bindings})"
             )));
         }
 
@@ -3938,20 +3962,15 @@ pub(crate) async fn forge_compile_ir_inner(
         let framing_vrl_bytes = compiled_metrics.framing_vrl_bytes;
         let branch_vrl_bytes = compiled_metrics.branch_vrl_bytes;
 
-        let sample_lines: Vec<String> = if !req.samples.is_empty() {
-            req.samples
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
+        let sample_lines: Vec<String> = if !sanitized_samples.is_empty() {
+            sanitized_samples
         } else {
-            ir.golden_samples
+            let embedded: Vec<String> = ir
+                .golden_samples
                 .iter()
-                .map(|g| g.raw.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
+                .map(|g| g.raw.clone())
+                .collect();
+            sanitize_optional_samples(embedded)?
         };
 
         if vrl_bytes > vrl_byte_limit {
@@ -4103,18 +4122,243 @@ pub async fn forge_profile(
     forge_profile_inner(&auth, req, &base_urls, token.as_deref()).await
 }
 
+/// Namespace used in [`AsyncJobStore`] for open-core Etch forge async jobs (`NAN-6185`).
+pub(crate) const FORGE_ASYNC_JOB_NAMESPACE: &str = "parsers_forge";
+
+/// Strict RFC 3986 query-component percent-encoder (unreserved set only).
+pub(crate) fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Build the canonical deep-link URL to Etch's Revisions drawer on Log Sources (`NAN-6185`).
+pub(crate) fn forge_revisions_link(parser_name: &str, revision: Option<i64>) -> String {
+    let encoded = percent_encode_query_value(parser_name);
+    match revision {
+        Some(rev) if rev > 0 => format!(
+            "/ingestion/log-sources?etch_parser={encoded}&revision={rev}"
+        ),
+        _ => format!("/ingestion/log-sources?etch_parser={encoded}"),
+    }
+}
+
+/// Build the exact credential owner identity for an async job (`NAN-6185`).
+///
+/// Mirrors `melod_job_principal`: isolates tenants, users, and individual API keys
+/// from each other's browser sessions.
+pub(crate) fn async_job_owner(auth: &AuthContext) -> Result<AsyncJobOwner, ApiError> {
+    let tenant_id = try_derive_tenant_id(auth)?;
+    Ok(AsyncJobOwner {
+        tenant_id,
+        principal_id: auth.source_scope_principal(),
+        principal_kind: if auth.is_api_key {
+            AsyncJobPrincipalKind::ApiKey
+        } else {
+            AsyncJobPrincipalKind::Session
+        },
+    })
+}
+
+/// Build `202 Accepted` + `Preference-Applied: respond-async` response for an async job.
+pub(crate) fn accepted_async_job_response(record: &AsyncJobRecord) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        [("preference-applied", "respond-async")],
+        Json(AsyncJobStartResponse::from(record)),
+    )
+        .into_response()
+}
+
+/// Convert an [`AsyncJobError`] (concurrency cap) into an HTTP `ApiError`.
+pub(crate) fn map_async_job_error(err: AsyncJobError) -> ApiError {
+    match err {
+        AsyncJobError::TooManyConcurrentJobs { .. }
+        | AsyncJobError::TooManyConcurrentJobsForPrincipal { .. } => {
+            ApiError::TooManyRequests(err.to_string())
+        }
+    }
+}
+
+/// Convert a background task [`ApiError`] into `(http_status, sanitized_message)` and log 5xx causes.
+pub(crate) fn api_error_to_job_failure(err: &ApiError) -> (u16, String) {
+    let status = err.status_code();
+    if status.is_server_error() {
+        tracing::error!(
+            status = status.as_u16(),
+            code = err.code(),
+            error = %err,
+            "async background job failed with server error"
+        );
+    }
+    let message = match err {
+        ApiError::DatabaseError(_) => {
+            "Database error while executing background job".to_string()
+        }
+        _ => err.to_string(),
+    };
+    (status.as_u16(), message)
+}
+
+/// Re-authorize a stored async job against the polling caller's LIVE permissions and source scope.
+pub(crate) fn reauthorize_async_job(
+    auth: &AuthContext,
+    record: &AsyncJobRecord,
+) -> Result<(), ApiError> {
+    match &record.permission_check {
+        AsyncJobPermissionCheck::AllOf(perms) => {
+            for perm in perms {
+                ensure_permission(auth, perm)?;
+            }
+        }
+        AsyncJobPermissionCheck::AnyOf(perms) => {
+            let refs: Vec<&str> = perms.iter().map(String::as_str).collect();
+            if !auth.has_any_permission(&refs) {
+                return Err(ApiError::Forbidden(format!(
+                    "Missing permission: {}",
+                    refs.join(" or ")
+                )));
+            }
+        }
+    }
+    if !record.required_sources.is_empty() {
+        let scope = auth.effective_viewer_scope();
+        for src in &record.required_sources {
+            if ensure_parser_name_in_scope(src, &scope).is_err() {
+                return Err(ApiError::NotFound(format!(
+                    "Async job {} not found",
+                    record.job_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Look up and re-authorize an Etch forge async job for `auth`.
+pub(crate) async fn forge_get_job_inner(
+    store: &AsyncJobStore,
+    auth: &AuthContext,
+    job_id: &str,
+) -> Result<Json<AsyncJobStatusResponse>, ApiError> {
+    if !auth.has_any_permission(&[permissions::PARSERS_CREATE, permissions::PARSERS_EDIT]) {
+        return Err(ApiError::Forbidden(format!(
+            "Missing permission: {} or {}",
+            permissions::PARSERS_CREATE,
+            permissions::PARSERS_EDIT
+        )));
+    }
+    let owner = async_job_owner(auth)?;
+    let record = store
+        .get_job_for_owner(FORGE_ASYNC_JOB_NAMESPACE, job_id, &owner)
+        .await
+        .ok_or_else(|| ApiError::NotFound(format!("Forge job {job_id} not found")))?;
+    reauthorize_async_job(auth, &record)?;
+    Ok(Json(AsyncJobStatusResponse::from(record)))
+}
+
+fn precheck_forge_synth(
+    auth: &AuthContext,
+    req: &ParsersForgeSynthRequest,
+    ingest_base_urls: &[String],
+    melod_selection: Option<ForgeBackendSelection>,
+    has_store: bool,
+) -> Result<(), ApiError> {
+    ensure_permission(auth, permissions::PARSERS_CREATE)?;
+    if req.promote {
+        ensure_permission(auth, permissions::PARSERS_EDIT)?;
+    }
+    let _ = sanitize_samples(req.samples.clone())?;
+    let _ = try_derive_tenant_id(auth)?;
+    // Fable P2-1: only enforce `source_hint` scope precheck when promoting/persisting;
+    // stateless preview (`promote: false`) preserves original 200 behavior.
+    if req.promote {
+        if let Some(hint) = req
+            .source_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Fable R2 P3: canonicalize `source_hint` identically to `forge_synth_inner`
+            // so async precheck and sync scope checks always agree.
+            let canonical_hint =
+                canonical_forged_parser_name(hint).unwrap_or_else(|| hint.to_string());
+            ensure_parser_name_in_scope(&canonical_hint, &auth.effective_viewer_scope())?;
+        }
+    }
+    if req.promote && ingest_base_urls.is_empty() && !has_store {
+        return Err(ApiError::BadRequest(
+            "live promotion (`promote: true`) requires NANO_OCSF_INGEST_URLS or NANO_OCSF_INGEST_URL targeting a running nano-ocsf ingest server"
+                .to_string(),
+        ));
+    }
+    let _ = select_in_process_backend(req.provider.as_deref(), melod_selection)?;
+    Ok(())
+}
+
+fn precheck_forge_repair(
+    auth: &AuthContext,
+    req: &ParsersForgeRepairRequest,
+    ingest_base_urls: &[String],
+    has_store: bool,
+) -> Result<(), ApiError> {
+    // Fable P2-1: mirror ONLY the unconditional top-of-handler checks in
+    // `forge_repair_inner_with_store_guarded` (do NOT validate `provider` or sanitize
+    // samples before existing YAML is resolved so repair error ordering stays exact).
+    ensure_permission(auth, permissions::PARSERS_EDIT)?;
+    if req.drifted_samples.len() > MAX_FORGE_SAMPLES {
+        return Err(ApiError::BadRequest(format!(
+            "too many drifted_samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
+            req.drifted_samples.len()
+        )));
+    }
+    if let Some(ref yaml) = req.existing_yaml {
+        if yaml.len() > MAX_PARSER_YAML_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "existing_yaml exceeds maximum allowed size of {MAX_PARSER_YAML_BYTES} bytes"
+            )));
+        }
+    }
+    let _ = try_derive_tenant_id(auth)?;
+    if let Some(pname) = req
+        .parser_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure_parser_name_in_scope(pname, &auth.effective_viewer_scope())?;
+    }
+    if req.promote && ingest_base_urls.is_empty() && !has_store {
+        return Err(ApiError::BadRequest(
+            "live drift repair promotion (`promote: true`) requires NANO_OCSF_INGEST_URLS or NANO_OCSF_INGEST_URL targeting a running nano-ocsf ingest server"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Synthesize and 5-Gate verify an OCSF 1.10.0 VRL parser, optionally promoting it live.
 #[utoipa::path(
     post,
     path = "/api/parsers/forge/synth",
     tag = "parsers_forge",
+    params(("Prefer" = Option<String>, Header, description = "respond-async returns 202 + job_id to poll at /api/parsers/forge/jobs/{job_id}; omitted preserves the synchronous response")),
     request_body = ParsersForgeSynthRequest,
     responses(
         (status = 200, description = "Parser synthesized (and persisted to PG + fanned out if promote=true and 5-Gate passed)", body = ParsersForgeJsonResponse),
+        (status = 202, description = "Prefer: respond-async accepted; poll GET /api/parsers/forge/jobs/{job_id}", body = AsyncJobStartResponse),
         (status = 400, description = "Invalid synthesis request"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden — missing parsers:create (or parsers:edit for promote=true)"),
         (status = 422, description = "Promotion refused — 5-Gate verification failed"),
+        (status = 429, description = "Too many concurrent forge jobs in flight for this tenant"),
         (status = 503, description = "Upstream nano-ocsf ingest server unreachable"),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
@@ -4123,8 +4367,9 @@ pub async fn forge_synth(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
+    headers: HeaderMap,
     Json(req): Json<ParsersForgeSynthRequest>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<Response, ApiError> {
     // Enforce RBAC before resolving meloD DB/credential state.
     ensure_permission(&auth, permissions::PARSERS_CREATE)?;
     if req.promote {
@@ -4133,8 +4378,112 @@ pub async fn forge_synth(
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     let token = resolve_internal_control_token();
     let selection = resolve_forge_selection(&state).await;
+
+    if prefers_async(&headers) {
+        // Run synchronous pre-checks before returning 202 Accepted (Fable P2-1: sync callers
+        // bypass precheck and hit the original path directly for 100% response parity).
+        precheck_forge_synth(&auth, &req, &base_urls, Some(selection.clone()), true)?;
+        let owner = async_job_owner(&auth)?;
+        let mut required_perms = vec![permissions::PARSERS_CREATE.to_string()];
+        if req.promote {
+            required_perms.push(permissions::PARSERS_EDIT.to_string());
+        }
+        let required_sources: Vec<String> = if req.promote {
+            req.source_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let initial_progress = if req.promote {
+            "Synthesizing OCSF parser, verifying 5 gates & publishing...".to_string()
+        } else {
+            "Synthesizing OCSF parser & running 5-gate verification...".to_string()
+        };
+        let (record, permit) = state
+            .async_jobs
+            .try_create_job(
+                FORGE_ASYNC_JOB_NAMESPACE,
+                "synth",
+                owner,
+                AsyncJobPermissionCheck::AllOf(required_perms),
+                required_sources,
+                Some(initial_progress.clone()),
+            )
+            .await
+            .map_err(map_async_job_error)?;
+        let response = accepted_async_job_response(&record);
+        let guard = AsyncJobGuard::new(
+            Arc::clone(&state.async_jobs),
+            FORGE_ASYNC_JOB_NAMESPACE,
+            record.job_id.clone(),
+            permit,
+        );
+        tokio::spawn(async move {
+            guard.set_running(Some(initial_progress)).await;
+            let store = PgForgeRegistryStore::new(&state.pool);
+            let log_source_store = ServiceLogSourceStore::new(&state.log_source_service);
+            match forge_synth_inner_with_stores_and_backparse(
+                &auth,
+                req,
+                &base_urls,
+                Some(selection),
+                token.as_deref(),
+                Some(&store),
+                Some(&log_source_store),
+                Some(&state.backparse_jobs),
+            )
+            .await
+            {
+                Ok((status, Json(payload))) => {
+                    if payload_used_external_llm(&payload) {
+                        state.emit_audit(build_forge_audit_event(
+                            &auth,
+                            &client,
+                            PARSER_FORGE_SYNTHESIZED,
+                            &payload,
+                        ));
+                    }
+                    if status == StatusCode::OK
+                        && (payload.get("promoted").and_then(Value::as_bool) == Some(true)
+                            || payload.get("persisted").and_then(Value::as_bool) == Some(true))
+                    {
+                        crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_best_effort(
+                            &state.pool,
+                            &state.log_source_service,
+                            "parsers_forge_http_promote",
+                        )
+                        .await;
+                        state.emit_audit(build_forge_audit_event(
+                            &auth,
+                            &client,
+                            PARSER_FORGE_PROMOTED,
+                            &payload,
+                        ));
+                    }
+                    let done_msg = if status == StatusCode::OK {
+                        "Synthesis complete".to_string()
+                    } else {
+                        "Verification gate rejected promotion".to_string()
+                    };
+                    guard
+                        .complete(status.as_u16(), payload, Some(done_msg))
+                        .await;
+                }
+                Err(err) => {
+                    let (code, msg) = api_error_to_job_failure(&err);
+                    guard.fail(code, msg).await;
+                }
+            }
+        });
+        return Ok(response);
+    }
+
     let store = PgForgeRegistryStore::new(&state.pool);
-    let log_source_store = ServiceLogSourceStore::new_with_pool(&state.log_source_service, &state.pool);
+    let log_source_store = ServiceLogSourceStore::new(&state.log_source_service);
     let (status, Json(payload)) = forge_synth_inner_with_stores_and_backparse(
         &auth,
         req,
@@ -4158,6 +4507,12 @@ pub async fn forge_synth(
         && (payload.get("promoted").and_then(Value::as_bool) == Some(true)
             || payload.get("persisted").and_then(Value::as_bool) == Some(true))
     {
+        crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_best_effort(
+            &state.pool,
+            &state.log_source_service,
+            "parsers_forge_http_promote",
+        )
+        .await;
         state.emit_audit(build_forge_audit_event(
             &auth,
             &client,
@@ -4165,7 +4520,7 @@ pub async fn forge_synth(
             &payload,
         ));
     }
-    Ok((status, Json(payload)))
+    Ok((status, Json(payload)).into_response())
 }
 
 /// Directly validate (5-Gate + embedded IR + goldens), persist to Postgres, and promote a
@@ -4199,8 +4554,7 @@ pub async fn forge_promote(
         let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
         let token = resolve_internal_control_token();
         let store = PgForgeRegistryStore::new(&state.pool);
-        let log_source_store =
-            ServiceLogSourceStore::new_with_pool(&state.log_source_service, &state.pool);
+        let log_source_store = ServiceLogSourceStore::new(&state.log_source_service);
         let res = forge_promote_inner_with_stores_and_backparse(
             &auth,
             req,
@@ -4216,6 +4570,12 @@ pub async fn forge_promote(
             && (payload.get("promoted").and_then(Value::as_bool) == Some(true)
                 || payload.get("persisted").and_then(Value::as_bool) == Some(true))
         {
+            crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_best_effort(
+                &state.pool,
+                &state.log_source_service,
+                "parsers_forge_http_promote",
+            )
+            .await;
             state.emit_audit(build_forge_audit_event(
                 &auth,
                 &client,
@@ -4259,13 +4619,16 @@ pub async fn forge_validate(
     post,
     path = "/api/parsers/forge/repair",
     tag = "parsers_forge",
+    params(("Prefer" = Option<String>, Header, description = "respond-async returns 202 + job_id to poll at /api/parsers/forge/jobs/{job_id}; omitted preserves the synchronous response")),
     request_body = ParsersForgeRepairRequest,
     responses(
         (status = 200, description = "Drift repair completed (v2 persisted to PG and fanned out if promote=true and regression gate passed)", body = ParsersForgeJsonResponse),
+        (status = 202, description = "Prefer: respond-async accepted; poll GET /api/parsers/forge/jobs/{job_id}", body = AsyncJobStartResponse),
         (status = 400, description = "Invalid drift repair request"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden — missing parsers:edit permission"),
         (status = 422, description = "Promotion blocked by golden regression or 5-Gate check (v1 kept live)"),
+        (status = 429, description = "Too many concurrent forge jobs in flight for this tenant"),
         (status = 503, description = "Upstream nano-ocsf ingest server unreachable"),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
@@ -4274,16 +4637,119 @@ pub async fn forge_repair(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
+    headers: HeaderMap,
     Json(req): Json<ParsersForgeRepairRequest>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<Response, ApiError> {
     ensure_permission(&auth, permissions::PARSERS_EDIT)?;
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     let token = resolve_internal_control_token();
     let selection = resolve_forge_selection(&state).await;
+
+    if prefers_async(&headers) {
+        // Run synchronous pre-checks before returning 202 Accepted (Fable P2-1: sync callers
+        // bypass precheck and hit the original path directly for 100% response parity).
+        precheck_forge_repair(&auth, &req, &base_urls, true)?;
+        let owner = async_job_owner(&auth)?;
+        let required_sources: Vec<String> = req
+            .parser_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        let initial_progress = if req.promote {
+            "Running drift repair, golden regression gate & publish...".to_string()
+        } else {
+            "Running drift repair & golden regression gate...".to_string()
+        };
+        let (record, permit) = state
+            .async_jobs
+            .try_create_job(
+                FORGE_ASYNC_JOB_NAMESPACE,
+                "repair",
+                owner,
+                AsyncJobPermissionCheck::AllOf(vec![permissions::PARSERS_EDIT.to_string()]),
+                required_sources,
+                Some(initial_progress.clone()),
+            )
+            .await
+            .map_err(map_async_job_error)?;
+        let response = accepted_async_job_response(&record);
+        let guard = AsyncJobGuard::new(
+            Arc::clone(&state.async_jobs),
+            FORGE_ASYNC_JOB_NAMESPACE,
+            record.job_id.clone(),
+            permit,
+        );
+        tokio::spawn(async move {
+            guard.set_running(Some(initial_progress)).await;
+            let store = PgForgeRegistryStore::new(&state.pool);
+            let ls_store = ServiceLogSourceStore::new(&state.log_source_service);
+            let auto_dirs = resolve_auto_parsers_dirs();
+            let builtin_dirs = resolve_builtin_parsers_dirs();
+            match forge_repair_inner_with_stores_guarded(
+                &auth,
+                req,
+                &base_urls,
+                Some(selection),
+                token.as_deref(),
+                &auto_dirs,
+                &builtin_dirs,
+                Some(&store),
+                Some(&ls_store),
+                None,
+            )
+            .await
+            {
+                Ok((status, Json(payload))) => {
+                    if payload_used_external_llm(&payload) {
+                        state.emit_audit(build_forge_audit_event(
+                            &auth,
+                            &client,
+                            PARSER_FORGE_SYNTHESIZED,
+                            &payload,
+                        ));
+                    }
+                    if status == StatusCode::OK
+                        && (payload.get("promoted_v2").and_then(Value::as_bool) == Some(true)
+                            || payload.get("persisted").and_then(Value::as_bool) == Some(true))
+                    {
+                        crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_best_effort(
+                            &state.pool,
+                            &state.log_source_service,
+                            "parsers_forge_http_promote",
+                        )
+                        .await;
+                        state.emit_audit(build_forge_audit_event(
+                            &auth,
+                            &client,
+                            PARSER_FORGE_REPAIRED,
+                            &payload,
+                        ));
+                    }
+                    let done_msg = if status == StatusCode::OK {
+                        "Drift repair complete".to_string()
+                    } else {
+                        "Regression gate blocked promotion; v1 kept live".to_string()
+                    };
+                    guard
+                        .complete(status.as_u16(), payload, Some(done_msg))
+                        .await;
+                }
+                Err(err) => {
+                    let (code, msg) = api_error_to_job_failure(&err);
+                    guard.fail(code, msg).await;
+                }
+            }
+        });
+        return Ok(response);
+    }
+
     let store = PgForgeRegistryStore::new(&state.pool);
+    let ls_store = ServiceLogSourceStore::new(&state.log_source_service);
     let auto_dirs = resolve_auto_parsers_dirs();
     let builtin_dirs = resolve_builtin_parsers_dirs();
-    let (status, Json(payload)) = forge_repair_inner_with_store(
+    let (status, Json(payload)) = forge_repair_inner_with_stores_guarded(
         &auth,
         req,
         &base_urls,
@@ -4292,6 +4758,8 @@ pub async fn forge_repair(
         &auto_dirs,
         &builtin_dirs,
         Some(&store),
+        Some(&ls_store),
+        None,
     )
     .await?;
     if payload_used_external_llm(&payload) {
@@ -4306,6 +4774,12 @@ pub async fn forge_repair(
         && (payload.get("promoted_v2").and_then(Value::as_bool) == Some(true)
             || payload.get("persisted").and_then(Value::as_bool) == Some(true))
     {
+        crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_best_effort(
+            &state.pool,
+            &state.log_source_service,
+            "parsers_forge_http_promote",
+        )
+        .await;
         state.emit_audit(build_forge_audit_event(
             &auth,
             &client,
@@ -4313,7 +4787,96 @@ pub async fn forge_repair(
             &payload,
         ));
     }
-    Ok((status, Json(payload)))
+    Ok((status, Json(payload)).into_response())
+}
+
+/// Poll the status and outcome of an async Parser Forge / Etch migration job (`NAN-6185`).
+#[utoipa::path(
+    get,
+    path = "/api/parsers/forge/jobs/{job_id}",
+    tag = "parsers_forge",
+    params(
+        ("job_id" = String, Path, description = "Async forge job UUID returned by a 202 Accepted response")
+    ),
+    responses(
+        (status = 200, description = "Current job status, progress, and terminal outcome (result_status=422 preserves full gate diagnostics in result)", body = AsyncJobStatusResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden — caller lacks required parsers permission"),
+        (status = 404, description = "Job not found or not owned by caller credential/tenant"),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn forge_get_job(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(job_id): Path<String>,
+) -> Result<Json<AsyncJobStatusResponse>, ApiError> {
+    forge_get_job_inner(&state.async_jobs, &auth, &job_id).await
+}
+
+/// Query parameters for `GET /api/parsers/forge/status`.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct ForgeStatusQuery {
+    /// When `false`, omits bulky raw `sample_lines` (keeping a compact `sample_preview`
+    /// and `sample_count`) and omits drift sample arrays so list pages stay lightweight (`Fable P2-6`).
+    /// Defaults to `true` for full backwards compatibility.
+    #[serde(default)]
+    pub include_samples: Option<bool>,
+}
+
+fn truncate_utf8_preview(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+pub(crate) fn strip_forge_status_samples(payload: &mut Value) {
+    const PREVIEW_MAX_BYTES: usize = 240;
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(entries) = obj
+        .get_mut("quarantined_entries")
+        .and_then(Value::as_array_mut)
+    {
+        for entry in entries.iter_mut() {
+            if let Some(eobj) = entry.as_object_mut() {
+                let (count, preview) = eobj
+                    .get("sample_lines")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        let first = arr
+                            .first()
+                            .and_then(Value::as_str)
+                            .map(|s| truncate_utf8_preview(s, PREVIEW_MAX_BYTES));
+                        (arr.len(), first)
+                    })
+                    .unwrap_or((0, None));
+                eobj.insert("sample_count".to_string(), json!(count));
+                if let Some(prev) = preview {
+                    eobj.insert("sample_preview".to_string(), json!(prev));
+                }
+                eobj.insert("sample_lines".to_string(), json!([]));
+            }
+        }
+    }
+    if let Some(drifts) = obj.get_mut("drift_telemetry").and_then(Value::as_array_mut) {
+        for snap in drifts.iter_mut() {
+            if let Some(sobj) = snap.as_object_mut() {
+                if sobj.contains_key("unmapped_key_spike_samples") {
+                    sobj.insert("unmapped_key_spike_samples".to_string(), json!([]));
+                }
+                if sobj.contains_key("fallback_samples") {
+                    sobj.insert("fallback_samples".to_string(), json!([]));
+                }
+            }
+        }
+    }
 }
 
 /// Retrieve active `ocsf-forge` backend, multi-node merged drift/quarantine telemetry, and
@@ -4322,6 +4885,7 @@ pub async fn forge_repair(
     get,
     path = "/api/parsers/forge/status",
     tag = "parsers_forge",
+    params(ForgeStatusQuery),
     responses(
         (status = 200, description = "Forge engine status, multi-node drift/quarantine telemetry, and PG parser summary", body = ParsersForgeJsonResponse),
         (status = 401, description = "Unauthorized"),
@@ -4333,6 +4897,7 @@ pub async fn forge_repair(
 pub async fn forge_status(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    axum::extract::Query(query): axum::extract::Query<ForgeStatusQuery>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     ensure_permission(&auth, permissions::PARSERS_VIEW)?;
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
@@ -4347,6 +4912,9 @@ pub async fn forge_status(
         Some(&store),
     )
     .await?;
+    if query.include_samples == Some(false) {
+        strip_forge_status_samples(&mut payload);
+    }
     if let Some(obj) = payload.as_object_mut() {
         let auto_heal = crate::handlers::settings::etch_auto_heal::load_etch_auto_heal_state(
             &state.pool,
@@ -4362,6 +4930,708 @@ pub async fn forge_status(
         }
     }
     Ok((status, Json(payload)))
+}
+
+/// Query parameters for `GET /api/parsers/forge/samples` (`NAN-6207`).
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct ForgeSamplesQuery {
+    /// Canonical `metadata.log_source` / source type slug to sample (required unless `log_source_id` resolves one).
+    #[serde(default)]
+    pub source_type: Option<String>,
+    /// Optional PostgreSQL Log Source ID (`lsrc_...` TypeID or UUID) for fail-closed scope validation and route-key resolution.
+    #[serde(default)]
+    pub log_source_id: Option<String>,
+    /// Stratified sampling mode: `all` (default), `unmatched`, or `drifted`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Maximum stratified raw samples to return (default 64, clamped 1..=256).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Per-shape summary telemetry returned by `GET /api/parsers/forge/samples` (`NAN-6207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ForgeShapeSummaryDto {
+    /// 16-char lowercase hex encoding of the 64-bit structural shape hash.
+    pub shape_hash: String,
+    /// Compact bounded human-readable shape label (`<= 96` UTF-8 bytes).
+    pub shape_label: String,
+    pub total_count: u64,
+    pub unmatched_count: u64,
+    pub drifted_count: u64,
+    pub exemplar_count: usize,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+/// Stratified live-shape sample payload returned by `GET /api/parsers/forge/samples` (`NAN-6207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ForgeLiveSamplesResponse {
+    pub source_type: String,
+    pub mode: String,
+    /// Origin of returned samples: `"live_catalog"`, `"storage_fallback"`, or `"empty"`.
+    pub source: String,
+    pub total_shapes_seen: usize,
+    pub unmatched_shapes_seen: usize,
+    pub samples: Vec<String>,
+    pub shapes: Vec<ForgeShapeSummaryDto>,
+}
+
+/// Bounded row limit for the 24h cold-start storage fallback behind `GET /api/parsers/forge/samples`.
+const FORGE_SAMPLES_STORAGE_FALLBACK_LIMIT: usize = 500;
+
+/// Retrieve stratified raw log exemplars across all observed event shapes for a log source
+/// (`NAN-6207`), fanning out across all live `nano-spool` ingest nodes with a bounded 24h
+/// cold-start storage fallback.
+#[utoipa::path(
+    get,
+    path = "/api/parsers/forge/samples",
+    tag = "parsers_forge",
+    params(ForgeSamplesQuery),
+    responses(
+        (status = 200, description = "Stratified raw samples and per-shape telemetry (returns empty samples/shapes with source=\"empty\" when no events exist)", body = ForgeLiveSamplesResponse),
+        (status = 400, description = "Missing source_type/log_source_id or invalid mode"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden — missing parsers:view permission or source outside viewer scope"),
+        (status = 404, description = "Specified log_source_id not found"),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn forge_samples(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    axum::extract::Query(query): axum::extract::Query<ForgeSamplesQuery>,
+) -> Result<(StatusCode, Json<ForgeLiveSamplesResponse>), ApiError> {
+    let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
+    let token = resolve_internal_control_token();
+    let store = PgForgeRegistryStore::new(&state.pool);
+    let log_source_store = ServiceLogSourceStore::new(&state.log_source_service);
+
+    forge_samples_inner(
+        &auth,
+        query,
+        &base_urls,
+        token.as_deref(),
+        Some(&store),
+        Some(&log_source_store),
+        state.nano_ocsf.as_ref(),
+        Some(&state.log_source_service),
+    )
+    .await
+}
+
+/// Merge multi-node `/internal/parsers/forge/samples` JSON responses by `shape_hash`,
+/// deduplicating exemplars and applying round-robin shape stratification up to `limit`.
+pub(crate) fn merge_node_sample_responses(
+    source_type: &str,
+    mode: nano_spool::ingest::SampleMode,
+    limit: usize,
+    node_payloads: &[Value],
+) -> ForgeLiveSamplesResponse {
+    use std::collections::HashMap;
+
+    #[derive(Clone)]
+    struct MergedShape {
+        shape_hash: String,
+        shape_label: String,
+        total_count: u64,
+        unmatched_count: u64,
+        drifted_count: u64,
+        first_seen_ms: i64,
+        last_seen_ms: i64,
+        exemplars: Vec<String>,
+    }
+
+    impl MergedShape {
+        fn is_problem(&self) -> bool {
+            self.unmatched_count > 0 || self.drifted_count > 0
+        }
+    }
+
+    let cap = limit.clamp(1, 256);
+    let mut by_hash: HashMap<String, MergedShape> = HashMap::new();
+    let mut max_node_total_shapes = 0usize;
+    let mut max_node_unmatched_shapes = 0usize;
+    let mut seen_samples: BTreeSet<String> = BTreeSet::new();
+
+    for payload in node_payloads {
+        if let Some(t) = payload.get("total_shapes_seen").and_then(Value::as_u64) {
+            max_node_total_shapes = max_node_total_shapes.max(t as usize);
+        }
+        if let Some(u) = payload.get("unmatched_shapes_seen").and_then(Value::as_u64) {
+            max_node_unmatched_shapes = max_node_unmatched_shapes.max(u as usize);
+        }
+        if let Some(arr) = payload.get("shapes").and_then(Value::as_array) {
+            for item in arr {
+                let Some(hash) = item
+                    .get("shape_hash")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let label = item
+                    .get("shape_label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let total = item.get("total_count").and_then(Value::as_u64).unwrap_or(0);
+                let unmatched = item
+                    .get("unmatched_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let drifted = item
+                    .get("drifted_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let first_ms = item
+                    .get("first_seen_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let last_ms = item
+                    .get("last_seen_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+
+                by_hash
+                    .entry(hash.to_string())
+                    .and_modify(|existing| {
+                        existing.total_count = existing.total_count.saturating_add(total);
+                        existing.unmatched_count =
+                            existing.unmatched_count.saturating_add(unmatched);
+                        existing.drifted_count = existing.drifted_count.saturating_add(drifted);
+                        if first_ms > 0
+                            && (existing.first_seen_ms == 0 || first_ms < existing.first_seen_ms)
+                        {
+                            existing.first_seen_ms = first_ms;
+                        }
+                        if last_ms > existing.last_seen_ms {
+                            existing.last_seen_ms = last_ms;
+                        }
+                    })
+                    .or_insert_with(|| MergedShape {
+                        shape_hash: hash.to_string(),
+                        shape_label: label,
+                        total_count: total,
+                        unmatched_count: unmatched,
+                        drifted_count: drifted,
+                        first_seen_ms: first_ms,
+                        last_seen_ms: last_ms,
+                        exemplars: Vec::new(),
+                    });
+            }
+        }
+
+        if let Some(samples) = payload.get("samples").and_then(Value::as_array) {
+            for raw in samples.iter().filter_map(Value::as_str) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_FORGE_SAMPLE_BYTES {
+                    continue;
+                }
+                if !seen_samples.insert(trimmed.to_string()) {
+                    continue;
+                }
+                let (h, lbl) = nano_spool::ingest::compute_shape_key(trimmed);
+                let h_hex = format!("{h:016x}");
+                let entry = by_hash.entry(h_hex.clone()).or_insert_with(|| MergedShape {
+                    shape_hash: h_hex,
+                    shape_label: lbl,
+                    total_count: 1,
+                    unmatched_count: u64::from(!matches!(mode, nano_spool::ingest::SampleMode::All)),
+                    drifted_count: u64::from(matches!(mode, nano_spool::ingest::SampleMode::Drifted)),
+                    first_seen_ms: 0,
+                    last_seen_ms: 0,
+                    exemplars: Vec::new(),
+                });
+                if entry.exemplars.len() < nano_spool::ingest::MAX_EXEMPLARS_PER_SHAPE {
+                    entry.exemplars.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let mut merged_shapes: Vec<MergedShape> = by_hash.into_values().collect();
+    merged_shapes.sort_by(|a, b| {
+        b.is_problem()
+            .cmp(&a.is_problem())
+            .then_with(|| {
+                b.unmatched_count
+                    .saturating_add(b.drifted_count)
+                    .cmp(&a.unmatched_count.saturating_add(a.drifted_count))
+            })
+            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+            .then_with(|| a.shape_hash.cmp(&b.shape_hash))
+    });
+
+    // Round-robin 1 exemplar per distinct shape BEFORE taking a 2nd exemplar from any shape,
+    // enforcing the cumulative `MAX_STRATIFIED_SAMPLE_TOTAL_BYTES` (1.8 MiB) ceiling so large
+    // webhooks never cause downstream `/synth` or `/repair` to trip HTTP 413 (Fable R1 P2-1).
+    let mut stratified_samples: Vec<String> = Vec::with_capacity(cap.min(seen_samples.len()));
+    let mut total_sample_bytes = 0usize;
+    for round in 0..nano_spool::ingest::MAX_EXEMPLARS_PER_SHAPE {
+        if stratified_samples.len() >= cap {
+            break;
+        }
+        for s in &merged_shapes {
+            if stratified_samples.len() >= cap {
+                break;
+            }
+            if let Some(ex) = s.exemplars.get(round) {
+                if total_sample_bytes.saturating_add(ex.len())
+                    > nano_spool::ingest::MAX_STRATIFIED_SAMPLE_TOTAL_BYTES
+                {
+                    continue;
+                }
+                total_sample_bytes = total_sample_bytes.saturating_add(ex.len());
+                stratified_samples.push(ex.clone());
+            }
+        }
+    }
+
+    let merged_unmatched_count = merged_shapes.iter().filter(|s| s.is_problem()).count();
+    let total_shapes_seen = merged_shapes.len().max(max_node_total_shapes);
+    let unmatched_shapes_seen = merged_unmatched_count.max(max_node_unmatched_shapes);
+
+    let shapes = merged_shapes
+        .into_iter()
+        .map(|s| ForgeShapeSummaryDto {
+            shape_hash: s.shape_hash,
+            shape_label: s.shape_label,
+            total_count: s.total_count,
+            unmatched_count: s.unmatched_count,
+            drifted_count: s.drifted_count,
+            exemplar_count: s.exemplars.len(),
+            first_seen_ms: s.first_seen_ms,
+            last_seen_ms: s.last_seen_ms,
+        })
+        .collect();
+
+    let source = if stratified_samples.is_empty() {
+        "empty".to_string()
+    } else {
+        "live_catalog".to_string()
+    };
+
+    ForgeLiveSamplesResponse {
+        source_type: source_type.to_string(),
+        mode: mode.as_str().to_string(),
+        source,
+        total_shapes_seen,
+        unmatched_shapes_seen,
+        samples: stratified_samples,
+        shapes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forge_samples_inner(
+    auth: &AuthContext,
+    query: ForgeSamplesQuery,
+    ingest_base_urls: &[String],
+    internal_token: Option<&str>,
+    store: Option<&dyn ForgeRegistryStore>,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+    nano: Option<&std::sync::Arc<nanosiem_search::NanoOcsfBackend>>,
+    log_source_service: Option<&nanosiem_parsers::log_sources::LogSourceService>,
+) -> Result<(StatusCode, Json<ForgeLiveSamplesResponse>), ApiError> {
+    ensure_permission(auth, permissions::PARSERS_VIEW)?;
+    let tenant_id = try_derive_tenant_id(auth)?;
+    let scope = auth.effective_viewer_scope();
+
+    let mode_raw = query.mode.as_deref().unwrap_or("all");
+    let mode = nano_spool::ingest::SampleMode::parse(mode_raw).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "invalid mode `{mode_raw}`; expected one of: all, unmatched, drifted"
+        ))
+    })?;
+    let limit = query.limit.unwrap_or(64).clamp(1, 256);
+
+    let mut route_keys: Vec<String> = Vec::new();
+    let mut push_route_key = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !route_keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+            route_keys.push(trimmed.to_string());
+        }
+    };
+
+    // 1. Validate optional `source_type` FIRST (fail-closed viewer scope).
+    let explicit_source_type = query
+        .source_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref st) = explicit_source_type {
+        ensure_parser_name_in_scope(st, &scope)?;
+        push_route_key(st);
+    }
+
+    // 2. Validate optional `log_source_id` fail-closed against caller's viewer scope.
+    let explicit_ls_id = query
+        .log_source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw_ls_id) = explicit_ls_id {
+        let ls_uuid = decode_log_source_id(raw_ls_id).map_err(ApiError::BadRequest)?;
+        let Some(ls_store) = log_source_store else {
+            if scope.is_restricted() {
+                return Err(ApiError::Forbidden(
+                    "Unable to verify log_source_id scope".to_string(),
+                ));
+            }
+            return Err(ApiError::NotFound(format!(
+                "Log source {raw_ls_id} not found"
+            )));
+        };
+        let ls = ls_store
+            .find_by_id(ls_uuid)
+            .await
+            .map_err(|e| {
+                if scope.is_restricted() {
+                    ApiError::Forbidden(format!("Unable to verify scope for log source {raw_ls_id}"))
+                } else {
+                    ApiError::InternalError(format!("failed to load log source {raw_ls_id}: {e}"))
+                }
+            })?
+            .ok_or_else(|| {
+                if scope.is_restricted() {
+                    ApiError::Forbidden(format!(
+                        "Access denied for log source {raw_ls_id}"
+                    ))
+                } else {
+                    ApiError::NotFound(format!("Log source {raw_ls_id} not found"))
+                }
+            })?;
+        if !log_source_allowed_for_scope(&ls, &scope) {
+            return Err(ApiError::Forbidden(format!(
+                "Log source '{}' is outside your permitted source scope",
+                ls.name
+            )));
+        }
+        let route_key = nanosiem_parsers::log_sources::connect::source_route_key(&ls);
+        push_route_key(&route_key);
+        if let Some(ref mvs) = ls.match_values {
+            for mv in mvs {
+                push_route_key(mv);
+            }
+        }
+        let ls_type = canonical_forge_source_slug(&ls.source_type);
+        if !is_generic_transport_source_type(&ls_type) {
+            push_route_key(&ls_type);
+        }
+    }
+
+    let Some(primary_source_type) = route_keys.first().cloned() else {
+        return Err(ApiError::BadRequest(
+            "source_type or log_source_id query parameter is required".to_string(),
+        ));
+    };
+
+    // 3. Defense-in-depth fail-closed scope verification across ALL resolved route keys,
+    //    matching persisted forged parser records (by name OR source_hint), and ALL non-enrichment
+    //    LogSource definitions regardless of lifecycle_status (`active`, `draft`, `disabled`).
+    for key in &route_keys {
+        ensure_parser_name_in_scope(key, &scope)?;
+    }
+    if scope.is_restricted() {
+        let mut normalized_route_bases: BTreeSet<String> = BTreeSet::new();
+        for key in &route_keys {
+            let lc = key.trim().to_ascii_lowercase();
+            if !lc.is_empty() {
+                normalized_route_bases.insert(lc.clone());
+                let base = lc.strip_suffix("_ocsf").unwrap_or(&lc);
+                if !base.is_empty() {
+                    normalized_route_bases.insert(base.to_string());
+                }
+            }
+        }
+        let matches_route_key = |candidate: &str| -> bool {
+            let lc = candidate.trim().to_ascii_lowercase();
+            if lc.is_empty() {
+                return false;
+            }
+            let base = lc.strip_suffix("_ocsf").unwrap_or(&lc);
+            normalized_route_bases.contains(&lc) || normalized_route_bases.contains(base)
+        };
+
+        if let Some(s) = store {
+            let mut candidate_parsers: Vec<String> = Vec::new();
+            for key in &route_keys {
+                if let Some(c) = canonical_forged_parser_name(key) {
+                    if !candidate_parsers.contains(&c) {
+                        candidate_parsers.push(c);
+                    }
+                }
+                let slug = canonical_forge_source_slug(key);
+                if let Some(c) = canonical_forged_parser_name(&format!("{slug}_ocsf")) {
+                    if !candidate_parsers.contains(&c) {
+                        candidate_parsers.push(c);
+                    }
+                }
+            }
+            // Also include any persisted parser for this tenant whose `source_hint` or `name`
+            // matches any resolved route key (fail-closed on storage error).
+            let listed = s.list_parsers(&tenant_id).await.map_err(|err| {
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    source_type = %primary_source_type,
+                    error = %err,
+                    "failed to list persisted forged parsers for restricted viewer scope check; failing closed"
+                );
+                ApiError::Forbidden(format!(
+                    "Unable to verify source scope for '{}'",
+                    primary_source_type
+                ))
+            })?;
+            for summary in listed {
+                let name_matches = matches_route_key(&summary.name);
+                let hint_matches = summary
+                    .source_hint
+                    .as_deref()
+                    .is_some_and(&matches_route_key);
+                if (name_matches || hint_matches) && !candidate_parsers.contains(&summary.name) {
+                    candidate_parsers.push(summary.name);
+                }
+            }
+            for cname in &candidate_parsers {
+                match s.get_parser(&tenant_id, cname).await {
+                    Ok(Some(rec)) => {
+                        let prior_ir = extract_prior_ir_from_record(&rec);
+                        if !is_forged_parser_record_allowed_for_scope(
+                            &rec,
+                            &tenant_id,
+                            &scope,
+                            prior_ir.as_ref(),
+                            log_source_store,
+                        )
+                        .await
+                        {
+                            return Err(ApiError::Forbidden(format!(
+                                "Source '{}' is outside your permitted source scope",
+                                primary_source_type
+                            )));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            parser_name = %cname,
+                            source_type = %primary_source_type,
+                            error = %err,
+                            "failed to load forged parser record for restricted viewer scope check; failing closed"
+                        );
+                        return Err(ApiError::Forbidden(format!(
+                            "Unable to verify source scope for '{}'",
+                            primary_source_type
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(ls_store) = log_source_store {
+            match ls_store.list_all().await {
+                Ok(all_sources) => {
+                    for ls in all_sources.iter().filter(|s| s.kind != "enrichment") {
+                        let ls_route_key =
+                            nanosiem_parsers::log_sources::connect::source_route_key(ls);
+                        let ls_safe_name = nanosiem_core::vector_naming::safe_name(&ls.name);
+                        let ls_matches = matches_route_key(&ls_route_key)
+                            || matches_route_key(&ls.source_type)
+                            || matches_route_key(&ls.name)
+                            || matches_route_key(&ls_safe_name)
+                            || ls
+                                .match_values
+                                .as_ref()
+                                .is_some_and(|mvs| mvs.iter().any(|mv| matches_route_key(mv)));
+                        if ls_matches && !log_source_allowed_for_scope(ls, &scope) {
+                            return Err(ApiError::Forbidden(format!(
+                                "Source '{}' is outside your permitted source scope",
+                                primary_source_type
+                            )));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        source_type = %primary_source_type,
+                        error = %err,
+                        "failed to load log sources for restricted viewer scope check; failing closed"
+                    );
+                    return Err(ApiError::Forbidden(format!(
+                        "Unable to verify source scope for '{}'",
+                        primary_source_type
+                    )));
+                }
+            }
+        }
+    }
+
+    // 4. Multi-node parallel fan-out to live `nano-spool` SourceShapeCatalog endpoints.
+    //    Deduplicate `_ocsf`-equivalent route keys first so the same bucket isn't queried twice
+    //    per node (preventing double-counted shape totals in `merge_node_sample_responses`; P3-1).
+    if !ingest_base_urls.is_empty() {
+        let mut seen_query_bases: BTreeSet<String> = BTreeSet::new();
+        let mut query_keys: Vec<String> = Vec::new();
+        for rkey in &route_keys {
+            let lc = rkey.trim().to_ascii_lowercase();
+            let base = lc.strip_suffix("_ocsf").unwrap_or(&lc).to_string();
+            if !base.is_empty() && seen_query_bases.insert(base) {
+                query_keys.push(rkey.clone());
+                if query_keys.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        let mut futs = Vec::with_capacity(ingest_base_urls.len() * query_keys.len());
+        for base in ingest_base_urls {
+            for rkey in &query_keys {
+                let base = base.clone();
+                let subpath = format!(
+                    "samples?source_type={}&mode={}&limit={limit}",
+                    percent_encode_query_value(rkey),
+                    mode.as_str(),
+                );
+                let tid = tenant_id.clone();
+                let tok = internal_token.map(str::to_owned);
+                futs.push(async move {
+                    proxy_get_to_ingest(
+                        &base,
+                        &subpath,
+                        Some(&tid),
+                        tok.as_deref(),
+                        PROXY_FAST_TIMEOUT_SECS,
+                    )
+                    .await
+                });
+            }
+        }
+        let responses = futures::future::join_all(futs).await;
+        let ok_payloads: Vec<Value> = responses
+            .into_iter()
+            .filter_map(|res| match res {
+                Ok((StatusCode::OK, Json(payload))) => Some(payload),
+                _ => None,
+            })
+            .collect();
+
+        if !ok_payloads.is_empty() {
+            let merged =
+                merge_node_sample_responses(&primary_source_type, mode, limit, &ok_payloads);
+            if !merged.samples.is_empty() {
+                return Ok((StatusCode::OK, Json(merged)));
+            }
+        }
+    }
+
+    // 5. Bounded cold-start 24h storage fallback (LIMIT 500, tenant- & scope-filtered,
+    //    extracting raw wire logs ONLY — NEVER double-wrapped OCSF — stratified via
+    //    `compute_shape_key` in memory).
+    //    Pin authoritative server-derived `tenant_id` directly on `nano_backend` so enclave /
+    //    deployment-tenant callers can NEVER reset `tenant_filter` to `None` (Fable R1 P1-1).
+    let unmatched_only = !matches!(mode, nano_spool::ingest::SampleMode::All);
+    let key_refs: Vec<&str> = route_keys.iter().map(String::as_str).collect();
+    let fallback_raw: Vec<String> = if let Some(nano_backend) = nano {
+        let pinned_nano = nano_backend.for_tenant(Some(tenant_id.clone()));
+        match crate::handlers::log_sources::fetch_nanostore_recent_samples_for_keys_bounded(
+            &pinned_nano,
+            &key_refs,
+            FORGE_SAMPLES_STORAGE_FALLBACK_LIMIT,
+            unmatched_only,
+            true,
+            &scope,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(
+                    source_type = %primary_source_type,
+                    error = %err,
+                    "cold-start nano/spool fallback query failed for /api/parsers/forge/samples; returning empty"
+                );
+                Vec::new()
+            }
+        }
+    } else if let Some(svc) = log_source_service {
+        match svc
+            .fetch_recent_messages_for_keys_bounded(
+                &key_refs,
+                FORGE_SAMPLES_STORAGE_FALLBACK_LIMIT,
+                unmatched_only,
+                &scope,
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(
+                    source_type = %primary_source_type,
+                    error = %err,
+                    "cold-start ClickHouse fallback query failed for /api/parsers/forge/samples; returning empty"
+                );
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    if !fallback_raw.is_empty() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let stratified = nano_spool::ingest::stratify_raw_samples_in_memory(
+            &primary_source_type,
+            mode,
+            &fallback_raw,
+            limit,
+            now_ms,
+        );
+        if !stratified.samples.is_empty() {
+            return Ok((
+                StatusCode::OK,
+                Json(ForgeLiveSamplesResponse {
+                    source_type: primary_source_type,
+                    mode: mode.as_str().to_string(),
+                    source: "storage_fallback".to_string(),
+                    total_shapes_seen: stratified.total_shapes_seen,
+                    unmatched_shapes_seen: stratified.unmatched_shapes_seen,
+                    samples: stratified.samples,
+                    shapes: stratified
+                        .shapes
+                        .into_iter()
+                        .map(|s| ForgeShapeSummaryDto {
+                            shape_hash: s.shape_hash,
+                            shape_label: s.shape_label,
+                            total_count: s.total_count,
+                            unmatched_count: s.unmatched_count,
+                            drifted_count: s.drifted_count,
+                            exemplar_count: s.exemplar_count,
+                            first_seen_ms: s.first_seen_ms,
+                            last_seen_ms: s.last_seen_ms,
+                        })
+                        .collect(),
+                }),
+            ));
+        }
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(ForgeLiveSamplesResponse {
+            source_type: primary_source_type,
+            mode: mode.as_str().to_string(),
+            source: "empty".to_string(),
+            total_shapes_seen: 0,
+            unmatched_shapes_seen: 0,
+            samples: Vec::new(),
+            shapes: Vec::new(),
+        }),
+    ))
 }
 
 /// List immutable revisions for a tenant-scoped forged parser (`NAN-6098`).
@@ -4595,6 +5865,7 @@ pub async fn forge_sync_profiles(
 
 /// Resolved `ocsf-forge` synthesis backend and active provider/model metadata.
 /// Supports both enterprise meloD/pivt resolution and open-core offline fallback.
+#[derive(Clone)]
 pub(crate) struct ForgeBackendSelection {
     pub backend: Arc<dyn SynthesisBackend>,
     pub via_melod: bool,
@@ -4708,7 +5979,29 @@ fn select_in_process_backend(
 // Core Execution Logic (explicit `ingest_base_url` for clean unit & proxy testing)
 // =============================================================================
 
-fn sanitize_samples(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+/// True when a parsed JSON object looks like an already-indexed, flattened
+/// NanoStore OCSF search row (e.g. returned from a bare `SELECT *` query without
+/// `| fields raw_data`) rather than a genuine raw vendor wire event (`NAN-6201`).
+///
+/// Carefully excludes genuine nested raw OCSF feeds (such as AWS Security Lake,
+/// which carry nested `metadata: { version: ... }` without NanoStore's flattened
+/// dotted keys or top-level `source_type` + `category_uid`/`type_uid`/`event_time_ms`).
+fn is_flattened_nanostore_ocsf_row(map: &serde_json::Map<String, Value>) -> bool {
+    if !map.get("class_uid").is_some_and(Value::is_number) {
+        return false;
+    }
+    if map.contains_key("metadata.log_source")
+        || map.contains_key("metadata.version")
+        || map.keys().any(|k| k.starts_with("unmapped."))
+    {
+        return true;
+    }
+    map.contains_key("source_type")
+        && (map.contains_key("event_time_ms")
+            || (map.contains_key("category_uid") && map.contains_key("type_uid")))
+}
+
+fn sanitize_optional_samples(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
     if raw.len() > MAX_FORGE_SAMPLES {
         return Err(ApiError::BadRequest(format!(
             "too many samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
@@ -4727,14 +6020,59 @@ fn sanitize_samples(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
                 "single sample exceeds maximum allowed size of {MAX_FORGE_SAMPLE_BYTES} bytes"
             )));
         }
-        total_bytes = total_bytes.saturating_add(trimmed.len());
+
+        // Defense-in-depth (NAN-6201): never let an already-indexed NanoStore OCSF
+        // search row poison Etch synthesis/profiling/repair/promote into generating or
+        // attesting a parser matching `metadata.*` / `unmapped.*` instead of raw wire logs.
+        let effective: String = if trimmed.starts_with('{') {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                if is_flattened_nanostore_ocsf_row(&map) {
+                    if let Some(inner_raw) = map
+                        .get("raw_data")
+                        .or_else(|| map.get("event").and_then(|e| e.get("raw_data")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        tracing::debug!(
+                            raw_len = inner_raw.len(),
+                            "unwrapped inner raw_data from indexed NanoStore OCSF search row before Etch processing"
+                        );
+                        inner_raw.to_string()
+                    } else {
+                        return Err(ApiError::ValidationError(
+                            "Sample looks like an already-indexed NanoStore OCSF event rather than a raw wire log (no raw_data present). Fetch raw_data or paste raw source logs."
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+
+        if effective.len() > MAX_FORGE_SAMPLE_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "single sample exceeds maximum allowed size of {MAX_FORGE_SAMPLE_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(effective.len());
         if total_bytes > MAX_FORGE_TOTAL_BYTES {
             return Err(ApiError::PayloadTooLarge(format!(
                 "total sample payload exceeds maximum allowed size of {MAX_FORGE_TOTAL_BYTES} bytes"
             )));
         }
-        clean.push(trimmed.to_string());
+        clean.push(effective);
     }
+    Ok(clean)
+}
+
+fn sanitize_samples(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let clean = sanitize_optional_samples(raw)?;
     if clean.is_empty() {
         return Err(ApiError::BadRequest(
             "samples must contain at least one non-empty log line".to_string(),
@@ -5189,24 +6527,29 @@ pub(crate) fn decode_log_source_id(raw: &str) -> Result<Uuid, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Explicitly pinned deployment tenant (`NANO_ENCLAVE_ID` -> `NANO_TENANT_ID`), or `None` when unset.
-fn resolve_explicit_deployment_tenant_id() -> Option<String> {
-    for key in ["NANO_ENCLAVE_ID", "NANO_TENANT_ID"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_ascii_lowercase());
-            }
-        }
-    }
-    None
-}
-
 /// Store abstraction for PostgreSQL `log_sources` lookup and zero-Vector activation.
 #[async_trait]
 pub(crate) trait ForgeLogSourceStore: Send + Sync {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<LogSource>, String>;
     async fn list_all(&self) -> Result<Vec<LogSource>, String>;
+    async fn active_version(&self, _id: Uuid) -> Result<Option<LogSourceVersion>, String> {
+        Ok(None)
+    }
+    async fn has_ever_been_deployed(&self, id: Uuid) -> Result<bool, String> {
+        match self.find_by_id(id).await? {
+            Some(ls) => Ok(ls.deployed || ls.deployed_at.is_some() || ls.first_deployed_at.is_some()),
+            None => Err(format!("Log source not found: {id}")),
+        }
+    }
+    async fn list_ever_deployed_source_ids(&self) -> Result<std::collections::HashSet<Uuid>, String> {
+        Ok(self
+            .list_all()
+            .await?
+            .into_iter()
+            .filter(|ls| ls.deployed || ls.deployed_at.is_some() || ls.first_deployed_at.is_some())
+            .map(|ls| ls.id)
+            .collect())
+    }
     async fn activate_forged(
         &self,
         id: Uuid,
@@ -5220,27 +6563,47 @@ pub(crate) trait ForgeLogSourceStore: Send + Sync {
     ) -> Result<LogSource, String> {
         self.activate_forged(id, parser_vrl).await
     }
+    async fn activate_forged_with_actor_and_samples(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+        _validated_samples: &[String],
+    ) -> Result<LogSource, String> {
+        self.activate_forged_with_actor(id, parser_vrl, created_by)
+            .await
+    }
+    async fn activate_forged_with_actor_and_samples_and_route_key(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+        validated_samples: &[String],
+        _backfill_route_key: Option<&str>,
+    ) -> Result<LogSource, String> {
+        self.activate_forged_with_actor_and_samples(id, parser_vrl, created_by, validated_samples)
+            .await
+    }
+    async fn publish_forged_active_with_actor_and_samples(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+        validated_samples: &[String],
+    ) -> Result<LogSource, String> {
+        let _ = (id, parser_vrl, created_by, validated_samples);
+        Err("publishing forged parser onto active log source is not supported by this store"
+            .to_string())
+    }
 }
 
 pub(crate) struct ServiceLogSourceStore<'a> {
     service: &'a LogSourceService,
-    pool: Option<&'a PgPool>,
 }
 
 impl<'a> ServiceLogSourceStore<'a> {
-    #[allow(dead_code)]
     pub(crate) fn new(service: &'a LogSourceService) -> Self {
-        Self {
-            service,
-            pool: None,
-        }
-    }
-
-    pub(crate) fn new_with_pool(service: &'a LogSourceService, pool: &'a PgPool) -> Self {
-        Self {
-            service,
-            pool: Some(pool),
-        }
+        Self { service }
     }
 }
 
@@ -5252,12 +6615,33 @@ impl ForgeLogSourceStore for ServiceLogSourceStore<'_> {
             Err(LogSourceServiceError::RepositoryError(LogSourceRepositoryError::NotFound(_))) => {
                 Ok(None)
             }
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(format!("{err:?}")),
         }
     }
 
     async fn list_all(&self) -> Result<Vec<LogSource>, String> {
-        self.service.list(None).await.map_err(|e| e.to_string())
+        self.service.list(None).await.map_err(|e| format!("{e:?}"))
+    }
+
+    async fn active_version(&self, id: Uuid) -> Result<Option<LogSourceVersion>, String> {
+        self.service
+            .get_active_version(id)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    async fn has_ever_been_deployed(&self, id: Uuid) -> Result<bool, String> {
+        self.service
+            .has_ever_been_deployed(id)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    async fn list_ever_deployed_source_ids(&self) -> Result<std::collections::HashSet<Uuid>, String> {
+        self.service
+            .list_ever_deployed_source_ids()
+            .await
+            .map_err(|e| format!("{e:?}"))
     }
 
     async fn activate_forged(
@@ -5268,7 +6652,7 @@ impl ForgeLogSourceStore for ServiceLogSourceStore<'_> {
         self.service
             .activate_forged(id, parser_vrl)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("{e:?}"))
     }
 
     async fn activate_forged_with_actor(
@@ -5277,35 +6661,62 @@ impl ForgeLogSourceStore for ServiceLogSourceStore<'_> {
         parser_vrl: Option<&str>,
         created_by: Option<Uuid>,
     ) -> Result<LogSource, String> {
-        let activated = self.activate_forged(id, parser_vrl).await?;
-        if let (Some(pool), Some(actor_id)) = (self.pool, created_by) {
-            if let Err(err) = sqlx::query(
-                "UPDATE log_source_versions \
-                 SET created_by = $2 \
-                 WHERE log_source_id = $1 \
-                   AND is_active = true \
-                   AND created_by IS NULL \
-                   AND change_reason = $3",
-            )
-            .bind(activated.id)
-            .bind(actor_id)
-            .bind(FORGED_LOG_SOURCE_VERSION_CHANGE_REASON)
-            .execute(pool)
+        self.activate_forged_with_actor_and_samples(id, parser_vrl, created_by, &[])
             .await
-            {
-                tracing::warn!(
-                    log_source_id = %activated.id,
-                    actor = %actor_id,
-                    error = %err,
-                    "failed to stamp created_by on forged log_source_versions row (non-fatal)"
-                );
-            }
-        }
-        Ok(activated)
+    }
+
+    async fn activate_forged_with_actor_and_samples(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+        validated_samples: &[String],
+    ) -> Result<LogSource, String> {
+        self.activate_forged_with_actor_and_samples_and_route_key(
+            id,
+            parser_vrl,
+            created_by,
+            validated_samples,
+            None,
+        )
+        .await
+    }
+
+    async fn activate_forged_with_actor_and_samples_and_route_key(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+        validated_samples: &[String],
+        backfill_route_key: Option<&str>,
+    ) -> Result<LogSource, String> {
+        self.service
+            .activate_forged_with_actor_and_route_key(
+                id,
+                parser_vrl,
+                created_by,
+                validated_samples,
+                backfill_route_key,
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    async fn publish_forged_active_with_actor_and_samples(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+        validated_samples: &[String],
+    ) -> Result<LogSource, String> {
+        self.service
+            .publish_forged_active_with_actor(id, parser_vrl, created_by, validated_samples)
+            .await
+            .map_err(|e| format!("{e:?}"))
     }
 }
 
-/// Matches `nanosiem_core::log_sources::repository::status::FORGED_VERSION_CHANGE_REASON`.
+/// Matches `nanosiem_parsers::log_sources::repository::status::FORGED_VERSION_CHANGE_REASON`.
 const FORGED_LOG_SOURCE_VERSION_CHANGE_REASON: &str = "forged via ocsf-forge";
 
 /// Normalize a promoted source slug by stripping any trailing `_ocsf` suffix (case-insensitive)
@@ -5320,8 +6731,50 @@ pub(crate) fn canonical_forge_source_slug(raw: &str) -> String {
     }
 }
 
+/// Returns `true` when `raw` (after trimming and stripping any trailing `_ocsf` suffix) is
+/// empty or a generic delivery transport sentinel rather than a vendor/feed slug (`NAN-6240`).
+/// Shared across `forge_samples_inner`, `align_canonical_source_type_with_log_source`, and
+/// `parsers_forge_auto_heal` so transport handling never drifts.
+pub(crate) fn is_generic_transport_source_type(raw: &str) -> bool {
+    let canonical = canonical_forge_source_slug(raw);
+    matches!(
+        canonical.to_ascii_lowercase().as_str(),
+        "" | "routed"
+            | "splunk_hec"
+            | "hec"
+            | "http"
+            | "http_json"
+            | "http_server"
+            | "syslog"
+            | "webhook"
+            | "otlp"
+            | "kafka"
+            | "kinesis"
+            | "pubsub"
+            | "gcp_pubsub"
+            | "s3"
+            | "aws_s3"
+            | "aws_sqs"
+            | "gcs"
+            | "azure_event_hub"
+            | "azure_event_hubs"
+            | "azure_blob"
+            | "vector"
+            | "file"
+            | "tcp"
+            | "udp"
+            | "generic"
+            | "custom"
+            | "unknown"
+            | "raw"
+            | "json"
+            | "default"
+    )
+}
+
 /// Align the promoted parser's canonical `source_type` with the target PostgreSQL `LogSource`'s
-/// `match_values` (or non-generic `source_type`) so Forge promotion never produces a 2-name mismatch.
+/// `match_values` (or non-generic `source_type`, else `safe_name(name)`) so Forge promotion never
+/// produces a 2-name mismatch.
 pub(crate) fn align_canonical_source_type_with_log_source(
     target: &LogSource,
     promoted_source_type: &str,
@@ -5354,12 +6807,15 @@ pub(crate) fn align_canonical_source_type_with_log_source(
     }
 
     let ls_type = canonical_forge_source_slug(&target.source_type);
-    let is_generic_transport = matches!(
-        ls_type.to_ascii_lowercase().as_str(),
-        "" | "routed" | "splunk_hec" | "hec" | "http" | "syslog" | "vector" | "unknown" | "raw" | "json" | "default"
-    );
-    if !is_generic_transport {
+    if !is_generic_transport_source_type(&ls_type) {
         return ls_type;
+    }
+
+    if !target.name.trim().is_empty() {
+        let safe = nanosiem_core::vector_naming::safe_name(&target.name);
+        if safe.chars().any(|c| c != '_') {
+            return canonical_forge_source_slug(&safe);
+        }
     }
 
     promoted_slug
@@ -5398,7 +6854,7 @@ pub(crate) fn log_source_allowed_for_scope(source: &LogSource, scope: &ScopeSet)
         denied_names.contains(&lc) || denied_bases.contains(base)
     };
 
-    let route_key = nanosiem_core::log_sources::connect::source_route_key(source);
+    let route_key = nanosiem_parsers::log_sources::connect::source_route_key(source);
     if is_denied(&route_key)
         || is_denied(&source.source_type)
         || is_denied(&source.name)
@@ -5475,7 +6931,7 @@ pub(crate) fn resolve_log_source_for_forge<'a>(
                 ls.match_values
                     .as_deref()
                     .is_some_and(|vals| vals.iter().any(|v| v.trim().eq_ignore_ascii_case(key)))
-                    || nanosiem_core::log_sources::connect::source_route_key(ls)
+                    || nanosiem_parsers::log_sources::connect::source_route_key(ls)
                         .eq_ignore_ascii_case(key)
             })
             .collect();
@@ -5512,19 +6968,44 @@ pub(crate) fn resolve_log_source_for_forge<'a>(
     None
 }
 
-/// Fail-open auto-activation of the matching PostgreSQL `log_sources` row after
-/// an `ocsf-forge` promotion succeeds live on `nanostore`.
+/// Fail-open auto-activation/publish of the matching PostgreSQL `log_sources` row
+/// after an `ocsf-forge` promotion succeeds live on `nanostore`.
 ///
 /// NEVER fails an already-promoted parser hot-swap: logs a warning and returns
 /// `LogSourceActivationOutcome { activated: false, log_source_id: None }` on
 /// RBAC/scope/tenant mismatch, invalid/missing ID, or database error.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn try_activate_log_source_after_promote(
     auth: &AuthContext,
     explicit_log_source_id: Option<&str>,
     promoted_source_type: &str,
     source_hint: Option<&str>,
     parser_code: Option<&str>,
+    explicit_deployment_tenant: Option<&str>,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+) -> LogSourceActivationOutcome {
+    try_activate_log_source_after_promote_with_samples(
+        auth,
+        explicit_log_source_id,
+        promoted_source_type,
+        source_hint,
+        parser_code,
+        &[],
+        explicit_deployment_tenant,
+        log_source_store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_activate_log_source_after_promote_with_samples(
+    auth: &AuthContext,
+    explicit_log_source_id: Option<&str>,
+    promoted_source_type: &str,
+    source_hint: Option<&str>,
+    parser_code: Option<&str>,
+    validated_samples: &[String],
     explicit_deployment_tenant: Option<&str>,
     log_source_store: Option<&dyn ForgeLogSourceStore>,
 ) -> LogSourceActivationOutcome {
@@ -5542,26 +7023,29 @@ pub(crate) async fn try_activate_log_source_after_promote(
         return LogSourceActivationOutcome::default();
     }
 
-    if let Some(deploy_tenant) = explicit_deployment_tenant
+    // P1-3 (B9 multi-tenant isolation): unconditionally bind deployment-global
+    // `log_sources` writes to the deployment's canonical tenant (defaulting to
+    // `resolve_deployment_tenant_id()` when no explicit tenant was passed).
+    let deploy_tenant = explicit_deployment_tenant
         .map(str::trim)
         .filter(|t| !t.is_empty())
-    {
-        let Ok(caller_tenant) = try_derive_tenant_id(auth) else {
-            tracing::warn!(
-                user_id = %auth.user_id(),
-                deployment_tenant = %deploy_tenant,
-                "skipping log source auto-activation after forge promote: invalid caller tenant scope"
-            );
-            return LogSourceActivationOutcome::default();
-        };
-        if caller_tenant != deploy_tenant {
-            tracing::warn!(
-                caller_tenant = %caller_tenant,
-                deployment_tenant = %deploy_tenant,
-                "skipping log source auto-activation after forge promote: caller tenant does not match deployment log_sources store"
-            );
-            return LogSourceActivationOutcome::default();
-        }
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(resolve_deployment_tenant_id);
+    let Ok(caller_tenant) = try_derive_tenant_id(auth) else {
+        tracing::warn!(
+            user_id = %auth.user_id(),
+            deployment_tenant = %deploy_tenant,
+            "skipping log source activation after forge promote: invalid caller tenant scope"
+        );
+        return LogSourceActivationOutcome::default();
+    };
+    if caller_tenant != deploy_tenant {
+        tracing::warn!(
+            caller_tenant = %caller_tenant,
+            deployment_tenant = %deploy_tenant,
+            "skipping log source activation after forge promote: caller tenant does not match deployment log_sources store"
+        );
+        return LogSourceActivationOutcome::default();
     }
 
     let explicit_id_trimmed = explicit_log_source_id
@@ -5633,15 +7117,65 @@ pub(crate) async fn try_activate_log_source_after_promote(
         return LogSourceActivationOutcome::default();
     }
 
-    // B9: Protect already-active and intentionally disabled log sources from being hijacked
-    // or silently re-enabled by `activate_forged`.
-    if target.lifecycle_status != "draft" {
+    let is_draft = target.lifecycle_status == "draft";
+    // NAN-6240: Legacy pre-draft sources (`lifecycle_status = 'active'`, `enabled = false`,
+    // `deployed = false`, `deployed_at = None`, `first_deployed_at = None`, AND no prior
+    // successful `deploy`/`undeploy` row in `log_source_deployments`) were never deployed
+    // and can be finished when EXPLICITLY targeted by `log_source_id` (e.g. Etch Phase 1b or
+    // LogSourceDetail `?tab=forge`). Previously-deployed paused/undeployed sources — including
+    // pre-migration-399 rows whose `first_deployed_at` is NULL — STILL fail closed (B9).
+    let is_explicit_never_deployed_legacy =
+        if explicit_id_trimmed.is_some() && !is_draft && target.is_never_deployed_unfinished() {
+            match store.has_ever_been_deployed(target.id).await {
+                Ok(false) => true,
+                Ok(true) => false,
+                Err(err) => {
+                    tracing::warn!(
+                        log_source_id = %target.id,
+                        log_source_name = %target.name,
+                        error = %err,
+                        "skipping legacy never-deployed log source activation: failed verifying log_source_deployments history (fail-closed)"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+    let can_activate_unfinished = is_draft || is_explicit_never_deployed_legacy;
+    // NAN-6201 / B9: Implicit name/type matching NEVER touches non-draft sources, and
+    // previously-deployed disabled sources (`!enabled`) are NEVER silently re-enabled even with
+    // an explicit ID. When an operator EXPLICITLY targets an ALREADY active & enabled
+    // log source (e.g. from LogSourceDetail `?tab=forge`), publish the new VRL + active
+    // version + OCSF attestation in one atomic step so no stale draft banner remains.
+    let is_explicit_enabled_active =
+        explicit_id_trimmed.is_some() && target.lifecycle_status == "active" && target.enabled;
+    if !can_activate_unfinished && !is_explicit_enabled_active {
         tracing::warn!(
             log_source_id = %target.id,
             log_source_name = %target.name,
             lifecycle_status = %target.lifecycle_status,
             enabled = target.enabled,
-            "skipping log source auto-activation after forge promote: target log source is not in draft lifecycle_status"
+            deployed = target.deployed,
+            first_deployed_at = ?target.first_deployed_at,
+            explicit_target = explicit_id_trimmed.is_some(),
+            "skipping log source activation after forge promote: target is neither draft, explicitly targeted never-deployed source, nor explicitly targeted active+enabled source"
+        );
+        return LogSourceActivationOutcome::default();
+    }
+
+    // P2-1: Overwriting or activating a non-draft log source requires the same
+    // RBAC permissions as `publish_log_source` (`log_sources:edit` + `log_sources:deploy`).
+    // A caller with only `parsers:edit` can never escalate to modify or activate non-draft `log_sources`.
+    if !is_draft
+        && (ensure_permission(auth, permissions::LOG_SOURCES_EDIT).is_err()
+            || ensure_permission(auth, permissions::LOG_SOURCES_DEPLOY).is_err())
+    {
+        tracing::warn!(
+            user_id = %auth.user_id(),
+            log_source_id = %target.id,
+            log_source_name = %target.name,
+            "skipping non-draft log source publish/activation after forge promote: caller requires both log_sources:edit and log_sources:deploy"
         );
         return LogSourceActivationOutcome::default();
     }
@@ -5659,21 +7193,49 @@ pub(crate) async fn try_activate_log_source_after_promote(
     let canonical_source_type =
         align_canonical_source_type_with_log_source(&target, promoted_source_type);
     let created_by = (!auth.user_id().is_nil()).then(|| auth.user_id());
+    let backfill_route_key =
+        (!is_generic_transport_source_type(&canonical_source_type)).then_some(canonical_source_type.as_str());
 
-    match store
-        .activate_forged_with_actor(target.id, parser_code, created_by)
-        .await
-    {
+    let result = if can_activate_unfinished {
+        store
+            .activate_forged_with_actor_and_samples_and_route_key(
+                target.id,
+                parser_code,
+                created_by,
+                validated_samples,
+                backfill_route_key,
+            )
+            .await
+    } else {
+        store
+            .publish_forged_active_with_actor_and_samples(
+                target.id,
+                parser_code,
+                created_by,
+                validated_samples,
+            )
+            .await
+    };
+
+    match result {
         Ok(activated) => {
             let encoded = nanosiem_core::typeid::encode(
                 nanosiem_core::typeid::log_source::PREFIX,
                 &activated.id,
             );
+            let mode = if is_draft {
+                "draft_activate"
+            } else if is_explicit_never_deployed_legacy {
+                "never_deployed_activate"
+            } else {
+                "active_publish"
+            };
             tracing::info!(
                 log_source_id = %encoded,
                 log_source_name = %activated.name,
                 source_type = %canonical_source_type,
-                "auto-activated PostgreSQL log_sources row + log_source_versions entry after ocsf-forge promotion"
+                mode = %mode,
+                "synced PostgreSQL log_sources row + log_source_versions entry after ocsf-forge promotion"
             );
             LogSourceActivationOutcome {
                 activated: true,
@@ -5687,7 +7249,7 @@ pub(crate) async fn try_activate_log_source_after_promote(
                 log_source_id = %target.id,
                 log_source_name = %target.name,
                 error = %err,
-                "ocsf-forge parser promoted live, but PostgreSQL log_sources auto-activation failed (fail-open)"
+                "ocsf-forge parser promoted live, but PostgreSQL log_sources activation/publish failed (fail-open)"
             );
             LogSourceActivationOutcome::default()
         }
@@ -6485,6 +8047,213 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse(
     .await
 }
 
+/// Defensive fail-closed tenant + viewer-scope check on any persisted [`ForgedParserRecord`]
+/// considered for additive evolution (`Fable R1 P0-1`).
+async fn is_forged_parser_record_allowed_for_scope(
+    rec: &ForgedParserRecord,
+    tenant_id: &str,
+    scope: &ScopeSet,
+    prior_ir: Option<&OcsfParserIr>,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+) -> bool {
+    if !rec.tenant_id.eq_ignore_ascii_case(tenant_id) {
+        return false;
+    }
+    if !scope.is_restricted() {
+        return true;
+    }
+    if ensure_parser_name_in_scope(&rec.name, scope).is_err() {
+        return false;
+    }
+    if let Some(hint) = rec.source_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if ensure_parser_name_in_scope(hint, scope).is_err() {
+            return false;
+        }
+    }
+    if let Some(ir) = prior_ir {
+        let ir_src = ir.source_type.trim();
+        if !ir_src.is_empty() && ensure_parser_name_in_scope(ir_src, scope).is_err() {
+            return false;
+        }
+    }
+    if let Some(ls_uuid) = rec.log_source_id {
+        let Some(ls_store) = log_source_store else {
+            // Fail-closed: restricted scope cannot verify a linked LogSource without the store.
+            return false;
+        };
+        match ls_store.find_by_id(ls_uuid).await {
+            Ok(Some(ls)) if log_source_allowed_for_scope(&ls, scope) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Extract embedded declarative IR from a persisted [`ForgedParserRecord`] (YAML `ir:` or `ir_json`).
+pub(crate) fn extract_prior_ir_from_record(rec: &ForgedParserRecord) -> Option<OcsfParserIr> {
+    parse_parser_yaml(&rec.yaml_body)
+        .ok()
+        .and_then(|p| p.ir)
+        .or_else(|| {
+            rec.ir_json
+                .as_ref()
+                .and_then(|v| serde_json::from_value::<OcsfParserIr>(v.clone()).ok())
+        })
+}
+
+/// Resolve an active, in-scope persisted forged parser matching `source_hint` / `log_source_id`
+/// BEFORE running synthesis so `POST /api/parsers/forge/synth` evolves existing parsers additively
+/// instead of wiping prior rules (`NAN-6206`, hardened fail-closed per `Fable R1 P0-1`).
+async fn resolve_active_prior_forged_parser_for_synth(
+    auth: &AuthContext,
+    tenant_id: &str,
+    source_hint: Option<&str>,
+    log_source_id: Option<&str>,
+    store: &dyn ForgeRegistryStore,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+) -> Result<Option<(ForgedParserRecord, Option<OcsfParserIr>)>, ApiError> {
+    let scope = auth.effective_viewer_scope();
+    let mut candidate_names: Vec<String> = Vec::new();
+    let mut push_slug_candidates = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let slug = canonical_forge_source_slug(trimmed);
+        let sanitized = ocsf_forge::ir_normalize::sanitize_parser_slug(&slug);
+        if !sanitized.is_empty() {
+            if let Some(c) = canonical_forged_parser_name(&format!("{sanitized}_ocsf")) {
+                if !candidate_names.contains(&c) {
+                    candidate_names.push(c);
+                }
+            }
+        }
+        if let Some(c) = canonical_forged_parser_name(trimmed) {
+            if !candidate_names.contains(&c) {
+                candidate_names.push(c);
+            }
+        }
+    };
+
+    if let Some(hint) = source_hint {
+        push_slug_candidates(hint);
+    }
+
+    let decoded_ls_uuid = log_source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| decode_log_source_id(raw).ok());
+
+    // Fail-closed LogSource scope gate (`Fable R1 P0-1`): if the caller passed a `log_source_id`
+    // and either the LogSource is denied by `scope`, cannot be found/read under a restricted scope,
+    // or `log_source_store` is unavailable under a restricted scope, NEVER run the secondary
+    // `log_source_id` scan.
+    let mut ls_scope_allowed = true;
+    if let Some(ls_uuid) = decoded_ls_uuid {
+        if let Some(ls_store) = log_source_store {
+            match ls_store.find_by_id(ls_uuid).await {
+                Ok(Some(ls)) => {
+                    if log_source_allowed_for_scope(&ls, &scope) {
+                        if let Some(mvs) = ls.match_values.as_deref() {
+                            for mv in mvs {
+                                push_slug_candidates(mv);
+                            }
+                        }
+                        let ls_type = canonical_forge_source_slug(&ls.source_type);
+                        let is_generic = matches!(
+                            ls_type.to_ascii_lowercase().as_str(),
+                            "" | "routed"
+                                | "splunk_hec"
+                                | "hec"
+                                | "http"
+                                | "syslog"
+                                | "vector"
+                                | "unknown"
+                                | "raw"
+                                | "json"
+                                | "default"
+                        );
+                        if !is_generic {
+                            push_slug_candidates(&ls_type);
+                        }
+                    } else {
+                        ls_scope_allowed = false;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    if scope.is_restricted() {
+                        ls_scope_allowed = false;
+                    }
+                }
+            }
+        } else if scope.is_restricted() {
+            ls_scope_allowed = false;
+        }
+    }
+
+    for cand in &candidate_names {
+        if ensure_parser_name_in_scope(cand, &scope).is_err() {
+            continue;
+        }
+        if let Some(rec) = store.get_parser(tenant_id, cand).await? {
+            if !rec.status.eq_ignore_ascii_case("active") {
+                continue;
+            }
+            let prior_ir = extract_prior_ir_from_record(&rec);
+            if is_forged_parser_record_allowed_for_scope(
+                &rec,
+                tenant_id,
+                &scope,
+                prior_ir.as_ref(),
+                log_source_store,
+            )
+            .await
+            {
+                return Ok(Some((rec, prior_ir)));
+            }
+        }
+    }
+
+    // Secondary lookup by persisted `log_source_id` link (handles unhinted `_forged_<hex>` names),
+    // strictly gated on `ls_scope_allowed` and full record scope verification.
+    if ls_scope_allowed {
+        if let Some(ls_uuid) = decoded_ls_uuid {
+            let summaries = store.list_parsers(tenant_id).await?;
+            for summary in summaries {
+                if !summary.status.eq_ignore_ascii_case("active") {
+                    continue;
+                }
+                let linked_match = summary
+                    .log_source_id
+                    .as_deref()
+                    .and_then(|raw| decode_log_source_id(raw).ok())
+                    .is_some_and(|id| id == ls_uuid);
+                if linked_match && ensure_parser_name_in_scope(&summary.name, &scope).is_ok() {
+                    if let Some(rec) = store.get_parser(tenant_id, &summary.name).await? {
+                        if !rec.status.eq_ignore_ascii_case("active") {
+                            continue;
+                        }
+                        let prior_ir = extract_prior_ir_from_record(&rec);
+                        if is_forged_parser_record_allowed_for_scope(
+                            &rec,
+                            tenant_id,
+                            &scope,
+                            prior_ir.as_ref(),
+                            log_source_store,
+                        )
+                        .await
+                        {
+                            return Ok(Some((rec, prior_ir)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
     auth: &AuthContext,
@@ -6519,6 +8288,55 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
         .map(str::to_owned)
         .unwrap_or_else(|| nano_spool::ingest::structural_fingerprint(&samples[0]));
 
+    // NAN-6206: Check for an existing active forged parser BEFORE synthesis unless caller
+    // requested `MustNotExist` insert-only semantics (background quarantine auto-heal).
+    let prior_lookup = if let Some(s) = store {
+        if matches!(expected_state, Some(ExpectedForgeRowState::MustNotExist)) {
+            None
+        } else {
+            resolve_active_prior_forged_parser_for_synth(
+                auth,
+                &tenant_id,
+                req.source_hint.as_deref(),
+                req.log_source_id.as_deref(),
+                s,
+                log_source_store,
+            )
+            .await?
+        }
+    } else {
+        None
+    };
+
+    let replace_prior_meta = if req.merge_mode == ForgeMergeMode::Replace {
+        prior_lookup.as_ref().map(|(r, ir_opt)| {
+            (
+                r.current_revision,
+                ir_opt.as_ref().map_or(0, |i| i.router.branches.len()),
+            )
+        })
+    } else {
+        None
+    };
+
+    let additive_target: Option<(ForgedParserRecord, OcsfParserIr)> =
+        if req.merge_mode != ForgeMergeMode::Replace {
+            match prior_lookup {
+                Some((rec, Some(ir))) => Some((rec, ir)),
+                Some((rec, None)) => {
+                    // Fable R1 P1-1: fail-closed whenever an active custom VRL parser exists
+                    // without declarative `ir:` instead of silently overwriting it via `"create"`.
+                    return Err(ApiError::Conflict(format!(
+                        "active parser `{}` (v{}) uses custom VRL without declarative IR and cannot be merged additively; pass `merge_mode: \"replace\"` to rebuild from scratch or use `/api/parsers/forge/repair`",
+                        rec.name, rec.current_revision
+                    )));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
     // P1-3 / B11: ALWAYS synthesize in-process via meloD AI Gateway (with SSRF safety + PG credentials)
     // bounded by a concurrency Semaphore (`MAX_CONCURRENT_FORGE_SYNTHS`) and wall-clock timeout
     // (`FORGE_SYNTH_TIMEOUT_SECS`) so slow LLM runs cannot starve API worker tasks.
@@ -6529,26 +8347,182 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
         Duration::from_millis(FORGE_SYNTH_QUEUE_WAIT_MS),
     )
     .await?;
-    // Offload CPU-heavy synchronous profiling/IR-lowering/VRL-compile/5-Gate verification onto
-    // the blocking pool so offline synthesis cannot starve Tokio async worker threads.
+
     let rt_handle = tokio::runtime::Handle::current();
     let samples_for_synth = samples.clone();
     let source_hint_for_synth = req.source_hint.clone();
-    let artifact = tokio::task::spawn_blocking(move || {
-        rt_handle.block_on(tokio::time::timeout(
-            Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
-            engine.forge(&samples_for_synth, source_hint_for_synth.as_deref()),
-        ))
-    })
-    .await
-    .map_err(|e| ApiError::InternalError(format!("ocsf-forge synth worker failed: {e}")))?
-    .map_err(|_| {
-        ApiError::Timeout(format!(
-            "ocsf-forge synthesis timed out after {FORGE_SYNTH_TIMEOUT_SECS}s"
-        ))
-    })?
-    .map_err(|e| ApiError::InternalError(format!("ocsf-forge synthesis failed: {e}")))?;
+
+    struct SynthEvolutionTelemetry {
+        evolution_mode: &'static str,
+        prior_revision: Option<i32>,
+        branches_before: usize,
+        branches_after: usize,
+        branches_added: usize,
+        fields_added: usize,
+        golden_total: usize,
+        golden_passed: usize,
+    }
+
+    fn attach_synth_evolution_telemetry(body: &mut Value, t: &SynthEvolutionTelemetry) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("evolution_mode".to_string(), json!(t.evolution_mode));
+            obj.insert("prior_revision".to_string(), json!(t.prior_revision));
+            obj.insert("branches_before".to_string(), json!(t.branches_before));
+            obj.insert("branches_after".to_string(), json!(t.branches_after));
+            obj.insert("branches_added".to_string(), json!(t.branches_added));
+            obj.insert("fields_added".to_string(), json!(t.fields_added));
+            obj.insert("golden_total".to_string(), json!(t.golden_total));
+            obj.insert("golden_passed".to_string(), json!(t.golden_passed));
+        }
+    }
+
+    struct SynthRunOutcome {
+        artifact: ocsf_forge::types::ForgeArtifact,
+        telemetry: SynthEvolutionTelemetry,
+        prior_parser_name: Option<String>,
+        prior_log_source_id: Option<Uuid>,
+        prior_is_builtin_override: bool,
+        cas_expected_state: Option<ExpectedForgeRowState>,
+        gate_passed: bool,
+        regression_errors: Vec<String>,
+    }
+
+    let synth_outcome: SynthRunOutcome = if let Some((prior_rec, prior_ir)) = additive_target {
+        let prior_yaml = prior_rec.yaml_body.clone();
+        let prior_rev = prior_rec.current_revision;
+        let prior_name = prior_rec.name.clone();
+        let prior_ls_id = prior_rec.log_source_id;
+        let prior_builtin = prior_rec.is_builtin_override;
+        let prior_status = prior_rec.status.clone();
+        let prior_yaml_sha = sha256_bytes_to_hex(&yaml_content_sha256(&prior_rec.yaml_body));
+        let repair = tokio::task::spawn_blocking(move || {
+            rt_handle.block_on(tokio::time::timeout(
+                Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
+                engine.repair_on_drift_with_prior_ir(
+                    &prior_yaml,
+                    &samples_for_synth,
+                    Some(&prior_ir),
+                ),
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::InternalError(format!("ocsf-forge additive synth worker failed: {e}")))?
+        .map_err(|_| {
+            ApiError::Timeout(format!(
+                "ocsf-forge additive synthesis timed out after {FORGE_SYNTH_TIMEOUT_SECS}s"
+            ))
+        })?
+        .map_err(|e| ApiError::InternalError(format!("ocsf-forge additive synthesis failed: {e:#}")))?;
+        let gate_passed = repair.promotion_allowed && repair.artifact.verification.passed;
+        let cas_expected_state = expected_state.clone().or_else(|| {
+            Some(ExpectedForgeRowState::MustMatch {
+                expected_revision: prior_rev,
+                expected_status: prior_status,
+                expected_yaml_sha256: prior_yaml_sha,
+            })
+        });
+        SynthRunOutcome {
+            artifact: repair.artifact,
+            telemetry: SynthEvolutionTelemetry {
+                evolution_mode: "additive",
+                prior_revision: Some(prior_rev),
+                branches_before: repair.branches_before,
+                branches_after: repair.branches_after,
+                branches_added: repair.branches_added,
+                fields_added: repair.fields_added,
+                golden_total: repair.golden_total,
+                golden_passed: repair.golden_passed,
+            },
+            prior_parser_name: Some(prior_name),
+            prior_log_source_id: prior_ls_id,
+            prior_is_builtin_override: prior_builtin,
+            cas_expected_state,
+            gate_passed,
+            regression_errors: repair.regression_errors,
+        }
+    } else {
+        // Offload CPU-heavy synchronous profiling/IR-lowering/VRL-compile/5-Gate verification onto
+        // the blocking pool so offline synthesis cannot starve Tokio async worker threads.
+        let artifact = tokio::task::spawn_blocking(move || {
+            rt_handle.block_on(tokio::time::timeout(
+                Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
+                engine.forge(&samples_for_synth, source_hint_for_synth.as_deref()),
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::InternalError(format!("ocsf-forge synth worker failed: {e}")))?
+        .map_err(|_| {
+            ApiError::Timeout(format!(
+                "ocsf-forge synthesis timed out after {FORGE_SYNTH_TIMEOUT_SECS}s"
+            ))
+        })?
+        .map_err(|e| ApiError::InternalError(format!("ocsf-forge synthesis failed: {e:#}")))?;
+
+        let evolution_mode = if req.merge_mode == ForgeMergeMode::Replace {
+            "replace"
+        } else {
+            "create"
+        };
+        let (prior_revision, branches_before) = match replace_prior_meta {
+            Some((rev, b)) => (Some(rev), b),
+            None => (None, 0),
+        };
+        let branches_after = artifact.ir.router.branches.len();
+        let branches_added = if evolution_mode == "create" {
+            branches_after
+        } else {
+            0
+        };
+        let fields_added = if evolution_mode == "create" {
+            artifact
+                .ir
+                .router
+                .branches
+                .iter()
+                .map(|b| b.bindings.len())
+                .sum()
+        } else {
+            0
+        };
+        let golden_total = artifact.ir.golden_samples.len();
+        let golden_passed = if artifact.verification.passed {
+            golden_total
+        } else {
+            0
+        };
+        let gate_passed = artifact.verification.passed;
+        SynthRunOutcome {
+            artifact,
+            telemetry: SynthEvolutionTelemetry {
+                evolution_mode,
+                prior_revision,
+                branches_before,
+                branches_after,
+                branches_added,
+                fields_added,
+                golden_total,
+                golden_passed,
+            },
+            prior_parser_name: None,
+            prior_log_source_id: None,
+            prior_is_builtin_override: false,
+            cas_expected_state: expected_state.clone(),
+            gate_passed,
+            regression_errors: Vec::new(),
+        }
+    };
     drop(_synth_permit);
+
+    let artifact = synth_outcome.artifact;
+    let evolution_telemetry = synth_outcome.telemetry;
+    let gate_passed = synth_outcome.gate_passed;
+    let regression_errors = synth_outcome.regression_errors;
+    let effective_expected_state = synth_outcome.cas_expected_state;
+    let change_reason = match evolution_telemetry.evolution_mode {
+        "additive" => "additive evolution via synth",
+        "replace" => "forged via synth (replace)",
+        _ => "forged via synth",
+    };
 
     let vrl_code: Option<String> = if !artifact.parser_vrl.trim().is_empty() {
         Some(artifact.parser_vrl.clone())
@@ -6557,73 +8531,92 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
     };
 
     if !req.promote {
-        let rejection_reason = if !artifact.verification.passed {
-            Some("5-Gate verification did not pass (stateless synth, not promoted)".to_string())
+        let rejection_reason = if !gate_passed {
+            if !regression_errors.is_empty() {
+                Some(format!(
+                    "Additive evolution regression gate failed: {}",
+                    regression_errors.join("; ")
+                ))
+            } else {
+                Some("5-Gate verification did not pass (stateless synth, not promoted)".to_string())
+            }
         } else {
             None
         };
-        return Ok((
-            StatusCode::OK,
-            Json(json!({
-                "promoted": false,
-                "persisted": false,
-                "parser_name": artifact.parser_name,
-                "source_type": artifact.source_type,
-                "ocsf_version": artifact.ocsf_version,
-                "tenant_id": tenant_id,
-                "fingerprint": fingerprint,
-                "backend_used": artifact.backend_used,
-                "via_melod": active_sel.via_melod,
-                "active_provider": active_sel.active_provider,
-                "active_model": active_sel.active_model,
-                "rounds_used": artifact.rounds_used,
-                "hotswap_us": 0,
-                "rejection_reason": rejection_reason,
-                "diagnostics": artifact.verification.errors,
-                "verification": artifact.verification,
-                "ir": artifact.ir,
-                "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
-                "parser_vrl": artifact.parser_vrl,
-                "vrl_code": vrl_code,
-                "parser_yaml": artifact.parser_yaml,
-                "log_source_activated": false,
-                "log_source_id": Value::Null,
-            })),
-        ));
+        let mut resp_body = json!({
+            "promoted": false,
+            "persisted": false,
+            "parser_name": artifact.parser_name,
+            "source_type": artifact.source_type,
+            "ocsf_version": artifact.ocsf_version,
+            "tenant_id": tenant_id,
+            "fingerprint": fingerprint,
+            "backend_used": artifact.backend_used,
+            "via_melod": active_sel.via_melod,
+            "active_provider": active_sel.active_provider,
+            "active_model": active_sel.active_model,
+            "rounds_used": artifact.rounds_used,
+            "hotswap_us": 0,
+            "rejection_reason": rejection_reason,
+            "diagnostics": artifact.verification.errors,
+            "regression_errors": regression_errors,
+            "verification": artifact.verification,
+            "ir": artifact.ir,
+            "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
+            "parser_vrl": artifact.parser_vrl,
+            "vrl_code": vrl_code,
+            "parser_yaml": artifact.parser_yaml,
+            "log_source_activated": false,
+            "log_source_id": Value::Null,
+        });
+        attach_synth_evolution_telemetry(&mut resp_body, &evolution_telemetry);
+        return Ok((StatusCode::OK, Json(resp_body)));
     }
 
-    if !artifact.verification.passed {
-        return Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({
-                "promoted": false,
-                "persisted": false,
-                "parser_name": artifact.parser_name,
-                "source_type": artifact.source_type,
-                "ocsf_version": artifact.ocsf_version,
-                "tenant_id": tenant_id,
-                "fingerprint": fingerprint,
-                "backend_used": artifact.backend_used,
-                "via_melod": active_sel.via_melod,
-                "active_provider": active_sel.active_provider,
-                "active_model": active_sel.active_model,
-                "rounds_used": artifact.rounds_used,
-                "hotswap_us": 0,
-                "rejection_reason": "Promotion refused: 5-Gate verification failed",
-                "diagnostics": artifact.verification.errors,
-                "verification": artifact.verification,
-                "ir": artifact.ir,
-                "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
-                "parser_vrl": artifact.parser_vrl,
-                "vrl_code": vrl_code,
-                "parser_yaml": artifact.parser_yaml,
-                "log_source_activated": false,
-                "log_source_id": Value::Null,
-            })),
-        ));
+    if !gate_passed {
+        let rejection_reason = if !regression_errors.is_empty() {
+            format!(
+                "Promotion refused: golden regression gate failed ({})",
+                regression_errors.join("; ")
+            )
+        } else {
+            "Promotion refused: 5-Gate verification failed".to_string()
+        };
+        let mut resp_body = json!({
+            "promoted": false,
+            "persisted": false,
+            "parser_name": artifact.parser_name,
+            "source_type": artifact.source_type,
+            "ocsf_version": artifact.ocsf_version,
+            "tenant_id": tenant_id,
+            "fingerprint": fingerprint,
+            "backend_used": artifact.backend_used,
+            "via_melod": active_sel.via_melod,
+            "active_provider": active_sel.active_provider,
+            "active_model": active_sel.active_model,
+            "rounds_used": artifact.rounds_used,
+            "hotswap_us": 0,
+            "rejection_reason": rejection_reason,
+            "diagnostics": artifact.verification.errors,
+            "regression_errors": regression_errors,
+            "verification": artifact.verification,
+            "ir": artifact.ir,
+            "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
+            "parser_vrl": artifact.parser_vrl,
+            "vrl_code": vrl_code,
+            "parser_yaml": artifact.parser_yaml,
+            "log_source_activated": false,
+            "log_source_id": Value::Null,
+        });
+        attach_synth_evolution_telemetry(&mut resp_body, &evolution_telemetry);
+        return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(resp_body)));
     }
 
-    let canonical_name = canonical_forged_parser_name(&artifact.parser_name)
+    let canonical_name = synth_outcome
+        .prior_parser_name
+        .as_deref()
+        .and_then(canonical_forged_parser_name)
+        .or_else(|| canonical_forged_parser_name(&artifact.parser_name))
         .unwrap_or_else(|| artifact.parser_name.clone());
     ensure_parser_name_in_scope(&canonical_name, &auth.effective_viewer_scope())?;
 
@@ -6644,9 +8637,11 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
     } else {
         None
     };
-    if let Some(ref expected) = expected_state {
+    if let Some(ref expected) = effective_expected_state {
         check_expected_forge_row_state(expected, prior_rec.as_ref(), &canonical_name)?;
     }
+    let is_builtin_override = synth_outcome.prior_is_builtin_override
+        || prior_rec.as_ref().is_some_and(|r| r.is_builtin_override);
     let all_fps = collect_bounded_fingerprints(
         prior_rec.as_ref().map_or(&[], |r| r.fingerprints.as_slice()),
         &[],
@@ -6661,7 +8656,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
         Some(&fingerprint),
         &all_fps,
         req.source_hint.as_deref(),
-        false,
+        is_builtin_override,
         false,
     )
     .await?;
@@ -6675,14 +8670,17 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 fingerprint: Some(&fingerprint),
                 fingerprints: &all_fps,
                 source_hint: req.source_hint.as_deref(),
-                log_source_id: None,
-                is_builtin_override: false,
+                log_source_id: prior_rec
+                    .as_ref()
+                    .and_then(|r| r.log_source_id)
+                    .or(synth_outcome.prior_log_source_id),
+                is_builtin_override,
                 allow_raw_vrl: false,
                 samples_count,
                 verification_json: verification_json.as_ref(),
-                change_reason: "forged via synth",
+                change_reason,
                 actor: Some(&actor),
-                expected_state: expected_state.clone(),
+                expected_state: effective_expected_state.clone(),
             })
             .await?,
         )
@@ -6699,7 +8697,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
         req.source_hint.as_deref(),
         &samples,
         false,
-        false,
+        is_builtin_override,
         internal_token,
         true,
         FanoutRevision::of(persisted_rec.as_ref()),
@@ -6715,7 +8713,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
             compensate_fanout_failure_guarded(
                 store,
                 &comp_nodes,
-                &artifact.parser_name,
+                &canonical_name,
                 &tenant_id,
                 false,
                 prior_rec.as_ref(),
@@ -6741,6 +8739,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 obj.insert("log_source_activated".to_string(), json!(false));
                 obj.insert("log_source_id".to_string(), Value::Null);
             }
+            attach_synth_evolution_telemetry(&mut body, &evolution_telemetry);
             Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(body)))
         }
         FanoutPromoteResult::Promoted(outcome) if !outcome.failed_nodes.is_empty() => {
@@ -6748,7 +8747,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
             compensate_fanout_failure_guarded(
                 store,
                 &comp_nodes,
-                &artifact.parser_name,
+                &canonical_name,
                 &tenant_id,
                 false,
                 prior_rec.as_ref(),
@@ -6770,31 +8769,30 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                     outcome.fanout_nodes,
                 )));
             }
-            Ok((
-                failure_status,
-                Json(json!({
-                    "promoted": false,
-                    "persisted": false,
-                    "compensated": true,
-                    "parser_name": artifact.parser_name,
-                    "source_type": artifact.source_type,
-                    "ocsf_version": artifact.ocsf_version,
-                    "tenant_id": tenant_id,
-                    "fingerprint": fingerprint,
-                    "backend_used": artifact.backend_used,
-                    "via_melod": active_sel.via_melod,
-                    "active_provider": active_sel.active_provider,
-                    "active_model": active_sel.active_model,
-                    "fanout_nodes": outcome.fanout_nodes,
-                    "promoted_nodes": 0,
-                    "sync_complete": false,
-                    "synced_nodes": outcome.synced_nodes,
-                    "failed_nodes": outcome.failed_nodes,
-                    "error": "ingest fan-out failed on one or more nodes; Postgres revision reverted and synced nodes compensated",
-                    "log_source_activated": false,
-                    "log_source_id": Value::Null,
-                })),
-            ))
+            let mut resp_body = json!({
+                "promoted": false,
+                "persisted": false,
+                "compensated": true,
+                "parser_name": artifact.parser_name,
+                "source_type": artifact.source_type,
+                "ocsf_version": artifact.ocsf_version,
+                "tenant_id": tenant_id,
+                "fingerprint": fingerprint,
+                "backend_used": artifact.backend_used,
+                "via_melod": active_sel.via_melod,
+                "active_provider": active_sel.active_provider,
+                "active_model": active_sel.active_model,
+                "fanout_nodes": outcome.fanout_nodes,
+                "promoted_nodes": 0,
+                "sync_complete": false,
+                "synced_nodes": outcome.synced_nodes,
+                "failed_nodes": outcome.failed_nodes,
+                "error": "ingest fan-out failed on one or more nodes; Postgres revision reverted and synced nodes compensated",
+                "log_source_activated": false,
+                "log_source_id": Value::Null,
+            });
+            attach_synth_evolution_telemetry(&mut resp_body, &evolution_telemetry);
+            Ok((failure_status, Json(resp_body)))
         }
         FanoutPromoteResult::Promoted(outcome) => {
             let superseded_json = superseded_nodes_json(&outcome.superseded_nodes);
@@ -6810,17 +8808,30 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
             let raw_promoted_source_type = outcome.source_type.unwrap_or(artifact.source_type);
             let effective_parser_name = outcome.parser_name.unwrap_or(artifact.parser_name);
             let code_to_store = vrl_code.as_deref().unwrap_or(&artifact.parser_yaml);
-            let explicit_deploy_tenant = resolve_explicit_deployment_tenant_id();
-            let activation = try_activate_log_source_after_promote(
-                auth,
-                req.log_source_id.as_deref(),
-                &raw_promoted_source_type,
-                req.source_hint.as_deref(),
-                Some(code_to_store),
-                explicit_deploy_tenant.as_deref(),
-                log_source_store,
-            )
-            .await;
+            let synth_auto_normalize = parse_parser_yaml(&artifact.parser_yaml)
+                .map_or(true, |p| p.ocsf_auto_normalize);
+            let attestation_samples: &[String] =
+                if vrl_code.is_some() && !synth_auto_normalize {
+                    &samples
+                } else {
+                    &[]
+                };
+            // P1-2: Never overwrite `log_sources` or re-link when fan-out returned 409 superseded.
+            let activation = if promoted_flag && !has_superseded {
+                try_activate_log_source_after_promote_with_samples(
+                    auth,
+                    req.log_source_id.as_deref(),
+                    &raw_promoted_source_type,
+                    req.source_hint.as_deref(),
+                    Some(code_to_store),
+                    attestation_samples,
+                    None,
+                    log_source_store,
+                )
+                .await
+            } else {
+                LogSourceActivationOutcome::default()
+            };
             if let (Some(s), Some(ls_uuid)) = (store, activation.log_source_uuid) {
                 let link_name = persisted_rec
                     .as_ref()
@@ -6839,6 +8850,29 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 .canonical_source_type
                 .clone()
                 .unwrap_or_else(|| canonical_forge_source_slug(&raw_promoted_source_type));
+            if promoted_flag && !has_superseded && !outcome.synced_nodes.is_empty() {
+                let deployment_tenant = resolve_deployment_tenant_id();
+                let (linked_ls, linked_active_ver) =
+                    resolve_deployment_log_source_for_pipeline_cleanup(
+                        &tenant_id,
+                        &deployment_tenant,
+                        log_source_store,
+                        activation.log_source_uuid,
+                        None,
+                    )
+                    .await;
+                let _ = crate::handlers::pipeline_sync::clear_shadowing_nanostore_pipelines_for_forged_parser(
+                    &outcome.synced_nodes,
+                    &tenant_id,
+                    internal_token,
+                    linked_ls.as_ref(),
+                    linked_active_ver.as_ref(),
+                    &promoted_source_type,
+                    req.source_hint.as_deref(),
+                    &effective_parser_name,
+                )
+                .await;
+            }
             // The parser is live and in Postgres; the back-parse does not need the key.
             drop(_forge_key_guard);
             let backparse_summary = run_post_promote_backparse(
@@ -6854,46 +8888,45 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 backparse_jobs,
             )
             .await;
-            Ok((
-                resp_status,
-                Json(json!({
-                    "promoted": promoted_flag,
-                    "persisted": persisted_rec.is_some(),
-                    "revision": revision,
-                    "status": "active",
-                    "change_reason": "forged via synth",
-                    "parser_name": effective_parser_name,
-                    "source_type": promoted_source_type,
-                    "ocsf_version": artifact.ocsf_version,
-                    "tenant_id": tenant_id,
-                    "fingerprint": outcome.fingerprint.unwrap_or(fingerprint),
-                    "backend_used": artifact.backend_used,
-                    "via_melod": active_sel.via_melod,
-                    "active_provider": active_sel.active_provider,
-                    "active_model": active_sel.active_model,
-                    "rounds_used": artifact.rounds_used,
-                    "generation": outcome.generation.unwrap_or(1),
-                    "hotswap_us": outcome.hotswap_us,
-                    "persisted_path": outcome.persisted_path,
-                    "fanout_nodes": outcome.fanout_nodes,
-                    "promoted_nodes": outcome.promoted_nodes,
-                    "sync_complete": sync_complete,
-                    "synced_nodes": outcome.synced_nodes,
-                    "failed_nodes": outcome.failed_nodes,
-                    "superseded_nodes": superseded_json,
-                    "rejection_reason": Value::Null,
-                    "diagnostics": artifact.verification.errors,
-                    "verification": artifact.verification,
-                    "ir": artifact.ir,
-                    "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
-                    "parser_vrl": artifact.parser_vrl,
-                    "vrl_code": vrl_code,
-                    "parser_yaml": artifact.parser_yaml,
-                    "log_source_activated": activation.activated,
-                    "log_source_id": activation.log_source_id,
-                    "backparse": backparse_summary,
-                })),
-            ))
+            let mut resp_body = json!({
+                "promoted": promoted_flag,
+                "persisted": persisted_rec.is_some(),
+                "revision": revision,
+                "status": "active",
+                "change_reason": change_reason,
+                "parser_name": effective_parser_name,
+                "source_type": promoted_source_type,
+                "ocsf_version": artifact.ocsf_version,
+                "tenant_id": tenant_id,
+                "fingerprint": outcome.fingerprint.unwrap_or(fingerprint),
+                "backend_used": artifact.backend_used,
+                "via_melod": active_sel.via_melod,
+                "active_provider": active_sel.active_provider,
+                "active_model": active_sel.active_model,
+                "rounds_used": artifact.rounds_used,
+                "generation": outcome.generation.unwrap_or(1),
+                "hotswap_us": outcome.hotswap_us,
+                "persisted_path": outcome.persisted_path,
+                "fanout_nodes": outcome.fanout_nodes,
+                "promoted_nodes": outcome.promoted_nodes,
+                "sync_complete": sync_complete,
+                "synced_nodes": outcome.synced_nodes,
+                "failed_nodes": outcome.failed_nodes,
+                "superseded_nodes": superseded_json,
+                "rejection_reason": Value::Null,
+                "diagnostics": artifact.verification.errors,
+                "verification": artifact.verification,
+                "ir": artifact.ir,
+                "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
+                "parser_vrl": artifact.parser_vrl,
+                "vrl_code": vrl_code,
+                "parser_yaml": artifact.parser_yaml,
+                "log_source_activated": activation.activated,
+                "log_source_id": activation.log_source_id,
+                "backparse": backparse_summary,
+            });
+            attach_synth_evolution_telemetry(&mut resp_body, &evolution_telemetry);
+            Ok((resp_status, Json(resp_body)))
         }
     }
 }
@@ -6998,27 +9031,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
             "yaml exceeds maximum allowed size of {MAX_PARSER_YAML_BYTES} bytes"
         )));
     }
-    if req.samples.len() > MAX_FORGE_SAMPLES {
-        return Err(ApiError::BadRequest(format!(
-            "too many samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
-            req.samples.len()
-        )));
-    }
-    let mut total_sample_bytes = 0usize;
-    for s in &req.samples {
-        let len = s.trim().len();
-        if len > MAX_FORGE_SAMPLE_BYTES {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "single sample exceeds maximum allowed size of {MAX_FORGE_SAMPLE_BYTES} bytes"
-            )));
-        }
-        total_sample_bytes = total_sample_bytes.saturating_add(len);
-        if total_sample_bytes > MAX_FORGE_TOTAL_BYTES {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "total sample payload exceeds maximum allowed size of {MAX_FORGE_TOTAL_BYTES} bytes"
-            )));
-        }
-    }
+    let sanitized_samples = sanitize_optional_samples(req.samples)?;
 
     if ingest_base_urls.is_empty() && store.is_none() {
         return Err(ApiError::BadRequest(
@@ -7029,15 +9042,18 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
 
     // Run full 5-Gate + embedded IR recompilation + golden validation in-process (NEVER invokes any LLM).
     let yaml_for_val = req.yaml.clone();
-    let samples_for_val = req.samples.clone();
+    let samples_for_val = sanitized_samples.clone();
     let min_cov = validate_and_clamp_min_entity_coverage(req.min_entity_coverage)?;
     let allow_raw_vrl = req.allow_raw_vrl && is_unrestricted_platform_global_admin(auth);
+    let union_embedded_goldens = guard.is_repair;
     let details = tokio::task::spawn_blocking(move || {
-        validate_parser_yaml_detailed_with_options(
+        validate_parser_yaml_detailed_with_options_inner(
             &yaml_for_val,
             &samples_for_val,
             Some(min_cov),
             allow_raw_vrl,
+            union_embedded_goldens,
+            true,
         )
     })
     .await
@@ -7121,12 +9137,12 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
 
     // P1-01 + P0-09 Part A: Ensure the persisted YAML ALWAYS carries bounded, deterministically
     // sanitized embedded golden samples (derived from `req.samples` when missing, and sanitized
-    // when already embedded; stratified round-robin across IR branches up to max(12, branches.min(64)))
+    // when already embedded; stratified round-robin across IR branches up to max(12, branches.min(256)))
     // AND passes the EXACT cold replay validation path (`&[]` external samples) BEFORE saving to
     // Postgres or fanning out to ingest nodes!
     let embed_cap = recommended_embedded_golden_cap(details.ir_branch_count);
     let yaml_to_embed = req.yaml.clone();
-    let ext_samples_for_embed = req.samples.clone();
+    let ext_samples_for_embed = sanitized_samples.clone();
     let persisted_yaml = tokio::task::spawn_blocking(move || {
         ocsf_forge::vrl_compiler::embed_sanitized_golden_samples_in_yaml(
             &yaml_to_embed,
@@ -7141,12 +9157,18 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
             "Promotion refused: unable to embed verified sanitized golden samples for cold replay: {e}"
         ))
     })?;
+    if persisted_yaml.len() > MAX_PARSER_YAML_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "persisted parser_yaml exceeds maximum allowed size of {MAX_PARSER_YAML_BYTES} bytes (got {} bytes after embedding golden samples)",
+            persisted_yaml.len()
+        )));
+    }
 
-    // Deduplicate identical cold-replay verification (#3a): when `req.samples` was empty AND
+    // Deduplicate identical cold-replay verification (#3a): when `sanitized_samples` was empty AND
     // embedding left `req.yaml` byte-identical, pass 1 ALREADY executed the exact `&[]` cold-replay
     // 5-Gate + IR-equivalence + golden verification on the identical artifact — reuse it safely
     // without weakening any gate! Otherwise run full cold replay on the newly embedded YAML.
-    let cold_details = if persisted_yaml == req.yaml && req.samples.is_empty() {
+    let cold_details = if persisted_yaml == req.yaml && sanitized_samples.is_empty() {
         details.clone()
     } else {
         let cold_yaml_for_val = persisted_yaml.clone();
@@ -7195,7 +9217,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
     // to ingest nodes; on ANY 422 rejection or node sync failure, revert Postgres + compensate any
     // synced nodes and return an error (never leaving split-brain live nodes invisible to Postgres).
     let actor = auth.user_id().to_string();
-    let samples_count = i32::try_from(cold_details.golden_total.max(req.samples.len())).ok();
+    let samples_count = i32::try_from(cold_details.golden_total.max(sanitized_samples.len())).ok();
     // P0-09: Strip raw event previews from verification_json before persisting to PG.
     let verification_json =
         serde_json::to_value(cold_details.verification.sanitized_for_persistence()).ok();
@@ -7217,7 +9239,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
         prior_rec.as_ref().map_or(&[], |r| r.fingerprints.as_slice()),
         &guard.extra_fingerprints,
         fingerprint.as_deref(),
-        &req.samples,
+        &sanitized_samples,
         Some(&persisted_yaml),
     );
     // P1-01: Execute the exact typed empty-registry cold promotion check before persisting to PG
@@ -7356,17 +9378,37 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
             let raw_promoted_source_type = outcome.source_type.unwrap_or(details.source_type);
             let effective_parser_name = outcome.parser_name.unwrap_or(safe_name);
             let code_to_store = vrl_code.as_deref().unwrap_or(&req.yaml);
-            let explicit_deploy_tenant = resolve_explicit_deployment_tenant_id();
-            let activation = try_activate_log_source_after_promote(
-                auth,
-                req.log_source_id.as_deref(),
-                &raw_promoted_source_type,
-                req.source_hint.as_deref(),
-                Some(code_to_store),
-                explicit_deploy_tenant.as_deref(),
-                log_source_store,
-            )
-            .await;
+            // P1-1: Never attest stored `log_sources` from an `ocsf_auto_normalize: true` preview
+            // because stored log sources execute raw `parser_vrl` without post-VRL auto-normalization.
+            let attestation_samples: &[String] =
+                if vrl_code.is_some()
+                    && !details.ocsf_auto_normalize
+                    && !cold_details.ocsf_auto_normalize
+                {
+                    if !details.validated_samples.is_empty() {
+                        &details.validated_samples
+                    } else {
+                        &cold_details.validated_samples
+                    }
+                } else {
+                    &[]
+                };
+            // P1-2: Never overwrite `log_sources` or re-link when fan-out returned 409 superseded.
+            let activation = if promoted_flag && !has_superseded {
+                try_activate_log_source_after_promote_with_samples(
+                    auth,
+                    req.log_source_id.as_deref(),
+                    &raw_promoted_source_type,
+                    req.source_hint.as_deref(),
+                    Some(code_to_store),
+                    attestation_samples,
+                    None,
+                    log_source_store,
+                )
+                .await
+            } else {
+                LogSourceActivationOutcome::default()
+            };
             if let (Some(s), Some(ls_uuid)) = (store, activation.log_source_uuid) {
                 let link_name = persisted_rec
                     .as_ref()
@@ -7385,6 +9427,29 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
                 .canonical_source_type
                 .clone()
                 .unwrap_or_else(|| canonical_forge_source_slug(&raw_promoted_source_type));
+            if promoted_flag && !has_superseded && !outcome.synced_nodes.is_empty() {
+                let deployment_tenant = resolve_deployment_tenant_id();
+                let (linked_ls, linked_active_ver) =
+                    resolve_deployment_log_source_for_pipeline_cleanup(
+                        &tenant_id,
+                        &deployment_tenant,
+                        log_source_store,
+                        activation.log_source_uuid,
+                        None,
+                    )
+                    .await;
+                let _ = crate::handlers::pipeline_sync::clear_shadowing_nanostore_pipelines_for_forged_parser(
+                    &outcome.synced_nodes,
+                    &tenant_id,
+                    internal_token,
+                    linked_ls.as_ref(),
+                    linked_active_ver.as_ref(),
+                    &promoted_source_type,
+                    req.source_hint.as_deref(),
+                    &effective_parser_name,
+                )
+                .await;
+            }
             // The parser is live and in Postgres; the back-parse does not need the key.
             drop(_forge_key_guard);
             let backparse_summary = run_post_promote_backparse(
@@ -9399,27 +11464,7 @@ pub(crate) async fn forge_validate_inner(
             "parser_yaml exceeds maximum allowed size of {MAX_PARSER_YAML_BYTES} bytes"
         )));
     }
-    if req.samples.len() > MAX_FORGE_SAMPLES {
-        return Err(ApiError::BadRequest(format!(
-            "too many samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
-            req.samples.len()
-        )));
-    }
-    let mut total_sample_bytes = 0usize;
-    for s in &req.samples {
-        let len = s.trim().len();
-        if len > MAX_FORGE_SAMPLE_BYTES {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "single sample exceeds maximum allowed size of {MAX_FORGE_SAMPLE_BYTES} bytes"
-            )));
-        }
-        total_sample_bytes = total_sample_bytes.saturating_add(len);
-        if total_sample_bytes > MAX_FORGE_TOTAL_BYTES {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "total sample payload exceeds maximum allowed size of {MAX_FORGE_TOTAL_BYTES} bytes"
-            )));
-        }
-    }
+    let sanitized_samples = sanitize_optional_samples(req.samples)?;
 
     let min_cov = validate_and_clamp_min_entity_coverage(req.min_entity_coverage)?;
     let allow_raw_vrl = req.allow_raw_vrl && is_unrestricted_platform_global_admin(auth);
@@ -9428,7 +11473,7 @@ pub(crate) async fn forge_validate_inner(
         if !allow_raw_vrl {
             let body = json!({
                 "parser_yaml": req.parser_yaml,
-                "samples": req.samples,
+                "samples": sanitized_samples,
                 "min_entity_coverage": min_cov,
             });
             return proxy_post_to_ingest(
@@ -9446,7 +11491,7 @@ pub(crate) async fn forge_validate_inner(
     let report = tokio::task::spawn_blocking(move || {
         validate_parser_yaml_in_process_with_options(
             &req.parser_yaml,
-            &req.samples,
+            &sanitized_samples,
             Some(min_cov),
             allow_raw_vrl,
         )
@@ -9457,11 +11502,14 @@ pub(crate) async fn forge_validate_inner(
     Ok((StatusCode::OK, Json(report)))
 }
 
-/// Query `GET /internal/parsers/forge/status` across ALL configured ingest nodes in parallel
-/// and collect unique buffered `unmapped_key_spike_samples` for `parser_name` (scoped to
-/// `tenant_id` or global built-ins), eliminating multi-node blindness when drifted traffic
-/// landed on Node 1..N rather than only Node 0 (`NAN-6098`).
-async fn collect_drifted_samples_from_all_nodes(
+/// Collect stratified unmatched/drifted samples across ALL configured ingest nodes in parallel
+/// (`NAN-6207`):
+/// 1. Queries `GET /internal/parsers/forge/samples?source_type=<src>&mode=unmatched&limit=64`
+///    first so rare drifted shapes are never drowned out by high-volume noisy shapes.
+/// 2. Falls back cleanly on HTTP `404` / `501` (N-1 rolling upgrade!) or empty catalog responses
+///    to legacy `GET /internal/parsers/forge/status` (`drift_telemetry` rings), deduplicating and
+///    stratifying across all nodes.
+pub(crate) async fn collect_drifted_samples_from_all_nodes(
     ingest_base_urls: &[String],
     tenant_id: &str,
     parser_name: &str,
@@ -9470,7 +11518,83 @@ async fn collect_drifted_samples_from_all_nodes(
     if ingest_base_urls.is_empty() {
         return Vec::new();
     }
-    let futs = ingest_base_urls.iter().map(|base| {
+    let trimmed_name = parser_name.trim();
+    let canonical_source = trimmed_name
+        .strip_suffix("_ocsf")
+        .or_else(|| trimmed_name.strip_suffix("_OCSF"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed_name);
+
+    // 1. Prefer zero-scan stratified `/internal/parsers/forge/samples?mode=unmatched&limit=64`.
+    let samples_subpath = format!(
+        "samples?source_type={}&mode=unmatched&limit=64",
+        percent_encode_query_value(canonical_source)
+    );
+    let sample_futs = ingest_base_urls.iter().map(|base| {
+        let base = base.clone();
+        let sub = samples_subpath.clone();
+        let tid = tenant_id.to_string();
+        let tok = internal_token.map(str::to_owned);
+        async move {
+            (
+                base.clone(),
+                proxy_get_to_ingest(&base, &sub, Some(&tid), tok.as_deref(), PROXY_FAST_TIMEOUT_SECS)
+                    .await,
+            )
+        }
+    });
+    let sample_responses = futures::future::join_all(sample_futs).await;
+
+    let mut ok_sample_payloads: Vec<Value> = Vec::new();
+    let mut legacy_fallback_nodes: Vec<String> = Vec::new();
+    for (base, res) in sample_responses {
+        match res {
+            Ok((StatusCode::OK, Json(payload))) => {
+                ok_sample_payloads.push(payload);
+            }
+            Ok((StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED, _)) => {
+                // N-1 rolling upgrade: older ingest node lacks `/internal/parsers/forge/samples`.
+                legacy_fallback_nodes.push(base);
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut collected = Vec::new();
+    let mut total_bytes = 0usize;
+    if !ok_sample_payloads.is_empty() {
+        let merged = merge_node_sample_responses(
+            canonical_source,
+            nano_spool::ingest::SampleMode::Unmatched,
+            64,
+            &ok_sample_payloads,
+        );
+        for sample in merged.samples {
+            if total_bytes.saturating_add(sample.len())
+                > nano_spool::ingest::MAX_STRATIFIED_SAMPLE_TOTAL_BYTES
+            {
+                continue;
+            }
+            if seen.insert(sample.clone()) {
+                total_bytes = total_bytes.saturating_add(sample.len());
+                collected.push(sample);
+            }
+        }
+    }
+
+    // Fall back to legacy `/internal/parsers/forge/status` drift rings on any N-1 node returning
+    // 404/501 OR across all nodes when `/samples` yielded 0 samples.
+    let status_nodes: Vec<String> = if collected.is_empty() {
+        ingest_base_urls.to_vec()
+    } else {
+        legacy_fallback_nodes
+    };
+    if status_nodes.is_empty() || collected.len() >= MAX_FORGE_SAMPLES {
+        return collected;
+    }
+
+    let futs = status_nodes.iter().map(|base| {
         let base = base.clone();
         let tid = tenant_id.to_string();
         let tok = internal_token.map(str::to_owned);
@@ -9487,9 +11611,7 @@ async fn collect_drifted_samples_from_all_nodes(
     });
     let responses = futures::future::join_all(futs).await;
 
-    let mut seen = BTreeSet::new();
-    let mut collected = Vec::new();
-    let target_lc = parser_name.trim().to_ascii_lowercase();
+    let target_lc = trimmed_name.to_ascii_lowercase();
 
     for res in responses {
         let Ok((StatusCode::OK, Json(payload))) = res else {
@@ -9520,8 +11642,11 @@ async fn collect_drifted_samples_from_all_nodes(
                         let trimmed = sample.trim();
                         if !trimmed.is_empty()
                             && trimmed.len() <= MAX_FORGE_SAMPLE_BYTES
+                            && total_bytes.saturating_add(trimmed.len())
+                                <= nano_spool::ingest::MAX_STRATIFIED_SAMPLE_TOTAL_BYTES
                             && seen.insert(trimmed.to_string())
                         {
+                            total_bytes = total_bytes.saturating_add(trimmed.len());
                             collected.push(trimmed.to_string());
                             if collected.len() >= MAX_FORGE_SAMPLES {
                                 return collected;
@@ -9604,6 +11729,50 @@ pub(crate) async fn forge_repair_inner_with_store(
     .await
 }
 
+/// Resolve the deployment-tenant `LogSource` + active `LogSourceVersion` for post-promote /
+/// post-repair `.pipelines/` shadowing cleanup (`NAN-6222` Fable R2 P1).
+///
+/// Strictly enforces multi-tenant isolation: PostgreSQL `log_sources` belongs exclusively to
+/// `deployment_tenant_id` (`resolve_deployment_tenant_id()`). For any secondary tenant
+/// (`tenant_id != deployment_tenant_id`), ALWAYS returns `(None, None)` without touching
+/// `log_source_store`, so deployment-tenant VRL / `extension_vrl` / `# nano-pipe-v2` can NEVER
+/// leak into a secondary tenant's `.pipelines/` directory.
+pub(crate) async fn resolve_deployment_log_source_for_pipeline_cleanup(
+    tenant_id: &str,
+    deployment_tenant_id: &str,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+    explicit_log_source_id: Option<Uuid>,
+    persisted_rec: Option<&ForgedParserRecord>,
+) -> (Option<LogSource>, Option<LogSourceVersion>) {
+    if tenant_id != deployment_tenant_id {
+        return (None, None);
+    }
+    let Some(ls_store) = log_source_store else {
+        return (None, None);
+    };
+    let linked_ls = if let Some(ls_uuid) =
+        explicit_log_source_id.or_else(|| persisted_rec.and_then(|r| r.log_source_id))
+    {
+        ls_store.find_by_id(ls_uuid).await.ok().flatten()
+    } else if let Some(rec) = persisted_rec {
+        let all_sources = ls_store.list_all().await.unwrap_or_default();
+        let empty_linked = std::collections::HashSet::new();
+        crate::handlers::parsers_forge_auto_heal::find_unambiguous_log_source_link_for_forged_parser(
+            rec,
+            &all_sources,
+            &empty_linked,
+        )
+        .and_then(|id| all_sources.into_iter().find(|s| s.id == id))
+    } else {
+        None
+    };
+    let linked_active_ver = match linked_ls.as_ref() {
+        Some(ls) => ls_store.active_version(ls.id).await.ok().flatten(),
+        None => None,
+    };
+    (linked_ls, linked_active_ver)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forge_repair_inner_with_store_guarded(
     auth: &AuthContext,
@@ -9614,6 +11783,34 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
     auto_parsers_dirs: &[std::path::PathBuf],
     builtin_parsers_dirs: &[std::path::PathBuf],
     store: Option<&dyn ForgeRegistryStore>,
+    expected_state: Option<ExpectedForgeRowState>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    forge_repair_inner_with_stores_guarded(
+        auth,
+        req,
+        ingest_base_urls,
+        melod_selection,
+        internal_token,
+        auto_parsers_dirs,
+        builtin_parsers_dirs,
+        store,
+        None,
+        expected_state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forge_repair_inner_with_stores_guarded(
+    auth: &AuthContext,
+    req: ParsersForgeRepairRequest,
+    ingest_base_urls: &[String],
+    melod_selection: Option<ForgeBackendSelection>,
+    internal_token: Option<&str>,
+    auto_parsers_dirs: &[std::path::PathBuf],
+    builtin_parsers_dirs: &[std::path::PathBuf],
+    store: Option<&dyn ForgeRegistryStore>,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
     expected_state: Option<ExpectedForgeRowState>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     ensure_permission(auth, permissions::PARSERS_EDIT)?;
@@ -9669,9 +11866,10 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    // NAN-6098: Check Postgres durable registry FIRST when `existing_yaml` is omitted, then
-    // fall back to local tenant `auto_parsers` / built-in dirs.
-    let pg_existing_yaml = if explicit_existing_yaml.is_none() {
+    // NAN-6098 + NAN-6208: Check Postgres durable registry FIRST when `existing_yaml` is omitted,
+    // loading BOTH `yaml_body` AND declarative `ir_json` (`extract_prior_ir_from_record`) so
+    // `repair_on_drift_with_prior_ir` always executes NAN-6206 guaranteed-additive evolution.
+    let (pg_existing_yaml, pg_existing_ir) = if explicit_existing_yaml.is_none() {
         if let (Some(s), Some(pname)) = (
             store,
             req.parser_name
@@ -9680,17 +11878,21 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
                 .filter(|s| !s.is_empty()),
         ) {
             if let Some(safe) = sanitize_safe_path_segment(pname) {
-                s.get_parser(&tenant_id, &safe)
-                    .await?
-                    .map(|rec| rec.yaml_body)
+                match s.get_parser(&tenant_id, &safe).await? {
+                    Some(rec) => {
+                        let ir = extract_prior_ir_from_record(&rec);
+                        (Some(rec.yaml_body), ir)
+                    }
+                    None => (None, None),
+                }
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
 
     let resolved_existing_yaml = explicit_existing_yaml.or(pg_existing_yaml).or_else(|| {
@@ -9751,10 +11953,15 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
             let rt_handle = tokio::runtime::Handle::current();
             let existing_yaml_for_repair = existing_yaml.clone();
             let drifted_for_repair = drifted.clone();
+            let prior_ir_for_repair = pg_existing_ir.clone();
             let repair = tokio::task::spawn_blocking(move || {
                 rt_handle.block_on(tokio::time::timeout(
                     Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
-                    engine.repair_on_drift(&existing_yaml_for_repair, &drifted_for_repair),
+                    engine.repair_on_drift_with_prior_ir(
+                        &existing_yaml_for_repair,
+                        &drifted_for_repair,
+                        prior_ir_for_repair.as_ref(),
+                    ),
                 ))
             })
             .await
@@ -9798,6 +12005,10 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
                         "hotswap_us": 0,
                         "golden_total": repair.golden_total,
                         "golden_passed": repair.golden_passed,
+                        "branches_before": repair.branches_before,
+                        "branches_after": repair.branches_after,
+                        "branches_added": repair.branches_added,
+                        "fields_added": repair.fields_added,
                         "regression_errors": repair.regression_errors,
                         "backend_used": repair.artifact.backend_used,
                         "via_melod": active_sel.via_melod,
@@ -9826,6 +12037,10 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
                         "hotswap_us": 0,
                         "golden_total": repair.golden_total,
                         "golden_passed": repair.golden_passed,
+                        "branches_before": repair.branches_before,
+                        "branches_after": repair.branches_after,
+                        "branches_added": repair.branches_added,
+                        "fields_added": repair.fields_added,
                         "regression_errors": repair.regression_errors,
                         "backend_used": repair.artifact.backend_used,
                         "via_melod": active_sel.via_melod,
@@ -10032,9 +12247,34 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
                     } else {
                         StatusCode::OK
                     };
+                    let eff_parser_name = outcome.parser_name.unwrap_or(parser_name);
+                    let eff_source_type = outcome.source_type.unwrap_or(repair.artifact.source_type);
+                    if !has_superseded && !outcome.synced_nodes.is_empty() {
+                        let deployment_tenant = resolve_deployment_tenant_id();
+                        let (linked_ls, linked_active_ver) =
+                            resolve_deployment_log_source_for_pipeline_cleanup(
+                                &tenant_id,
+                                &deployment_tenant,
+                                log_source_store,
+                                None,
+                                persisted_rec.as_ref(),
+                            )
+                            .await;
+                        let _ = crate::handlers::pipeline_sync::clear_shadowing_nanostore_pipelines_for_forged_parser(
+                            &outcome.synced_nodes,
+                            &tenant_id,
+                            internal_token,
+                            linked_ls.as_ref(),
+                            linked_active_ver.as_ref(),
+                            &eff_source_type,
+                            Some(&canonical_parser_name),
+                            &eff_parser_name,
+                        )
+                        .await;
+                    }
                     let mut body = json!({
-                        "parser_name": outcome.parser_name.unwrap_or(parser_name),
-                        "source_type": outcome.source_type.unwrap_or(repair.artifact.source_type),
+                        "parser_name": eff_parser_name,
+                        "source_type": eff_source_type,
                         "tenant_id": tenant_id,
                         "allow_global_builtin_override": allow_global_override,
                         "drift_detected": true,
@@ -10057,6 +12297,10 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
                         "superseded_nodes": superseded_nodes_json(&outcome.superseded_nodes),
                         "golden_total": repair.golden_total,
                         "golden_passed": repair.golden_passed,
+                        "branches_before": repair.branches_before,
+                        "branches_after": repair.branches_after,
+                        "branches_added": repair.branches_added,
+                        "fields_added": repair.fields_added,
                         "regression_errors": repair.regression_errors,
                         "backend_used": repair.artifact.backend_used,
                         "via_melod": active_sel.via_melod,
@@ -11317,12 +13561,14 @@ struct ValidatedParserDetails {
     parser_name: String,
     source_type: String,
     ocsf_version: String,
+    ocsf_auto_normalize: bool,
     parser_vrl: String,
     ir_json: Option<Value>,
     ir_branch_count: usize,
     embedded_golden_cap: usize,
     advisory_warnings: Vec<String>,
     first_sample: Option<String>,
+    validated_samples: Vec<String>,
     passed: bool,
     golden_total: usize,
     golden_passed: usize,
@@ -11394,6 +13640,24 @@ fn validate_parser_yaml_detailed_with_options(
     min_entity_coverage: Option<f64>,
     allow_raw_vrl: bool,
 ) -> Result<ValidatedParserDetails, ApiError> {
+    validate_parser_yaml_detailed_with_options_inner(
+        parser_yaml,
+        external_samples,
+        min_entity_coverage,
+        allow_raw_vrl,
+        false,
+        false,
+    )
+}
+
+fn validate_parser_yaml_detailed_with_options_inner(
+    parser_yaml: &str,
+    external_samples: &[String],
+    min_entity_coverage: Option<f64>,
+    allow_raw_vrl: bool,
+    union_embedded_goldens: bool,
+    external_samples_sanitized: bool,
+) -> Result<ValidatedParserDetails, ApiError> {
     let contract = OcsfContract::global();
     // P1-01: Enforce exact typed `ParserYaml` + `parse_parser_yaml` schema validation identically
     // to cold ingest (`nano-spool/src/ingest/registry.rs:144-172`) so scalar `match_values` or
@@ -11402,22 +13666,66 @@ fn validate_parser_yaml_detailed_with_options(
         nano_spool::ingest::forge_bridge::validate_cold_parser_yaml_schema(parser_yaml)
             .map_err(|e| ApiError::BadRequest(format!("invalid parser.yaml: {e}")))?;
 
-    let sample_lines: Vec<String> = if !external_samples.is_empty() {
-        external_samples
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    } else {
-        parsed
-            .golden_samples
-            .iter()
-            .map(|g| g.raw.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    };
+    let (clean_ext_samples, sample_lines): (Vec<String>, Vec<String>) =
+        if union_embedded_goldens && !external_samples.is_empty() {
+            // NAN-6230: Mirror `nano-spool/src/ingest/forge_bridge.rs` (`is_repair && !samples.is_empty()`).
+            // Drift-repair promotion passes ONLY the newly drifted samples for the affected branch(es),
+            // while `parser_yaml` already embeds retained v1 + upgraded v2 stratified golden samples
+            // covering untouched sibling branches. Union both (deduplicated, order-preserving) while
+            // enforcing combined `MAX_FORGE_SAMPLES` / `MAX_FORGE_TOTAL_BYTES` caps without
+            // redundant double-sanitization (Fable R1 P2-1).
+            let clean_ext = if external_samples_sanitized {
+                external_samples.to_vec()
+            } else {
+                sanitize_optional_samples(external_samples.to_vec())?
+            };
+            let clean_goldens = sanitize_optional_samples(
+                parsed
+                    .golden_samples
+                    .iter()
+                    .map(|g| g.raw.clone())
+                    .collect(),
+            )?;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut merged = Vec::with_capacity(
+                (clean_ext.len() + clean_goldens.len()).min(MAX_FORGE_SAMPLES),
+            );
+            let mut merged_bytes: usize = 0;
+            for s in clean_ext.iter().chain(clean_goldens.iter()) {
+                if seen.insert(s.as_str()) {
+                    if merged.len() >= MAX_FORGE_SAMPLES {
+                        return Err(ApiError::BadRequest(format!(
+                            "too many samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
+                            merged.len() + 1
+                        )));
+                    }
+                    merged_bytes = merged_bytes.saturating_add(s.len());
+                    if merged_bytes > MAX_FORGE_TOTAL_BYTES {
+                        return Err(ApiError::PayloadTooLarge(format!(
+                            "total sample payload exceeds maximum allowed size of {MAX_FORGE_TOTAL_BYTES} bytes"
+                        )));
+                    }
+                    merged.push(s.clone());
+                }
+            }
+            (clean_ext, merged)
+        } else if !external_samples.is_empty() {
+            let clean_ext = if external_samples_sanitized {
+                external_samples.to_vec()
+            } else {
+                sanitize_optional_samples(external_samples.to_vec())?
+            };
+            (Vec::new(), clean_ext)
+        } else {
+            let clean_goldens = sanitize_optional_samples(
+                parsed
+                    .golden_samples
+                    .iter()
+                    .map(|g| g.raw.clone())
+                    .collect(),
+            )?;
+            (Vec::new(), clean_goldens)
+        };
 
     if sample_lines.is_empty() {
         return Err(ApiError::BadRequest(
@@ -11521,6 +13829,160 @@ fn validate_parser_yaml_detailed_with_options(
         });
     }
 
+    // NAN-6230 Fable R1 P1-1: When repair mode unions external drift samples with embedded
+    // goldens, evaluate `clean_ext_samples` independently against `compiled.program` so passing
+    // embedded goldens can NEVER dilute or mask failing/fallback external drift samples.
+    if union_embedded_goldens && !clean_ext_samples.is_empty() {
+        if let Some(compiled) = compiled_vrl.as_ref() {
+            let ext_profile = profile_samples(&clean_ext_samples);
+            let ext_expects_timestamp =
+                validation_ir.router.branches.iter().any(|b| b.time.is_some())
+                    || ext_profile.sub_clusters.iter().any(|c| {
+                        let has_single = c.fields.values().any(|f| {
+                            f.rfc3339_ratio >= 0.5
+                                || f.utc_space_ts_ratio >= 0.5
+                                || f.epoch_ms_ratio >= 0.5
+                                || f.epoch_ns_ratio >= 0.5
+                                || f.epoch_sec_ratio >= 0.5
+                        });
+                        let has_split = c.fields.values().any(|f| f.date_only_ratio >= 0.5)
+                            && c.fields.values().any(|f| f.time_only_ratio >= 0.5);
+                        has_single || has_split
+                    });
+            let ext_hints = ocsf_forge::OcsfNormalizeHints {
+                vendor_name: (!validation_ir.vendor_name.trim().is_empty())
+                    .then_some(validation_ir.vendor_name.as_str()),
+                product_name: (!validation_ir.product_name.trim().is_empty())
+                    .then_some(validation_ir.product_name.as_str()),
+            };
+            let mut ext_runtime_errors = 0usize;
+            let mut ext_first_runtime_err: Option<String> = None;
+            let mut ext_fallback_count = 0usize;
+            let mut ext_missing_time_count = 0usize;
+            let mut ext_obj_ok_count = 0usize;
+            let mut ext_parsed_ok_count = 0usize;
+            let mut ext_non_base_count = 0usize;
+
+            for raw in &clean_ext_samples {
+                match ocsf_forge::verifier::execute_vrl_on_sample_normalized_with_hints(
+                    &compiled.program,
+                    raw,
+                    contract,
+                    parsed.ocsf_auto_normalize,
+                    ext_hints,
+                ) {
+                    Ok(out) => {
+                        let is_obj = out.is_object();
+                        if is_obj {
+                            ext_obj_ok_count += 1;
+                        }
+                        if ocsf_forge::verifier::has_truthy_parse_fallback(&out) {
+                            ext_fallback_count += 1;
+                            continue;
+                        }
+                        let class_uid = out
+                            .get("class_uid")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        let is_non_base = class_uid.is_some_and(|uid| uid != 0);
+                        let has_positive_time = out.get("time").is_some_and(|v| {
+                            v.as_i64().is_some_and(|t| t > 0)
+                                || v.as_u64().is_some_and(|t| t > 0)
+                                || v.as_f64().is_some_and(|t| t > 0.0)
+                        });
+                        let time_ok = !ext_expects_timestamp || !is_non_base || has_positive_time;
+                        if is_obj && is_non_base && time_ok {
+                            ext_parsed_ok_count += 1;
+                            ext_non_base_count += 1;
+                        } else if is_obj
+                            && !is_non_base
+                            && !ocsf_forge::verifier::is_structured_app_worker_container_sample(raw)
+                            && ocsf_forge::verifier::is_intentional_base_event_output(
+                                &out,
+                                raw,
+                                &validation_ir,
+                            )
+                        {
+                            if !ext_expects_timestamp || has_positive_time {
+                                ext_parsed_ok_count += 1;
+                            } else {
+                                ext_missing_time_count += 1;
+                            }
+                        } else if is_non_base && !time_ok {
+                            ext_missing_time_count += 1;
+                        }
+                    }
+                    Err(err) => {
+                        ext_runtime_errors += 1;
+                        if ext_first_runtime_err.is_none() {
+                            ext_first_runtime_err = Some(err);
+                        }
+                    }
+                }
+            }
+
+            let ext_total = clean_ext_samples.len();
+            let ext_obj_time_ok = ext_obj_ok_count.saturating_sub(ext_missing_time_count);
+            let ext_obj_time_rate_ok = (ext_obj_time_ok as f64 / ext_total as f64) >= 0.98;
+            let ext_fallback_excessive =
+                ext_fallback_count > 0 && ext_fallback_count * 2 >= ext_total;
+            let ext_parse_rate_ok =
+                ext_parsed_ok_count > 0 && (ext_parsed_ok_count as f64 / ext_total as f64) >= 0.50;
+            let ext_missing_time_fail = ext_missing_time_count > 0 && !ext_obj_time_rate_ok;
+
+            if ext_runtime_errors > 0 {
+                report.gate2_runtime_ok = false;
+                report.passed = false;
+                report.errors.push(ocsf_forge::types::Diagnostic {
+                    gate: "gate2_runtime".to_string(),
+                    code: "REPAIR_EXTERNAL_RUNTIME_ERROR".to_string(),
+                    attribute_path: "$samples".to_string(),
+                    message: format!(
+                        "{ext_runtime_errors}/{ext_total} external repair samples failed at VRL runtime (first: {})",
+                        ext_first_runtime_err.as_deref().unwrap_or("unknown")
+                    ),
+                    suggestion: Some(
+                        "Ensure the repaired parser handles all drifted external samples without runtime errors."
+                            .to_string(),
+                    ),
+                });
+            }
+            if ext_fallback_excessive || !ext_parse_rate_ok {
+                report.gate2_runtime_ok = false;
+                report.passed = false;
+                report.errors.push(ocsf_forge::types::Diagnostic {
+                    gate: "gate2_runtime".to_string(),
+                    code: "REPAIR_EXTERNAL_PARSE_RATE_BELOW_THRESHOLD".to_string(),
+                    attribute_path: "$samples".to_string(),
+                    message: format!(
+                        "Only {ext_parsed_ok_count}/{ext_total} external repair samples ({:.1}%) parsed cleanly (non_base={ext_non_base_count}, parse_fallback={ext_fallback_count}; minimum required: >=50.0%)",
+                        (ext_parsed_ok_count as f64 / ext_total as f64) * 100.0
+                    ),
+                    suggestion: Some(
+                        "Repair the parser so external drift samples parse cleanly rather than falling back to Base Event or parse_fallback."
+                            .to_string(),
+                    ),
+                });
+            }
+            if ext_missing_time_fail {
+                report.gate2_runtime_ok = false;
+                report.passed = false;
+                report.errors.push(ocsf_forge::types::Diagnostic {
+                    gate: "gate2_runtime".to_string(),
+                    code: "REPAIR_EXTERNAL_MISSING_TIME".to_string(),
+                    attribute_path: "time".to_string(),
+                    message: format!(
+                        "{ext_missing_time_count}/{ext_total} external repair samples emitted missing or non-positive `time` despite timestamp fields in the drift slice"
+                    ),
+                    suggestion: Some(
+                        "Extract a positive epoch millisecond `time` field on every repaired branch."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
+
     let mut golden_failures = Vec::new();
     let mut golden_passed = 0usize;
     if !parsed.golden_samples.is_empty() {
@@ -11609,12 +14071,14 @@ fn validate_parser_yaml_detailed_with_options(
         parser_name: parsed.name,
         source_type,
         ocsf_version: contract.version().to_string(),
+        ocsf_auto_normalize: parsed.ocsf_auto_normalize,
         parser_vrl: parsed.parser_vrl,
         ir_json,
         ir_branch_count,
         embedded_golden_cap,
         advisory_warnings,
-        first_sample: sample_lines.into_iter().next(),
+        first_sample: sample_lines.first().cloned(),
+        validated_samples: sample_lines,
         passed: all_ok,
         golden_total: parsed.golden_samples.len(),
         golden_passed,
@@ -11685,6 +14149,7 @@ fn placeholder_ir_for_validation(
         },
         router: RouterSpec {
             discriminator_path: profile.discriminator_path.clone(),
+            discriminator_normalize: profile.discriminator_normalize.clone(),
             branches: vec![BranchSpec {
                 name: "default".to_string(),
                 match_values: Vec::new(),
@@ -12160,6 +14625,8 @@ async fn forge_sync_profiles_inner_with_dir_and_pool(
         forge_promote,
         forge_repair,
         forge_status,
+        forge_samples,
+        forge_get_job,
         forge_list_profiles,
         forge_sync_profiles,
         forge_list_revisions,
@@ -12170,6 +14637,7 @@ async fn forge_sync_profiles_inner_with_dir_and_pool(
     components(schemas(
         ParsersForgeCompileIrRequest,
         ParsersForgeProfileRequest,
+        ForgeMergeMode,
         ParsersForgeSynthRequest,
         ParsersForgeValidateRequest,
         ParsersForgePromoteRequest,
@@ -12181,7 +14649,12 @@ async fn forge_sync_profiles_inner_with_dir_and_pool(
         PersistedForgedParserSummary,
         ForgedParserRevisionItem,
         ForgedParserRevisionsResponse,
-        ParsersForgeJsonResponse
+        ForgeShapeSummaryDto,
+        ForgeLiveSamplesResponse,
+        ParsersForgeJsonResponse,
+        AsyncJobStatus,
+        AsyncJobStartResponse,
+        AsyncJobStatusResponse
     ))
 )]
 pub struct ParsersForgeApiDoc;
@@ -12313,6 +14786,7 @@ mod tests {
                     log_source_id: None,
                     backparse_recent: true,
                     backparse_all_historical: false,
+                    merge_mode: ForgeMergeMode::Auto,
                 },
                 &[],
                 None,
@@ -12335,6 +14809,7 @@ mod tests {
                     log_source_id: None,
                     backparse_recent: true,
                     backparse_all_historical: false,
+                    merge_mode: ForgeMergeMode::Auto,
                 },
                 &[],
                 None,
@@ -12414,6 +14889,7 @@ mod tests {
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &[],
             None,
@@ -12460,6 +14936,7 @@ mod tests {
                     log_source_id: None,
                     backparse_recent: true,
                     backparse_all_historical: false,
+                    merge_mode: ForgeMergeMode::Auto,
                 },
                 &[],
                 None,
@@ -12557,6 +15034,7 @@ mod tests {
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &base_urls,
             None,
@@ -12737,6 +15215,7 @@ mod tests {
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &[],
             Some(make_selection(Arc::clone(&escalating) as Arc<dyn SynthesisBackend>)),
@@ -12814,6 +15293,7 @@ mod tests {
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &[],
             Some(ForgeBackendSelection::offline()),
@@ -12860,7 +15340,7 @@ mod tests {
             Err(ApiError::PayloadTooLarge(_))
         ));
         assert!(matches!(
-            sanitize_samples(vec!["x".repeat(60_000); 20]),
+            sanitize_samples(vec!["x".repeat(60_000); (MAX_FORGE_TOTAL_BYTES / 60_000) + 1]),
             Err(ApiError::PayloadTooLarge(_))
         ));
     }
@@ -12955,6 +15435,7 @@ mod tests {
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &urls,
             Some(melod_sel()),
@@ -13033,6 +15514,7 @@ mod tests {
                     log_source_id: None,
                     backparse_recent: true,
                     backparse_all_historical: false,
+                    merge_mode: ForgeMergeMode::Auto,
                 },
                 &urls,
                 Some(melod_sel()),
@@ -13141,6 +15623,7 @@ mod tests {
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &[],
             None,
@@ -13610,6 +16093,7 @@ mod tests {
                             &id,
                         )
                     }),
+                    has_ir: Some(r.ir_json.is_some()),
                     updated_by: r.updated_by.clone(),
                     created_at: r.created_at,
                     updated_at: r.updated_at,
@@ -14792,6 +17276,7 @@ mod tests {
                 log_source_id: Some(draft_typeid),
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&u_rej),
             None,
@@ -15541,6 +18026,7 @@ mod tests {
             "/api/parsers/forge/promote",
             "/api/parsers/forge/repair",
             "/api/parsers/forge/status",
+            "/api/parsers/forge/samples",
             "/api/parsers/forge/profiles",
             "/api/parsers/forge/profiles/sync",
             "/api/parsers/forge/{name}/revisions",
@@ -15581,7 +18067,14 @@ mod tests {
     #[derive(Default)]
     struct InMemoryLogSourceStore {
         rows: std::sync::Mutex<std::collections::BTreeMap<Uuid, LogSource>>,
+        ever_deployed_ids: std::sync::Mutex<std::collections::HashSet<Uuid>>,
         versions: std::sync::Mutex<Vec<InMemoryLogSourceVersion>>,
+        attestations: std::sync::Mutex<
+            std::collections::BTreeMap<
+                Uuid,
+                nanosiem_parsers::log_sources::service::ocsf_attestation::ComputedOcsfAttestation,
+            >,
+        >,
         fail_find: std::sync::atomic::AtomicBool,
         fail_list: std::sync::atomic::AtomicBool,
         fail_activate: std::sync::atomic::AtomicBool,
@@ -15592,8 +18085,25 @@ mod tests {
             self.rows.lock().unwrap().insert(source.id, source);
         }
 
+        fn mark_historically_deployed(&self, id: Uuid) {
+            self.ever_deployed_ids.lock().unwrap().insert(id);
+        }
+
+        fn insert_version(&self, version: InMemoryLogSourceVersion) {
+            self.versions.lock().unwrap().push(version);
+        }
+
         fn get_row(&self, id: Uuid) -> Option<LogSource> {
             self.rows.lock().unwrap().get(&id).cloned()
+        }
+
+        fn get_attestation(
+            &self,
+            id: Uuid,
+        ) -> Option<
+            nanosiem_parsers::log_sources::service::ocsf_attestation::ComputedOcsfAttestation,
+        > {
+            self.attestations.lock().unwrap().get(&id).cloned()
         }
 
         fn versions_for(&self, id: Uuid) -> Vec<InMemoryLogSourceVersion> {
@@ -15604,6 +18114,17 @@ mod tests {
                 .filter(|v| v.log_source_id == id)
                 .cloned()
                 .collect()
+        }
+
+        fn stamp_attestation_if_valid(&self, source: &LogSource, validated_samples: &[String]) {
+            if let Some(receipt) =
+                nanosiem_parsers::log_sources::service::ocsf_attestation::compute_forged_ocsf_attestation(
+                    source,
+                    validated_samples,
+                )
+            {
+                self.attestations.lock().unwrap().insert(source.id, receipt);
+            }
         }
     }
 
@@ -15623,6 +18144,40 @@ mod tests {
             Ok(self.rows.lock().unwrap().values().cloned().collect())
         }
 
+        async fn has_ever_been_deployed(&self, id: Uuid) -> Result<bool, String> {
+            if self.fail_find.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("simulated postgres history failure".to_string());
+            }
+            let row = self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("Log source not found: {id}"))?;
+            let in_history = self.ever_deployed_ids.lock().unwrap().contains(&id);
+            Ok(row.deployed
+                || row.deployed_at.is_some()
+                || row.first_deployed_at.is_some()
+                || in_history)
+        }
+
+        async fn list_ever_deployed_source_ids(
+            &self,
+        ) -> Result<std::collections::HashSet<Uuid>, String> {
+            if self.fail_list.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("simulated postgres history list failure".to_string());
+            }
+            let mut ids: std::collections::HashSet<Uuid> =
+                self.ever_deployed_ids.lock().unwrap().clone();
+            for row in self.rows.lock().unwrap().values() {
+                if row.deployed || row.deployed_at.is_some() || row.first_deployed_at.is_some() {
+                    ids.insert(row.id);
+                }
+            }
+            Ok(ids)
+        }
+
         async fn activate_forged(
             &self,
             id: Uuid,
@@ -15637,9 +18192,39 @@ mod tests {
             parser_vrl: Option<&str>,
             created_by: Option<Uuid>,
         ) -> Result<LogSource, String> {
+            self.activate_forged_with_actor_and_samples(id, parser_vrl, created_by, &[])
+                .await
+        }
+
+        async fn activate_forged_with_actor_and_samples(
+            &self,
+            id: Uuid,
+            parser_vrl: Option<&str>,
+            created_by: Option<Uuid>,
+            validated_samples: &[String],
+        ) -> Result<LogSource, String> {
+            self.activate_forged_with_actor_and_samples_and_route_key(
+                id,
+                parser_vrl,
+                created_by,
+                validated_samples,
+                None,
+            )
+            .await
+        }
+
+        async fn activate_forged_with_actor_and_samples_and_route_key(
+            &self,
+            id: Uuid,
+            parser_vrl: Option<&str>,
+            created_by: Option<Uuid>,
+            validated_samples: &[String],
+            backfill_route_key: Option<&str>,
+        ) -> Result<LogSource, String> {
             if self.fail_activate.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("simulated postgres update failure".to_string());
             }
+            let in_history = self.ever_deployed_ids.lock().unwrap().contains(&id);
             let activated = {
                 let mut guard = self.rows.lock().unwrap();
                 let row = guard
@@ -15648,16 +18233,80 @@ mod tests {
                 if row.kind == "enrichment" {
                     return Err("enrichment log sources cannot be auto-activated".to_string());
                 }
-                if row.lifecycle_status != "draft" {
+                if !row.is_never_deployed_unfinished()
+                    || (row.lifecycle_status != "draft" && in_history)
+                {
                     return Err(format!(
-                        "log source `{id}` is not in draft status (status={})",
-                        row.lifecycle_status
+                        "log source `{id}` is not a draft or never-deployed unfinished source (status={}, enabled={}, deployed={}, ever_deployed={in_history})",
+                        row.lifecycle_status, row.enabled, row.deployed
                     ));
                 }
                 let now = Utc::now();
                 row.lifecycle_status = "active".to_string();
                 row.deployed = true;
                 row.enabled = true;
+                row.deployed_at = Some(now);
+                row.first_deployed_at = row.first_deployed_at.or(Some(now));
+                row.updated_at = now;
+                row.validated = true;
+                row.validation_error = None;
+                if let Some(code) = parser_vrl.filter(|s| !s.trim().is_empty()) {
+                    row.parser_vrl = code.to_string();
+                }
+                if row.source_type == "routed"
+                    && row.match_values.as_deref().is_none_or(|v| v.is_empty())
+                {
+                    if let Some(rk) = backfill_route_key.map(str::trim).filter(|s| !s.is_empty()) {
+                        row.match_values = Some(vec![rk.to_string()]);
+                    }
+                }
+                row.clone()
+            };
+            let mut versions = self.versions.lock().unwrap();
+            let mut next_ver = 1i32;
+            for v in versions.iter_mut().filter(|v| v.log_source_id == id) {
+                v.is_active = false;
+                next_ver = next_ver.max(v.version_number + 1);
+            }
+            versions.push(InMemoryLogSourceVersion {
+                log_source_id: id,
+                version_number: next_ver,
+                parser_vrl: activated.parser_vrl.clone(),
+                is_active: true,
+                change_reason: FORGED_LOG_SOURCE_VERSION_CHANGE_REASON.to_string(),
+                created_by,
+            });
+            drop(versions);
+            self.stamp_attestation_if_valid(&activated, validated_samples);
+            Ok(activated)
+        }
+
+        async fn publish_forged_active_with_actor_and_samples(
+            &self,
+            id: Uuid,
+            parser_vrl: Option<&str>,
+            created_by: Option<Uuid>,
+            validated_samples: &[String],
+        ) -> Result<LogSource, String> {
+            if self.fail_activate.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("simulated postgres update failure".to_string());
+            }
+            let published = {
+                let mut guard = self.rows.lock().unwrap();
+                let row = guard
+                    .get_mut(&id)
+                    .ok_or_else(|| format!("Log source not found: {id}"))?;
+                if row.kind == "enrichment" {
+                    return Err("enrichment log sources cannot be published by Parser Forge".to_string());
+                }
+                if row.lifecycle_status != "active" || !row.enabled {
+                    return Err(format!(
+                        "log source `{id}` must be active and enabled (status={}, enabled={})",
+                        row.lifecycle_status, row.enabled
+                    ));
+                }
+                let now = Utc::now();
+                row.deployed = true;
                 row.deployed_at = Some(now);
                 row.updated_at = now;
                 row.validated = true;
@@ -15676,12 +18325,14 @@ mod tests {
             versions.push(InMemoryLogSourceVersion {
                 log_source_id: id,
                 version_number: next_ver,
-                parser_vrl: activated.parser_vrl.clone(),
+                parser_vrl: published.parser_vrl.clone(),
                 is_active: true,
                 change_reason: FORGED_LOG_SOURCE_VERSION_CHANGE_REASON.to_string(),
                 created_by,
             });
-            Ok(activated)
+            drop(versions);
+            self.stamp_attestation_if_valid(&published, validated_samples);
+            Ok(published)
         }
     }
 
@@ -15717,7 +18368,9 @@ mod tests {
             validation_error: Some("VRL code cannot be empty".to_string()),
             deployed: false,
             deployed_at: None,
+            first_deployed_at: None,
             enabled: false,
+            auto_heal_enabled: true,
             lifecycle_status: "draft".to_string(),
             stale_alert_enabled: true,
             stale_threshold_minutes: 60,
@@ -15733,6 +18386,7 @@ mod tests {
             source_parser_linked: false,
             created_at: now,
             updated_at: now,
+            pipeline_updated_at: None,
         }
     }
 
@@ -15807,7 +18461,7 @@ mod tests {
     async fn wave23_forge_synth_and_promote_auto_activate_log_sources_and_emit_vrl_code() {
         use axum::routing::post;
         use axum::Router;
-        use nanosiem_core::log_sources::connect::{connect_state, ConnectState};
+        use nanosiem_parsers::log_sources::connect::{connect_state, ConnectState};
 
         let app = Router::new().route(
             "/internal/parsers/forge/promote",
@@ -15867,6 +18521,7 @@ mod tests {
                 log_source_id: Some(draft_synth_typeid.clone()),
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&node_url),
             None,
@@ -15903,6 +18558,7 @@ mod tests {
                 log_source_id: Some(draft_synth_typeid.clone()),
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&node_url),
             None,
@@ -16439,6 +19095,7 @@ ocsf:
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             &base_urls,
             None,
@@ -16716,6 +19373,7 @@ ocsf:
                 log_source_id: None,
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&u_old),
             None,
@@ -16817,7 +19475,7 @@ ocsf:
 
         // 7. B11: Bounded concurrency Semaphore + wall-clock timeout cap reject saturation with 429!
         assert_eq!(MAX_CONCURRENT_FORGE_SYNTHS, 4);
-        assert_eq!(FORGE_SYNTH_TIMEOUT_SECS, 180);
+        assert_eq!(FORGE_SYNTH_TIMEOUT_SECS, 360);
         let isolated_sem = tokio::sync::Semaphore::new(MAX_CONCURRENT_FORGE_SYNTHS);
         let mut held_permits = Vec::new();
         for _ in 0..MAX_CONCURRENT_FORGE_SYNTHS {
@@ -16986,6 +19644,7 @@ ocsf:
                 log_source_id: Some(draft_typeid.clone()),
                 backparse_recent: true,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&node_url),
             None,
@@ -17167,6 +19826,7 @@ ocsf:
                 log_source_id: Some(draft_typeid.clone()),
                 backparse_recent: false,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&node_url),
             None,
@@ -20108,6 +22768,7 @@ ocsf:
                 log_source_id: None,
                 backparse_recent: false,
                 backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
             },
             std::slice::from_ref(&url),
             None,
@@ -21602,5 +24263,3373 @@ branches:
             verif_warnings.iter().any(|w| w["code"] == "GOLDEN_CAP_EXCEEDED"),
             "expected GOLDEN_CAP_EXCEEDED diagnostic when 15 samples exceed cap 12, got: {verif_warnings:?}"
         );
+    }
+
+    #[test]
+    fn nan_6185_percent_encode_and_forge_revisions_link() {
+        assert_eq!(
+            percent_encode_query_value("github_webhook ocsf/v1&a=b#c?d%e"),
+            "github_webhook%20ocsf%2Fv1%26a%3Db%23c%3Fd%25e"
+        );
+        assert_eq!(
+            forge_revisions_link("github_webhook_ocsf", Some(3)),
+            "/ingestion/log-sources?etch_parser=github_webhook_ocsf&revision=3"
+        );
+        assert_eq!(
+            forge_revisions_link("my parser/v1", None),
+            "/ingestion/log-sources?etch_parser=my%20parser%2Fv1"
+        );
+        assert_eq!(
+            forge_revisions_link("my_parser", Some(0)),
+            "/ingestion/log-sources?etch_parser=my_parser"
+        );
+    }
+
+    fn auth_for_tenant_and_perms(
+        tenant_id: &str,
+        sub: Uuid,
+        api_key_id: Option<Uuid>,
+        perms: &[&str],
+        denied_sources: &[&str],
+    ) -> AuthContext {
+        let mut ctx = if let Some(key_id) = api_key_id {
+            AuthContext::from_api_key(&nanosiem_core::auth::ApiKeyInfo {
+                id: key_id,
+                name: "test-key".to_string(),
+                permissions: perms.iter().map(|s| (*s).to_string()).collect(),
+                user_id: Some(sub),
+                agent_lane: false,
+            })
+        } else {
+            AuthContext::from_jwt(TokenClaims {
+                sid: Some(Uuid::now_v7()),
+                iss: "nanosiem".to_string(),
+                aud: "nanosiem".to_string(),
+                sub,
+                roles: vec!["analyst".to_string()],
+                permissions: perms.iter().map(|s| (*s).to_string()).collect(),
+                exp: i64::MAX,
+                iat: 0,
+                jti: Uuid::now_v7(),
+                purpose: "access".to_string(),
+            })
+        };
+        ctx.claims.roles.push(format!("tenant:{tenant_id}"));
+        if !denied_sources.is_empty() {
+            ctx.denied_sources = ScopeSet::from_denied(
+                denied_sources.iter().map(|s| (*s).to_string()).collect(),
+            );
+        }
+        ctx
+    }
+
+    #[tokio::test]
+    async fn nan_6185_forge_async_synth_repair_and_migrate_lifecycle_and_strict_isolation() {
+        let store = Arc::new(AsyncJobStore::new());
+        let user_a = Uuid::now_v7();
+        let user_b = Uuid::now_v7();
+        let auth_a = auth_for_tenant_and_perms(
+            "tenant-a",
+            user_a,
+            None,
+            &[permissions::PARSERS_CREATE, permissions::PARSERS_EDIT],
+            &[],
+        );
+
+        // 1. Synth with Prefer: respond-async -> 202 + Preference-Applied + poll to 200 completion.
+        let mut headers = HeaderMap::new();
+        headers.insert("prefer", "respond-async".parse().unwrap());
+        assert!(prefers_async(&headers));
+
+        let req = ParsersForgeSynthRequest {
+            samples: http_proxy_samples(),
+            source_hint: Some("acme_http".to_string()),
+            fingerprint: None,
+            promote: false,
+            provider: Some("offline".to_string()),
+            max_rounds: Some(1),
+            log_source_id: None,
+            backparse_recent: false,
+            backparse_all_historical: false,
+            merge_mode: ForgeMergeMode::Auto,
+        };
+        precheck_forge_synth(&auth_a, &req, &[], None, false).expect("synth precheck passes");
+
+        let owner_a = async_job_owner(&auth_a).expect("owner");
+        let (rec, permit) = store
+            .try_create_job(
+                FORGE_ASYNC_JOB_NAMESPACE,
+                "synth",
+                owner_a.clone(),
+                AsyncJobPermissionCheck::AllOf(vec![permissions::PARSERS_CREATE.to_string()]),
+                Vec::new(),
+                Some("Synthesizing OCSF parser & running 5-gate verification...".to_string()),
+            )
+            .await
+            .expect("create synth job");
+        let resp = accepted_async_job_response(&rec);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            resp.headers()
+                .get("preference-applied")
+                .and_then(|v| v.to_str().ok()),
+            Some("respond-async")
+        );
+
+        let synth_job_id = rec.job_id.clone();
+        let guard = AsyncJobGuard::new(
+            Arc::clone(&store),
+            FORGE_ASYNC_JOB_NAMESPACE,
+            synth_job_id.clone(),
+            permit,
+        );
+        let auth_bg = auth_a.clone();
+        let task = tokio::spawn(async move {
+            guard
+                .set_running(Some(
+                    "Synthesizing OCSF parser & running 5-gate verification...".to_string(),
+                ))
+                .await;
+            let (st, Json(payload)) = forge_synth_inner_with_stores_and_backparse(
+                &auth_bg,
+                req,
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("offline synth completes");
+            guard
+                .complete(st.as_u16(), payload, Some("Synthesis complete".to_string()))
+                .await;
+        });
+        task.await.unwrap();
+
+        // Owner polls and receives completed payload.
+        let Json(polled) = forge_get_job_inner(&store, &auth_a, &synth_job_id)
+            .await
+            .expect("owner polls completed synth job");
+        assert_eq!(polled.status, AsyncJobStatus::Completed);
+        assert_eq!(polled.result_status, Some(200));
+        let synth_yaml = polled
+            .result
+            .as_ref()
+            .and_then(|v| v.get("parser_yaml"))
+            .and_then(Value::as_str)
+            .expect("synth result has parser_yaml");
+        assert!(!synth_yaml.trim().is_empty());
+
+        // Cross-tenant caller -> 404 Not Found (no enumeration oracle!).
+        let other_tenant = auth_for_tenant_and_perms(
+            "tenant-b",
+            user_a,
+            None,
+            &[permissions::PARSERS_CREATE, permissions::PARSERS_EDIT],
+            &[],
+        );
+        let err_tenant = forge_get_job_inner(&store, &other_tenant, &synth_job_id)
+            .await
+            .expect_err("cross-tenant must fail");
+        assert_eq!(err_tenant.status_code(), StatusCode::NOT_FOUND);
+
+        // Cross-user caller in same tenant -> 404 Not Found.
+        let other_user = auth_for_tenant_and_perms(
+            "tenant-a",
+            user_b,
+            None,
+            &[permissions::PARSERS_CREATE, permissions::PARSERS_EDIT],
+            &[],
+        );
+        let err_user = forge_get_job_inner(&store, &other_user, &synth_job_id)
+            .await
+            .expect_err("cross-user must fail");
+        assert_eq!(err_user.status_code(), StatusCode::NOT_FOUND);
+
+        // Same user via API key instead of browser session -> 404 Not Found.
+        let api_key_same_user = auth_for_tenant_and_perms(
+            "tenant-a",
+            user_a,
+            Some(Uuid::now_v7()),
+            &[permissions::PARSERS_CREATE, permissions::PARSERS_EDIT],
+            &[],
+        );
+        let err_key = forge_get_job_inner(&store, &api_key_same_user, &synth_job_id)
+            .await
+            .expect_err("session vs api-key must fail");
+        assert_eq!(err_key.status_code(), StatusCode::NOT_FOUND);
+
+        // Same owner with required permission revoked -> 403 Forbidden.
+        let revoked_owner = auth_for_tenant_and_perms(
+            "tenant-a",
+            user_a,
+            None,
+            &[permissions::PARSERS_EDIT], // lost PARSERS_CREATE required by synth job
+            &[],
+        );
+        let err_perm = forge_get_job_inner(&store, &revoked_owner, &synth_job_id)
+            .await
+            .expect_err("revoked permission must fail");
+        assert_eq!(err_perm.status_code(), StatusCode::FORBIDDEN);
+
+        // 2. Repair logical 422 preserves full diagnostics JSON + enforces source-scope revocation.
+        let (rep_rec, rep_permit) = store
+            .try_create_job(
+                FORGE_ASYNC_JOB_NAMESPACE,
+                "repair",
+                owner_a.clone(),
+                AsyncJobPermissionCheck::AllOf(vec![permissions::PARSERS_EDIT.to_string()]),
+                vec!["restricted_fw".to_string()],
+                Some("Running drift repair & golden regression gate...".to_string()),
+            )
+            .await
+            .expect("create repair job");
+        let rep_id = rep_rec.job_id.clone();
+        store
+            .complete_job(
+                FORGE_ASYNC_JOB_NAMESPACE,
+                &rep_id,
+                422,
+                json!({
+                    "parser_name": "restricted_fw",
+                    "promotion_allowed": false,
+                    "v1_kept_live": true,
+                    "repaired_yaml": "name: restricted_fw\n",
+                    "verification": { "passed": false }
+                }),
+                Some("Regression gate blocked promotion; v1 kept live".to_string()),
+            )
+            .await;
+        rep_permit.release();
+
+        let Json(rep_polled) = forge_get_job_inner(&store, &auth_a, &rep_id)
+            .await
+            .expect("owner sees logical 422 repair result");
+        assert_eq!(rep_polled.status, AsyncJobStatus::Completed);
+        assert_eq!(rep_polled.result_status, Some(422));
+        assert_eq!(
+            rep_polled
+                .result
+                .as_ref()
+                .and_then(|v| v.get("repaired_yaml"))
+                .and_then(Value::as_str),
+            Some("name: restricted_fw\n")
+        );
+
+        // If caller's source scope now denies `restricted_fw`, polling hides the job with 404.
+        let scope_denied_owner = auth_for_tenant_and_perms(
+            "tenant-a",
+            user_a,
+            None,
+            &[permissions::PARSERS_EDIT],
+            &["restricted_fw"],
+        );
+        let err_scope = forge_get_job_inner(&store, &scope_denied_owner, &rep_id)
+            .await
+            .expect_err("denied source scope must return 404");
+        assert_eq!(err_scope.status_code(), StatusCode::NOT_FOUND);
+
+        // 3. Synchronous pre-check rejects missing samples before 202 acceptance.
+        let bad_req = ParsersForgeSynthRequest {
+            samples: vec![],
+            source_hint: None,
+            fingerprint: None,
+            promote: false,
+            provider: Some("offline".to_string()),
+            max_rounds: None,
+            log_source_id: None,
+            backparse_recent: false,
+            backparse_all_historical: false,
+            merge_mode: ForgeMergeMode::Auto,
+        };
+        let err_bad = precheck_forge_synth(&auth_a, &bad_req, &[], None, false)
+            .expect_err("empty samples must fail synchronously");
+        assert_eq!(err_bad.status_code(), StatusCode::BAD_REQUEST);
+
+        // 4. Synchronous path without Prefer header still works directly (200 OK).
+        let empty_headers = HeaderMap::new();
+        assert!(!prefers_async(&empty_headers));
+        let (sync_st, Json(sync_body)) = forge_synth_inner_with_stores_and_backparse(
+            &auth_a,
+            ParsersForgeSynthRequest {
+                samples: http_proxy_samples(),
+                source_hint: Some("acme_http_sync".to_string()),
+                fingerprint: None,
+                promote: false,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(1),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
+            },
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("sync synth succeeds");
+        assert_eq!(sync_st, StatusCode::OK);
+        assert!(sync_body["parser_yaml"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn nan_6185_strip_forge_status_samples_keeps_preview_and_counts() {
+        let big = format!("{{\"msg\":\"{}\"}}", "é".repeat(500));
+        let mut payload = json!({
+            "quarantined_entries": [
+                {
+                    "fingerprint": "fp:gh:1",
+                    "event_count": 42,
+                    "sample_lines": [big, "{\"msg\":\"second\"}"]
+                }
+            ],
+            "drift_telemetry": [
+                {
+                    "parser_name": "okta_ocsf",
+                    "fallback_ratio": 0.25,
+                    "novel_unmapped_keys": ["new_key"],
+                    "unmapped_key_spike_samples": ["{\"a\":1}"],
+                    "fallback_samples": ["{\"b\":2}"]
+                }
+            ]
+        });
+
+        strip_forge_status_samples(&mut payload);
+
+        let entry = &payload["quarantined_entries"][0];
+        assert_eq!(entry["sample_count"], 2);
+        assert_eq!(entry["sample_lines"], json!([]));
+        let preview = entry["sample_preview"].as_str().expect("sample_preview set");
+        assert!(preview.len() <= 240);
+        assert!(preview.starts_with("{\"msg\":\""));
+
+        let drift = &payload["drift_telemetry"][0];
+        assert_eq!(drift["fallback_ratio"], 0.25);
+        assert_eq!(drift["novel_unmapped_keys"], json!(["new_key"]));
+        assert_eq!(drift["unmapped_key_spike_samples"], json!([]));
+        assert_eq!(drift["fallback_samples"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn nan_6201_forge_promote_publishes_active_enabled_source_stamps_attestation_and_enforces_b9() {
+        use axum::routing::post;
+        use axum::Router;
+        use nanosiem_parsers::log_sources::service::ocsf_attestation::{
+            attestation_status, source_parser_sha256, OCSF_MAX_SAMPLES,
+        };
+        use nanosiem_parsers::log_sources::OcsfAttestationState;
+
+        let app = Router::new().route(
+            "/internal/parsers/forge/promote",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "promoted": true,
+                        "generation": 11,
+                        "hotswap_us": 250
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let editor = auth_with_perms(&[
+            permissions::PARSERS_VIEW,
+            permissions::PARSERS_CREATE,
+            permissions::PARSERS_EDIT,
+            permissions::LOG_SOURCES_EDIT,
+            permissions::LOG_SOURCES_DEPLOY,
+        ]);
+        let forge_store = InMemoryForgeRegistryStore::default();
+        let ls_store = InMemoryLogSourceStore::default();
+
+        // Synthesize a valid parser.yaml to promote across scenarios.
+        let (st_draft, Json(synth_draft)) = forge_synth_inner_with_stores(
+            &editor,
+            ParsersForgeSynthRequest {
+                samples: http_proxy_samples(),
+                source_hint: Some("gcp_logging".to_string()),
+                fingerprint: None,
+                promote: false,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(2),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&forge_store),
+            Some(&ls_store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_draft, StatusCode::OK);
+        let valid_yaml = synth_draft["parser_yaml"].as_str().unwrap().to_string();
+
+        // 1. Active + enabled v1 source explicitly targeted by log_source_id:
+        //    updates parser_vrl, creates active v2 (deactivating v1 -> zero unpublished draft),
+        //    and stamps a Current OCSF validation attestation receipt!
+        let mut active_gcp = draft_log_source_fixture(
+            "GCP Logging",
+            "gcp_logging",
+            Some(vec!["gcp_logging"]),
+        );
+        active_gcp.lifecycle_status = "active".to_string();
+        active_gcp.deployed = true;
+        active_gcp.enabled = true;
+        active_gcp.parser_vrl = ". = .".to_string();
+        let gcp_id = active_gcp.id;
+        let gcp_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &gcp_id,
+        );
+        ls_store.insert(active_gcp);
+        ls_store.insert_version(InMemoryLogSourceVersion {
+            log_source_id: gcp_id,
+            version_number: 1,
+            parser_vrl: ". = .".to_string(),
+            is_active: true,
+            change_reason: "deploy".to_string(),
+            created_by: None,
+        });
+
+        let (st_active, Json(active_resp)) = forge_promote_inner_with_stores(
+            &editor,
+            ParsersForgePromoteRequest {
+                yaml: valid_yaml.clone(),
+                source_hint: Some("gcp_logging".to_string()),
+                fingerprint: None,
+                change_reason: Some("etch publish".to_string()),
+                samples: http_proxy_samples(),
+                min_entity_coverage: None,
+                log_source_id: Some(gcp_typeid.clone()),
+                allow_raw_vrl: false,
+                backparse_recent: false,
+                backparse_all_historical: false,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            Some(&forge_store),
+            Some(&ls_store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_active, StatusCode::OK);
+        assert_eq!(active_resp["promoted"], true);
+        assert_eq!(active_resp["log_source_activated"], true);
+        assert_eq!(active_resp["log_source_id"], gcp_typeid);
+
+        let updated_gcp = ls_store.get_row(gcp_id).unwrap();
+        assert_eq!(updated_gcp.lifecycle_status, "active");
+        assert!(updated_gcp.enabled && updated_gcp.deployed && updated_gcp.validated);
+        assert_ne!(updated_gcp.parser_vrl, ". = .");
+
+        let versions = ls_store.versions_for(gcp_id);
+        assert_eq!(versions.len(), 2, "must create v2 alongside v1");
+        assert!(!versions[0].is_active, "v1 must be deactivated");
+        assert_eq!(versions[1].version_number, 2);
+        assert!(versions[1].is_active, "v2 must be active");
+        assert_eq!(
+            versions[1].parser_vrl, updated_gcp.parser_vrl,
+            "working copy must match active v2 (has_draft_changes == false)"
+        );
+        assert_eq!(versions[1].created_by, Some(editor.user_id()));
+
+        let receipt = ls_store
+            .get_attestation(gcp_id)
+            .expect("OCSF validation attestation receipt must be stamped after Etch promote");
+        assert_eq!(receipt.parser_sha256, source_parser_sha256(&updated_gcp));
+        assert_eq!(receipt.sample_count, http_proxy_samples().len() as i32);
+        let status = attestation_status(
+            Some((
+                receipt.schema_version.to_string(),
+                receipt.parser_sha256.clone(),
+                receipt.sample_count,
+                Utc::now(),
+            )),
+            nanosiem_parsers::parsers::ocsf_validation_version(),
+            &source_parser_sha256(&updated_gcp),
+        );
+        assert_eq!(status.status, OcsfAttestationState::Current);
+
+        // 2. B9 safety: IMPLICIT promote (log_source_id: None) matching an active+enabled
+        //    source MUST STILL REFUSE to hijack it!
+        let mut active_untargeted = draft_log_source_fixture(
+            "Prod Firewall",
+            "prod_firewall",
+            Some(vec!["prod_firewall"]),
+        );
+        active_untargeted.lifecycle_status = "active".to_string();
+        active_untargeted.deployed = true;
+        active_untargeted.enabled = true;
+        active_untargeted.parser_vrl = "# prod v1".to_string();
+        let untargeted_id = active_untargeted.id;
+        ls_store.insert(active_untargeted);
+
+        let implicit_outcome = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            None,
+            "prod_firewall",
+            Some("prod_firewall"),
+            Some("# hijacked"),
+            &http_proxy_samples(),
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(!implicit_outcome.activated);
+        assert_eq!(ls_store.get_row(untargeted_id).unwrap().parser_vrl, "# prod v1");
+        assert!(ls_store.get_attestation(untargeted_id).is_none());
+
+        // 3. B9 safety: EXPLICIT log_source_id targeting an active+DISABLED source MUST STILL
+        //    REFUSE to re-enable or overwrite it!
+        let mut paused_src = draft_log_source_fixture(
+            "Paused Prod Feed",
+            "paused_prod",
+            Some(vec!["paused_prod"]),
+        );
+        paused_src.lifecycle_status = "active".to_string();
+        paused_src.deployed = true;
+        paused_src.enabled = false;
+        paused_src.parser_vrl = "# paused v1".to_string();
+        let paused_id = paused_src.id;
+        let paused_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &paused_id,
+        );
+        ls_store.insert(paused_src);
+
+        let paused_outcome = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&paused_typeid),
+            "paused_prod",
+            None,
+            Some("# overwrite paused"),
+            &http_proxy_samples(),
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(!paused_outcome.activated);
+        let still_paused = ls_store.get_row(paused_id).unwrap();
+        assert!(!still_paused.enabled);
+        assert_eq!(still_paused.parser_vrl, "# paused v1");
+        assert!(ls_store.get_attestation(paused_id).is_none());
+
+        // 4. Fail-closed on active extension_vrl: untested extension MUST NOT be falsely attested!
+        let mut ext_src = draft_log_source_fixture(
+            "Extended Active Feed",
+            "extended_feed",
+            Some(vec!["extended_feed"]),
+        );
+        ext_src.lifecycle_status = "active".to_string();
+        ext_src.deployed = true;
+        ext_src.enabled = true;
+        ext_src.extension_enabled = true;
+        ext_src.extension_vrl = Some(".untested_ext = true".to_string());
+        let ext_id = ext_src.id;
+        let ext_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &ext_id,
+        );
+        ls_store.insert(ext_src);
+
+        let ext_outcome = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&ext_typeid),
+            "extended_feed",
+            None,
+            Some(".class_uid = 4002"),
+            &http_proxy_samples(),
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(ext_outcome.activated);
+        assert!(
+            ls_store.get_attestation(ext_id).is_none(),
+            "active extension_vrl was not executed by Etch and must NOT receive an attestation receipt"
+        );
+
+        // 5. Large sample batch (> OCSF_MAX_SAMPLES = 50): cleanly bounded to 50 samples on receipt!
+        let draft_large = draft_log_source_fixture(
+            "Large Sample Draft",
+            "large_sample_draft",
+            Some(vec!["large_sample_draft"]),
+        );
+        let large_id = draft_large.id;
+        let large_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &large_id,
+        );
+        ls_store.insert(draft_large);
+
+        let many_samples: Vec<String> = (0..120)
+            .map(|i| format!(r#"{{"ts":"2026-12-26T00:00:00Z","seq":{i}}}"#))
+            .collect();
+        let large_outcome = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&large_typeid),
+            "large_sample_draft",
+            None,
+            Some(".class_uid = 4002"),
+            &many_samples,
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(large_outcome.activated);
+        let large_receipt = ls_store
+            .get_attestation(large_id)
+            .expect("bounded receipt must be stamped for 120-sample Etch batch");
+        assert_eq!(large_receipt.sample_count, OCSF_MAX_SAMPLES as i32);
+
+        // 6. P2-1: RBAC — `parsers:edit` alone (or even `parsers:edit` + `log_sources:edit`
+        //    without `log_sources:deploy`) MUST NOT overwrite an active+enabled log source!
+        let mut rbac_active = draft_log_source_fixture(
+            "RBAC Guarded Feed",
+            "rbac_guarded_feed",
+            Some(vec!["rbac_guarded_feed"]),
+        );
+        rbac_active.lifecycle_status = "active".to_string();
+        rbac_active.deployed = true;
+        rbac_active.enabled = true;
+        rbac_active.parser_vrl = "# protected v1".to_string();
+        let rbac_id = rbac_active.id;
+        let rbac_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &rbac_id,
+        );
+        ls_store.insert(rbac_active);
+
+        let parsers_only = auth_with_perms(&[permissions::PARSERS_EDIT]);
+        let edit_no_deploy =
+            auth_with_perms(&[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT]);
+        for underpriv in [&parsers_only, &edit_no_deploy] {
+            let denied = try_activate_log_source_after_promote_with_samples(
+                underpriv,
+                Some(&rbac_typeid),
+                "rbac_guarded_feed",
+                None,
+                Some(".class_uid = 4002"),
+                &http_proxy_samples(),
+                None,
+                Some(&ls_store),
+            )
+            .await;
+            assert!(
+                !denied.activated,
+                "active log_source publish requires both log_sources:edit and log_sources:deploy"
+            );
+        }
+        assert_eq!(
+            ls_store.get_row(rbac_id).unwrap().parser_vrl,
+            "# protected v1"
+        );
+
+        // 7. P1-3: Multi-tenant B9 isolation when `explicit_deployment_tenant` is `None`:
+        //    a `tenant:acme` caller MUST NOT write to deployment-global ("default") `log_sources`!
+        let mut acme_editor = auth_with_perms(&[
+            permissions::PARSERS_EDIT,
+            permissions::LOG_SOURCES_EDIT,
+            permissions::LOG_SOURCES_DEPLOY,
+        ]);
+        acme_editor.claims.roles.push("tenant:acme".to_string());
+        let cross_tenant = try_activate_log_source_after_promote_with_samples(
+            &acme_editor,
+            Some(&rbac_typeid),
+            "rbac_guarded_feed",
+            None,
+            Some(".class_uid = 4002"),
+            &http_proxy_samples(),
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(
+            !cross_tenant.activated,
+            "tenant:acme caller must be refused when deployment tenant defaults to 'default'"
+        );
+        assert_eq!(
+            ls_store.get_row(rbac_id).unwrap().parser_vrl,
+            "# protected v1"
+        );
+
+        // 8. P1-1: Fail closed OCSF attestation on `ocsf_auto_normalize: true` parser!
+        let mut auto_norm_src = draft_log_source_fixture(
+            "Auto Normalize Feed",
+            "auto_norm_feed",
+            Some(vec!["auto_norm_feed"]),
+        );
+        auto_norm_src.lifecycle_status = "active".to_string();
+        auto_norm_src.deployed = true;
+        auto_norm_src.enabled = true;
+        auto_norm_src.parser_vrl = ". = .".to_string();
+        let auto_norm_id = auto_norm_src.id;
+        let auto_norm_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &auto_norm_id,
+        );
+        ls_store.insert(auto_norm_src);
+
+        let auto_norm_yaml = format!("ocsf_auto_normalize: true\n{valid_yaml}");
+        let (st_an, Json(an_resp)) = forge_promote_inner_with_stores(
+            &editor,
+            ParsersForgePromoteRequest {
+                yaml: auto_norm_yaml,
+                source_hint: Some("auto_norm_feed".to_string()),
+                fingerprint: None,
+                change_reason: Some("auto-norm promote".to_string()),
+                samples: http_proxy_samples(),
+                min_entity_coverage: None,
+                log_source_id: Some(auto_norm_typeid.clone()),
+                allow_raw_vrl: false,
+                backparse_recent: false,
+                backparse_all_historical: false,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            Some(&forge_store),
+            Some(&ls_store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_an, StatusCode::OK);
+        assert_eq!(an_resp["log_source_activated"], true);
+        assert!(
+            ls_store.get_attestation(auto_norm_id).is_none(),
+            "P1-1: ocsf_auto_normalize: true must NEVER stamp stored log_source OCSF attestation"
+        );
+
+        // 9. P1-2: Superseded 409 promote MUST NOT overwrite `log_sources`!
+        let superseded_app = Router::new().route(
+            "/internal/parsers/forge/promote",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "promoted": false,
+                        "stale_revision": true,
+                        "active_revision": 99,
+                        "error": "superseded by newer revision"
+                    })),
+                )
+            }),
+        );
+        let sup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sup_url = format!("http://{}", sup_listener.local_addr().unwrap());
+        let sup_handle = tokio::spawn(async move {
+            let _ = axum::serve(sup_listener, superseded_app).await;
+        });
+
+        let mut sup_src = draft_log_source_fixture(
+            "Superseded Guard Feed",
+            "superseded_guard_feed",
+            Some(vec!["superseded_guard_feed"]),
+        );
+        sup_src.lifecycle_status = "active".to_string();
+        sup_src.deployed = true;
+        sup_src.enabled = true;
+        sup_src.parser_vrl = "# winner v99".to_string();
+        let sup_id = sup_src.id;
+        let sup_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &sup_id,
+        );
+        ls_store.insert(sup_src);
+
+        let (st_sup, Json(sup_resp)) = forge_promote_inner_with_stores(
+            &editor,
+            ParsersForgePromoteRequest {
+                yaml: valid_yaml.clone(),
+                source_hint: Some("superseded_guard_feed".to_string()),
+                fingerprint: None,
+                change_reason: Some("stale promote".to_string()),
+                samples: http_proxy_samples(),
+                min_entity_coverage: None,
+                log_source_id: Some(sup_typeid),
+                allow_raw_vrl: false,
+                backparse_recent: false,
+                backparse_all_historical: false,
+            },
+            std::slice::from_ref(&sup_url),
+            None,
+            Some(&forge_store),
+            Some(&ls_store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_sup, StatusCode::CONFLICT);
+        assert_eq!(sup_resp["log_source_activated"], false);
+        assert_eq!(
+            ls_store.get_row(sup_id).unwrap().parser_vrl,
+            "# winner v99",
+            "P1-2: 409 superseded promote must NOT overwrite log_sources"
+        );
+        assert!(ls_store.versions_for(sup_id).is_empty());
+        assert!(ls_store.get_attestation(sup_id).is_none());
+
+        sup_handle.abort();
+        handle.abort();
+    }
+
+    #[test]
+    fn nan_6201_sanitize_samples_unwraps_or_rejects_indexed_nanostore_rows_but_allows_raw_ocsf() {
+        // (a) Flattened NanoStore search row WITH raw_data (top-level or nested under `event`) -> unwraps cleanly.
+        let inner_wire = r#"{"logName":"projects/demo/logs/cloudaudit","textPayload":"hello"}"#;
+        let wrapped_with_raw = json!({
+            "class_uid": 0,
+            "activity_id": 0,
+            "metadata.log_source": "gcp_logging",
+            "unmapped.labels.env": "prod",
+            "raw_data": inner_wire,
+        })
+        .to_string();
+        let unwrapped = sanitize_samples(vec![wrapped_with_raw]).expect("must unwrap raw_data");
+        assert_eq!(unwrapped, vec![inner_wire.to_string()]);
+
+        let wrapped_nested_raw = json!({
+            "class_uid": 0,
+            "metadata.log_source": "gcp_logging",
+            "event": { "raw_data": inner_wire },
+        })
+        .to_string();
+        let unwrapped_nested =
+            sanitize_samples(vec![wrapped_nested_raw]).expect("must unwrap event.raw_data");
+        assert_eq!(unwrapped_nested, vec![inner_wire.to_string()]);
+
+        // (b) Flattened NanoStore search row WITHOUT raw_data (including class_uid == 0) -> 422!
+        let flattened_without_raw = json!({
+            "class_uid": 0,
+            "activity_id": 0,
+            "metadata.log_source": "gcp_logging",
+            "cloud.project_uid": "demo-proj",
+            "unmapped.labels.env": "prod",
+        })
+        .to_string();
+        let err = sanitize_samples(vec![flattened_without_raw])
+            .expect_err("flattened NanoStore row without raw_data must be rejected");
+        assert!(
+            matches!(err, ApiError::ValidationError(_)),
+            "expected HTTP 422 ValidationError, got: {err:?}"
+        );
+
+        let indexed_source_type_row = json!({
+            "class_uid": 6003,
+            "category_uid": 6,
+            "type_uid": 600301,
+            "source_type": "gcp_logging",
+        })
+        .to_string();
+        let err2 = sanitize_samples(vec![indexed_source_type_row])
+            .expect_err("indexed source_type + category_uid + type_uid row must be rejected");
+        assert!(matches!(err2, ApiError::ValidationError(_)));
+
+        // (c) Genuine nested raw OCSF JSON (e.g. AWS Security Lake) -> ALLOWED untouched!
+        let security_lake = json!({
+            "class_uid": 3002,
+            "category_uid": 3,
+            "type_uid": 300201,
+            "activity_id": 1,
+            "time": 1766758000000_i64,
+            "metadata": {
+                "version": "1.1.0",
+                "product": { "name": "CloudTrail", "vendor_name": "AWS" }
+            },
+            "user": { "name": "alice" }
+        })
+        .to_string();
+        let kept = sanitize_samples(vec![security_lake.clone()])
+            .expect("genuine nested raw OCSF feed like AWS Security Lake must pass untouched");
+        assert_eq!(kept, vec![security_lake]);
+
+        // (d) Optional promote sample list allows empty (embedded goldens) while still rejecting poisoned rows.
+        assert!(sanitize_optional_samples(vec![]).unwrap().is_empty());
+        assert!(matches!(
+            sanitize_optional_samples(vec![json!({
+                "class_uid": 0,
+                "metadata.log_source": "gcp_logging",
+                "unmapped.textPayload": "oops",
+            })
+            .to_string()]),
+            Err(ApiError::ValidationError(_))
+        ));
+
+        // (e) P2-2: Poisoned embedded golden_samples inside parser.yaml MUST be rejected
+        //     even when `external_samples` is empty (`samples: []`)!
+        let poisoned_golden_yaml = r#"
+name: poisoned_golden_ocsf
+source_type: poisoned_golden
+parser_vrl: |
+  .class_uid = 0
+samples:
+  - raw: '{"class_uid":0,"metadata.log_source":"gcp_logging","unmapped.textPayload":"poisoned"}'
+    expect_class_uid: 0
+"#;
+        let embedded_err = validate_parser_yaml_detailed_with_options(
+            poisoned_golden_yaml,
+            &[],
+            None,
+            true,
+        )
+        .err()
+        .expect("poisoned embedded golden sample must be rejected with 422");
+        assert!(
+            matches!(embedded_err, ApiError::ValidationError(_)),
+            "expected ValidationError for poisoned embedded golden, got: {embedded_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6205_scale_caps_accept_85kib_webhook_and_reject_over_256_branches_or_4096_bindings() {
+        assert_eq!(MAX_FORGE_SAMPLE_BYTES, 128 * 1024);
+        assert_eq!(MAX_FORGE_TOTAL_BYTES, 2 * 1024 * 1024);
+        assert_eq!(MAX_PARSER_YAML_BYTES, 2 * 1024 * 1024);
+        assert_eq!(MAX_FORGE_HTTP_BODY_BYTES, 6 * 1024 * 1024);
+        assert_eq!(MAX_PERSISTED_PARSER_FINGERPRINTS, 256);
+        assert_eq!(MAX_FORGE_IR_BRANCHES, 256);
+        assert_eq!(MAX_FORGE_IR_TOTAL_BINDINGS, 4096);
+
+        // 1. Realistic ~85 KiB GitHub `workflow_run` webhook passes sanitize_samples cleanly,
+        //    while >128 KiB is still rejected with 413 PayloadTooLarge!
+        let gh_85k = json!({
+            "action": "completed",
+            "repository": { "full_name": "nanos-sh/nano" },
+            "workflow_run": {
+                "id": 424242,
+                "name": "CI",
+                "payload_pad": "g".repeat(85 * 1024)
+            }
+        })
+        .to_string();
+        assert!(gh_85k.len() > 85 * 1024 && gh_85k.len() < MAX_FORGE_SAMPLE_BYTES);
+        let kept = sanitize_samples(vec![gh_85k.clone()])
+            .expect("~85 KiB GitHub workflow_run webhook must be accepted");
+        assert_eq!(kept, vec![gh_85k]);
+
+        let over_128k = "x".repeat(MAX_FORGE_SAMPLE_BYTES + 1);
+        assert!(
+            matches!(sanitize_samples(vec![over_128k]), Err(ApiError::PayloadTooLarge(_))),
+            ">128 KiB sample must still return 413 PayloadTooLarge"
+        );
+
+        let auth = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        let make_branch = |idx: usize, binding_cnt: usize| -> serde_json::Value {
+            let bindings: Vec<serde_json::Value> = (0..binding_cnt)
+                .map(|b| {
+                    json!({
+                        "target_path": format!("unmapped.f_{b}"),
+                        "transform": { "op": "path", "segments": [format!("src_{b}")] },
+                        "omit_if_empty": true
+                    })
+                })
+                .collect();
+            json!({
+                "name": format!("b_{idx:03}"),
+                "match_values": [format!("ev_{idx:03}")],
+                "class_uid": 6003,
+                "class_name": "API Activity",
+                "category_uid": 6,
+                "category_name": "Application Activity",
+                "activity": { "kind": "constant", "activity_id": 1, "activity_name": "Create" },
+                "bindings": bindings
+            })
+        };
+
+        // 2. 257 branches must fail with BadRequest mentioning 256!
+        let branches_257: Vec<serde_json::Value> = (0..257).map(|i| make_branch(i, 1)).collect();
+        let ir_257 = json!({
+            "parser_name": "too_many_branches_ocsf",
+            "source_type": "too_many_branches",
+            "vendor_name": "Test",
+            "product_name": "Test",
+            "ocsf_version": "1.10.0",
+            "framing": { "envelope": "none", "format": { "kind": "json" } },
+            "router": { "discriminator_path": ["event_type"], "branches": branches_257 }
+        });
+        let err_257 = forge_compile_ir_inner(
+            &auth,
+            ParsersForgeCompileIrRequest {
+                ir: Some(ir_257),
+                recipe_yaml: None,
+                samples: vec![],
+                ocsf_auto_normalize: false,
+                min_entity_coverage: None,
+            },
+        )
+        .await
+        .expect_err("257 branches must be rejected");
+        assert!(
+            matches!(err_257, ApiError::BadRequest(ref msg) if msg.contains("256")),
+            "expected BadRequest referencing 256 branch cap, got: {err_257:?}"
+        );
+
+        // 3. 4,097 total bindings across <=256 branches must fail with BadRequest mentioning 4096!
+        let mut branches_4097: Vec<serde_json::Value> =
+            (0..204).map(|i| make_branch(i, 20)).collect(); // 4080
+        branches_4097.push(make_branch(204, 17)); // +17 = 4097
+        let ir_4097 = json!({
+            "parser_name": "too_many_bindings_ocsf",
+            "source_type": "too_many_bindings",
+            "vendor_name": "Test",
+            "product_name": "Test",
+            "ocsf_version": "1.10.0",
+            "framing": { "envelope": "none", "format": { "kind": "json" } },
+            "router": { "discriminator_path": ["event_type"], "branches": branches_4097 }
+        });
+        let err_4097 = forge_compile_ir_inner(
+            &auth,
+            ParsersForgeCompileIrRequest {
+                ir: Some(ir_4097),
+                recipe_yaml: None,
+                samples: vec![],
+                ocsf_auto_normalize: false,
+                min_entity_coverage: None,
+            },
+        )
+        .await
+        .expect_err("4,097 bindings must be rejected");
+        assert!(
+            matches!(err_4097, ApiError::BadRequest(ref msg) if msg.contains("4096")),
+            "expected BadRequest referencing 4096 binding cap, got: {err_4097:?}"
+        );
+
+        // 4. 80 branches (> old 64 cap) with 15 bindings each = 1,200 bindings (> old 1,024 cap) compiles cleanly!
+        let branches_80: Vec<serde_json::Value> = (0..80).map(|i| make_branch(i, 15)).collect();
+        let ir_80 = json!({
+            "parser_name": "scale_80_ocsf",
+            "source_type": "scale_80",
+            "vendor_name": "Test",
+            "product_name": "Test",
+            "ocsf_version": "1.10.0",
+            "framing": { "envelope": "none", "format": { "kind": "json" } },
+            "router": { "discriminator_path": ["event_type"], "branches": branches_80 }
+        });
+        let (st, Json(body)) = forge_compile_ir_inner(
+            &auth,
+            ParsersForgeCompileIrRequest {
+                ir: Some(ir_80),
+                recipe_yaml: None,
+                samples: vec![json!({ "event_type": "ev_000", "src_0": "v0" }).to_string()],
+                ocsf_auto_normalize: false,
+                min_entity_coverage: None,
+            },
+        )
+        .await
+        .expect("80 branches / 1,200 bindings must compile cleanly under lifted caps");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            body["vrl_byte_limit"].as_u64(),
+            Some(ocsf_forge::verifier::MAX_SAFE_VRL_SOURCE_BYTES as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6206_forge_synth_auto_additive_preserves_prior_branches_and_replace_rebuilds_from_scratch() {
+        // 0. Backward-compatible serde: omitted `merge_mode` defaults to `Auto`.
+        let legacy_req: ParsersForgeSynthRequest = serde_json::from_value(json!({
+            "samples": ["{\"ts\":\"2026-12-26T00:00:00Z\"}"],
+            "source_hint": "demo"
+        }))
+        .expect("legacy synth request without merge_mode must deserialize");
+        assert_eq!(legacy_req.merge_mode, ForgeMergeMode::Auto);
+        let replace_req: ParsersForgeSynthRequest = serde_json::from_value(json!({
+            "samples": ["{\"ts\":\"2026-12-26T00:00:00Z\"}"],
+            "merge_mode": "replace"
+        }))
+        .expect("explicit replace merge_mode must deserialize");
+        assert_eq!(replace_req.merge_mode, ForgeMergeMode::Replace);
+        let additive_req: ParsersForgeSynthRequest = serde_json::from_value(json!({
+            "samples": ["{\"ts\":\"2026-12-26T00:00:00Z\"}"],
+            "merge_mode": "additive"
+        }))
+        .expect("explicit additive merge_mode must deserialize");
+        assert_eq!(additive_req.merge_mode, ForgeMergeMode::Additive);
+
+        // Mock ingest node accepting promotions.
+        let app = axum::Router::new().route(
+            "/internal/parsers/forge/promote",
+            axum::routing::post(|axum::Json(payload): axum::Json<Value>| async move {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "promoted": true,
+                        "parser_name": payload.get("source_hint").and_then(Value::as_str).map(|s| format!("{s}_ocsf")),
+                        "source_type": payload.get("source_hint").and_then(Value::as_str),
+                        "generation": 1,
+                        "hotswap_us": 120,
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let editor = auth_with_perms(&[
+            permissions::PARSERS_VIEW,
+            permissions::PARSERS_CREATE,
+            permissions::PARSERS_EDIT,
+        ]);
+        let store = InMemoryForgeRegistryStore::default();
+
+        // 1. Initial Create (2 event types: net_conn + auth_login) -> evolution_mode == "create"
+        let phase1_samples = vec![
+            r#"{"timestamp":"2026-12-26T10:00:01Z","event_type":"net_conn","src_ip":"10.0.0.1","dst_ip":"198.51.100.1","src_port":50001,"dst_port":443,"protocol":"tcp","action":"allow","bytes_out":512}"#.to_string(),
+            r#"{"timestamp":"2026-12-26T10:00:02Z","event_type":"net_conn","src_ip":"10.0.0.2","dst_ip":"198.51.100.2","src_port":50002,"dst_port":443,"protocol":"tcp","action":"allow","bytes_out":640}"#.to_string(),
+            r#"{"timestamp":"2026-12-26T10:00:03Z","event_type":"auth_login","hostname":"wkstn-1","src_ip":"10.0.1.1","user":"alice","auth_protocol":"oidc","auth_result":"success"}"#.to_string(),
+            r#"{"timestamp":"2026-12-26T10:00:04Z","event_type":"auth_login","hostname":"wkstn-2","src_ip":"10.0.1.2","user":"bob","auth_protocol":"oidc","auth_result":"failure"}"#.to_string(),
+        ];
+        let (st1, Json(body1)) = forge_synth_inner_with_store(
+            &editor,
+            ParsersForgeSynthRequest {
+                samples: phase1_samples.clone(),
+                source_hint: Some("acme_poly".to_string()),
+                fingerprint: None,
+                promote: true,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(2),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&store),
+        )
+        .await
+        .expect("Phase 1 synth must succeed");
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(body1["promoted"], true);
+        assert_eq!(body1["evolution_mode"], "create");
+        assert_eq!(body1["prior_revision"], Value::Null);
+        let branches_v1 = body1["branches_after"].as_u64().unwrap();
+        assert_eq!(branches_v1, 2);
+
+        // 2. Second synth with default `merge_mode: Auto` + ONLY 1 new event type (`dns_query`):
+        //    MUST evolve additively (preserving `net_conn` & `auth_login` while adding `dns_query`)!
+        let phase2_samples = vec![
+            r#"{"timestamp":"2026-12-26T11:00:01Z","event_type":"dns_query","src_ip":"10.0.2.1","qname":"api.example.com","qtype":"A","rcode":"NOERROR"}"#.to_string(),
+            r#"{"timestamp":"2026-12-26T11:00:02Z","event_type":"dns_query","src_ip":"10.0.2.2","qname":"cdn.example.com","qtype":"AAAA","rcode":"NOERROR"}"#.to_string(),
+        ];
+        let (st2, Json(body2)) = forge_synth_inner_with_store(
+            &editor,
+            ParsersForgeSynthRequest {
+                samples: phase2_samples.clone(),
+                source_hint: Some("acme_poly".to_string()),
+                fingerprint: None,
+                promote: true,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(2),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&store),
+        )
+        .await
+        .expect("Phase 2 additive synth must succeed");
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(body2["promoted"], true);
+        assert_eq!(body2["evolution_mode"], "additive");
+        assert_eq!(body2["prior_revision"], 1);
+        assert_eq!(body2["revision"], 2);
+        assert_eq!(body2["branches_before"], 2);
+        assert_eq!(body2["branches_after"], 3);
+        assert_eq!(body2["branches_added"], 1);
+        assert!(body2["fields_added"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(body2["golden_passed"], body2["golden_total"]);
+        assert!(body2["golden_total"].as_u64().unwrap_or(0) >= 2);
+
+        // Execute v2 VRL on ALL 3 shapes (prior net_conn + prior auth_login + new dns_query)!
+        let v2_vrl = body2["parser_vrl"].as_str().expect("v2 parser_vrl");
+        let v2_compiled = compile_vrl_safe(v2_vrl).expect("compile v2 VRL");
+        let out_net = execute_vrl_on_sample(&v2_compiled.program, &phase1_samples[0]).unwrap();
+        let out_auth = execute_vrl_on_sample(&v2_compiled.program, &phase1_samples[2]).unwrap();
+        let out_dns = execute_vrl_on_sample(&v2_compiled.program, &phase2_samples[0]).unwrap();
+        assert_eq!(out_net["class_uid"], 4001);
+        assert_eq!(out_auth["class_uid"], 3002);
+        assert_eq!(out_dns["class_uid"], 4003);
+
+        // 3. Explicit `merge_mode: Replace` rebuilds from scratch with ONLY the new sample shape!
+        let (st3, Json(body3)) = forge_synth_inner_with_store(
+            &editor,
+            ParsersForgeSynthRequest {
+                samples: phase2_samples,
+                source_hint: Some("acme_poly".to_string()),
+                fingerprint: None,
+                promote: true,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(2),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Replace,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&store),
+        )
+        .await
+        .expect("Phase 3 replace synth must succeed");
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(body3["promoted"], true);
+        assert_eq!(body3["evolution_mode"], "replace");
+        assert_eq!(body3["prior_revision"], 2);
+        assert_eq!(body3["revision"], 3);
+        assert_eq!(body3["branches_before"], 3);
+        assert_eq!(body3["branches_after"], 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fable_r1_p0_1_p1_1_synth_viewer_scope_and_irless_fail_closed() {
+        let app = axum::Router::new().route(
+            "/internal/parsers/forge/promote",
+            axum::routing::post(|axum::Json(payload): axum::Json<Value>| async move {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "promoted": true,
+                        "parser_name": payload.get("source_hint").and_then(Value::as_str).map(|s| format!("{s}_ocsf")),
+                        "source_type": payload.get("source_hint").and_then(Value::as_str),
+                        "generation": 1,
+                        "hotswap_us": 100,
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let admin = auth_with_perms(&[
+            permissions::PARSERS_VIEW,
+            permissions::PARSERS_CREATE,
+            permissions::PARSERS_EDIT,
+        ]);
+        let store = InMemoryForgeRegistryStore::default();
+        let ls_store = InMemoryLogSourceStore::default();
+
+        // Create a secret LogSource (`secret_fw`) linked to an UNHINTED forged parser whose name
+        // (`auto_custom_forged_deadbeef_ocsf`) does NOT mention `secret_fw`!
+        let secret_ls = draft_log_source_fixture(
+            "Secret Firewall",
+            "splunk_hec",
+            Some(vec!["secret_fw"]),
+        );
+        let secret_ls_uuid = secret_ls.id;
+        let secret_ls_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &secret_ls_uuid,
+        );
+        ls_store.insert(secret_ls);
+
+        let secret_samples = vec![
+            r#"{"timestamp":"2026-12-26T10:00:01Z","event_type":"secret_net","src_ip":"10.99.0.1","dst_ip":"198.51.100.1","src_port":50001,"dst_port":443,"protocol":"tcp","action":"allow","bytes_out":512}"#.to_string(),
+            r#"{"timestamp":"2026-12-26T10:00:02Z","event_type":"secret_auth","hostname":"sec-host-1","src_ip":"10.99.1.1","user":"sec_admin","auth_protocol":"oidc","auth_result":"success"}"#.to_string(),
+        ];
+        let secret_art = ocsf_forge::ForgeEngine::offline(ocsf_forge::ForgeConfig::default())
+            .forge(&secret_samples, Some("secret_fw"))
+            .await
+            .expect("forge secret parser");
+        let secret_ir_json = serde_json::to_value(&secret_art.ir).ok();
+        let unhinted_yaml = secret_art
+            .parser_yaml
+            .replace("name: secret_fw_ocsf", "name: auto_custom_forged_deadbeef_ocsf");
+        // Seed BOTH a named `secret_fw_ocsf` AND an unhinted `auto_custom_forged_deadbeef_ocsf` linked by `log_source_id`.
+        store
+            .upsert_parser_revision(UpsertForgedParserInput {
+                tenant_id: "default",
+                name: "secret_fw_ocsf",
+                yaml_body: &secret_art.parser_yaml,
+                ir_json: secret_ir_json.as_ref(),
+                fingerprint: Some("fp:secret:1"),
+                fingerprints: &["fp:secret:1".to_string()],
+                source_hint: Some("secret_fw"),
+                log_source_id: Some(secret_ls_uuid),
+                is_builtin_override: false,
+                allow_raw_vrl: false,
+                samples_count: Some(2),
+                verification_json: None,
+                change_reason: "seed secret named",
+                actor: Some("admin"),
+                expected_state: None,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_parser_revision(UpsertForgedParserInput {
+                tenant_id: "default",
+                name: "auto_custom_forged_deadbeef_ocsf",
+                yaml_body: &unhinted_yaml,
+                ir_json: secret_ir_json.as_ref(),
+                fingerprint: Some("fp:secret:2"),
+                fingerprints: &["fp:secret:2".to_string()],
+                source_hint: None,
+                log_source_id: Some(secret_ls_uuid),
+                is_builtin_override: false,
+                allow_raw_vrl: false,
+                samples_count: Some(2),
+                verification_json: None,
+                change_reason: "seed secret unhinted",
+                actor: Some("admin"),
+                expected_state: None,
+            })
+            .await
+            .unwrap();
+
+        let mut scoped_caller = auth_with_perms(&[
+            permissions::PARSERS_VIEW,
+            permissions::PARSERS_CREATE,
+            permissions::PARSERS_EDIT,
+        ]);
+        scoped_caller.denied_sources =
+            ScopeSet::from_denied(["secret_fw".to_string()].into_iter().collect());
+
+        let probe_samples = vec![
+            r#"{"timestamp":"2026-12-26T11:00:01Z","event_type":"public_dns","src_ip":"10.0.2.1","qname":"api.example.com","qtype":"A","rcode":"NOERROR"}"#.to_string(),
+        ];
+
+        // P0-1 (a): Denied `source_hint` MUST NOT load `secret_fw_ocsf` into additive evolution (0 leak!).
+        let (st_a, Json(body_a)) = forge_synth_inner_with_stores_and_backparse(
+            &scoped_caller,
+            ParsersForgeSynthRequest {
+                samples: probe_samples.clone(),
+                source_hint: Some("secret_fw".to_string()),
+                fingerprint: None,
+                promote: false,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(1),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&store),
+            Some(&ls_store),
+            None,
+        )
+        .await
+        .expect("stateless synth");
+        assert_eq!(st_a, StatusCode::OK);
+        assert_eq!(body_a["evolution_mode"], "create");
+        assert_eq!(body_a["branches_before"], 0);
+        assert!(
+            !body_a["parser_yaml"].as_str().unwrap_or("").contains("secret_net"),
+            "P0-1(a): denied source_hint leaked secret_fw_ocsf branches!"
+        );
+
+        // P0-1 (b): Denied `log_source_id` linked to unhinted `auto_custom_forged_deadbeef_ocsf`
+        // MUST NOT leak via secondary log_source_id scan (both WITH ls_store AND WITHOUT ls_store)!
+        for ls_opt in [Some(&ls_store as &dyn ForgeLogSourceStore), None] {
+            let (st_b, Json(body_b)) = forge_synth_inner_with_stores_and_backparse(
+                &scoped_caller,
+                ParsersForgeSynthRequest {
+                    samples: probe_samples.clone(),
+                    source_hint: None,
+                    fingerprint: None,
+                    promote: false,
+                    provider: Some("offline".to_string()),
+                    max_rounds: Some(1),
+                    log_source_id: Some(secret_ls_typeid.clone()),
+                    backparse_recent: false,
+                    backparse_all_historical: false,
+                    merge_mode: ForgeMergeMode::Auto,
+                },
+                std::slice::from_ref(&node_url),
+                None,
+                None,
+                Some(&store),
+                ls_opt,
+                None,
+            )
+            .await
+            .expect("stateless synth by denied log_source_id");
+            assert_eq!(st_b, StatusCode::OK);
+            assert_eq!(body_b["evolution_mode"], "create");
+            assert_eq!(body_b["branches_before"], 0);
+            assert!(
+                !body_b["parser_yaml"].as_str().unwrap_or("").contains("secret_net"),
+                "P0-1(b): denied log_source_id leaked linked unhinted parser branches!"
+            );
+        }
+
+        // P0-1 (c): Cross-tenant isolation: caller in `tenant-b` cannot resolve `default` tenant parser.
+        let mut tenant_b = auth_with_perms(&[
+            permissions::PARSERS_VIEW,
+            permissions::PARSERS_CREATE,
+            permissions::PARSERS_EDIT,
+        ]);
+        tenant_b.claims.roles.push("tenant:tenant-b".to_string());
+        let (st_c, Json(body_c)) = forge_synth_inner_with_stores_and_backparse(
+            &tenant_b,
+            ParsersForgeSynthRequest {
+                samples: probe_samples.clone(),
+                source_hint: Some("secret_fw".to_string()),
+                fingerprint: None,
+                promote: false,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(1),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Auto,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&store),
+            Some(&ls_store),
+            None,
+        )
+        .await
+        .expect("cross-tenant synth");
+        assert_eq!(st_c, StatusCode::OK);
+        assert_eq!(body_c["evolution_mode"], "create");
+        assert_eq!(body_c["branches_before"], 0);
+        assert!(
+            !body_c["parser_yaml"].as_str().unwrap_or("").contains("secret_net"),
+            "P0-1(c): cross-tenant caller leaked another tenant's parser!"
+        );
+
+        // P1-1: Active custom VRL (IR-less) parser -> BOTH `Auto` and `Additive` fail-closed with
+        // `409 Conflict`, while `Replace` succeeds!
+        let irless_yaml = "name: custom_raw_ocsf\nsource_type: custom_raw\nmatch_values: [\"custom_raw\"]\nocsf_version: \"1.10.0\"\nparser_vrl: |\n  .class_uid = 4001\n";
+        store
+            .upsert_parser_revision(UpsertForgedParserInput {
+                tenant_id: "default",
+                name: "custom_raw_ocsf",
+                yaml_body: irless_yaml,
+                ir_json: None,
+                fingerprint: Some("fp:custom:1"),
+                fingerprints: &["fp:custom:1".to_string()],
+                source_hint: Some("custom_raw"),
+                log_source_id: None,
+                is_builtin_override: false,
+                allow_raw_vrl: true,
+                samples_count: Some(1),
+                verification_json: None,
+                change_reason: "seed custom raw vrl",
+                actor: Some("admin"),
+                expected_state: None,
+            })
+            .await
+            .unwrap();
+
+        for mode in [ForgeMergeMode::Auto, ForgeMergeMode::Additive] {
+            let err_irless = forge_synth_inner_with_store(
+                &admin,
+                ParsersForgeSynthRequest {
+                    samples: probe_samples.clone(),
+                    source_hint: Some("custom_raw".to_string()),
+                    fingerprint: None,
+                    promote: true,
+                    provider: Some("offline".to_string()),
+                    max_rounds: Some(1),
+                    log_source_id: None,
+                    backparse_recent: false,
+                    backparse_all_historical: false,
+                    merge_mode: mode,
+                },
+                std::slice::from_ref(&node_url),
+                None,
+                None,
+                Some(&store),
+            )
+            .await;
+            assert!(
+                matches!(err_irless, Err(ApiError::Conflict(_))),
+                "P1-1: mode {mode:?} against active IR-less parser must fail-closed with 409 Conflict, got {err_irless:?}"
+            );
+        }
+        // Verify custom VRL parser was NOT overwritten!
+        assert_eq!(
+            store.get_parser("default", "custom_raw_ocsf").await.unwrap().unwrap().current_revision,
+            1
+        );
+
+        // Explicit `Replace` succeeds and replaces the custom VRL parser.
+        let (st_rep, Json(body_rep)) = forge_synth_inner_with_store(
+            &admin,
+            ParsersForgeSynthRequest {
+                samples: probe_samples,
+                source_hint: Some("custom_raw".to_string()),
+                fingerprint: None,
+                promote: true,
+                provider: Some("offline".to_string()),
+                max_rounds: Some(1),
+                log_source_id: None,
+                backparse_recent: false,
+                backparse_all_historical: false,
+                merge_mode: ForgeMergeMode::Replace,
+            },
+            std::slice::from_ref(&node_url),
+            None,
+            None,
+            Some(&store),
+        )
+        .await
+        .expect("P1-1: explicit Replace against IR-less parser must succeed");
+        assert_eq!(st_rep, StatusCode::OK);
+        assert_eq!(body_rep["evolution_mode"], "replace");
+        assert_eq!(body_rep["prior_revision"], 1);
+        assert_eq!(body_rep["revision"], 2);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn nan_6207_forge_samples_multi_node_merge_scope_isolation_and_storage_fallback() {
+        use axum::routing::get;
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::{compute_shape_key, deterministic_source_type_id};
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_search::NanoOcsfBackend;
+        use std::sync::Arc;
+
+        // Node 1 has shape A (DnsRequest) + shape B (ProcessRollup2, unmatched) for tenant-a,
+        // and verifies X-Tenant-Id is strictly forwarded from server AuthContext.
+        let s_dns_1 = r#"{"event_simpleName":"DnsRequest","qname":"a1.example.com"}"#.to_string();
+        let s_dns_2 = r#"{"event_simpleName":"DnsRequest","qname":"a2.example.com"}"#.to_string();
+        let s_proc = r#"{"event_simpleName":"ProcessRollup2","cmd":"whoami"}"#.to_string();
+        let s_auth = r#"{"event_simpleName":"UserLogon","user":"alice"}"#.to_string();
+        let (h_dns, l_dns) = compute_shape_key(&s_dns_1);
+        let (h_proc, l_proc) = compute_shape_key(&s_proc);
+        let (h_auth, l_auth) = compute_shape_key(&s_auth);
+
+        let n1_dns = s_dns_1.clone();
+        let n1_proc = s_proc.clone();
+        let l_dns_n1 = l_dns.clone();
+        let app1 = axum::Router::new().route(
+            "/internal/parsers/forge/samples",
+            get(move |headers: axum::http::HeaderMap| {
+                let n1_dns = n1_dns.clone();
+                let n1_proc = n1_proc.clone();
+                let l_dns = l_dns_n1.clone();
+                let l_proc = l_proc.clone();
+                async move {
+                    let tid = headers
+                        .get("x-tenant-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if tid != "tenant-a" {
+                        return (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "source_type": "crowdstrike_fdr",
+                                "mode": "all",
+                                "total_shapes_seen": 0,
+                                "unmatched_shapes_seen": 0,
+                                "samples": [],
+                                "shapes": []
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "source_type": "crowdstrike_fdr",
+                            "mode": "all",
+                            "total_shapes_seen": 2,
+                            "unmatched_shapes_seen": 1,
+                            "samples": [n1_proc, n1_dns],
+                            "shapes": [
+                                {
+                                    "shape_hash": format!("{h_proc:016x}"),
+                                    "shape_label": l_proc,
+                                    "total_count": 3,
+                                    "unmatched_count": 3,
+                                    "drifted_count": 1,
+                                    "exemplar_count": 1,
+                                    "first_seen_ms": 1000,
+                                    "last_seen_ms": 2000
+                                },
+                                {
+                                    "shape_hash": format!("{h_dns:016x}"),
+                                    "shape_label": l_dns,
+                                    "total_count": 500,
+                                    "unmatched_count": 0,
+                                    "drifted_count": 0,
+                                    "exemplar_count": 1,
+                                    "first_seen_ms": 900,
+                                    "last_seen_ms": 1900
+                                }
+                            ]
+                        })),
+                    )
+                }
+            }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url1 = format!("http://{}", l1.local_addr().unwrap());
+        let h1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app1).await;
+        });
+
+        // Node 2 has duplicate s_dns_1 + second exemplar s_dns_2 + unique shape C (UserLogon).
+        let n2_dns1 = s_dns_1.clone();
+        let n2_dns2 = s_dns_2.clone();
+        let n2_auth = s_auth.clone();
+        let app2 = axum::Router::new().route(
+            "/internal/parsers/forge/samples",
+            get(move |headers: axum::http::HeaderMap| {
+                let n2_dns1 = n2_dns1.clone();
+                let n2_dns2 = n2_dns2.clone();
+                let n2_auth = n2_auth.clone();
+                let l_dns = l_dns.clone();
+                let l_auth = l_auth.clone();
+                async move {
+                    let tid = headers
+                        .get("x-tenant-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if tid != "tenant-a" {
+                        return (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "source_type": "crowdstrike_fdr",
+                                "mode": "all",
+                                "total_shapes_seen": 0,
+                                "unmatched_shapes_seen": 0,
+                                "samples": [],
+                                "shapes": []
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "source_type": "crowdstrike_fdr",
+                            "mode": "all",
+                            "total_shapes_seen": 2,
+                            "unmatched_shapes_seen": 0,
+                            "samples": [n2_auth, n2_dns1, n2_dns2],
+                            "shapes": [
+                                {
+                                    "shape_hash": format!("{h_auth:016x}"),
+                                    "shape_label": l_auth,
+                                    "total_count": 7,
+                                    "unmatched_count": 0,
+                                    "drifted_count": 0,
+                                    "exemplar_count": 1,
+                                    "first_seen_ms": 1100,
+                                    "last_seen_ms": 2100
+                                },
+                                {
+                                    "shape_hash": format!("{h_dns:016x}"),
+                                    "shape_label": l_dns,
+                                    "total_count": 700,
+                                    "unmatched_count": 0,
+                                    "drifted_count": 0,
+                                    "exemplar_count": 2,
+                                    "first_seen_ms": 800,
+                                    "last_seen_ms": 2200
+                                }
+                            ]
+                        })),
+                    )
+                }
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url2 = format!("http://{}", l2.local_addr().unwrap());
+        let h2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+
+        let nodes = vec![url1.clone(), url2.clone()];
+
+        // 1. Multi-node merge deduplicates s_dns_1, merges DnsRequest counts (500+700=1200),
+        //    prioritizes unmatched ProcessRollup2 first, and round-robins ALL 3 shapes at limit=3!
+        let mut tenant_a = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        tenant_a.claims.roles.push("tenant:tenant-a".to_string());
+        let (st, Json(resp)) = forge_samples_inner(
+            &tenant_a,
+            ForgeSamplesQuery {
+                source_type: Some("crowdstrike_fdr".to_string()),
+                log_source_id: None,
+                mode: Some("all".to_string()),
+                limit: Some(3),
+            },
+            &nodes,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("multi-node forge_samples");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp.source, "live_catalog");
+        assert_eq!(resp.total_shapes_seen, 3);
+        assert_eq!(resp.unmatched_shapes_seen, 1);
+        assert_eq!(resp.samples.len(), 3);
+        assert_eq!(resp.samples[0], s_proc, "unmatched shape must be first");
+        assert!(resp.samples.contains(&s_auth));
+        assert!(resp.samples.contains(&s_dns_1) || resp.samples.contains(&s_dns_2));
+        let dns_summary = resp
+            .shapes
+            .iter()
+            .find(|s| s.shape_hash == format!("{h_dns:016x}"))
+            .expect("merged DnsRequest summary");
+        assert_eq!(dns_summary.total_count, 1200);
+        assert_eq!(dns_summary.first_seen_ms, 800);
+        assert_eq!(dns_summary.last_seen_ms, 2200);
+
+        // 2. Permission check: missing `parsers:view` -> 403 Forbidden.
+        let no_perm = auth_with_perms(&[]);
+        assert!(matches!(
+            forge_samples_inner(
+                &no_perm,
+                ForgeSamplesQuery {
+                    source_type: Some("crowdstrike_fdr".to_string()),
+                    log_source_id: None,
+                    mode: None,
+                    limit: None,
+                },
+                &nodes,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 3. Fail-closed viewer scope: denied `source_type` OR denied `log_source_id` -> 403 Forbidden.
+        let mut scoped_deny = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        scoped_deny.denied_sources =
+            ScopeSet::from_denied(["crowdstrike_fdr".to_string()].into_iter().collect());
+        assert!(matches!(
+            forge_samples_inner(
+                &scoped_deny,
+                ForgeSamplesQuery {
+                    source_type: Some("crowdstrike_fdr".to_string()),
+                    log_source_id: None,
+                    mode: None,
+                    limit: None,
+                },
+                &nodes,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 4. Tenant-b receives 200 OK `source: "empty"` (never tenant-a's exemplars, never 500!).
+        let mut tenant_b = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        tenant_b.claims.roles.push("tenant:tenant-b".to_string());
+        let (st_b, Json(resp_b)) = forge_samples_inner(
+            &tenant_b,
+            ForgeSamplesQuery {
+                source_type: Some("crowdstrike_fdr".to_string()),
+                log_source_id: None,
+                mode: None,
+                limit: None,
+            },
+            &nodes,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("tenant-b empty response");
+        assert_eq!(st_b, StatusCode::OK);
+        assert_eq!(resp_b.source, "empty");
+        assert!(resp_b.samples.is_empty());
+
+        // 5. Invalid mode or missing both source_type & log_source_id -> 400 Bad Request.
+        assert!(matches!(
+            forge_samples_inner(
+                &tenant_a,
+                ForgeSamplesQuery {
+                    source_type: Some("crowdstrike_fdr".to_string()),
+                    log_source_id: None,
+                    mode: Some("invalid_mode".to_string()),
+                    limit: None,
+                },
+                &nodes,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await,
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            forge_samples_inner(
+                &tenant_a,
+                ForgeSamplesQuery {
+                    source_type: None,
+                    log_source_id: None,
+                    mode: None,
+                    limit: None,
+                },
+                &nodes,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await,
+            Err(ApiError::BadRequest(_))
+        ));
+
+        // 6. Cold-start storage fallback (live ingest empty -> bounded 24h NanoStore raw_data stratified!).
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = (Utc::now() - Duration::minutes(2)).timestamp_millis();
+        let stid = deterministic_source_type_id("cold_src");
+        let raw_1 = r#"{"eventName":"CreateUser","user":"alice"}"#;
+        let raw_2 = r#"{"eventName":"PutBucketPolicy","bucket":"sec-logs"}"#;
+        let make_rec = |off: i64, rand: u64, raw: &str| {
+            let payload = serde_json::json!({
+                "class_uid": 3001,
+                "activity_id": 1,
+                "time": now_ms + off,
+                "metadata": { "log_source": "cold_src" },
+                "raw_data": raw,
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(now_ms + off, 3001, 1, rand),
+                event_time_ms: now_ms + off,
+                ingest_time_ms: now_ms + off + 1,
+                class_uid: 3001,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: "cold_src".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("seg_cold.seg"),
+            vec![make_rec(1000, 1, raw_1), make_rec(2000, 2, raw_2)],
+            WriterConfig {
+                segment_id: "seg_cold".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_cold.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+        let nano = Arc::new(NanoOcsfBackend::open(dir.path()).unwrap());
+
+        // Cross-tenant cold-start isolation (Fable R1 P1-1): `tenant-b` MUST receive `source: "empty"`
+        // against default-tenant segments (server-derived `tenant_id` is pinned directly inside `forge_samples_inner`).
+        let (st_cold_cross, Json(resp_cold_cross)) = forge_samples_inner(
+            &tenant_b,
+            ForgeSamplesQuery {
+                source_type: Some("cold_src".to_string()),
+                log_source_id: None,
+                mode: Some("all".to_string()),
+                limit: Some(64),
+            },
+            &[],
+            None,
+            None,
+            None,
+            Some(&nano),
+            None,
+        )
+        .await
+        .expect("cross-tenant cold-start must return 200 empty");
+        assert_eq!(st_cold_cross, StatusCode::OK);
+        assert_eq!(resp_cold_cross.source, "empty");
+        assert!(
+            resp_cold_cross.samples.is_empty(),
+            "cross-tenant caller MUST NOT read default-tenant NanoStore segments"
+        );
+
+        // Same-tenant (`default`) caller receives stratified raw_data from storage_fallback!
+        let default_caller = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        let (st_cold, Json(resp_cold)) = forge_samples_inner(
+            &default_caller,
+            ForgeSamplesQuery {
+                source_type: Some("cold_src".to_string()),
+                log_source_id: None,
+                mode: Some("all".to_string()),
+                limit: Some(64),
+            },
+            &[],
+            None,
+            None,
+            None,
+            Some(&nano),
+            None,
+        )
+        .await
+        .expect("cold-start storage fallback");
+        assert_eq!(st_cold, StatusCode::OK);
+        assert_eq!(resp_cold.source, "storage_fallback");
+        assert_eq!(resp_cold.total_shapes_seen, 2);
+        assert!(resp_cold.samples.contains(&raw_1.to_string()));
+        assert!(resp_cold.samples.contains(&raw_2.to_string()));
+        assert!(
+            resp_cold.samples.iter().all(|s| !s.contains("\"class_uid\"")),
+            "storage fallback MUST extract raw_data, NEVER double-wrapped OCSF"
+        );
+
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn nan_6207_fable_r1_active_log_source_alias_scope_bypass_and_pg_error_fail_closed() {
+        let store = InMemoryForgeRegistryStore::default();
+        let ls_store = InMemoryLogSourceStore::default();
+
+        // Active (NOT draft!) LogSource named `payroll_hr` with alias `hr_ingest_alias` in match_values.
+        let mut active_hr = draft_log_source_fixture(
+            "payroll_hr",
+            "splunk_hec",
+            Some(vec!["hr_ingest_alias"]),
+        );
+        active_hr.lifecycle_status = "active".to_string();
+        ls_store.insert(active_hr);
+
+        let mut restricted = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        restricted.denied_sources =
+            ScopeSet::from_denied(["payroll_hr".to_string()].into_iter().collect());
+
+        // P0-1: Restricted viewer denied `payroll_hr` querying `?source_type=hr_ingest_alias`
+        // (without `log_source_id`) MUST fail closed with 403 Forbidden even when the LogSource
+        // is `active` (not `draft`)!
+        let err = forge_samples_inner(
+            &restricted,
+            ForgeSamplesQuery {
+                source_type: Some("hr_ingest_alias".to_string()),
+                log_source_id: None,
+                mode: Some("all".to_string()),
+                limit: Some(64),
+            },
+            &[],
+            None,
+            Some(&store),
+            Some(&ls_store),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(err, Err(ApiError::Forbidden(_))),
+            "P0-1: restricted viewer querying active LogSource alias must get 403 Forbidden, got {err:?}"
+        );
+
+        // Also test fail-closed when a persisted forged parser's `source_hint` matches the queried
+        // key and links to a denied LogSource, even when parser name differs!
+        let mut denied_src = draft_log_source_fixture(
+            "secret_billing",
+            "http",
+            Some(vec!["billing_internal"]),
+        );
+        denied_src.lifecycle_status = "disabled".to_string();
+        let denied_uuid = denied_src.id;
+        ls_store.insert(denied_src);
+        store
+            .upsert_parser_revision(UpsertForgedParserInput {
+                tenant_id: "default",
+                name: "auto_custom_forged_9999aaaa_ocsf",
+                yaml_body: "name: auto_custom_forged_9999aaaa_ocsf\nparser_vrl: \".class_uid = 4001\"\n",
+                ir_json: None,
+                fingerprint: Some("fp:billing:1"),
+                fingerprints: &["fp:billing:1".to_string()],
+                source_hint: Some("opaque_hint_alias"),
+                log_source_id: Some(denied_uuid),
+                is_builtin_override: false,
+                allow_raw_vrl: false,
+                samples_count: Some(1),
+                verification_json: None,
+                change_reason: "seed",
+                actor: Some("admin"),
+                expected_state: None,
+            })
+            .await
+            .unwrap();
+
+        let mut restricted2 = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        restricted2.denied_sources =
+            ScopeSet::from_denied(["secret_billing".to_string()].into_iter().collect());
+        let err2 = forge_samples_inner(
+            &restricted2,
+            ForgeSamplesQuery {
+                source_type: Some("opaque_hint_alias".to_string()),
+                log_source_id: None,
+                mode: Some("all".to_string()),
+                limit: Some(64),
+            },
+            &[],
+            None,
+            Some(&store),
+            Some(&ls_store),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(err2, Err(ApiError::Forbidden(_))),
+            "P0-1: persisted parser matched via source_hint linking to denied LogSource must return 403 Forbidden, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn nan_6207_fable_r1_cumulative_byte_cap_prevents_413_on_30_85kib_webhooks() {
+        let pad_85k = "g".repeat(85 * 1024);
+        let mut node1_samples = Vec::new();
+        let mut node2_samples = Vec::new();
+        for i in 0..15usize {
+            node1_samples.push(serde_json::Value::String(format!(
+                r#"{{"action":"gh_n1_{i:02}","payload":"{pad_85k}"}}"#
+            )));
+            node2_samples.push(serde_json::Value::String(format!(
+                r#"{{"action":"gh_n2_{i:02}","payload":"{pad_85k}"}}"#
+            )));
+        }
+        // Plus 3 compact rare shapes that MUST still fit in the remaining byte budget!
+        for i in 0..3usize {
+            node2_samples.push(serde_json::Value::String(format!(
+                r#"{{"action":"small_rare_{i}","ok":true}}"#
+            )));
+        }
+
+        let payloads = vec![
+            serde_json::json!({
+                "source_type": "github_webhooks",
+                "mode": "all",
+                "total_shapes_seen": 15,
+                "unmatched_shapes_seen": 0,
+                "samples": node1_samples,
+                "shapes": []
+            }),
+            serde_json::json!({
+                "source_type": "github_webhooks",
+                "mode": "all",
+                "total_shapes_seen": 18,
+                "unmatched_shapes_seen": 0,
+                "samples": node2_samples,
+                "shapes": []
+            }),
+        ];
+
+        let merged = merge_node_sample_responses(
+            "github_webhooks",
+            nano_spool::ingest::SampleMode::All,
+            64,
+            &payloads,
+        );
+        let total_bytes: usize = merged.samples.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= nano_spool::ingest::MAX_STRATIFIED_SAMPLE_TOTAL_BYTES,
+            "P2-1: merged sample bytes {total_bytes} exceeded cap {}",
+            nano_spool::ingest::MAX_STRATIFIED_SAMPLE_TOTAL_BYTES
+        );
+        assert!(
+            total_bytes <= MAX_FORGE_TOTAL_BYTES,
+            "merged sample bytes must stay below MAX_FORGE_TOTAL_BYTES"
+        );
+        // Must pass `sanitize_samples` cleanly without hitting HTTP 413!
+        let sanitized = sanitize_samples(merged.samples.clone())
+            .expect("P2-1: merged stratified samples must NEVER trigger HTTP 413 in sanitize_samples");
+        assert_eq!(sanitized.len(), merged.samples.len());
+        // All 3 small rare shapes must still be selected in the remaining byte budget!
+        for i in 0..3usize {
+            let needle = format!("small_rare_{i}");
+            assert!(
+                merged.samples.iter().any(|s| s.contains(&needle)),
+                "small rare shape `{needle}` must fit in remaining headroom"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nan_6207_collect_drifted_samples_prefers_samples_endpoint_and_falls_back_on_n_minus_1_404() {
+        use axum::routing::get;
+
+        // Node A supports `/internal/parsers/forge/samples` (returns stratified rare shape).
+        let rare_sample = r#"{"eventName":"RareDriftType","k":1}"#.to_string();
+        let rare_clone = rare_sample.clone();
+        let app_new = axum::Router::new().route(
+            "/internal/parsers/forge/samples",
+            get(move || {
+                let rare = rare_clone.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "source_type": "aws_cloudtrail",
+                            "mode": "unmatched",
+                            "total_shapes_seen": 1,
+                            "unmatched_shapes_seen": 1,
+                            "samples": [rare],
+                            "shapes": []
+                        })),
+                    )
+                }
+            }),
+        );
+        let l_new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_new = format!("http://{}", l_new.local_addr().unwrap());
+        let h_new = tokio::spawn(async move {
+            let _ = axum::serve(l_new, app_new).await;
+        });
+
+        // Node B is an N-1 rolling-upgrade node: returns 404 on `/samples`, serves legacy `/status`!
+        let legacy_sample = r#"{"eventName":"LegacyRingDrift","k":2}"#.to_string();
+        let legacy_clone = legacy_sample.clone();
+        let app_old = axum::Router::new()
+            .route(
+                "/internal/parsers/forge/samples",
+                get(|| async { (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "not found" }))) }),
+            )
+            .route(
+                "/internal/parsers/forge/status",
+                get(move || {
+                    let leg = legacy_clone.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "drift_telemetry": [{
+                                    "parser_name": "aws_cloudtrail_ocsf",
+                                    "fallback_samples": [leg]
+                                }]
+                            })),
+                        )
+                    }
+                }),
+            );
+        let l_old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_old = format!("http://{}", l_old.local_addr().unwrap());
+        let h_old = tokio::spawn(async move {
+            let _ = axum::serve(l_old, app_old).await;
+        });
+
+        let collected = collect_drifted_samples_from_all_nodes(
+            &[url_new, url_old],
+            "default",
+            "aws_cloudtrail_ocsf",
+            None,
+        )
+        .await;
+        assert!(
+            collected.contains(&rare_sample),
+            "must collect from /internal/parsers/forge/samples on upgraded node: {collected:?}"
+        );
+        assert!(
+            collected.contains(&legacy_sample),
+            "must fall back cleanly on 404 to /internal/parsers/forge/status on N-1 node: {collected:?}"
+        );
+
+        h_new.abort();
+        h_old.abort();
+    }
+
+    #[tokio::test]
+    async fn nan6222_fable_r2_p1_secondary_tenant_repair_never_reads_or_leaks_deployment_log_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingLogSourceStore {
+            ls: LogSource,
+            active_ver: LogSourceVersion,
+            reads: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ForgeLogSourceStore for CountingLogSourceStore {
+            async fn find_by_id(&self, id: Uuid) -> Result<Option<LogSource>, String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok((id == self.ls.id).then(|| self.ls.clone()))
+            }
+
+            async fn list_all(&self) -> Result<Vec<LogSource>, String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![self.ls.clone()])
+            }
+
+            async fn active_version(&self, id: Uuid) -> Result<Option<LogSourceVersion>, String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok((id == self.ls.id).then(|| self.active_ver.clone()))
+            }
+
+            async fn activate_forged(
+                &self,
+                _id: Uuid,
+                _parser_vrl: Option<&str>,
+            ) -> Result<LogSource, String> {
+                unreachable!("not invoked in cleanup lookup test")
+            }
+        }
+
+        let now = Utc::now();
+        let ls_id = Uuid::now_v7();
+        let deployment_ls: LogSource = serde_json::from_value(json!({
+            "id": ls_id,
+            "name": "pii_audit",
+            "description": null,
+            "source_type": "routed",
+            "kind": "log",
+            "parser_vrl": "# Deterministically compiled by etch from OcsfParserIr: pii_audit_ocsf\n. = parse_json!(.message)\n",
+            "output_fields": null,
+            "category": null,
+            "vendor": null,
+            "product": null,
+            "icon": null,
+            "color": null,
+            "match_field": null,
+            "match_pattern": null,
+            "match_values": ["pii_audit"],
+            "validated": true,
+            "validation_error": null,
+            "deployed": true,
+            "deployed_at": now,
+            "enabled": true,
+            "auto_heal_enabled": true,
+            "lifecycle_status": "active",
+            "stale_alert_enabled": false,
+            "stale_threshold_minutes": 60,
+            "sampling_ratio": null,
+            "sampling_exclude_condition": null,
+            "source_parser_repository_id": null,
+            "source_parser_path": null,
+            "extension_vrl": ".unmapped = { \"secret_deployment_redaction\": true }",
+            "extension_enabled": true,
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .expect("deployment log source fixture");
+        let deployment_active_ver = LogSourceVersion {
+            id: 1,
+            log_source_id: ls_id,
+            version_number: 2,
+            parser_vrl: deployment_ls.parser_vrl.clone(),
+            output_fields: None,
+            is_active: true,
+            created_at: now,
+            created_by: None,
+            change_reason: "forged via ocsf-forge".to_string(),
+            reverted_from_version: None,
+            extension_vrl: deployment_ls.extension_vrl.clone(),
+            extension_enabled: true,
+        };
+        let store = CountingLogSourceStore {
+            ls: deployment_ls.clone(),
+            active_ver: deployment_active_ver.clone(),
+            reads: AtomicUsize::new(0),
+        };
+        let rec = ForgedParserRecord {
+            tenant_id: "acme-secondary".to_string(),
+            name: "pii_audit_ocsf".to_string(),
+            source_hint: Some("pii_audit".to_string()),
+            fingerprint: None,
+            fingerprints: Vec::new(),
+            log_source_id: None,
+            status: "active".to_string(),
+            current_revision: 1,
+            yaml_body: String::new(),
+            ir_json: None,
+            is_builtin_override: false,
+            allow_raw_vrl: false,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 1. Secondary tenant MUST NOT read deployment-tenant `log_sources` — returns (None, None)
+        //    with ZERO store reads even when slug OR explicit UUID matches deployment `LogSource`!
+        let (sec_ls, sec_ver) = resolve_deployment_log_source_for_pipeline_cleanup(
+            "acme-secondary",
+            "default",
+            Some(&store),
+            Some(ls_id),
+            Some(&rec),
+        )
+        .await;
+        assert!(sec_ls.is_none());
+        assert!(sec_ver.is_none());
+        let (sec_ls2, sec_ver2) = resolve_deployment_log_source_for_pipeline_cleanup(
+            "acme-secondary",
+            "default",
+            Some(&store),
+            None,
+            Some(&rec),
+        )
+        .await;
+        assert!(sec_ls2.is_none());
+        assert!(sec_ver2.is_none());
+        assert_eq!(
+            store.reads.load(Ordering::SeqCst),
+            0,
+            "secondary tenant must perform ZERO reads against deployment-global log_sources store"
+        );
+
+        // 2. Deployment tenant ("default") DOES resolve its linked LogSource + active extension version.
+        let mut default_rec = rec.clone();
+        default_rec.tenant_id = "default".to_string();
+        let (def_ls, def_ver) = resolve_deployment_log_source_for_pipeline_cleanup(
+            "default",
+            "default",
+            Some(&store),
+            None,
+            Some(&default_rec),
+        )
+        .await;
+        assert_eq!(def_ls.as_ref().map(|s| s.id), Some(ls_id));
+        assert_eq!(
+            def_ver.as_ref().and_then(|v| v.extension_vrl.as_deref()),
+            Some(".unmapped = { \"secret_deployment_redaction\": true }")
+        );
+    }
+
+    /// NAN-6230: Reproduces the live `gcp_logging_ocsf` HTTP 422 drift-repair promotion refusal
+    /// where a 6-branch repaired parser embeds stratified goldens for all 6 branches (`requests 4002`,
+    /// `events 6003`, `nat_flows 4001`, `postgres.log 0`, upgraded `GCEGuestAgent 6002`, upgraded
+    /// `stdout 6002`), while Phase 1 auto-heal passes ONLY the drifted subset (`stdout` +
+    /// `GCEGuestAgent`) in `promote_req.samples` with `guard.is_repair = true`.
+    #[tokio::test]
+    async fn nan6230_repair_promote_unions_embedded_goldens_for_multibranch_gcp_logging_shape() {
+        use ocsf_forge::ir::{
+            ActivityRule, BranchSpec, FieldBinding, FramingSpec, GoldenSample, OcsfParserIr,
+            RouterSpec, TransformOp,
+        };
+        use ocsf_forge::types::DetectedFormat;
+        use ocsf_forge::vrl_compiler::{compile_ir_to_vrl_with_contract, render_parser_yaml};
+
+        let sample_requests = r#"{"httpRequest":{"protocol":"h2","remoteIp":"198.51.100.21","requestMethod":"GET","requestUrl":"https://api.example.invalid/health","serverIp":"192.0.2.18","status":200,"userAgent":"curl/8.0"},"insertId":"req-1","logName":"projects/demo-proj/logs/requests","resource":{"labels":{"project_id":"demo-proj","zone":"global"},"type":"http_load_balancer"},"severity":"INFO","timestamp":"2026-12-02T00:00:01.335Z"}"#;
+        let sample_events = r#"{"insertId":"evt-1","jsonPayload":{"apiVersion":"v1","message":"updated service obj","metadata":{"managedFields":[{"operation":"Update"}],"uid":"id-evt-1"},"reason":"UpdateService","source":{"component":"controller","host":"node-a.example.invalid"}},"logName":"projects/demo-proj/logs/events","resource":{"labels":{"location":"us-central1","project_id":"demo-proj"},"type":"k8s_cluster"},"severity":"INFO","timestamp":"2026-12-02T00:03:49Z"}"#;
+        let sample_nat = r#"{"insertId":"nat-1","jsonPayload":{"allocation_status":"OK","connection":{"dest_ip":"192.0.2.118","dest_port":443,"nat_ip":"192.0.2.247","protocol":6,"src_ip":"192.0.2.101","src_port":32836},"endpoint":{"project_id":"demo-proj","vm_name":"node-pool-1-abcd"},"gateway_identifiers":{"gateway_name":"demo-nat"}},"logName":"projects/demo-proj/logs/compute.googleapis.com%2Fnat_flows","resource":{"labels":{"project_id":"demo-proj","region":"us-central1"},"type":"nat_gateway"},"severity":"INFO","timestamp":"2026-12-02T00:00:04.939Z"}"#;
+        let sample_postgres = r#"{"insertId":"pg-1","logName":"projects/demo-proj/logs/cloudsql.googleapis.com%2Fpostgres.log","resource":{"labels":{"database_id":"demo-proj:db-prod","project_id":"demo-proj","region":"us-central"},"type":"cloudsql_database"},"severity":"INFO","textPayload":"2026-12-07 13:16:25 UTC LOG: automatic vacuum complete","timestamp":"2026-12-07T13:16:25.180Z"}"#;
+        let sample_gce = r#"{"insertId":"gce-1","jsonPayload":{"message":"Completed route sync"},"labels":{"instance_name":"node-pool-1-mzkp"},"logName":"projects/demo-proj/logs/GCEGuestAgent","resource":{"labels":{"location":"us-central1-c","project_id":"demo-proj"},"type":"k8s_container"},"severity":"INFO","timestamp":"2026-12-07T13:16:15.036Z"}"#;
+        let sample_stdout = r#"{"insertId":"out-1","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stdout","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-f8twr","project_id":"demo-proj"},"type":"k8s_container"},"severity":"INFO","textPayload":"merging hourly uptime entries","timestamp":"2026-12-02T00:00:47.063Z"}"#;
+        let sample_stdout_drift = r#"{"insertId":"out-2","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stdout","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-99zzq","project_id":"demo-proj"},"type":"k8s_container"},"severity":"INFO","textPayload":"worker tick ok","timestamp":"2026-12-07T14:39:22.000Z"}"#;
+
+        let ts = || {
+            Some(TransformOp::ParseTimestamp {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["timestamp".to_string()],
+                }),
+                format_hint: None,
+            })
+        };
+        let sev = || {
+            Some(TransformOp::Path {
+                segments: vec!["severity".to_string()],
+            })
+        };
+        let bind = |target: &str, segs: &[&str]| FieldBinding {
+            target_path: target.to_string(),
+            transform: TransformOp::Path {
+                segments: segs.iter().map(|s| (*s).to_string()).collect(),
+            },
+            omit_if_empty: true,
+        };
+        let bind_const = |target: &str, val: Value| FieldBinding {
+            target_path: target.to_string(),
+            transform: TransformOp::Constant { value: val },
+            omit_if_empty: true,
+        };
+
+        let ir = OcsfParserIr {
+            parser_name: "gcp_logging_ocsf".to_string(),
+            source_type: "gcp_logging".to_string(),
+            vendor_name: "AutoOCSF".to_string(),
+            product_name: "gcp_logging".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: ocsf_forge::types::EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![
+                    BranchSpec {
+                        name: "branch_gce_guest_agent".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/GCEGuestAgent".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 6002,
+                        class_name: "Application Lifecycle".to_string(),
+                        category_uid: 6,
+                        category_name: "Application Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 99,
+                            activity_name: "Other".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: sev(),
+                        bindings: vec![
+                            bind("message", &["jsonPayload", "message"]),
+                            bind_const("application.name", json!("GCEGuestAgent")),
+                            bind("metadata.uid", &["insertId"]),
+                            bind_const("cloud.provider", json!("GCP")),
+                            bind("cloud.project_uid", &["resource", "labels", "project_id"]),
+                            bind("cloud.region", &["resource", "labels", "location"]),
+                            bind_const("device.type_id", json!(0)),
+                            FieldBinding {
+                                target_path: "device.hostname".to_string(),
+                                transform: TransformOp::HostnameGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "labels".to_string(),
+                                            "instance_name".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: vec!["cloud".to_string(), "host".to_string()],
+                    },
+                    BranchSpec {
+                        name: "branch_postgres_log_0".to_string(),
+                        match_values: vec![
+                            "projects/demo-proj/logs/cloudsql.googleapis.com%2Fpostgres.log"
+                                .to_string(),
+                        ],
+                        match_conditions: Vec::new(),
+                        class_uid: 0,
+                        class_name: "Base Event".to_string(),
+                        category_uid: 0,
+                        category_name: "Uncategorized".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 0,
+                            activity_name: "Unknown".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: sev(),
+                        bindings: Vec::new(),
+                        explicit_profiles: Vec::new(),
+                    },
+                    BranchSpec {
+                        name: "branch_nat_flows_4001".to_string(),
+                        match_values: vec![
+                            "projects/demo-proj/logs/compute.googleapis.com%2Fnat_flows"
+                                .to_string(),
+                        ],
+                        match_conditions: Vec::new(),
+                        class_uid: 4001,
+                        class_name: "Network Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 6,
+                            activity_name: "Traffic".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: None,
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "src_ip".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "src_endpoint.port".to_string(),
+                                transform: TransformOp::ToInt {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "src_port".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "dst_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "dest_ip".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "dst_endpoint.port".to_string(),
+                                transform: TransformOp::ToInt {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "dest_port".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "proxy_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "nat_ip".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            bind_const("cloud.provider", json!("GCP")),
+                            bind("cloud.project_uid", &["resource", "labels", "project_id"]),
+                            bind("cloud.region", &["resource", "labels", "region"]),
+                        ],
+                        explicit_profiles: vec!["cloud".to_string(), "network_proxy".to_string()],
+                    },
+                    BranchSpec {
+                        name: "branch_events_6003".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/events".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 6003,
+                        class_name: "API Activity".to_string(),
+                        category_uid: 6,
+                        category_name: "Application Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 3,
+                            activity_name: "Update".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: sev(),
+                        bindings: vec![
+                            bind("api.operation", &["jsonPayload", "reason"]),
+                            bind("api.service.name", &["jsonPayload", "source", "component"]),
+                            bind("api.request.uid", &["insertId"]),
+                            bind("message", &["jsonPayload", "message"]),
+                            bind_const("cloud.provider", json!("GCP")),
+                            bind("cloud.project_uid", &["resource", "labels", "project_id"]),
+                            bind("cloud.region", &["resource", "labels", "location"]),
+                            FieldBinding {
+                                target_path: "device.hostname".to_string(),
+                                transform: TransformOp::HostnameGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "source".to_string(),
+                                            "host".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: vec!["cloud".to_string(), "host".to_string()],
+                    },
+                    BranchSpec {
+                        name: "branch_requests_4002".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/requests".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 4002,
+                        class_name: "HTTP Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 3,
+                            activity_name: "Get".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: sev(),
+                        bindings: vec![
+                            bind("http_request.http_method", &["httpRequest", "requestMethod"]),
+                            bind("http_request.url.url_string", &["httpRequest", "requestUrl"]),
+                            bind("http_request.user_agent", &["httpRequest", "userAgent"]),
+                            FieldBinding {
+                                target_path: "http_response.code".to_string(),
+                                transform: TransformOp::ToInt {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "status".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "remoteIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "dst_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "serverIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            bind_const("cloud.provider", json!("GCP")),
+                            bind("cloud.project_uid", &["resource", "labels", "project_id"]),
+                        ],
+                        explicit_profiles: vec!["cloud".to_string()],
+                    },
+                    BranchSpec {
+                        name: "branch_stdout_6002".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/stdout".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 6002,
+                        class_name: "Application Lifecycle".to_string(),
+                        category_uid: 6,
+                        category_name: "Application Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 99,
+                            activity_name: "Other".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: sev(),
+                        bindings: vec![
+                            bind("message", &["textPayload"]),
+                            bind("metadata.uid", &["insertId"]),
+                            bind("application.name", &["labels", "k8s-pod/app"]),
+                            bind("application.uid", &["resource", "labels", "pod_name"]),
+                            bind_const("cloud.provider", json!("GCP")),
+                            bind("cloud.project_uid", &["resource", "labels", "project_id"]),
+                            bind("cloud.region", &["resource", "labels", "location"]),
+                            bind("cloud.zone", &["labels", "k8s-pod/topology_kubernetes_io/zone"]),
+                        ],
+                        explicit_profiles: vec!["cloud".to_string()],
+                    },
+                ],
+            },
+            golden_samples: vec![
+                GoldenSample {
+                    raw: sample_requests.to_string(),
+                    expect_class_uid: 4002,
+                    expect_activity_id: Some(3),
+                },
+                GoldenSample {
+                    raw: sample_events.to_string(),
+                    expect_class_uid: 6003,
+                    expect_activity_id: Some(3),
+                },
+                GoldenSample {
+                    raw: sample_nat.to_string(),
+                    expect_class_uid: 4001,
+                    expect_activity_id: Some(6),
+                },
+                GoldenSample {
+                    raw: sample_postgres.to_string(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+                GoldenSample {
+                    raw: sample_gce.to_string(),
+                    expect_class_uid: 6002,
+                    expect_activity_id: Some(99),
+                },
+                GoldenSample {
+                    raw: sample_stdout.to_string(),
+                    expect_class_uid: 6002,
+                    expect_activity_id: Some(99),
+                },
+            ],
+        };
+
+        let contract = OcsfContract::global();
+        let vrl = compile_ir_to_vrl_with_contract(&ir, contract).expect("compile IR");
+        let candidate_yaml = render_parser_yaml(&ir, &vrl).expect("render YAML");
+        let drift_only = vec![sample_gce.to_string(), sample_stdout_drift.to_string()];
+
+        // 1. Without repair-mode embedded-golden union (non-repair strict external sample check),
+        //    passing only 2/6 branches triggers IR_BRANCH_UNEXERCISED (exact live kestrel 422!).
+        let non_repair = validate_parser_yaml_detailed_with_options_inner(
+            &candidate_yaml,
+            &drift_only,
+            Some(DEFAULT_MIN_ENTITY_COVERAGE),
+            false,
+            false,
+            false,
+        )
+        .expect("non-repair validation result");
+        assert!(!non_repair.passed, "non-repair mode with partial samples must catch unexercised branches");
+        assert!(
+            non_repair
+                .verification
+                .errors
+                .iter()
+                .any(|e| e.code == "IR_BRANCH_UNEXERCISED"),
+            "expected IR_BRANCH_UNEXERCISED, got {:?}",
+            non_repair.verification.errors
+        );
+
+        // 2. With `union_embedded_goldens = true` (`guard.is_repair = true`), Pass 1 unions
+        //    drift_only + all 6 embedded goldens, exercising all 6 branches cleanly.
+        let repair_val = validate_parser_yaml_detailed_with_options_inner(
+            &candidate_yaml,
+            &drift_only,
+            Some(DEFAULT_MIN_ENTITY_COVERAGE),
+            false,
+            true,
+            false,
+        )
+        .expect("repair validation result");
+        assert!(
+            repair_val.passed,
+            "repair-mode validation must pass all 5 gates + 6/6 goldens: errs={:?}, golden_failures={:?}",
+            repair_val.verification.errors,
+            repair_val.golden_failures
+        );
+        assert_eq!(repair_val.golden_passed, 6);
+        assert_eq!(repair_val.golden_total, 6);
+
+        // 3. Full `forge_promote_inner_with_stores_and_backparse_guarded` with `guard.is_repair = true`
+        //    passes Pass 1, embeds sanitized goldens, passes Pass 2 cold replay (&[]), passes
+        //    `run_cold_ingest_precheck`, and persists cleanly in Postgres store (HTTP 200)!
+        let store = InMemoryForgeRegistryStore::default();
+        let auth = auth_with_perms(&[permissions::PARSERS_EDIT]);
+        let (status, Json(body)) = forge_promote_inner_with_stores_and_backparse_guarded(
+            &auth,
+            ParsersForgePromoteRequest {
+                yaml: candidate_yaml,
+                source_hint: Some("gcp_logging".to_string()),
+                fingerprint: None,
+                change_reason: Some("auto-heal 24h low-parse-rate storage backstop repair".to_string()),
+                samples: drift_only,
+                min_entity_coverage: None,
+                log_source_id: None,
+                allow_raw_vrl: false,
+                backparse_recent: false,
+                backparse_all_historical: false,
+            },
+            &[],
+            None,
+            Some(&store),
+            None,
+            None,
+            ForgePromoteGuardOptions {
+                expected_state: None,
+                is_builtin_override: false,
+                is_repair: true,
+                extra_fingerprints: Vec::new(),
+                parser_name_override: Some("gcp_logging_ocsf".to_string()),
+            },
+        )
+        .await
+        .expect("promote should succeed");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "repair promotion must succeed with HTTP 200 instead of 422: {body}"
+        );
+        assert_eq!(body.get("persisted").and_then(Value::as_bool), Some(true));
+    }
+
+    #[tokio::test]
+    async fn nan6230_fable_r1_p1_1_and_p2_1_repair_union_rejects_failing_drift_and_enforces_caps() {
+        use ocsf_forge::ir::{
+            ActivityRule, BranchSpec, FieldBinding, FramingSpec, GoldenSample, OcsfParserIr,
+            RouterSpec, TransformOp,
+        };
+        use ocsf_forge::types::DetectedFormat;
+        use ocsf_forge::vrl_compiler::{compile_ir_to_vrl_with_contract, render_parser_yaml};
+
+        let ts = || {
+            Some(TransformOp::ParseTimestamp {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["timestamp".to_string()],
+                }),
+                format_hint: None,
+            })
+        };
+        let bind = |target: &str, segs: &[&str]| FieldBinding {
+            target_path: target.to_string(),
+            transform: TransformOp::Path {
+                segments: segs.iter().map(|s| (*s).to_string()).collect(),
+            },
+            omit_if_empty: true,
+        };
+
+        // Build a valid parser with 6 passing embedded goldens (`requests` 4002).
+        let mut goldens = Vec::new();
+        for i in 0..6 {
+            let raw = format!(
+                r#"{{"insertId":"req-{i}","logName":"projects/demo/logs/requests","timestamp":"2026-12-27T14:0{i}:00Z","severity":"INFO","httpRequest":{{"requestMethod":"GET","requestUrl":"https://api.example.test/v1/{i}","status":200,"remoteIp":"198.51.100.1{i}","serverIp":"192.0.2.10"}}}}"#
+            );
+            goldens.push(GoldenSample {
+                raw,
+                expect_class_uid: 4002,
+                expect_activity_id: Some(3),
+            });
+        }
+        let ir = OcsfParserIr {
+            parser_name: "p11_repair_guard_ocsf".to_string(),
+            source_type: "p11_repair_guard".to_string(),
+            vendor_name: "Example".to_string(),
+            product_name: "GuardTest".to_string(),
+            ocsf_version: OcsfContract::global().version().to_string(),
+            framing: FramingSpec {
+                format: DetectedFormat::Json,
+                envelope: ocsf_forge::types::EnvelopeKind::None,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![BranchSpec {
+                    name: "requests_4002".to_string(),
+                    match_values: vec!["projects/demo/logs/requests".to_string()],
+                    match_conditions: Vec::new(),
+                    class_uid: 4002,
+                    class_name: "HTTP Activity".to_string(),
+                    category_uid: 4,
+                    category_name: "Network Activity".to_string(),
+                    activity: ActivityRule::Constant {
+                        activity_id: 3,
+                        activity_name: "Get".to_string(),
+                    },
+                    time: ts(),
+                    status: None,
+                    severity_source: Some(TransformOp::Path {
+                        segments: vec!["severity".to_string()],
+                    }),
+                    bindings: vec![
+                        bind("http_request.http_method", &["httpRequest", "requestMethod"]),
+                        bind("http_request.url.url_string", &["httpRequest", "requestUrl"]),
+                        FieldBinding {
+                            target_path: "src_endpoint.ip".to_string(),
+                            transform: TransformOp::IpGuard {
+                                input: Box::new(TransformOp::Path {
+                                    segments: vec!["httpRequest".to_string(), "remoteIp".to_string()],
+                                }),
+                            },
+                            omit_if_empty: true,
+                        },
+                        FieldBinding {
+                            target_path: "dst_endpoint.ip".to_string(),
+                            transform: TransformOp::IpGuard {
+                                input: Box::new(TransformOp::Path {
+                                    segments: vec!["httpRequest".to_string(), "serverIp".to_string()],
+                                }),
+                            },
+                            omit_if_empty: true,
+                        },
+                    ],
+                    explicit_profiles: Vec::new(),
+                }],
+            },
+            golden_samples: goldens,
+        };
+        let contract = OcsfContract::global();
+        let vrl = compile_ir_to_vrl_with_contract(&ir, contract).expect("compile IR");
+        let candidate_yaml = render_parser_yaml(&ir, &vrl).expect("render YAML");
+
+        // P1-1: 2 failing external drift samples (unparseable non-JSON -> parse_fallback: true)
+        // paired with 6 passing embedded goldens MUST fail Gate 2 instead of being diluted (6/8=75%)!
+        let failing_drift = vec![
+            "unparsed non-json drift line 1".to_string(),
+            "unparsed non-json drift line 2".to_string(),
+        ];
+        let val = validate_parser_yaml_detailed_with_options_inner(
+            &candidate_yaml,
+            &failing_drift,
+            Some(DEFAULT_MIN_ENTITY_COVERAGE),
+            false,
+            true,
+            false,
+        )
+        .expect("validation returns details");
+        assert!(
+            !val.passed && !val.verification.gate2_runtime_ok,
+            "repair union must fail Gate 2 when external drift samples hit parse_fallback: errors={:?}",
+            val.verification.errors
+        );
+        assert!(
+            val.verification
+                .errors
+                .iter()
+                .any(|e| e.code == "REPAIR_EXTERNAL_PARSE_RATE_BELOW_THRESHOLD"),
+            "expected REPAIR_EXTERNAL_PARSE_RATE_BELOW_THRESHOLD, got {:?}",
+            val.verification.errors
+        );
+
+        // Also confirm full guarded promote refuses with HTTP 422!
+        let store = InMemoryForgeRegistryStore::default();
+        let auth = auth_with_perms(&[permissions::PARSERS_EDIT]);
+        let (status, Json(body)) = forge_promote_inner_with_stores_and_backparse_guarded(
+            &auth,
+            ParsersForgePromoteRequest {
+                yaml: candidate_yaml.clone(),
+                source_hint: Some("p11_repair_guard".to_string()),
+                fingerprint: None,
+                change_reason: Some("test failing drift".to_string()),
+                samples: failing_drift,
+                min_entity_coverage: None,
+                log_source_id: None,
+                allow_raw_vrl: false,
+                backparse_recent: false,
+                backparse_all_historical: false,
+            },
+            &[],
+            None,
+            Some(&store),
+            None,
+            None,
+            ForgePromoteGuardOptions {
+                expected_state: None,
+                is_builtin_override: false,
+                is_repair: true,
+                extra_fingerprints: Vec::new(),
+                parser_name_override: Some("p11_repair_guard_ocsf".to_string()),
+            },
+        )
+        .await
+        .expect("promote returns 422");
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "0% parsed external drift samples must be refused with HTTP 422: {body}"
+        );
+
+        // P1-1 missing-time check: raw VRL parser with 6 passing goldens (time > 0) where 2
+        // external drift samples carry timestamps but emit `time: 0` MUST fail Gate 2!
+        let missing_time_yaml = r#"name: p11_missing_time_ocsf
+match_field: source_type
+match_values: ["p11_missing_time"]
+ocsf_version: "1.10.0"
+vendor: Example
+product: MissingTimeTest
+samples:
+  - raw: '{"kind":"ok","timestamp":"2026-12-27T14:00:00Z","method":"GET","ip":"198.51.100.1"}'
+    expect_class_uid: 4002
+  - raw: '{"kind":"ok","timestamp":"2026-12-27T14:01:00Z","method":"GET","ip":"198.51.100.2"}'
+    expect_class_uid: 4002
+  - raw: '{"kind":"ok","timestamp":"2026-12-27T14:02:00Z","method":"GET","ip":"198.51.100.3"}'
+    expect_class_uid: 4002
+  - raw: '{"kind":"ok","timestamp":"2026-12-27T14:03:00Z","method":"GET","ip":"198.51.100.4"}'
+    expect_class_uid: 4002
+  - raw: '{"kind":"ok","timestamp":"2026-12-27T14:04:00Z","method":"GET","ip":"198.51.100.5"}'
+    expect_class_uid: 4002
+  - raw: '{"kind":"ok","timestamp":"2026-12-27T14:05:00Z","method":"GET","ip":"198.51.100.6"}'
+    expect_class_uid: 4002
+parser_vrl: |
+  raw = string(.message) ?? ""
+  p, err = parse_json(raw)
+  if err != null || !is_object(p) {
+    . = {
+      "class_uid": 0, "class_name": "Base Event",
+      "category_uid": 0, "category_name": "Uncategorized",
+      "activity_id": 0, "activity_name": "Unknown",
+      "type_uid": 0, "severity_id": 1, "severity": "Informational",
+      "status_id": 0, "status": "Unknown", "time": 0,
+      "message": raw, "raw_data": raw,
+      "unmapped": { "parse_fallback": true },
+      "metadata": { "version": "1.10.0", "uid": uuid_v4(), "product": { "name": "MissingTimeTest", "vendor_name": "Example" } }
+    }
+    return .
+  }
+  t = 0
+  if (string(p.kind) ?? "") == "ok" { t = 1798380000000 }
+  . = {
+    "class_uid": 4002, "class_name": "HTTP Activity",
+    "category_uid": 4, "category_name": "Network Activity",
+    "activity_id": 3, "activity_name": "Get",
+    "type_uid": 400203, "severity_id": 1, "severity": "Informational",
+    "status_id": 1, "status": "Success", "time": t,
+    "message": raw, "raw_data": raw,
+    "src_endpoint": { "ip": string(p.ip) ?? "198.51.100.1" },
+    "http_request": { "http_method": string(p.method) ?? "GET" },
+    "metadata": { "version": "1.10.0", "uid": uuid_v4(), "product": { "name": "MissingTimeTest", "vendor_name": "Example" } }
+  }
+"#;
+        let bad_ts_drift = vec![
+            r#"{"kind":"drift","timestamp":"2026-12-27T14:10:00Z","method":"GET","ip":"198.51.100.21"}"#.to_string(),
+            r#"{"kind":"drift","timestamp":"2026-12-27T14:11:00Z","method":"GET","ip":"198.51.100.22"}"#.to_string(),
+        ];
+        let bad_ts_val = validate_parser_yaml_detailed_with_options_inner(
+            missing_time_yaml,
+            &bad_ts_drift,
+            Some(DEFAULT_MIN_ENTITY_COVERAGE),
+            true,
+            true,
+            false,
+        )
+        .expect("bad-ts validation returns details");
+        assert!(
+            !bad_ts_val.passed && !bad_ts_val.verification.gate2_runtime_ok,
+            "missing positive `time` on external drift samples must fail Gate 2: errors={:?}",
+            bad_ts_val.verification.errors
+        );
+        assert!(
+            bad_ts_val
+                .verification
+                .errors
+                .iter()
+                .any(|e| e.code == "REPAIR_EXTERNAL_MISSING_TIME"),
+            "expected REPAIR_EXTERNAL_MISSING_TIME, got {:?}",
+            bad_ts_val.verification.errors
+        );
+
+        // P2-1 count cap: 496 unique external samples + 6 unique embedded goldens = 502 > MAX_FORGE_SAMPLES (500).
+        let over_count_ext: Vec<String> = (0..(MAX_FORGE_SAMPLES - 4))
+            .map(|i| format!(r#"{{"insertId":"ext-{i}","logName":"projects/demo/logs/requests","timestamp":"2026-12-27T15:00:00Z"}}"#))
+            .collect();
+        let count_err = validate_parser_yaml_detailed_with_options_inner(
+            &candidate_yaml,
+            &over_count_ext,
+            Some(DEFAULT_MIN_ENTITY_COVERAGE),
+            false,
+            true,
+            false,
+        )
+        .err()
+        .expect("combined count exceeding MAX_FORGE_SAMPLES must return BadRequest");
+        assert!(
+            matches!(count_err, ApiError::BadRequest(_)),
+            "expected BadRequest for combined sample count > {MAX_FORGE_SAMPLES}, got {count_err:?}"
+        );
+
+        // P2-1 total byte cap: external samples + embedded goldens exceeding MAX_FORGE_TOTAL_BYTES (2 MiB).
+        let big_pad = "x".repeat(58_000);
+        let mut big_ir = ir.clone();
+        big_ir.golden_samples = (0..20)
+            .map(|i| GoldenSample {
+                raw: format!(
+                    r#"{{"insertId":"big-g-{i}","logName":"projects/demo/logs/requests","timestamp":"2026-12-27T14:00:00Z","pad":"{big_pad}"}}"#
+                ),
+                expect_class_uid: 4002,
+                expect_activity_id: Some(3),
+            })
+            .collect();
+        let big_yaml = render_parser_yaml(&big_ir, &vrl).expect("render big YAML");
+        let over_bytes_ext: Vec<String> = (0..20)
+            .map(|i| {
+                format!(
+                    r#"{{"insertId":"big-e-{i}","logName":"projects/demo/logs/requests","timestamp":"2026-12-27T15:00:00Z","pad":"{big_pad}"}}"#
+                )
+            })
+            .collect();
+        let bytes_err = validate_parser_yaml_detailed_with_options_inner(
+            &big_yaml,
+            &over_bytes_ext,
+            Some(DEFAULT_MIN_ENTITY_COVERAGE),
+            false,
+            true,
+            false,
+        )
+        .err()
+        .expect("combined bytes exceeding MAX_FORGE_TOTAL_BYTES must return PayloadTooLarge");
+        assert!(
+            matches!(bytes_err, ApiError::PayloadTooLarge(_)),
+            "expected PayloadTooLarge for combined bytes > {MAX_FORGE_TOTAL_BYTES}, got {bytes_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6240_explicit_promote_activates_never_deployed_legacy_source_while_preserving_b9_for_paused() {
+        let ls_store = InMemoryLogSourceStore::default();
+        let editor = auth_with_perms(&[
+            permissions::PARSERS_EDIT,
+            permissions::LOG_SOURCES_EDIT,
+            permissions::LOG_SOURCES_DEPLOY,
+        ]);
+        let parsers_only = auth_with_perms(&[permissions::PARSERS_EDIT]);
+        let forged_vrl = ".class_uid = 4002\n.category_uid = 4\n.activity_id = 1\n.type_uid = 400201\n.severity_id = 1\n.time = 1797913501129\n.metadata = { \"version\": \"1.10.0\", \"product\": { \"name\": \"Edge\", \"vendor_name\": \"Acme\" } }";
+        let samples = vec![
+            r#"{"timestamp":"2026-12-27T18:00:00Z","method":"GET","path":"/health","status":200}"#.to_string(),
+        ];
+
+        // 1. Legacy never-deployed routed source (`ops_nano_mssp_cp`):
+        //    lifecycle_status = "active", enabled = false, deployed = false,
+        //    deployed_at = None, first_deployed_at = None, match_values = None.
+        let mut legacy = draft_log_source_fixture("ops_nano_mssp_cp", "routed", None);
+        legacy.lifecycle_status = "active".to_string();
+        legacy.enabled = false;
+        legacy.deployed = false;
+        legacy.deployed_at = None;
+        legacy.first_deployed_at = None;
+        legacy.validated = false;
+        legacy.parser_vrl = "# broken Dec 22 placeholder\n.x = to_string(.a) ?? \"\"".to_string();
+        let legacy_id = legacy.id;
+        let legacy_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &legacy_id,
+        );
+        ls_store.insert(legacy);
+
+        // 1a. Implicit promote (no log_source_id) STILL refuses to hijack non-draft rows (B9).
+        let implicit = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            None,
+            "ops_nano_mssp_cp",
+            Some("ops_nano_mssp_cp"),
+            Some(forged_vrl),
+            &samples,
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(!implicit.activated, "implicit promote must not hijack non-draft legacy rows");
+
+        // 1b. Underprivileged callers (`parsers:edit` only, `edit_no_deploy`, `deploy_no_edit`)
+        //     are ALL refused on non-draft legacy activation.
+        let edit_no_deploy =
+            auth_with_perms(&[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT]);
+        let deploy_no_edit =
+            auth_with_perms(&[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_DEPLOY]);
+        for (role_label, caller) in [
+            ("parsers_only", &parsers_only),
+            ("edit_no_deploy", &edit_no_deploy),
+            ("deploy_no_edit", &deploy_no_edit),
+        ] {
+            let denied = try_activate_log_source_after_promote_with_samples(
+                caller,
+                Some(&legacy_typeid),
+                "ops_nano_mssp_cp",
+                Some("ops_nano_mssp_cp"),
+                Some(forged_vrl),
+                &samples,
+                None,
+                Some(&ls_store),
+            )
+            .await;
+            assert!(
+                !denied.activated,
+                "{role_label} must be refused on legacy non-draft activation"
+            );
+        }
+
+        // 1c. Explicit promote with proper RBAC activates the never-deployed legacy source cleanly
+        //     AND backfills `match_values` on `routed` sources with NULL/empty `match_values`!
+        let activated = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&legacy_typeid),
+            "ops_nano_mssp_cp",
+            Some("ops_nano_mssp_cp"),
+            Some(forged_vrl),
+            &samples,
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(activated.activated, "never-deployed legacy source must activate cleanly on explicit promote");
+        assert_eq!(activated.log_source_uuid, Some(legacy_id));
+        assert_eq!(
+            activated.canonical_source_type.as_deref(),
+            Some("ops_nano_mssp_cp")
+        );
+        let row_after = ls_store.get_row(legacy_id).expect("row");
+        assert_eq!(
+            row_after.match_values,
+            Some(vec!["ops_nano_mssp_cp".to_string()]),
+            "routed source with match_values=None must backfill match_values on activate_forged"
+        );
+
+        // 1d. `routed` with `match_values = Some(vec![])` ALSO backfills `match_values` on activate,
+        //     and `align_canonical_source_type_with_log_source` guards punctuation-only names & `_ocsf`.
+        let mut legacy_empty_mv = draft_log_source_fixture("ops_cf_mssp_edge", "routed", Some(vec![]));
+        legacy_empty_mv.lifecycle_status = "active".to_string();
+        legacy_empty_mv.enabled = false;
+        legacy_empty_mv.deployed = false;
+        legacy_empty_mv.deployed_at = None;
+        legacy_empty_mv.first_deployed_at = None;
+        let empty_mv_id = legacy_empty_mv.id;
+        let empty_mv_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &empty_mv_id,
+        );
+        assert_eq!(
+            align_canonical_source_type_with_log_source(&legacy_empty_mv, "auto_deadbeef_ocsf"),
+            "ops_cf_mssp_edge",
+            "routed source with match_values=Some(vec![]) must align canonical source_type to safe_name(name)"
+        );
+        ls_store.insert(legacy_empty_mv);
+        let act_empty_mv = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&empty_mv_typeid),
+            "auto_deadbeef_ocsf",
+            None,
+            Some(forged_vrl),
+            &samples,
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(act_empty_mv.activated);
+        assert_eq!(
+            ls_store.get_row(empty_mv_id).expect("row").match_values,
+            Some(vec!["ops_cf_mssp_edge".to_string()]),
+            "routed source with match_values=Some(vec![]) must backfill canonical route slug"
+        );
+
+        // Punctuation-only name ("---") must NOT produce "___"; `_ocsf` transport sentinels are generic.
+        let punct_ls = draft_log_source_fixture("---", "routed_ocsf", None);
+        assert!(is_generic_transport_source_type("routed_ocsf"));
+        assert!(is_generic_transport_source_type("webhook"));
+        assert!(is_generic_transport_source_type("kafka_ocsf"));
+        assert!(!is_generic_transport_source_type("okta_ocsf"));
+        assert_eq!(
+            align_canonical_source_type_with_log_source(&punct_ls, "fallback_feed_ocsf"),
+            "fallback_feed",
+            "punctuation-only name must fall back to promoted_slug instead of '___'"
+        );
+        assert_eq!(row_after.lifecycle_status, "active");
+        assert!(row_after.deployed);
+        assert!(row_after.enabled);
+        assert!(row_after.validated);
+        assert!(row_after.first_deployed_at.is_some());
+        assert_eq!(row_after.parser_vrl, forged_vrl);
+        assert_eq!(ls_store.versions_for(legacy_id).len(), 1);
+
+        // 2. B9 safety: previously-deployed then undeployed & disabled source
+        //    (a) post-399: `deployed = false`, `first_deployed_at = Some(...)`, `enabled = false`
+        //    (b) pre-399:  `deployed = false`, `deployed_at = None`, `first_deployed_at = None`,
+        //        `enabled = false`, with a `log_source_deployments` deploy/undeploy row!
+        //    BOTH MUST BE STRICTLY REFUSED even with explicit log_source_id!
+        let mut undeployed_paused = draft_log_source_fixture(
+            "Undeployed Paused Feed",
+            "undeployed_paused",
+            Some(vec!["undeployed_paused"]),
+        );
+        undeployed_paused.lifecycle_status = "active".to_string();
+        undeployed_paused.enabled = false;
+        undeployed_paused.deployed = false;
+        undeployed_paused.deployed_at = None;
+        undeployed_paused.first_deployed_at = Some(Utc::now() - chrono::Duration::days(5));
+        undeployed_paused.parser_vrl = "# operator disabled v1".to_string();
+        let up_id = undeployed_paused.id;
+        let up_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &up_id,
+        );
+        ls_store.insert(undeployed_paused);
+
+        let refused = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&up_typeid),
+            "undeployed_paused",
+            Some("undeployed_paused"),
+            Some(forged_vrl),
+            &samples,
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(!refused.activated, "previously-deployed disabled source (first_deployed_at IS NOT NULL) must NEVER be re-enabled (B9)");
+        let still_paused = ls_store.get_row(up_id).expect("row");
+        assert!(!still_paused.enabled);
+        assert!(!still_paused.deployed);
+        assert_eq!(still_paused.parser_vrl, "# operator disabled v1");
+
+        // 2b. Pre-migration-399 previously-deployed & undeployed row (`first_deployed_at = None`,
+        //     `deployed = false`, `deployed_at = None`, recorded in `log_source_deployments`).
+        let mut pre399_undeployed = draft_log_source_fixture(
+            "Pre399 Undeployed Feed",
+            "routed",
+            None,
+        );
+        pre399_undeployed.lifecycle_status = "active".to_string();
+        pre399_undeployed.enabled = false;
+        pre399_undeployed.deployed = false;
+        pre399_undeployed.deployed_at = None;
+        pre399_undeployed.first_deployed_at = None;
+        pre399_undeployed.parser_vrl = "# pre399 operator disabled v1".to_string();
+        let pre399_id = pre399_undeployed.id;
+        let pre399_typeid = nanosiem_core::typeid::encode(
+            nanosiem_core::typeid::log_source::PREFIX,
+            &pre399_id,
+        );
+        ls_store.insert(pre399_undeployed);
+        ls_store.mark_historically_deployed(pre399_id);
+
+        let pre399_refused = try_activate_log_source_after_promote_with_samples(
+            &editor,
+            Some(&pre399_typeid),
+            "pre399_undeployed_feed",
+            Some("pre399_undeployed_feed"),
+            Some(forged_vrl),
+            &samples,
+            None,
+            Some(&ls_store),
+        )
+        .await;
+        assert!(
+            !pre399_refused.activated,
+            "pre-migration-399 undeployed source with log_source_deployments history MUST NEVER be re-enabled (B9)"
+        );
+        let still_pre399 = ls_store.get_row(pre399_id).expect("row");
+        assert!(!still_pre399.enabled);
+        assert!(!still_pre399.deployed);
+        assert_eq!(still_pre399.parser_vrl, "# pre399 operator disabled v1");
     }
 }

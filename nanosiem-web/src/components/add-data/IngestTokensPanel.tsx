@@ -51,15 +51,12 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { DetailSheet } from '@/components/ui/detail-sheet';
+import { FilterTabs, type FilterTabOption } from '@/components/ui/filter-tabs';
+import { Notice } from '@/components/ui/notice';
+import { StatusText } from '@/components/ui/status-text';
 import { useAuth } from '@/contexts/AuthContext';
-import { useToast } from '@/hooks/use-toast';
+import { toast as showToast, useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
 import {
   INGEST_TOKENS_QUERY_KEY,
@@ -80,27 +77,42 @@ import {
 } from '@/lib/ingest-token-snippets';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
+import { copyText } from '@/lib/clipboard';
 
 function shortTime(iso?: string | null): string {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toISOString().slice(0, 16).replace('T', ' ');
+}
+
+/** The token is shown only once, so a failed copy must be said out loud. */
+async function copyToken(token: string, setCopied: (copied: boolean) => void): Promise<void> {
+  const ok = await copyText(token);
+  setCopied(ok);
+  if (!ok) {
+    showToast({
+      title: 'Copy failed',
+      description: 'Select the text and copy it by hand before you close this.',
+      variant: 'destructive',
+    });
+  }
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : 'Request failed';
 }
 
-function StateBadge({ state }: { state: string }) {
+function TokenState({ state }: { state: string }) {
   const tone =
     state === 'active' || state === 'enabled'
-      ? 'text-success border-success/40'
+      ? 'success'
       : state === 'public refused'
-        ? 'text-destructive border-destructive/40'
+        ? 'danger'
         : state === 'disabled' || state === 'unbound' || state === 'legacy multiplex'
-          ? 'text-warning border-warning/40'
-          : 'text-muted-foreground border-border';
-  return <span className={cn('inline-flex items-center h-4 px-1.5 rounded-sm border font-mono text-[10px]', tone)}>{state}</span>;
+          ? 'warning'
+          : 'neutral';
+  return <StatusText tone={tone}>{state}</StatusText>;
 }
 
 function IngestModeBadge({ mode }: { mode?: IngestMode }) {
@@ -108,7 +120,7 @@ function IngestModeBadge({ mode }: { mode?: IngestMode }) {
   return (
     <span
       data-testid="ingest-mode-badge"
-      className="inline-flex items-center h-4 px-1.5 rounded-sm border border-primary/40 bg-primary/[0.08] font-mono text-[10px] text-primary"
+      className="whitespace-nowrap text-[11px] text-primary"
       title="Direct OCSF token: accepts pre-normalized OCSF events on POST /v1/direct-ocsf"
     >
       direct ocsf
@@ -116,13 +128,26 @@ function IngestModeBadge({ mode }: { mode?: IngestMode }) {
   );
 }
 
-/** Source column: route key in mono, source name muted. */
-function SourceCell({ name, routeKey }: { name?: string | null; routeKey?: string | null }) {
-  if (!routeKey) return <span className="font-mono text-[10.5px] text-warning">no source</span>;
+/** Source column: route key in mono, source name muted only when it adds distinct information. */
+function SourceCell({
+  name,
+  routeKey,
+  tokenName,
+}: {
+  name?: string | null;
+  routeKey?: string | null;
+  tokenName?: string | null;
+}) {
+  if (!routeKey) return <span className="text-[11px] text-warning">no source</span>;
+  const norm = (s: string) => s.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  const rkNorm = norm(routeKey);
+  const nameNorm = name ? norm(name) : '';
+  const tokenNorm = tokenName ? norm(tokenName) : '';
+  const showName = Boolean(name && nameNorm !== rkNorm && nameNorm !== tokenNorm);
   return (
     <span className="inline-flex items-baseline gap-1.5 min-w-0">
-      <span className="font-mono text-[10.5px] text-foreground">{routeKey}</span>
-      {name && <span className="truncate text-[11px] text-muted-foreground">{name}</span>}
+      <span className="font-mono text-[11.5px] text-foreground truncate">{routeKey}</span>
+      {showName && <span className="truncate text-[11px] text-muted-foreground">{name}</span>}
     </span>
   );
 }
@@ -145,17 +170,17 @@ function SourcePicker({
 }) {
   return (
     <Select value={value} onValueChange={onChange} disabled={disabled || sources.length === 0}>
-      <SelectTrigger id={id} aria-label={label} className="h-7 px-2.5 text-[12px]">
+      <SelectTrigger id={id} aria-label={label} className="h-8 px-2.5 text-[12px]">
         <SelectValue placeholder={sources.length ? 'Pick a source…' : 'No source can receive pushed events yet'} />
       </SelectTrigger>
       <SelectContent>
         {sources.map((source) => (
-          <SelectItem key={source.source_id} value={source.source_id} className="text-[12px]">
+          <SelectItem key={source.source_id} value={source.source_id}>
             <span className="font-mono text-[11px]">{source.route_key}</span>
             <span className="ml-2 text-muted-foreground">{source.name}</span>
-            {!source.enabled && <span className="ml-2 font-mono text-[10px] text-warning">disabled</span>}
+            {!source.enabled && <span className="ml-2 text-[11px] text-warning">disabled</span>}
             {source.deployed === false && (
-              <span className="ml-2 font-mono text-[10px] text-muted-foreground">no parser yet</span>
+              <span className="ml-2 text-[11px] text-muted-foreground">no parser yet</span>
             )}
           </SelectItem>
         ))}
@@ -164,7 +189,7 @@ function SourcePicker({
   );
 }
 
-/** The issue dialog: name + source (+ ingest mode) → value shown once, with copy. */
+/** The issue sheet: name + source (+ ingest mode) → value shown once, with copy. */
 function IssueTokenDialog({
   open,
   onOpenChange,
@@ -212,6 +237,7 @@ function IssueTokenDialog({
 
   const close = (next: boolean) => {
     if (!next) {
+      if (create.isPending) return;
       // Drop the value from memory as soon as the dialog closes.
       setIssued(null);
       setName('');
@@ -227,12 +253,7 @@ function IssueTokenDialog({
 
   const copy = async () => {
     if (!issued) return;
-    try {
-      await navigator.clipboard.writeText(issued.token);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
+    await copyToken(issued.token, setCopied);
   };
 
   const canIssue = !!name.trim() && !!sourceId && !create.isPending;
@@ -251,171 +272,175 @@ function IssueTokenDialog({
   const endpoints = resolveSnippetEndpoints(endpoint);
 
   return (
-    <Dialog open={open} onOpenChange={close}>
-      <DialogContent
-        className="max-w-md gap-0 p-0"
-        data-testid="issue-ingest-token-dialog"
-        onOpenAutoFocus={(e) => {
-          e.preventDefault();
-          (issued ? copyRef.current : nameRef.current)?.focus();
-        }}
-      >
-        <DialogHeader className="border-b border-border px-5 py-4">
-          <DialogTitle className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-muted-foreground" strokeWidth={1.5} /> New <Term id="ingest-credential">ingest token</Term>
-          </DialogTitle>
-          <DialogDescription>
-            {issued
-              ? issued.ingest_ready?.ready
-                ? 'Copy the token now. It is shown once and cannot be read again. Ingest already accepts it.'
-                : `Copy the token now. It is shown once and cannot be read again. HEC/HTTP may answer 401 for about ${issued.ingest_ready?.retry_after_secs ?? issued.active_within_secs ?? 10} s; retry.`
-              : 'Name the sender and pick its source. Its events land there whatever sourcetype they declare; the binding never changes.'}
-          </DialogDescription>
-        </DialogHeader>
-        <div className="px-5 py-4 space-y-2">
-          {issued ? (
-            <>
-              <div className="flex items-center flex-wrap gap-2 text-[11px] text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="font-mono text-foreground">{issued.credential.name}</span>
-                  <span>→</span>
-                  <span className="font-mono text-foreground">{issued.credential.route_key}</span>
-                </span>
-                <IngestModeBadge mode={issued.credential.ingest_mode} />
-                <span className="font-mono">{issued.credential.credential_id}</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <code
-                  className="flex-1 min-w-0 break-all rounded-sm border border-border bg-muted/40 px-2 py-1.5 font-mono text-[11px] select-all"
-                  data-testid="issued-ingest-token"
-                >
-                  {issued.token}
-                </code>
-                <Button ref={copyRef} variant="outline" size="sm" className="h-7 gap-1 text-[11.5px]" onClick={() => void copy()}>
-                  {copied ? <Check className="w-3 h-3" strokeWidth={1.5} /> : <Copy className="w-3 h-3" strokeWidth={1.5} />}
-                  {copied ? 'Copied' : 'Copy'}
-                </Button>
-              </div>
-              <div className="text-[11px] text-muted-foreground" data-testid="issued-token-guidance">
-                {issued.credential.ingest_mode === 'direct_ocsf' ? (
-                  <>
-                    Send pre-normalized <Term id="ocsf">OCSF</Term> events with <span className="font-mono">Authorization: Bearer &lt;token&gt;</span> to{' '}
-                    <span className="font-mono break-all">{endpoints.directOcsfUrl}</span>. Search for{' '}
-                    <span className="font-mono">metadata.log_source={issued.credential.route_key}</span>.
-                  </>
-                ) : (
-                  <>
-                    Send it as <span className="font-mono">Authorization: Splunk &lt;token&gt;</span> (<Term id="hec">HEC</Term>,{' '}
-                    <span className="font-mono break-all">{endpoints.hecEventUrl}</span>),{' '}
-                    <span className="font-mono">Authorization: Bearer &lt;token&gt;</span> (HTTP,{' '}
-                    <span className="font-mono break-all">{endpoints.httpIngestUrl}</span>), or the same Bearer header to{' '}
-                    <span className="font-mono break-all">{endpoints.otlpLogsUrl}</span>. Before a parser exists, search for{' '}
-                    <span className="font-mono">metadata.log_source={issued.credential.route_key}</span>.
-                  </>
-                )}
-              </div>
-            </>
-          ) : (
-            <form
-              className="space-y-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submit();
-              }}
+    <DetailSheet
+      open={open}
+      onOpenChange={close}
+      dismissOnOutsideClick={!create.isPending}
+      size="md"
+      icon={<KeyRound className="w-4 h-4" strokeWidth={1.5} />}
+      title={<>New <Term id="ingest-credential">ingest token</Term></>}
+      description={
+        issued
+          ? issued.ingest_ready?.ready
+            ? 'Copy the token now. It is shown once and cannot be read again. Ingest already accepts it.'
+            : `Copy the token now. It is shown once and cannot be read again. HEC/HTTP may answer 401 for about ${issued.ingest_ready?.retry_after_secs ?? issued.active_within_secs ?? 10} s; retry.`
+          : 'Name the sender and pick its source. Its events land there whatever sourcetype they declare; the binding never changes.'
+      }
+      data-testid="issue-ingest-token-dialog"
+      onOpenAutoFocus={(e) => {
+        e.preventDefault();
+        (issued ? copyRef.current : nameRef.current)?.focus();
+      }}
+      footer={
+        issued ? (
+          <Button size="sm" className="h-8 text-[12px]" onClick={() => close(false)}>
+            Done
+          </Button>
+        ) : (
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-[12px]"
+              disabled={create.isPending}
+              onClick={() => close(false)}
             >
-              <div>
-                <label className="block text-[11px] text-muted-foreground mb-1" htmlFor="ingest-token-name">
-                  Name
-                </label>
-                <Input
-                  id="ingest-token-name"
-                  ref={nameRef}
-                  value={name}
-                  maxLength={100}
-                  placeholder="fw-edge-01"
-                  className="h-7 font-mono text-[12px]"
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-muted-foreground mb-1" htmlFor="ingest-token-source">
-                  Source
-                </label>
-                <SourcePicker
-                  id="ingest-token-source"
-                  label="Source"
-                  sources={sources}
-                  value={sourceId}
-                  onChange={setSourceId}
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-muted-foreground mb-1" htmlFor="ingest-token-mode">
-                  Ingest mode
-                </label>
-                <Select value={ingestMode} onValueChange={(v) => setIngestMode(v as IngestMode)}>
-                  <SelectTrigger id="ingest-token-mode" aria-label="Ingest mode" className="h-7 px-2.5 text-[12px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="standard" className="text-[12px]">
-                      Standard (HEC, HTTP, OTLP)
-                    </SelectItem>
-                    <SelectItem value="direct_ocsf" className="text-[12px]">
-                      Direct OCSF (/v1/direct-ocsf)
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-                <p className="mt-1 text-[10.5px] text-muted-foreground">
-                  {ingestMode === 'direct_ocsf'
-                    ? 'For senders that already emit OCSF 1.x events (e.g. Tenzir, Cribl Stream). Immutable once issued.'
-                    : 'Routes raw events through this source’s parser, pipelines, and enrichments.'}
-                </p>
-              </div>
-              {ingestMode === 'direct_ocsf' && (
-                <div className="rounded-sm border border-border bg-muted/20 px-2.5 py-2 space-y-1.5 text-[11px]">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <Checkbox
-                      checked={skipEnrichment}
-                      onCheckedChange={(checked) => setSkipEnrichment(Boolean(checked))}
-                    />
-                    <span>Skip enrichments (keep sender-supplied enrichments)</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <Checkbox
-                      checked={skipPipelines}
-                      onCheckedChange={(checked) => setSkipPipelines(Boolean(checked))}
-                    />
-                    <span>Skip source pipelines</span>
-                  </label>
-                </div>
-              )}
-              {create.error && (
-                <div className="text-[11px] text-destructive" role="alert">
-                  {errorText(create.error)}
-                </div>
-              )}
-            </form>
-          )}
-        </div>
-        <DialogFooter className="border-t border-border px-5 py-3">
-          {issued ? (
-            <Button size="sm" className="h-8 text-[11.5px]" onClick={() => close(false)}>
-              Done
+              Cancel
             </Button>
-          ) : (
-            <>
-              <Button variant="outline" size="sm" className="h-8 text-[11.5px]" onClick={() => close(false)}>
-                Cancel
+            <Button size="sm" className="h-8 text-[12px]" disabled={!canIssue} onClick={submit}>
+              {create.isPending ? 'Issuing…' : 'Issue token'}
+            </Button>
+          </>
+        )
+      }
+    >
+      <div className="space-y-2">
+        {issued ? (
+          <>
+            <div className="flex items-center flex-wrap gap-2 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="font-mono text-foreground">{issued.credential.name}</span>
+                <span aria-hidden="true">→</span>
+                <span className="font-mono text-foreground">{issued.credential.route_key}</span>
+              </span>
+              <IngestModeBadge mode={issued.credential.ingest_mode} />
+              <span className="font-mono">{issued.credential.credential_id}</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <code
+                className="flex-1 min-w-0 break-all rounded-sm border border-border bg-muted/40 px-2 py-1.5 font-mono text-[11px] select-all"
+                data-testid="issued-ingest-token"
+              >
+                {issued.token}
+              </code>
+              <Button ref={copyRef} variant="outline" size="sm" className="h-7 gap-1 text-[11.5px]" onClick={() => void copy()}>
+                {copied ? <Check className="w-3 h-3" strokeWidth={1.5} /> : <Copy className="w-3 h-3" strokeWidth={1.5} />}
+                {copied ? 'Copied' : 'Copy'}
               </Button>
-              <Button size="sm" className="h-8 text-[11.5px]" disabled={!canIssue} onClick={submit}>
-                {create.isPending ? 'Issuing…' : 'Issue token'}
-              </Button>
-            </>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+            </div>
+            <div className="text-[11px] text-muted-foreground" data-testid="issued-token-guidance">
+              {issued.credential.ingest_mode === 'direct_ocsf' ? (
+                <>
+                  Send pre-normalized <Term id="ocsf">OCSF</Term> events with <span className="font-mono">Authorization: Bearer &lt;token&gt;</span> to{' '}
+                  <span className="font-mono break-all">{endpoints.directOcsfUrl}</span>. Search for{' '}
+                  <span className="font-mono">metadata.log_source={issued.credential.route_key}</span>.
+                </>
+              ) : (
+                <>
+                  Send it as <span className="font-mono">Authorization: Splunk &lt;token&gt;</span> (<Term id="hec">HEC</Term>,{' '}
+                  <span className="font-mono break-all">{endpoints.hecEventUrl}</span>),{' '}
+                  <span className="font-mono">Authorization: Bearer &lt;token&gt;</span> (HTTP,{' '}
+                  <span className="font-mono break-all">{endpoints.httpIngestUrl}</span>), or the same Bearer header to{' '}
+                  <span className="font-mono break-all">{endpoints.otlpLogsUrl}</span>. Before a parser exists, search for{' '}
+                  <span className="font-mono">metadata.log_source={issued.credential.route_key}</span>.
+                </>
+              )}
+            </div>
+          </>
+        ) : (
+          <form
+            className="space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submit();
+            }}
+          >
+            <div>
+              <label className="block text-[11px] text-muted-foreground mb-1" htmlFor="ingest-token-name">
+                Name
+              </label>
+              <Input
+                id="ingest-token-name"
+                ref={nameRef}
+                value={name}
+                maxLength={100}
+                placeholder="fw-edge-01"
+                className="h-8 font-mono text-[12px]"
+                onChange={(e) => setName(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-muted-foreground mb-1" htmlFor="ingest-token-source">
+                Source
+              </label>
+              <SourcePicker
+                id="ingest-token-source"
+                label="Source"
+                sources={sources}
+                value={sourceId}
+                onChange={setSourceId}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-muted-foreground mb-1" htmlFor="ingest-token-mode">
+                Ingest mode
+              </label>
+              <Select value={ingestMode} onValueChange={(v) => setIngestMode(v as IngestMode)}>
+                <SelectTrigger id="ingest-token-mode" aria-label="Ingest mode" className="h-8 px-2.5 text-[12px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="standard">
+                    Standard (HEC, HTTP, OTLP)
+                  </SelectItem>
+                  <SelectItem value="direct_ocsf">
+                    Direct OCSF (/v1/direct-ocsf)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="mt-1 text-[10.5px] text-muted-foreground">
+                {ingestMode === 'direct_ocsf'
+                  ? 'For senders that already emit OCSF 1.x events (e.g. Tenzir, Cribl Stream). Immutable once issued.'
+                  : 'Routes raw events through this source’s parser, pipelines, and enrichments.'}
+              </p>
+            </div>
+            {ingestMode === 'direct_ocsf' && (
+              <div className="rounded-sm border border-border bg-muted/20 px-2.5 py-2 space-y-1.5 text-[11px]">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    checked={skipEnrichment}
+                    onCheckedChange={(checked) => setSkipEnrichment(Boolean(checked))}
+                  />
+                  <span>Skip enrichments (keep sender-supplied enrichments)</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    checked={skipPipelines}
+                    onCheckedChange={(checked) => setSkipPipelines(Boolean(checked))}
+                  />
+                  <span>Skip source pipelines</span>
+                </label>
+              </div>
+            )}
+            {create.error && (
+              <div className="text-[11px] text-destructive" role="alert">
+                {errorText(create.error)}
+              </div>
+            )}
+          </form>
+        )}
+      </div>
+    </DetailSheet>
   );
 }
 
@@ -462,10 +487,7 @@ function RotatedTokenDialog({ issued, onClose }: { issued: IssuedIngestToken | n
                 size="sm"
                 className="h-7 gap-1 text-[11.5px]"
                 onClick={() => {
-                  void navigator.clipboard
-                    .writeText(issued.token)
-                    .then(() => setCopied(true))
-                    .catch(() => setCopied(false));
+                  void copyToken(issued.token, setCopied);
                 }}
               >
                 {copied ? <Check className="w-3 h-3" strokeWidth={1.5} /> : <Copy className="w-3 h-3" strokeWidth={1.5} />}
@@ -609,93 +631,88 @@ function SendDataSheet({
   }, [sources, tokens, source]);
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-full sm:w-[600px] sm:max-w-[600px] p-0 gap-0 bg-card border-l border-border text-foreground flex flex-col"
-        data-testid="send-data-sheet"
-      >
-        <SheetHeader className="border-b border-border px-5 py-4">
-          <SheetTitle className="text-[14.5px] font-semibold">Send data snippets</SheetTitle>
-          <SheetDescription className="text-[11.5px] text-muted-foreground">
-            Pick a push source to copy ready-to-run HTTP, HEC, or Direct OCSF commands. One token per source — the token decides where events land.
-          </SheetDescription>
-        </SheetHeader>
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4" data-testid="send-data-section">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex-1 min-w-[220px]">
-              <SourcePicker id="send-data-source" label="Send data to" sources={sources} value={sourceId} onChange={setSourceId} />
-            </div>
-            {source && canManage && (
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 gap-1.5 text-[11.5px]"
-                onClick={() => {
-                  onOpenChange(false);
-                  onIssue(source.source_id);
-                }}
-              >
-                <Plus className="w-3 h-3" strokeWidth={1.5} /> Token for {source.route_key}
-              </Button>
-            )}
+    <DetailSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title="Send data snippets"
+      description="Pick a push source to copy ready-to-run HTTP, HEC, or Direct OCSF commands. One token per source: the token decides where events land."
+      data-testid="send-data-sheet"
+    >
+      <div className="space-y-4" data-testid="send-data-section">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex-1 min-w-[220px]">
+            <SourcePicker id="send-data-source" label="Send data to" sources={sources} value={sourceId} onChange={setSourceId} />
           </div>
-
-          {source ? (
-            <div className="space-y-3">
-              <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums" data-testid="send-data-tokens">
-                {bound.length
-                  ? `${bound.length} token${bound.length === 1 ? '' : 's'} bound: ${bound.map((t) => `${t.name} (${t.token_prefix}…)`).join(', ')}`
-                  : 'No token bound to this source yet.'}
-              </div>
-              <div className="space-y-2.5">
-                <Snippet
-                  title={`HEC — ${endpoints.hecEventUrl} ($${tokenEnvVar(source)})`}
-                  body={hecCurl(endpoints, source)}
-                  testId="snippet-hec"
-                />
-                <Snippet
-                  title={`HTTP — ${endpoints.httpIngestUrl} ($${tokenEnvVar(source)})`}
-                  body={httpCurl(endpoints, source)}
-                  testId="snippet-http"
-                />
-                <Snippet
-                  title={`Direct OCSF${hasDirectOcsfToken ? '' : ' (requires direct_ocsf token)'} — ${endpoints.directOcsfUrl} ($${tokenEnvVar(source)})`}
-                  body={directOcsfCurl(endpoints, source)}
-                  testId="snippet-direct-ocsf"
-                />
-              </div>
-            </div>
-          ) : (
-            <div className="rounded-md border border-dashed border-border bg-muted/20 px-4 py-6 text-center text-[12px] text-muted-foreground">
-              Select a source above to generate HTTP, HEC, and Direct OCSF copy-paste snippets.
-            </div>
-          )}
-
-          {aggregatorSources.length > 0 && (
-            <div className="border-t border-border pt-3">
-              <Collapsible open={forwarderOpen} onOpenChange={setForwarderOpen}>
-                <CollapsibleTrigger
-                  type="button"
-                  data-testid="toggle-external-forwarder-snippet"
-                  className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground hover:text-foreground"
-                >
-                  <ChevronRight className={cn('w-3.5 h-3.5 transition-transform', forwarderOpen && 'rotate-90')} />
-                  <span>External HEC forwarder config (multi-source)</span>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="mt-2.5">
-                  <Snippet
-                    title="External HEC forwarder — one output per log type"
-                    body={vectorAggregator(endpoints, aggregatorSources)}
-                    testId="snippet-vector-aggregator"
-                  />
-                </CollapsibleContent>
-              </Collapsible>
-            </div>
+          {source && canManage && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 text-[11.5px]"
+              onClick={() => {
+                onOpenChange(false);
+                onIssue(source.source_id);
+              }}
+            >
+              <Plus className="w-3 h-3" strokeWidth={1.5} /> Token for {source.route_key}
+            </Button>
           )}
         </div>
-      </SheetContent>
-    </Sheet>
+
+        {source ? (
+          <div className="space-y-3">
+            <div className="text-[11.5px] text-muted-foreground tabular-nums" data-testid="send-data-tokens">
+              {bound.length
+                ? `${bound.length} token${bound.length === 1 ? '' : 's'} bound: ${bound.map((t) => `${t.name} (${t.token_prefix}…)`).join(', ')}`
+                : 'No token bound to this source yet.'}
+            </div>
+            <div className="space-y-2.5">
+              <Snippet
+                title={`HEC: ${endpoints.hecEventUrl} ($${tokenEnvVar(source)})`}
+                body={hecCurl(endpoints, source)}
+                testId="snippet-hec"
+              />
+              <Snippet
+                title={`HTTP: ${endpoints.httpIngestUrl} ($${tokenEnvVar(source)})`}
+                body={httpCurl(endpoints, source)}
+                testId="snippet-http"
+              />
+              <Snippet
+                title={`Direct OCSF${hasDirectOcsfToken ? '' : ' (requires direct_ocsf token)'}: ${endpoints.directOcsfUrl} ($${tokenEnvVar(source)})`}
+                body={directOcsfCurl(endpoints, source)}
+                testId="snippet-direct-ocsf"
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="py-6 text-[12px] text-muted-foreground">
+            Select a source above to generate HTTP, HEC, and Direct OCSF copy-paste snippets.
+          </div>
+        )}
+
+        {aggregatorSources.length > 0 && (
+          <div className="border-t border-border pt-3">
+            <Collapsible open={forwarderOpen} onOpenChange={setForwarderOpen}>
+              <CollapsibleTrigger
+                type="button"
+                data-testid="toggle-external-forwarder-snippet"
+                className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground hover:text-foreground"
+              >
+                <ChevronRight className={cn('w-3.5 h-3.5 transition-transform', forwarderOpen && 'rotate-90')} />
+                <span>External HEC forwarder config (multi-source)</span>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-2.5">
+                <Snippet
+                  title="External HEC forwarder: one output per log type"
+                  body={vectorAggregator(endpoints, aggregatorSources)}
+                  testId="snippet-vector-aggregator"
+                />
+              </CollapsibleContent>
+            </Collapsible>
+          </div>
+        )}
+      </div>
+    </DetailSheet>
   );
 }
 
@@ -822,8 +839,8 @@ export function IngestTokensPanel() {
 
   if (list.isLoading) {
     return (
-      <div className="rounded-md border border-border bg-card flex items-center justify-center py-12">
-        <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+      <div className="flex items-center justify-center py-12">
+        <LoadingIcon variant="parse" className="w-5 h-5 text-muted-foreground" />
       </div>
     );
   }
@@ -846,11 +863,11 @@ export function IngestTokensPanel() {
   const installPublic = installToken.state === 'public_refused';
   const undelivered = list.data.delivery === 'none';
 
-  const filterPills: Array<{ id: TokenStateFilter; label: string; count: number }> = [
-    { id: 'all', label: 'All', count: tokens.length },
-    { id: 'active', label: 'Active', count: activeCount },
-    ...(unbound > 0 ? [{ id: 'unbound' as const, label: 'Unbound', count: unbound }] : []),
-    ...(revokedCount > 0 ? [{ id: 'revoked' as const, label: 'Revoked', count: revokedCount }] : []),
+  const stateTabs: FilterTabOption<TokenStateFilter>[] = [
+    { value: 'all', label: 'All', count: tokens.length },
+    { value: 'active', label: 'Active', count: activeCount },
+    ...(unbound > 0 ? [{ value: 'unbound' as const, label: 'Unbound', count: unbound }] : []),
+    ...(revokedCount > 0 ? [{ value: 'revoked' as const, label: 'Revoked', count: revokedCount }] : []),
   ];
 
   const showingFrom = filteredTokens.length === 0 ? 0 : pageStart + 1;
@@ -859,53 +876,46 @@ export function IngestTokensPanel() {
   return (
     <div className="space-y-3" data-testid="ingest-tokens-panel">
       {undelivered && (
-        <div
-          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] text-warning"
+        <Notice
+          tone="warning"
+          icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}
           role="alert"
           data-testid="token-delivery-alert"
         >
-          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.5} />
           <span>
             Token delivery to nano/spool ingest is not configured (<span className="font-mono">NANO_INGEST_TOKENS_DELIVERY</span>),
             so named tokens cannot be issued.
           </span>
-        </div>
+        </Notice>
       )}
 
       {installPublic && (
-        <div
-          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11.5px] text-destructive"
+        <Notice
+          tone="danger"
+          icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}
           role="alert"
           data-testid="public-install-token-alert"
         >
-          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.5} />
           <span>
             The install token (<span className="font-mono">NANO_INGEST_TOKEN</span>) is a publicly known default and is
             refused (HTTP 401). Re-run <span className="font-mono">install.sh</span> or{' '}
             <span className="font-mono">nano upgrade</span> to replace it, then move senders to named tokens.
           </span>
-        </div>
+        </Notice>
       )}
 
       {installLegacy && (
-        <div
-          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] text-warning"
+        <Notice
+          tone="warning"
+          icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}
           role="alert"
           data-testid="legacy-multiplex-alert"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.5} />
-          <span className="flex-1">
-            Deprecated: the install token (<span className="font-mono">VECTOR_AUTH_TOKEN</span>) is in{' '}
-            <Term id="legacy-multiplex">legacy multiplex mode</Term>. Every sender shares it and names its source with{' '}
-            <span className="font-mono">X-Source-Type</span> or <span className="font-mono">sourcetype</span>, so revoking it cuts them all off. Give each sender its own
-            token.
-          </span>
-          {canManage && (
-            <span className="flex shrink-0 gap-1">
+          actions={canManage ? (
+            <>
               <Button
                 variant="outline"
                 size="sm"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11.5px]"
                 onClick={() => setBindTarget({ kind: 'install' })}
               >
                 Bind to a source
@@ -913,36 +923,42 @@ export function IngestTokensPanel() {
               <Button
                 variant="outline"
                 size="sm"
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2 text-[11.5px]"
                 disabled={strict.isPending}
                 onClick={() => setStrictConfirm(true)}
               >
                 Stop multiplexing
               </Button>
-            </span>
-          )}
-        </div>
+            </>
+          ) : undefined}
+        >
+          <span>
+            Deprecated: the install token (<span className="font-mono">VECTOR_AUTH_TOKEN</span>) is in{' '}
+            <Term id="legacy-multiplex">legacy multiplex mode</Term>. Every sender shares it and names its source with{' '}
+            <span className="font-mono">X-Source-Type</span> or <span className="font-mono">sourcetype</span>, so revoking it cuts them all off. Give each sender its own
+            token.
+          </span>
+        </Notice>
       )}
 
       {(unbound > 0 || installUnbound) && (
-        <div
-          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] text-warning"
+        <Notice
+          tone="warning"
+          icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}
           role="alert"
           data-testid="unbound-tokens-alert"
         >
-          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.5} />
           <span>
             {unbound + (installUnbound ? 1 : 0)} token{unbound + (installUnbound ? 1 : 0) === 1 ? ' is' : 's are'} not
             bound to a source and {unbound + (installUnbound ? 1 : 0) === 1 ? 'is' : 'are'} refused (HTTP 401). Bind
             each one to its sender&apos;s source.
           </span>
-        </div>
+        </Notice>
       )}
 
-      <section className="rounded-md border border-border bg-card" aria-label="Ingest tokens">
-        <div className="flex items-center gap-2 px-3 py-2 border-b border-border flex-wrap">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+      <section aria-label="Ingest tokens">
+        <div className="flex items-center gap-2 pb-3 flex-wrap">
+          <InputGroup icon={Search}>
             <Input
               value={searchQuery}
               onChange={(e) => {
@@ -951,43 +967,24 @@ export function IngestTokensPanel() {
               }}
               placeholder="Search tokens, sources, prefixes…"
               aria-label="Search ingest tokens"
-              className="h-7 pl-8 w-[240px] text-[12px] bg-background"
+              className="h-8 w-[240px] text-[12px]"
             />
-          </div>
-          <div className="flex items-center gap-0.5 bg-background rounded-md p-0.5 border border-border">
-            {filterPills.map((pill) => (
-              <button
-                key={pill.id}
-                type="button"
-                onClick={() => {
-                  setStateFilter(pill.id);
-                  setPage(1);
-                }}
-                className={cn(
-                  'h-[24px] px-2.5 rounded-[4px] text-[11px] font-medium flex items-center gap-1.5 transition-colors',
-                  stateFilter === pill.id
-                    ? 'bg-primary/15 text-primary'
-                    : 'text-foreground/80 hover:text-foreground hover:bg-foreground/5',
-                )}
-              >
-                {pill.label}
-                <span
-                  className={cn(
-                    'font-mono text-[10px] tabular-nums',
-                    stateFilter === pill.id ? 'text-primary/80' : 'text-muted-foreground/70',
-                  )}
-                >
-                  {pill.count}
-                </span>
-              </button>
-            ))}
-          </div>
+          </InputGroup>
+          <FilterTabs
+            aria-label="Filter tokens by state"
+            value={stateFilter}
+            onValueChange={(next) => {
+              setStateFilter(next);
+              setPage(1);
+            }}
+            options={stateTabs}
+          />
           <div className="flex-1" />
           {sources.length > 0 && (
             <Button
               variant="outline"
               size="sm"
-              className="h-7 gap-1.5 text-[11.5px]"
+              className="h-8 gap-1.5 text-[12px]"
               onClick={() => setSnippetsOpen(true)}
               data-testid="open-send-snippets"
             >
@@ -995,7 +992,7 @@ export function IngestTokensPanel() {
             </Button>
           )}
           {canManage && !undelivered && (
-            <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={() => setIssue({})}>
+            <Button size="sm" className="h-8 gap-1.5 text-[12px]" onClick={() => setIssue({})}>
               <Plus className="w-3 h-3" strokeWidth={1.5} /> New token
             </Button>
           )}
@@ -1008,9 +1005,9 @@ export function IngestTokensPanel() {
           className="overflow-x-auto focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
         >
           <table className="w-full text-[12px]">
-            <thead className="sticky top-0 bg-card">
-              <tr className="h-7 border-b border-border text-left text-[11px] font-medium text-muted-foreground">
-                <th scope="col" className="px-3 font-medium">Name</th>
+            <thead>
+              <tr className="h-8 border-b border-border text-left text-[11.5px] text-muted-foreground">
+                <th scope="col" className="pl-0 pr-3 font-medium">Name</th>
                 <th scope="col" className="px-3 font-medium">Source</th>
                 <th scope="col" className="px-3 font-medium">Prefix</th>
                 <th scope="col" className="px-3 font-medium">State</th>
@@ -1020,30 +1017,30 @@ export function IngestTokensPanel() {
                 <th scope="col" className="px-3 w-36" aria-label="Actions" />
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-border/60">
               {showInstallRow && (
-                <tr className="h-8 border-b border-border bg-muted/15" data-testid="install-token-row">
-                  <td className="px-3 text-foreground">{installToken.name}</td>
+                <tr className="h-9 transition-colors hover:bg-card/50" data-testid="install-token-row">
+                  <td className="pl-0 pr-3 text-[12.5px] font-medium text-foreground">{installToken.name}</td>
                   <td className="px-3">
                     {installLegacy ? (
-                      <span className="font-mono text-[10.5px] text-warning">X-Source-Type (multiplex)</span>
+                      <span className="font-mono text-[11px] text-warning">X-Source-Type (multiplex)</span>
                     ) : (
                       <SourceCell name={installToken.source_name} routeKey={installToken.route_key} />
                     )}
                   </td>
-                  <td className="px-3 font-mono text-[10.5px] text-muted-foreground">VECTOR_AUTH_TOKEN</td>
+                  <td className="px-3 font-mono text-[11px] text-muted-foreground">VECTOR_AUTH_TOKEN</td>
                   <td className="px-3">
-                    <StateBadge state={installToken.state === 'active' ? 'enabled' : installToken.state.replace(/_/g, ' ')} />
+                    <TokenState state={installToken.state === 'active' ? 'enabled' : installToken.state.replace(/_/g, ' ')} />
                   </td>
-                  <td className="px-3 text-right font-mono text-[10.5px] text-muted-foreground">—</td>
-                  <td className="px-3 font-mono text-[10.5px] text-muted-foreground">—</td>
-                  <td className="px-3 font-mono text-[10.5px] text-muted-foreground">install</td>
+                  <td className="px-3 text-right font-mono text-[11px] text-muted-foreground">-</td>
+                  <td className="px-3 font-mono text-[11px] text-muted-foreground">-</td>
+                  <td className="px-3 text-[11px] text-muted-foreground">install</td>
                   <td className="px-3 text-right whitespace-nowrap">
                     {canManage && !installPublic && (installUnbound || installLegacy) && (
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-warning"
+                        className="h-7 px-2 text-[11.5px] text-warning"
                         onClick={() => setBindTarget({ kind: 'install' })}
                       >
                         Bind
@@ -1053,7 +1050,7 @@ export function IngestTokensPanel() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px]"
+                        className="h-7 px-2 text-[11.5px]"
                         disabled={install.isPending}
                         onClick={() => setInstallConfirm(!installToken.enabled)}
                       >
@@ -1064,37 +1061,41 @@ export function IngestTokensPanel() {
                 </tr>
               )}
               {pagedTokens.map((token) => (
-                <tr key={token.credential_id} className="h-8 border-b border-border last:border-b-0 hover:bg-muted/25 transition-colors" data-testid="ingest-token-row">
-                  <td className={cn('px-3', token.state === 'revoked' ? 'text-muted-foreground' : 'text-foreground')}>
+                <tr key={token.credential_id} className="h-9 transition-colors hover:bg-card/50" data-testid="ingest-token-row">
+                  <td className={cn('pl-0 pr-3', token.state === 'revoked' ? 'text-muted-foreground' : 'text-foreground')}>
                     <span className="inline-flex items-center gap-1.5">
-                      <span>{token.name}</span>
+                      <span className="text-[12.5px] font-medium">{token.name}</span>
                       <IngestModeBadge mode={token.ingest_mode} />
                     </span>
                   </td>
                   <td className="px-3">
                     {token.state === 'revoked' ? (
-                      <span className="font-mono text-[10.5px] text-muted-foreground">{token.route_key ?? '—'}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground">{token.route_key ?? '-'}</span>
                     ) : (
-                      <SourceCell name={token.source_name} routeKey={token.route_key} />
+                      <SourceCell
+                        name={token.source_name}
+                        routeKey={token.route_key}
+                        tokenName={token.name}
+                      />
                     )}
                   </td>
-                  <td className="px-3 font-mono text-[10.5px]">{token.token_prefix}…</td>
+                  <td className="px-3 font-mono text-[11px]">{token.token_prefix}…</td>
                   <td className="px-3">
-                    <StateBadge state={token.state} />
+                    <TokenState state={token.state} />
                   </td>
-                  <td className="px-3 text-right font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                  <td className="px-3 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
                     {(token.request_count ?? 0).toLocaleString('en-US')}
                   </td>
-                  <td className="px-3 font-mono text-[10.5px] text-muted-foreground">
+                  <td className="px-3 font-mono text-[11px] text-muted-foreground">
                     {token.state === 'revoked' ? `revoked ${shortTime(token.revoked_at)}` : shortTime(token.last_used_at)}
                   </td>
-                  <td className="px-3 font-mono text-[10.5px] text-muted-foreground">{shortTime(token.created_at)}</td>
+                  <td className="px-3 font-mono text-[11px] text-muted-foreground">{shortTime(token.created_at)}</td>
                   <td className="px-3 text-right whitespace-nowrap">
                     {canManage && token.state === 'unbound' && (
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-warning"
+                        className="h-7 px-2 text-[11.5px] text-warning"
                         onClick={() => setBindTarget({ kind: 'token', token })}
                       >
                         Bind
@@ -1104,7 +1105,7 @@ export function IngestTokensPanel() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px]"
+                        className="h-7 px-2 text-[11.5px]"
                         disabled={rotate.isPending}
                         onClick={() => setRotateTarget(token)}
                       >
@@ -1115,7 +1116,7 @@ export function IngestTokensPanel() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-destructive hover:text-destructive"
+                        className="h-7 px-2 text-[11.5px] text-destructive hover:text-destructive"
                         onClick={() => setRevokeTarget(token)}
                       >
                         Revoke
@@ -1126,7 +1127,7 @@ export function IngestTokensPanel() {
               ))}
               {!showInstallRow && pagedTokens.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-3 py-6 text-center text-[12px] text-muted-foreground">
+                  <td colSpan={8} className="py-6 text-[12px] text-muted-foreground">
                     {tokens.length === 0 ? (
                       'No named tokens yet. Issue one per sender and source so each can be revoked on its own.'
                     ) : (
@@ -1154,10 +1155,10 @@ export function IngestTokensPanel() {
 
         {filteredTokens.length > 0 && (
           <div
-            className="flex items-center justify-between gap-3 border-t border-border px-3 py-2 text-[11px] text-muted-foreground flex-wrap"
+            className="flex items-center gap-x-4 gap-y-2 border-t border-border pt-3 text-[11px] text-muted-foreground flex-wrap"
             data-testid="ingest-tokens-pagination"
           >
-            <span className="font-mono tabular-nums">
+            <span className="tabular-nums">
               Showing {showingFrom}–{showingTo} of {filteredTokens.length} named token{filteredTokens.length === 1 ? '' : 's'}
             </span>
             <div className="flex items-center gap-2">
@@ -1171,12 +1172,12 @@ export function IngestTokensPanel() {
                       setPage(1);
                     }}
                   >
-                    <SelectTrigger className="h-6 w-[64px] px-2 text-[11px] font-mono bg-background" aria-label="Rows per page">
+                    <SelectTrigger className="h-7 w-[64px] px-2 text-[11px]" aria-label="Rows per page">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {TOKEN_PAGE_SIZES.map((n) => (
-                        <SelectItem key={n} value={String(n)} className="text-[11px] font-mono">
+                        <SelectItem key={n} value={String(n)} className="font-mono">
                           {n}
                         </SelectItem>
                       ))}
@@ -1190,21 +1191,21 @@ export function IngestTokensPanel() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-6 px-2 text-[11px] gap-0.5"
+                    className="h-7 px-2 text-[11px] gap-0.5"
                     disabled={safePage <= 1}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                     data-testid="tokens-page-prev"
                   >
                     <ChevronLeft className="w-3 h-3" /> Prev
                   </Button>
-                  <span className="font-mono tabular-nums px-1.5 text-foreground" data-testid="tokens-page-indicator">
+                  <span className="tabular-nums px-1.5 text-foreground" data-testid="tokens-page-indicator">
                     {safePage} / {totalPages}
                   </span>
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-6 px-2 text-[11px] gap-0.5"
+                    className="h-7 px-2 text-[11px] gap-0.5"
                     disabled={safePage >= totalPages}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     data-testid="tokens-page-next"
@@ -1324,7 +1325,31 @@ export function IngestTokensPanel() {
           if (revokeTarget) revoke.mutate(revokeTarget.credential_id);
           setRevokeTarget(null);
         }}
-      />
+      >
+        {revokeTarget && (revokeTarget.route_key || revokeTarget.source_name) ? (
+          <div
+            data-testid="revoke-token-impact"
+            className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2 space-y-1 text-[11.5px]"
+          >
+            <div className="font-medium text-foreground">What stops receiving events</div>
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-muted-foreground">
+              {revokeTarget.source_name && (
+                <span className="text-foreground">{revokeTarget.source_name}</span>
+              )}
+              {revokeTarget.route_key && (
+                <span className="font-mono text-[11px] text-foreground/80">
+                  {revokeTarget.route_key}
+                </span>
+              )}
+              {(revokeTarget.request_count ?? 0) > 0 && (
+                <span className="font-mono text-[10.5px] tabular-nums">
+                  ({(revokeTarget.request_count ?? 0).toLocaleString('en-US')} requests recorded)
+                </span>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={installConfirm !== null}

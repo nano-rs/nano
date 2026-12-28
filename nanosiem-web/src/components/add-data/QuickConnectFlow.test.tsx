@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   getStatus: vi.fn(),
   search: vi.fn(),
   forgeStatus: vi.fn(),
+  forgeSamples: vi.fn(),
   forgeSynth: vi.fn(),
   forgePromote: vi.fn(),
   getIngestEndpoint: vi.fn(),
@@ -51,6 +52,7 @@ vi.mock('@/lib/api', () => ({
     search: mocks.search,
     parsersForge: {
       status: mocks.forgeStatus,
+      samples: mocks.forgeSamples,
       synth: mocks.forgeSynth,
       promote: mocks.forgePromote,
     },
@@ -347,6 +349,7 @@ describe('QuickConnectFlow', () => {
         promote: false,
         provider: 'offline',
       }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
 
     // Stage 2: resolve pivt synthesis -> upgrades preview & auto-promotes
@@ -359,6 +362,7 @@ describe('QuickConnectFlow', () => {
           log_source_id: 'lsrc_quick1',
           promote: false,
         }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       ),
     );
     await waitFor(() =>
@@ -448,6 +452,7 @@ describe('QuickConnectFlow', () => {
           log_source_id: 'lsrc_quick1',
           promote: false,
         }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       ),
     );
 
@@ -614,6 +619,7 @@ describe('QuickConnectFlow', () => {
           log_source_id: 'lsrc_quick1',
           promote: false,
         }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       ),
     );
   });
@@ -690,6 +696,7 @@ describe('QuickConnectFlow', () => {
     await waitFor(() =>
       expect(mocks.forgeSynth).toHaveBeenCalledWith(
         expect.objectContaining({ promote: false, source_hint: 'acme_fw', log_source_id: 'lsrc_quick1' }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       ),
     );
     expect(mocks.forgePromote).not.toHaveBeenCalled();
@@ -753,6 +760,7 @@ describe('QuickConnectFlow', () => {
         promote: false,
         provider: 'offline',
       }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     // Stage 2: attempts live pivt upgrade (which fails) and keeps the Stage 1 draft
     expect(mocks.forgeSynth).toHaveBeenNthCalledWith(
@@ -761,13 +769,14 @@ describe('QuickConnectFlow', () => {
         samples: ['{"appliance":"ZORG-VPN-9000","client_ipv4":"198.51.100.10"}'],
         promote: false,
       }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(mocks.forgePromote).not.toHaveBeenCalled();
 
     const fallbackNotice = await screen.findByTestId('quick-ai-fallback-notice');
     expect(fallbackNotice.textContent).toContain('pivt synthesis error');
     expect(fallbackNotice.textContent).toContain('Connection refused');
-    expect(fallbackNotice.textContent).toContain('keeping deterministic offline draft');
+    expect(fallbackNotice.textContent).toContain('Keeping deterministic offline draft');
     expect(screen.getByTestId('quick-deterministic-badge').textContent).toContain(
       'Deterministic draft (no AI)',
     );
@@ -937,7 +946,7 @@ describe('QuickConnectFlow', () => {
     );
     expect(mocks.forgeSynth).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('quick-verification-strip').textContent).toContain('96.4%');
-    expect(screen.getByTestId('quick-ai-fallback-notice').textContent).toContain('skipped automatic pivt LLM run');
+    expect(screen.getByTestId('quick-ai-fallback-notice').textContent).toContain('Skipped automatic pivt run');
 
     // User clicks optional "Refine with pivt" -> upgrades and promotes gen 17 (99.2%).
     fireEvent.click(screen.getByTestId('quick-refine-pivt-btn'));
@@ -1017,6 +1026,7 @@ describe('QuickConnectFlow', () => {
           '<132>1 2026-11-28T23:21:21Z fw-edge-01 CheckPoint 24182 - [action:"Drop"; src:"198.51.100.77"; dst:"203.0.113.14"]',
         ],
       }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -1056,5 +1066,165 @@ describe('QuickConnectFlow', () => {
     expect(btn.disabled).toBe(true);
     fireEvent.click(btn);
     expect(mocks.createLogSource).not.toHaveBeenCalled();
+  });
+
+  it('prefers stratified /api/parsers/forge/samples (limit 256) with byte/count bounding, falls back to search on error, and skips on UDM (NAN-6237 / P1-1 / P2-3)', async () => {
+    const nowIso = new Date().toISOString();
+    const receivingStatus = {
+      source_id: 'lsrc_quick1',
+      route_key: 'acme_fw',
+      state: 'receiving_unparsed',
+      deployed: false,
+      lifecycle_status: 'draft',
+      push_capable: true,
+      events_24h: 25,
+      active_tokens: 1,
+      last_seen: nowIso,
+      tokens: [
+        {
+          credential_id: 'cred_q1',
+          name: 'acme_fw-hec',
+          token_prefix: 'nit_SECR',
+          state: 'active',
+          created_at: nowIso,
+          last_used_at: nowIso,
+          revocable: true,
+        },
+      ],
+    };
+    const offlineSynthResp: ForgeSynthResponse = {
+      promoted: false,
+      parser_name: 'acme_fw_ocsf',
+      source_type: 'acme_fw',
+      ocsf_version: '1.10.0',
+      tenant_id: 'default',
+      fingerprint: 'fp:qc:1',
+      backend_used: 'deterministic_offline',
+      rounds_used: 1,
+      generation: null,
+      hotswap_us: 0,
+      diagnostics: [],
+      verification: passingVerification,
+      parser_vrl: '.class_uid = 4001',
+      vrl_code: '.class_uid = 4001',
+      parser_yaml: 'name: acme_fw_ocsf\n',
+    };
+
+    // 1) Stratified 256 fetch + <=1.5 MiB & <=256 & <=128 KiB bounding + skips api.search
+    access.permissions = new Set([
+      'settings:system',
+      'melod:parser',
+      'log_sources:create',
+      'search:execute',
+      'parsers:view',
+    ]);
+    mocks.getStatus.mockResolvedValue(receivingStatus);
+    mocks.forgeStatus.mockResolvedValue(offlineForgeStatus);
+    mocks.forgeSynth.mockResolvedValue(offlineSynthResp);
+    const oversized = `{"huge":"${'X'.repeat(130 * 1024)}"}`;
+    const bigStratified = Array.from(
+      { length: 240 },
+      (_, i) => `{"shape":"qc_${i}","pad":"${'a'.repeat(10 * 1024)}"}`,
+    );
+    mocks.forgeSamples.mockResolvedValueOnce({
+      source_type: 'acme_fw',
+      mode: 'all',
+      source: 'live_catalog',
+      total_shapes_seen: 240,
+      unmatched_shapes_seen: 2,
+      samples: [oversized, ...bigStratified],
+      shapes: [],
+    });
+
+    renderFlow();
+    fireEvent.change(screen.getByLabelText('Log source name'), { target: { value: 'Acme FW' } });
+    fireEvent.click(screen.getByTestId('quick-connect-save-btn'));
+
+    await waitFor(() =>
+      expect(mocks.forgeSamples).toHaveBeenCalledWith(
+        {
+          source_type: 'acme_fw',
+          log_source_id: 'lsrc_quick1',
+          mode: 'all',
+          limit: 256,
+        },
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    );
+    await waitFor(() => expect(mocks.forgeSynth).toHaveBeenCalledTimes(1));
+    const [synthReq] = mocks.forgeSynth.mock.calls[0];
+    expect(synthReq.log_source_id).toBe('lsrc_quick1');
+    expect(synthReq.samples).not.toContain(oversized);
+    expect(synthReq.samples.length).toBeLessThanOrEqual(256);
+    const encoder = new TextEncoder();
+    const totalBytes = synthReq.samples.reduce(
+      (sum: number, s: string) => sum + encoder.encode(s).byteLength,
+      0,
+    );
+    expect(totalBytes).toBeLessThanOrEqual(1536 * 1024);
+    expect(mocks.search).not.toHaveBeenCalled();
+    cleanup();
+
+    // 2) forgeSamples error falls back cleanly to api.search
+    vi.clearAllMocks();
+    mocks.getIngestEndpoint.mockResolvedValue(mockEndpoint);
+    mocks.createLogSource.mockResolvedValue({ id: 'lsrc_quick1' });
+    mocks.createToken.mockResolvedValue({
+      token: 'nit_SECRET_QUICK_TOKEN_1234',
+      credential: receivingStatus.tokens[0],
+    });
+    mocks.getStatus.mockResolvedValue(receivingStatus);
+    mocks.forgeStatus.mockResolvedValue(offlineForgeStatus);
+    mocks.forgeSynth.mockResolvedValue(offlineSynthResp);
+    mocks.forgeSamples.mockRejectedValueOnce(new Error('503 live catalog unavailable'));
+    mocks.search.mockResolvedValueOnce({
+      results: [{ raw_data: '{"from":"quick_search_fallback"}' }],
+    });
+
+    renderFlow();
+    fireEvent.change(screen.getByLabelText('Log source name'), { target: { value: 'Acme FW' } });
+    fireEvent.click(screen.getByTestId('quick-connect-save-btn'));
+
+    await waitFor(() =>
+      expect(mocks.forgeSynth).toHaveBeenCalledWith(
+        expect.objectContaining({
+          samples: ['{"from":"quick_search_fallback"}'],
+          log_source_id: 'lsrc_quick1',
+        }),
+        expect.anything(),
+      ),
+    );
+    expect(mocks.search).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    // 3) Non-OCSF (UDM) schema skips /api/parsers/forge/samples completely (P1-1)
+    vi.clearAllMocks();
+    mocks.getIngestEndpoint.mockResolvedValue(mockEndpoint);
+    mocks.createLogSource.mockResolvedValue({ id: 'lsrc_quick1' });
+    mocks.createToken.mockResolvedValue({
+      token: 'nit_SECRET_QUICK_TOKEN_1234',
+      credential: receivingStatus.tokens[0],
+    });
+    mocks.getStatus.mockResolvedValue(receivingStatus);
+    mocks.forgeStatus.mockResolvedValue(offlineForgeStatus);
+    mocks.forgeSynth.mockResolvedValue(offlineSynthResp);
+    mocks.search.mockResolvedValueOnce({
+      results: [{ raw_data: '{"from":"udm_quick_search"}' }],
+    });
+
+    const udmQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    udmQc.setQueryData(['schema-fields'], { schema: 'udm', fields: [] });
+    render(
+      <QueryClientProvider client={udmQc}>
+        <MemoryRouter>
+          <QuickConnectFlow endpoint={mockEndpoint} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByLabelText('Log source name'), { target: { value: 'Acme FW' } });
+    fireEvent.click(screen.getByTestId('quick-connect-save-btn'));
+
+    await waitFor(() => expect(mocks.search).toHaveBeenCalledTimes(1));
+    expect(mocks.forgeSamples).not.toHaveBeenCalled();
   });
 });

@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use nanosiem_core::crypto::EncryptionService;
-use nanosiem_core::parsers::CredentialRepository;
+use nanosiem_core::credentials::CredentialRepository;
 use nanosiem_core::source_configs::repository::SourceConfigRepository;
 use nanosiem_core::source_configs::types::{RoutingRule, SourceConfiguration};
 

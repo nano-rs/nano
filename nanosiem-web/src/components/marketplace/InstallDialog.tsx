@@ -5,9 +5,8 @@ import { FormSheet } from '@/components/ui/detail-sheet';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
-import { AlertTriangle, Eye, EyeOff, Lock, Download, Layers } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Lock } from 'lucide-react';
 import type {
   MarketplaceCatalogEntry,
   CredentialFieldDef,
@@ -99,7 +98,14 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
       size="md"
       breadcrumb={['Marketplace', 'Install']}
       title={entry.name}
-      icon={<Download className="w-4 h-4 text-primary" strokeWidth={1.75} />}
+      metaFont="sans"
+      meta={
+        <>
+          <span>{humanizeEnum(entry.category)}</span>
+          <span data-testid="install-backend-badge">{backendLabel}</span>
+          {entry.author && <span className="font-mono">{entry.author}</span>}
+        </>
+      }
       description={entry.description}
       submitLabel="Install"
       pending={installing}
@@ -109,37 +115,14 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
       }}
     >
       <div className="space-y-4">
-        <div className="flex gap-2 flex-wrap">
-          <Badge variant="outline" className="rounded-sm font-mono text-[10px] uppercase tracking-[0.12em]">
-            {humanizeEnum(entry.category)}
-          </Badge>
-          <Badge
-            variant="outline"
-            data-testid="install-backend-badge"
-            className={
-              isBulkFeed
-                ? 'rounded-sm font-mono text-[10px] border-primary/40 bg-primary/10 text-primary'
-                : 'rounded-sm font-mono text-[10px] uppercase tracking-[0.12em]'
-            }
-          >
-            {isBulkFeed && <Layers className="w-3 h-3 mr-1" strokeWidth={1.75} />}
-            {backendLabel}
-          </Badge>
-          {entry.author && (
-            <Badge variant="secondary" className="rounded-sm font-mono text-[10px]">
-              {entry.author}
-            </Badge>
-          )}
-        </div>
-
         {/* Declarative BulkFeed options: saved vault connection + optional ip_geo slot replacement */}
         {isBulkFeed && (
-          <div className="space-y-3 rounded-md border border-border/70 bg-foreground/[0.015] p-3">
+          <div className="space-y-3">
             <VaultConnectionSelect
               label="Connection (optional)"
               value={connectionId}
               onChange={setConnectionId}
-              noneLabel="None — enter feed credentials below (or public feed)"
+              noneLabel="None: enter feed credentials below (or public feed)"
               testId="bulk-feed-install-connection-select"
               helpText={
                 connectionId
@@ -149,16 +132,10 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
             />
 
             {bulkFeedSpec?.slot && (
-              <div className="flex items-center gap-2 font-mono text-[10.5px] text-muted-foreground">
-                <span>slot:</span>
-                <span className="rounded-sm border border-border bg-background px-1.5 py-px text-foreground">
-                  {bulkFeedSpec.slot}
-                </span>
+              <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+                <span>Slot <span className="font-mono text-foreground">{bulkFeedSpec.slot}</span></span>
                 {bulkFeedSpec.schedule && (
-                  <>
-                    <span>·</span>
-                    <span>schedule: {bulkFeedSpec.schedule}</span>
-                  </>
+                  <span>Schedule <span className="font-mono text-foreground">{bulkFeedSpec.schedule}</span></span>
                 )}
               </div>
             )}
@@ -167,7 +144,7 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
               <div className="space-y-2">
                 <div
                   data-testid="bulk-feed-replaces-slot-row"
-                  className="flex items-start justify-between gap-3 rounded-md border border-border bg-card px-3 py-2.5"
+                  className="flex items-start gap-4"
                 >
                   <div className="min-w-0 space-y-0.5">
                     <Label
@@ -177,8 +154,8 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
                       Replace default IP geolocation (IPinfo Lite)
                     </Label>
                     <p className="text-[11px] text-muted-foreground leading-snug">
-                      Opt in to route the <code className="font-mono text-[10.5px]">ip_geo</code> enrichment slot to
-                      this feed (<code className="font-mono text-[10.5px]">replaces_slot: &quot;ip_geo&quot;</code>).
+                      Opt in to route the <code className="font-mono text-[11px]">ip_geo</code> enrichment slot to
+                      this feed (<code className="font-mono text-[11px]">replaces_slot: &quot;ip_geo&quot;</code>).
                       Off by default; IPinfo Lite remains active until enabled.
                     </p>
                   </div>
@@ -192,7 +169,7 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
                 {replaceIpGeo && (
                   <div
                     data-testid="bulk-feed-install-ip-geo-warning"
-                    className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+                    className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-2 text-[11px] text-warning"
                   >
                     <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
                     <span>
@@ -208,22 +185,22 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
 
         {needsCredentials && (
           <div className="space-y-3">
-            <div className="flex items-center gap-2 text-[10.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground">
+            <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
               <Lock className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span>
                 {entry.requires_credential === 'required'
                   ? isBulkFeed && connectionId
-                    ? 'Inline credentials (optional — vault connection selected)'
+                    ? 'Inline credentials (optional, vault connection selected)'
                     : 'Credentials required'
                   : 'Credentials optional'}
               </span>
             </div>
             {credentialFields.map((field) => (
               <div key={field.name} className="space-y-1">
-                <Label htmlFor={field.name} className="search-console-section-meta">
+                <Label htmlFor={field.name} className="text-[11px] font-medium text-muted-foreground">
                   {field.label}
                   {field.required && !(isBulkFeed && connectionId) && (
-                    <span className="text-red-500 ml-1">*</span>
+                    <span className="text-destructive ml-1">*</span>
                   )}
                 </Label>
                 <div className="relative">
@@ -233,7 +210,7 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
                     placeholder={field.help || `Enter ${field.label}`}
                     value={credentials[field.name] || ''}
                     onChange={(e) => setCredentials((prev) => ({ ...prev, [field.name]: e.target.value }))}
-                    className="rounded-md border-border/70 bg-background/60 font-mono text-[12px]"
+                    className="h-8 font-mono text-[12px]"
                   />
                   {field.field_type === 'secret' && (
                     <Button
@@ -247,16 +224,16 @@ export function InstallDialog({ entry, open, onOpenChange, onInstall }: InstallD
                     </Button>
                   )}
                 </div>
-                {field.help && <p className="text-xs text-muted-foreground">{field.help}</p>}
+                {field.help && <p className="text-[11px] text-muted-foreground">{field.help}</p>}
               </div>
             ))}
           </div>
         )}
 
         {entry.allowed_domains.length > 0 && (
-          <div className="text-xs text-muted-foreground font-mono">
-            <span className="search-console-section-meta">Network access:</span>{' '}
-            {entry.allowed_domains.join(', ')}
+          <div className="text-[11px] text-muted-foreground">
+            Network access:{' '}
+            <span className="font-mono">{entry.allowed_domains.join(', ')}</span>
           </div>
         )}
       </div>

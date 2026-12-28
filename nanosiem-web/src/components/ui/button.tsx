@@ -44,6 +44,16 @@ const buttonVariants = cva(
         sm: 'h-8 rounded-md px-3 text-xs',
         lg: 'h-10 rounded-md px-8',
         icon: 'h-8 w-8',
+        // Dense toolbar sizes (NAN-6262). `default`, `sm` and `icon` are all
+        // 32px, so 24px and 28px controls used to be hand-rolled.
+        xs: 'h-6 gap-1 px-2 text-[11px]',
+        'icon-xs': 'h-6 w-6',
+        compact: 'h-7 px-2.5 text-[11.5px]',
+        'icon-compact': 'h-7 w-7',
+        // For links inside text, with `variant="link"`: takes the size of the
+        // text around it and adds no height or padding.
+        inline:
+          'h-auto justify-start gap-1 whitespace-normal rounded-sm p-0 text-left text-[length:inherit] font-normal leading-[inherit]',
       },
     },
     defaultVariants: {

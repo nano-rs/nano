@@ -4,6 +4,7 @@ import { Plus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { canonicalInput } from '@/lib/pipeline-model';
 import type { PipelineLaneInput } from '@/lib/pipeline-types';
 
@@ -108,9 +109,9 @@ function RouteBranch({
     }
   };
   return (
-    <div className="space-y-2 border border-border p-2" data-testid={`route-branch-${n}`}>
+    <div className="space-y-2 border-t border-border/60 pt-2" data-testid={`route-branch-${n}`}>
       <div className="flex items-center gap-2">
-        <span className="font-mono text-[10.5px] text-muted-foreground">{n}</span>
+        <span className="font-mono text-[11px] text-muted-foreground">{n}</span>
         <Input
           aria-label={`Branch ${n} label`}
           className="h-7 flex-1 font-mono text-[11.5px]"
@@ -118,16 +119,15 @@ function RouteBranch({
           value={String(route.label ?? '')}
           onChange={(event) => onChange({ ...route, label: event.target.value })}
         />
-        <select
-          aria-label={`Branch ${n} condition`}
-          className="h-7 rounded-md border border-border bg-input px-2 text-[11.5px]"
-          disabled={disabled}
-          value={byInput ? 'input' : 'expression'}
-          onChange={(event) => setMode(event.target.value)}
-        >
-          <option value="expression">Expression</option>
-          <option value="input">Input is</option>
-        </select>
+        <Select value={byInput ? 'input' : 'expression'} disabled={disabled} onValueChange={setMode}>
+          <SelectTrigger aria-label={`Branch ${n} condition`} className="h-7 w-[120px] shrink-0 px-2 text-[11.5px]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="expression">Expression</SelectItem>
+            <SelectItem value="input">Input is</SelectItem>
+          </SelectContent>
+        </Select>
         <label className="flex items-center gap-1 text-[11px] text-muted-foreground">
           <Checkbox
             aria-label={`Branch ${n} drop`}
@@ -155,7 +155,7 @@ function RouteBranch({
       ) : (
         <div className="space-y-1">
           {options.length === 0 && (
-            <p className="text-[10.5px] text-muted-foreground">No inputs are listed for this lane yet. Add an input id below.</p>
+            <p className="text-[11px] text-muted-foreground">No inputs are listed for this lane yet. Add an input id below.</p>
           )}
           {options.map((input) => (
             <label key={input.id} className="flex items-center gap-2 text-[11.5px]">
@@ -165,9 +165,9 @@ function RouteBranch({
                 disabled={disabled}
                 onCheckedChange={(checked) => setInputs(checked === true ? [...selected, input.id] : selected.filter((id) => id !== input.id))}
               />
-              <span className="w-9 font-mono text-[10.5px] text-muted-foreground">{KIND_LABEL[input.kind]}</span>
+              <span className="w-9 font-mono text-[11px] text-muted-foreground">{KIND_LABEL[input.kind]}</span>
               <span className="min-w-0 truncate">{input.label}</span>
-              <span className="ml-auto truncate font-mono text-[10.5px] text-muted-foreground">{input.id}</span>
+              <span className="ml-auto truncate font-mono text-[11px] text-muted-foreground">{input.id}</span>
             </label>
           ))}
           <div className="flex items-center gap-2">
@@ -182,8 +182,8 @@ function RouteBranch({
             />
             <Button variant="outline" className="h-7 text-[11.5px]" disabled={disabled || !manual.trim()} onClick={addManual}>Add input</Button>
           </div>
-          {manualError && <span role="alert" className="block text-[10.5px] text-destructive">{manualError}</span>}
-          {selected.length === 0 && <span className="block text-[10.5px] text-destructive">Choose at least one input.</span>}
+          {manualError && <span role="alert" className="block text-[11px] text-destructive">{manualError}</span>}
+          {selected.length === 0 && <span className="block text-[11px] text-destructive">Choose at least one input.</span>}
         </div>
       )}
     </div>

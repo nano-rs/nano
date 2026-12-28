@@ -30,6 +30,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { SuggestionInput } from '@/components/ui/suggestion-input';
 import { useToast } from '@/hooks/use-toast';
 import { toSnakeCase } from '@/lib/detection-metadata';
 import { cn } from '@/lib/utils';
@@ -874,7 +875,7 @@ export function BaselineDefinitionFormSheet({
     thresholdsSummary,
   ]
     .filter(Boolean)
-    .join(' · ');
+    .join(', ');
 
   const plainPreview = useMemo(() => buildPlainPreview(form), [form]);
 
@@ -1298,8 +1299,7 @@ export function BaselineDefinitionFormSheet({
                                 {WHERE_OP_OPTIONS.map((opt) => (
                                   <SelectItem
                                     key={opt.value}
-                                    value={opt.value}
-                                    className="font-mono text-[11px]"
+                                    value={opt.value} className="font-mono"
                                   >
                                     {opt.label}
                                   </SelectItem>
@@ -1362,20 +1362,15 @@ export function BaselineDefinitionFormSheet({
                     <FieldLabel htmlFor="def-subject-kind" hint="optional">
                       Subject kind
                     </FieldLabel>
-                    <input
+                    <SuggestionInput
                       id="def-subject-kind"
-                      list="baseline-subject-kinds"
-                      type="text"
                       value={form.subjectKind}
-                      onChange={(e) => updateField('subjectKind', e.target.value)}
+                      onValueChange={(v) => updateField('subjectKind', v)}
+                      options={SUBJECT_KIND_SUGGESTIONS}
                       placeholder="user"
                       className={MONO_INPUT_CLS}
+                      optionClassName="font-mono text-[11.5px]"
                     />
-                    <datalist id="baseline-subject-kinds">
-                      {SUBJECT_KIND_SUGGESTIONS.map((kind) => (
-                        <option key={kind} value={kind} />
-                      ))}
-                    </datalist>
                   </div>
 
                   <div>
@@ -1396,8 +1391,7 @@ export function BaselineDefinitionFormSheet({
                         {NORMALIZER_OPTIONS.map((opt) => (
                           <SelectItem
                             key={opt.value}
-                            value={opt.value}
-                            className="font-mono text-[11.5px]"
+                            value={opt.value} className="font-mono"
                           >
                             {opt.label}
                           </SelectItem>
@@ -1440,8 +1434,7 @@ export function BaselineDefinitionFormSheet({
                             {NORMALIZER_OPTIONS.map((opt) => (
                               <SelectItem
                                 key={opt.value}
-                                value={opt.value}
-                                className="font-mono text-[11.5px]"
+                                value={opt.value} className="font-mono"
                               >
                                 {opt.label}
                               </SelectItem>

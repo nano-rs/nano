@@ -75,7 +75,7 @@ export function FilterSelect<T extends string>({ label, value, options, onChange
           <DropdownMenuItem
             key={o.id}
             onSelect={() => onChange(o.id)}
-            className={cn('text-[11.5px]', value === o.id && 'bg-foreground/5')}
+            className={cn('', value === o.id && 'bg-foreground/5')}
           >
             {o.label}
           </DropdownMenuItem>

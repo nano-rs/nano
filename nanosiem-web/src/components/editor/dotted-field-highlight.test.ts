@@ -57,6 +57,86 @@ describe('rule editor (detection-language) multi-line', () => {
       'actor.user.name',
     ]);
   });
+
+  it('highlights YAML block-scalar descriptions cleanly as strings without keyword confetti', () => {
+    const def = detectionLanguageDefinition;
+    const state = def.startState();
+    const lines = [
+      '---',
+      'title: agent_auth_burst',
+      'description: |-',
+      '  High burst of 200 responses from low prevalence IP.',
+      '',
+      '  Agent detection written by hunt Auth Hunt. Live only: it never alerts.',
+      'author: "hunt:auth"',
+      'severity: high',
+      '---',
+      'metadata.log_source="edge"',
+    ];
+    const perLine: Pair[][] = [];
+    for (const line of lines) {
+      const stream = new StringStream(line, 2, 2);
+      const tokens: Pair[] = [];
+      while (!stream.eol()) {
+        const style = def.token(stream, state);
+        if (stream.current().trim()) tokens.push([stream.current(), style]);
+        stream.start = stream.pos;
+      }
+      perLine.push(tokens);
+    }
+    // Header line: `description:` propertyName, `|-` meta
+    expect(perLine[2]).toEqual([
+      ['description:', 'propertyName'],
+      ['|-', 'meta'],
+    ]);
+    // Indented prose lines are uniform `'string'` tokens (no random atom/number highlights)
+    expect(perLine[3]).toEqual([['  High burst of 200 responses from low prevalence IP.', 'string']]);
+    expect(perLine[4]).toEqual([]);
+    expect(perLine[5]).toEqual([['  Agent detection written by hunt Auth Hunt. Live only: it never alerts.', 'string']]);
+    // Following top-level keys resume normal YAML tokenization
+    expect(perLine[6]).toEqual([
+      ['author:', 'propertyName'],
+      ['"hunt:auth"', 'string'],
+    ]);
+    expect(perLine[7]).toEqual([
+      ['severity:', 'propertyName'],
+      ['high', 'atom'],
+    ]);
+    // Query body still highlights OCSF dotted fields
+    expect(perLine[9][0]).toEqual(['metadata.log_source', 'special(propertyName)']);
+  });
+
+  it('handles trailing spaces on --- delimiters and requires space before # on block scalar headers', () => {
+    const def = detectionLanguageDefinition;
+    const state = def.startState();
+    const lines = [
+      '---   ',
+      'description: |- # 9 lines comment',
+      '  Indented body',
+      'author: |-#not-a-header',
+      '---  ',
+      'metadata.log_source="edge"',
+    ];
+    const perLine: Pair[][] = [];
+    for (const line of lines) {
+      const stream = new StringStream(line, 2, 2);
+      const tokens: Pair[] = [];
+      while (!stream.eol()) {
+        const style = def.token(stream, state);
+        if (stream.current().trim()) tokens.push([stream.current(), style]);
+        stream.start = stream.pos;
+      }
+      perLine.push(tokens);
+    }
+    expect(perLine[0]).toEqual([['---   ', 'meta']]);
+    expect(perLine[1][0]).toEqual(['description:', 'propertyName']);
+    expect(perLine[1][1]).toEqual(['|-', 'meta']);
+    expect(perLine[2]).toEqual([['  Indented body', 'string']]);
+    // `|-#not-a-header` lacks whitespace before `#`, so it must NOT be treated as a block header.
+    expect(perLine[3].some(([, s]) => s === 'meta')).toBe(false);
+    expect(perLine[4]).toEqual([['---  ', 'meta']]);
+    expect(perLine[5][0]).toEqual(['metadata.log_source', 'special(propertyName)']);
+  });
 });
 
 describe.each(highlighters)('$name', ({ field, tokenize }) => {

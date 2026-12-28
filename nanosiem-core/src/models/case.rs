@@ -347,6 +347,25 @@ pub struct Case {
     // SLA tracking timestamps
     pub first_response_at: Option<DateTime<Utc>>,
     pub triage_completed_at: Option<DateTime<Utc>>,
+    /// Timestamp when SLA clocks were paused upon entering `pending` (NAN-6155).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub sla_paused_at: Option<DateTime<Utc>>,
+    /// Accumulated completed Pending pause duration in seconds (NAN-6155).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub sla_paused_seconds: i64,
+    /// Accumulated Pending pause seconds snapshotted when `first_response_at`
+    /// stopped the TTR clock (NAN-6155 P1-7).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub sla_ttr_paused_seconds: i64,
+    /// Transactional watermark up to which `sla_paused_seconds` is authoritative
+    /// (NAN-6155 R8-02). Transitions strictly after this timestamp from N-1
+    /// writers are recovered without inflating already-accounted intervals.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub sla_paused_accounted_at: Option<DateTime<Utc>>,
 
     // Visibility and ownership
     pub visibility: String,
@@ -418,6 +437,10 @@ pub struct CaseWithDetails {
     pub updated_at: DateTime<Utc>,
     pub first_activity_at: Option<DateTime<Utc>>,
     pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub closed_at: Option<DateTime<Utc>>,
     // Visibility and ownership
     pub visibility: String,
     #[serde(default, with = "typeid::user::opt")]
@@ -428,9 +451,21 @@ pub struct CaseWithDetails {
     pub shared_groups: Vec<SharedGroup>,
     #[serde(default)]
     pub is_creator: bool,
-    // SLA tracking timestamps
+    // SLA tracking timestamps & pause accounting (NAN-6155 / NAN-6156)
     pub first_response_at: Option<DateTime<Utc>>,
     pub triage_completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sla_paused_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sla_paused_seconds: i64,
+    #[serde(default)]
+    pub sla_ttr_paused_seconds: i64,
+    #[serde(default)]
+    pub sla_paused_accounted_at: Option<DateTime<Utc>>,
+    /// Effective SLA tier resolved from the assigned Queue's `default_sla_tier`
+    /// when configured, falling back to `severity`.
+    #[serde(default)]
+    pub sla_effective_tier: Option<String>,
     // Computed fields
     pub alert_count: i64,
     /// NAN-5577: events carried by this case's `hunt_finding` alerts (each
@@ -508,12 +543,26 @@ pub struct CaseWithDetailsRow {
     pub updated_at: DateTime<Utc>,
     pub first_activity_at: Option<DateTime<Utc>>,
     pub last_activity_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub resolved_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub closed_at: Option<DateTime<Utc>>,
     pub visibility: String,
     pub created_by: Option<Uuid>,
     pub creator_name: Option<String>,
-    // SLA tracking timestamps
+    // SLA tracking timestamps & pause accounting (NAN-6155 / NAN-6156)
     pub first_response_at: Option<DateTime<Utc>>,
     pub triage_completed_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub sla_paused_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub sla_paused_seconds: i64,
+    #[sqlx(default)]
+    pub sla_ttr_paused_seconds: i64,
+    #[sqlx(default)]
+    pub sla_paused_accounted_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub queue_default_sla_tier: Option<String>,
     pub alert_count: i64,
     /// NAN-5577: events carried by this case's `hunt_finding` alerts (each
     /// such alert counts once in `alert_count`). The inbox shows

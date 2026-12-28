@@ -122,7 +122,7 @@ impl AppContentApplier {
         tokio::spawn(async move {
             for id in ids {
                 let result = match channel.kind {
-                    Kind::Parsers => nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone())
+                    Kind::Parsers => nanosiem_parsers::parser_repository::ParserRepositoryService::new(state.pool.clone())
                         .sync_repository(id)
                         .await
                         .map(|s| {
@@ -136,7 +136,7 @@ impl AppContentApplier {
                             ))
                         })
                         .map_err(|e| e.to_string()),
-                    Kind::Rules => nanosiem_core::rule_repository::RuleRepositoryService::with_dual_pool(&state.dual_pool)
+                    Kind::Rules => nanosiem_rules::rule_repository::RuleRepositoryService::with_dual_pool(&state.dual_pool)
                         .sync_repository(id)
                         .await
                         .map(|s| {
@@ -157,7 +157,7 @@ impl AppContentApplier {
                     // makes an online channel update land at once.
                     #[cfg(feature = "enterprise")]
                     Kind::Playbooks => {
-                        let service = nanosiem_core::playbook_repository::PlaybookRepositoryService::new(
+                        let service = nanosiem_enterprise::playbook_repository::PlaybookRepositoryService::new(
                             state.pool.clone(),
                             crate::handlers::playbook_repositories::refresh_hooks(&state),
                         );
@@ -291,7 +291,7 @@ impl ContentApplier for AppContentApplier {
                 .iter()
                 .map(|(path, bytes)| (path.clone(), bytes.clone()))
                 .collect();
-            let repo = nanosiem_core::behavior::BaselineDefinitionRepository::new(
+            let repo = nanosiem_behavior::BaselineDefinitionRepository::new(
                 self.state.pool.clone(),
             );
             let default_tenant =

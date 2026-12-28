@@ -9,7 +9,12 @@ import { Extension, Text } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { api } from '@/lib/api';
 import type { ValidateDetectionResult } from '@/lib/api/types';
-import { hasDisallowedDeviationRankReference } from '@/lib/detection-metadata';
+import {
+  findFrontmatterBounds,
+  hasDisallowedDeviationRankReference,
+  parseFrontmatterEntries,
+  type FrontmatterEntry,
+} from '@/lib/detection-metadata';
 
 // Required YAML fields
 const REQUIRED_YAML_FIELDS = ['title', 'description', 'author', 'severity', 'mitre_tactics', 'mitre_techniques'];
@@ -70,28 +75,26 @@ function stripComments(text: string): string {
   return result;
 }
 
+function lastEntryValue(entries: FrontmatterEntry[], key: string): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].key === key) return entries[i].value.trim();
+  }
+  return undefined;
+}
+
 /**
- * Parse YAML section and return field values
+ * Parse YAML section and return field values (including multi-line block scalars).
  */
 function parseYamlSection(doc: Text): Map<string, { value: string; line: number }> {
   const fields = new Map<string, { value: string; line: number }>();
-  const text = doc.toString();
+  const { entries, hasFrontmatter } = parseFrontmatterEntries(doc.toString());
+  if (!hasFrontmatter) return fields;
 
-  const yamlMatch = text.match(/^---\n([\s\S]*?)\n---/);
-  if (!yamlMatch) return fields;
-
-  const yamlLines = yamlMatch[1].split('\n');
-  const lineOffset = 1; // Account for first ---
-
-  for (let i = 0; i < yamlLines.length; i++) {
-    const line = yamlLines[i];
-    const match = line.match(/^(\w+):\s*(.*)$/);
-    if (match) {
-      fields.set(match[1], {
-        value: match[2].trim(),
-        line: lineOffset + i,
-      });
-    }
+  for (const entry of entries) {
+    fields.set(entry.key, {
+      value: entry.value.trim(),
+      line: entry.line,
+    });
   }
 
   return fields;
@@ -192,9 +195,10 @@ function clientSideValidation(doc: Text): Diagnostic[] {
   }
 
   // Check for unbalanced quotes in query section (strip comments first)
-  const yamlEndIndex = text.indexOf('---', text.indexOf('---') + 3);
-  if (yamlEndIndex !== -1) {
-    const querySection = text.substring(yamlEndIndex + 3);
+  const bounds = findFrontmatterBounds(text);
+  if (bounds) {
+    const queryStart = bounds.queryStart;
+    const querySection = text.substring(queryStart);
     // Strip comments before checking balance
     const strippedQuery = stripComments(querySection);
 
@@ -226,7 +230,6 @@ function clientSideValidation(doc: Text): Diagnostic[] {
     }
 
     if (quoteCount % 2 !== 0) {
-      const queryStart = yamlEndIndex + 3;
       diagnostics.push({
         from: queryStart,
         to: queryStart + Math.min(50, querySection.length),
@@ -236,7 +239,6 @@ function clientSideValidation(doc: Text): Diagnostic[] {
     }
 
     if (parenCount !== 0) {
-      const queryStart = yamlEndIndex + 3;
       diagnostics.push({
         from: queryStart,
         to: queryStart + Math.min(50, querySection.length),
@@ -248,7 +250,6 @@ function clientSideValidation(doc: Text): Diagnostic[] {
     const datasetField = yamlFields.get('dataset');
     const datasetValue = datasetField?.value.replace(/^['"]|['"]$/g, '');
     if (datasetValue === 'deviations' && hasDisallowedDeviationRankReference(querySection)) {
-      const queryStart = yamlEndIndex + 3;
       diagnostics.push({
         from: queryStart,
         to: queryStart + Math.min(80, querySection.length),
@@ -265,18 +266,19 @@ function clientSideValidation(doc: Text): Diagnostic[] {
  * Extract query section from document (strips comments for backend validation)
  */
 function extractQuery(text: string): string {
-  const yamlMatch = text.match(/^---\n[\s\S]*?\n---\n([\s\S]*)$/);
-  const query = yamlMatch ? yamlMatch[1] : text;
+  const { query } = parseFrontmatterEntries(text);
   // Strip comments before sending to backend
   return stripComments(query).trim();
 }
 
 /**
- * Extract detection mode from YAML
+ * Extract detection mode from YAML (last key wins, matching parseDetectionMetadata)
  */
 function extractDetectionMode(text: string): string | undefined {
-  const match = text.match(/^detection_mode:\s*(\w+)/m);
-  return match ? match[1] : undefined;
+  const { entries, hasFrontmatter } = parseFrontmatterEntries(text);
+  if (!hasFrontmatter) return undefined;
+  const val = lastEntryValue(entries, 'detection_mode');
+  return val && /^\w+$/.test(val) ? val : undefined;
 }
 
 /**
@@ -285,10 +287,10 @@ function extractDetectionMode(text: string): string | undefined {
  * `dataset: risk` rule's `score_24h` is not reported as an unknown log field.
  */
 export function extractDataset(text: string): string | undefined {
-  const yaml = text.match(/^---\n([\s\S]*?)\n---\n/);
-  if (!yaml) return undefined;
-  const match = yaml[1].match(/^dataset:\s*['"]?(\w+)['"]?\s*$/m);
-  return match ? match[1] : undefined;
+  const { entries, hasFrontmatter } = parseFrontmatterEntries(text);
+  if (!hasFrontmatter) return undefined;
+  const val = lastEntryValue(entries, 'dataset');
+  return val && /^\w+$/.test(val) ? val : undefined;
 }
 
 // Store for backend validation results
@@ -377,8 +379,8 @@ async function backendValidation(view: EditorView): Promise<Diagnostic[]> {
 
     // Find query section start
     const text = view.state.doc.toString();
-    const yamlEndIndex = text.indexOf('---', text.indexOf('---') + 3);
-    const queryStart = yamlEndIndex !== -1 ? yamlEndIndex + 4 : 0;
+    const bounds = findFrontmatterBounds(text);
+    const queryStart = bounds ? bounds.queryStart : 0;
 
     return [{
       from: queryStart,
@@ -397,8 +399,8 @@ function mapBackendResultToDiagnostics(view: EditorView, result: ValidateDetecti
   const text = view.state.doc.toString();
 
   // Find query section start
-  const yamlEndIndex = text.indexOf('---', text.indexOf('---') + 3);
-  const queryStart = yamlEndIndex !== -1 ? yamlEndIndex + 4 : 0;
+  const bounds = findFrontmatterBounds(text);
+  const queryStart = bounds ? bounds.queryStart : 0;
   const queryEnd = text.length;
 
   // Ensure errors is an array (backend might return null/undefined/string)
@@ -601,10 +603,10 @@ export function buildValidationState(result: ValidateDetectionResult, doc?: Text
   let frontmatterErrors: string[] = [];
   if (doc) {
     const text = doc.toString();
-    const yamlEnd = text.startsWith('---') ? text.indexOf('---', 3) : -1;
-    if (yamlEnd !== -1) {
+    const bounds = findFrontmatterBounds(text);
+    if (bounds) {
       frontmatterErrors = clientSideValidation(doc)
-        .filter((d) => d.severity === 'error' && d.from < yamlEnd)
+        .filter((d) => d.severity === 'error' && d.from < bounds.closeStart)
         .map((d) => d.message);
     }
   }

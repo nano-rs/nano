@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, Bot, Check, ChevronDown, Cloud, Database, Plug, RefreshCw, Search as SearchIcon, Shield, Star, Users, X as XIcon, Box, FileDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -10,6 +10,13 @@ import { cn } from '@/lib/utils';
 import { isFirstPartyRepo } from '@/lib/api/marketplace-inventory';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Term } from '@/components/ui/term';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { SectionLabel } from '@/components/ui/section-label';
+import { Stat, StatStrip } from '@/components/ui/stat-strip';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import { Kbd } from '@/components/ui/kbd';
+import { Empty } from '@/components/ui/empty';
 
 export type CategoryFilter = 'all' | 'data' | 'agent' | 'identity' | 'collector';
 
@@ -90,14 +97,13 @@ export function openPlatformFeedsImport(): boolean {
 }
 
 interface MarketplacePageShellProps<Filter extends string> {
-  totalCount: number;
   repos: EnrichmentMarketplaceRepo[];
   airGap: boolean;
   onImportBundle?: () => void;
   headerActions?: React.ReactNode;
   statsStrip: React.ReactNode;
   coverage?: React.ReactNode;
-  chips: { id: Filter; label: string; icon: React.ComponentType<{ className?: string }>; count: number }[];
+  chips: { id: Filter; label: string; count: number }[];
   categoryFilter: Filter;
   setCategoryFilter: (value: Filter) => void;
   searchQuery: string;
@@ -111,9 +117,9 @@ interface MarketplacePageShellProps<Filter extends string> {
 }
 
 export function MarketplacePageShell<Filter extends string>({
-  totalCount, repos, airGap, onImportBundle, headerActions, statsStrip, coverage, chips,
+  repos, airGap, onImportBundle, headerActions, statsStrip, coverage, chips,
   categoryFilter, setCategoryFilter, searchQuery, setSearchQuery, installedOnly,
-  toggleInstalledOnly, toggleLabel = 'installed only', sourcesMenu, children, overlays,
+  toggleInstalledOnly, toggleLabel = 'Installed only', sourcesMenu, children, overlays,
 }: MarketplacePageShellProps<Filter>) {
   const repoCount = repos.length;
   const lastSyncedAt = repos
@@ -145,18 +151,15 @@ export function MarketplacePageShell<Filter extends string>({
   }, []);
 
   return (
-    <div className="flex flex-col px-6 pt-5 pb-6">
+    <div className="flex w-full flex-col px-6 pt-5 pb-6">
       {/* Header */}
       <PageHeader
         title="Marketplace"
         description="Install and manage enrichment providers, threat feeds, identity lookups, and pull collectors."
         meta={
           <MetaRow>
-            <p className="inline-flex items-center whitespace-nowrap">
-              <span className="font-mono tabular-nums text-foreground">{totalCount}</span>{' '}integrations
-            </p>
-            <span className="inline-flex items-center whitespace-nowrap">
-              <span className="font-mono tabular-nums text-foreground">{repoCount}</span>{' '}
+            <span className="whitespace-nowrap tabular-nums">
+              {repoCount}{' '}
               {repoCount === 1 ? 'repository' : 'repositories'}
             </span>
             {repoCount > 0 && (
@@ -164,7 +167,7 @@ export function MarketplacePageShell<Filter extends string>({
             )}
             {lastSyncedAt && (
               <span className="inline-flex items-center whitespace-nowrap">
-                last sync{' '}<span className="font-mono text-foreground">{formatUTCCompact(lastSyncedAt)}</span>
+                Last sync <span className="font-mono text-foreground">{formatUTCCompact(lastSyncedAt)}</span>
               </span>
             )}
           </MetaRow>
@@ -202,52 +205,23 @@ export function MarketplacePageShell<Filter extends string>({
           egress-only). A side-load banner keeps that surface honest without
           repeating the header import button (UI-009). */}
       {airGap && (
-        <div className="mt-4 bg-card border border-border/60 rounded-lg px-4 py-3 flex items-center gap-3 shadow-none">
-          <FileDown className="w-[14px] h-[14px] text-primary shrink-0" />
-          <div className="min-w-0 flex-1">
-            <div className="text-[12.5px] text-foreground font-medium"><Term id="air-gapped">Air-gapped</Term> install</div>
-            <div className="text-[11.5px] text-muted-foreground mt-0.5">
-              Repository sync is off. Import signed <Term id="feed-bundle">feed bundles</Term> using Platform feeds or the import button above.
-            </div>
-          </div>
-        </div>
+        <p className="mt-4 text-[12px] text-muted-foreground">
+          <span className="font-medium text-foreground"><Term id="air-gapped">Air-gapped</Term> install.</span>{' '}
+          Repository sync is off. Import signed <Term id="feed-bundle">feed bundles</Term> using Platform feeds or the import button above.
+        </p>
       )}
 
       {/* Filter bar */}
-      <div className="mt-4 bg-card border border-border/60 rounded-lg p-2.5 flex items-center gap-2 flex-wrap">
+      <div className="mt-5 flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-1.5 flex-wrap">
-          {chips.map(c => {
-            const Icon = c.icon;
-            const active = categoryFilter === c.id;
-            const count = c.count;
-            return (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => setCategoryFilter(c.id)}
-                className={cn(
-                  'inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[12px] transition-colors',
-                  active
-                    ? 'bg-primary/12 border-primary/40 text-primary'
-                    : 'bg-muted/20 border-border/60 text-muted-foreground hover:text-foreground hover:bg-muted/40',
-                )}
-              >
-                <Icon className="w-[12px] h-[12px]" />
-                <span>{c.label}</span>
-                <span
-                  className={cn(
-                    'font-mono text-[10px] tabular-nums px-1 rounded',
-                    active ? 'bg-primary/20 text-primary' : 'bg-muted/40 text-muted-foreground',
-                  )}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
+          <FilterTabs
+            aria-label="Integration type"
+            value={categoryFilter}
+            onValueChange={setCategoryFilter}
+            options={chips.map(c => ({ value: c.id, label: c.label, count: c.count }))}
+          />
         </div>
-        <div className="w-px h-6 bg-border mx-1" />
-        <div className="flex items-center gap-2 flex-1 min-w-[200px] h-8 px-2.5 rounded-md bg-muted/20 border border-border/60 focus-within:border-primary/50">
+        <div className="flex items-center gap-2 min-w-[200px] max-w-[360px] flex-1 h-8 px-2.5 rounded-md border border-border focus-within:border-primary/50">
           <SearchIcon className="w-[13px] h-[13px] text-muted-foreground" />
           <Input
             id="marketplace-search"
@@ -266,22 +240,23 @@ export function MarketplacePageShell<Filter extends string>({
               <XIcon className="w-[11px] h-[11px]" />
             </button>
           )}
+          {!searchQuery && <Kbd title="Press / to search">/</Kbd>}
         </div>
         <button
           type="button"
           onClick={toggleInstalledOnly}
           className={cn(
-            'h-7 px-2.5 rounded-md border text-[11.5px] flex items-center gap-1.5 font-mono transition-colors',
+            'h-8 px-2.5 rounded-md border text-[12px] flex items-center gap-1.5 transition-colors',
             installedOnly
-              ? 'bg-primary/10 border-primary/40 text-primary'
-              : 'bg-muted/20 border-border/60 text-muted-foreground hover:text-foreground',
+              ? 'bg-muted border-border text-foreground'
+              : 'border-border text-muted-foreground hover:text-foreground',
           )}
+          aria-pressed={installedOnly}
         >
-          <Check className="w-[11px] h-[11px]" /> {toggleLabel}
+          {installedOnly && <Check className="w-[11px] h-[11px]" />} {toggleLabel}
         </button>
         {!airGap && (
           <>
-            <div className="w-px h-6 bg-border mx-0.5" />
             {sourcesMenu}
           </>
         )}
@@ -289,15 +264,6 @@ export function MarketplacePageShell<Filter extends string>({
 
       {/* Card grid */}
       {children}
-
-      {/* Footer hint row */}
-      <div className="mt-3 pt-3 border-t border-border/60 flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums">
-        <span className="text-foreground">{repoCadenceLabel(repos)}</span>
-        <span className="mx-2 text-muted-foreground/40">·</span>
-        new integrations install in <span className="text-foreground px-1">~ 8s</span>
-        <span className="flex-1" />
-        <span>/ search</span>
-      </div>
 
       {overlays}
     </div>
@@ -314,33 +280,11 @@ export function countForCategory(cat: CategoryFilter, stats: CatalogStats | null
   return 0;
 }
 
-export function StatsStrip({ stats, tiles }: { stats: CatalogStats; tiles?: { label: string; value: number }[] }) {
-  const cards = [
-    { label: 'Active',   value: stats.installed_count, icon: Box,     tone: 'var(--primary)' },
-    { label: 'Data',     value: stats.data_count,     icon: Database, tone: 'oklch(72% 0.18 28)' },
-    { label: 'Agent',    value: stats.agent_count,    icon: Bot,      tone: 'oklch(80% 0.13 78)' },
-    { label: 'Identity', value: stats.identity_count, icon: Users,    tone: 'oklch(70% 0.16 160)' },
-  ];
+export function StatsStrip({ tiles }: { tiles: { label: string; value: number }[] }) {
   return (
-    <div className="mt-4 grid grid-cols-2 lg:grid-cols-4 gap-3">
-      {cards.map((card, index) => {
-        const c = { ...card, ...tiles?.[index] };
-        const Icon = c.icon;
-        return (
-          <div key={c.label} className="bg-card border border-border/60 rounded-lg px-4 py-3 shadow-none">
-            <div className="flex items-center gap-2 mb-1.5">
-              <Icon className="w-[12px] h-[12px]" style={{ color: c.tone }} />
-              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-                {c.label}
-              </div>
-            </div>
-            <div className="font-semibold tabular-nums text-foreground leading-none" style={{ fontSize: '24px' }}>
-              {c.value}
-            </div>
-          </div>
-        );
-      })}
-    </div>
+    <StatStrip className="mt-4">
+      {tiles.map(tile => <Stat key={tile.label} label={tile.label} value={tile.value} />)}
+    </StatStrip>
   );
 }
 
@@ -363,18 +307,13 @@ function getRepoHealth(repo: EnrichmentMarketplaceRepo, syncingId: string | null
   return Number.isNaN(lastSyncedAt) || Date.now() - lastSyncedAt > staleAfterMs ? 'warn' : 'good';
 }
 
-function repoTone(repo: EnrichmentMarketplaceRepo, syncingId: string | null): string {
-  const health = getRepoHealth(repo, syncingId);
-  if (health === 'danger') return 'var(--color-danger)';
-  if (health === 'warn') return 'var(--color-warn)';
-  return 'var(--color-good)';
-}
+const HEALTH_TONE: Record<RepoHealth, StatusTone> = { good: 'success', warn: 'warning', danger: 'danger' };
 
-function rollupTone(repos: EnrichmentMarketplaceRepo[], syncingId: string | null): string {
+function rollupHealth(repos: EnrichmentMarketplaceRepo[], syncingId: string | null): RepoHealth {
   const health = repos.map(repo => getRepoHealth(repo, syncingId));
-  if (health.includes('danger')) return 'var(--color-danger)';
-  if (health.includes('warn') || repos.length === 0) return 'var(--color-warn)';
-  return 'var(--color-good)';
+  if (health.includes('danger')) return 'danger';
+  if (health.includes('warn') || repos.length === 0) return 'warn';
+  return 'good';
 }
 
 function rollupLabel(repos: EnrichmentMarketplaceRepo[], syncingId: string | null): string {
@@ -389,14 +328,14 @@ function rollupLabel(repos: EnrichmentMarketplaceRepo[], syncingId: string | nul
 
 function repoStatusLabel(repo: EnrichmentMarketplaceRepo, syncingId: string | null): string {
   if (syncingId === repo.id || repo.last_sync_status === 'syncing' || repo.last_sync_status === 'pending') {
-    return 'syncing';
+    return 'Syncing';
   }
-  if (repo.last_sync_status === 'failed') return 'sync failed';
-  if (getRepoHealth(repo, syncingId) === 'warn' && repo.last_synced_at) return 'behind';
+  if (repo.last_sync_status === 'failed') return 'Sync failed';
+  if (getRepoHealth(repo, syncingId) === 'warn' && repo.last_synced_at) return 'Behind';
   if (repo.last_sync_status === 'success' && repo.last_synced_at) {
-    return `synced ${formatUTCCompact(repo.last_synced_at)}`;
+    return `Synced ${formatUTCCompact(repo.last_synced_at)}`;
   }
-  return 'not synced';
+  return 'Not synced';
 }
 
 function repoPurpose(repo: EnrichmentMarketplaceRepo): { kind: string; detail: string } {
@@ -436,10 +375,10 @@ export function repoCadenceLabel(repos: EnrichmentMarketplaceRepo[]): string {
       .map(repo => repo.sync_interval_hours)
       .filter(hours => Number.isFinite(hours) && hours > 0),
   )];
-  if (intervals.length === 0) return 'auto-sync disabled';
-  if (intervals.length > 1) return 'auto-sync by source schedule';
+  if (intervals.length === 0) return 'Auto-sync off';
+  if (intervals.length > 1) return 'Auto-sync by source schedule';
   const hours = intervals[0];
-  return `auto-sync every ${hours}h`;
+  return `Auto-sync every ${hours}h`;
 }
 
 interface SourcesMenuProps {
@@ -455,80 +394,48 @@ interface SourcesMenuProps {
  */
 export function SourcesMenu({ repos, syncingId, onSync }: SourcesMenuProps) {
   const [open, setOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
-
-  const tone = rollupTone(repos, syncingId);
+  const tone = HEALTH_TONE[rollupHealth(repos, syncingId)];
   const summary = rollupLabel(repos, syncingId);
 
   return (
-    <div className="relative shrink-0" ref={menuRef}>
-      <button
-        type="button"
-        onClick={() => setOpen(value => !value)}
-        aria-expanded={open}
-        aria-controls="marketplace-repository-sources"
-        aria-haspopup="dialog"
-        aria-label={`${summary}. ${open ? 'Hide' : 'Show'} repository sources`}
-        title={summary}
-        className={cn(
-          'h-7 px-2.5 rounded-md border text-[11.5px] font-mono flex items-center gap-2 whitespace-nowrap transition-colors',
-          open
-            ? 'bg-muted/50 border-border text-foreground'
-            : 'bg-muted/20 border-border/60 text-muted-foreground hover:text-foreground hover:bg-muted/40',
-        )}
-      >
-        <span
-          className="w-[5px] h-[5px] rounded-full shrink-0"
-          style={{ background: tone, boxShadow: `0 0 5px ${tone}` }}
-        />
-        <span>sources</span>
-        <span className="text-foreground tabular-nums">{repos.length}</span>
-        <ChevronDown className={cn('w-[11px] h-[11px] transition-transform', open && 'rotate-180')} />
-      </button>
-
-      {open && (
-        <div
-          id="marketplace-repository-sources"
-          role="dialog"
-          aria-label="Repository sources"
-          className="absolute right-0 top-9 z-50 w-[min(520px,calc(100vw-3rem))] rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-[0_18px_40px_-12px_rgba(0,0,0,0.7)]"
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={`${summary}. ${open ? 'Hide' : 'Show'} repository sources`}
+          title={summary}
+          className={cn(
+            'flex h-8 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border border-border px-2.5 text-[12px] transition-colors',
+            open ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
+          )}
         >
-          <div className="flex items-center justify-between px-2 pt-1.5 pb-2">
-            <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-              Repository sources
-            </div>
-            <span className="min-w-0 truncate font-mono text-[10px] text-muted-foreground">{summary}</span>
+          <StatusText tone={tone}>Sources</StatusText>
+          <span className="tabular-nums">{repos.length}</span>
+          <ChevronDown className={cn('w-[11px] h-[11px] transition-transform', open && 'rotate-180')} />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        id="marketplace-repository-sources"
+        aria-label="Repository sources"
+        align="end"
+        className="w-[min(560px,calc(100vw-3rem))] p-1.5"
+      >
+          <div className="flex items-center gap-3 px-2 pt-1.5 pb-2">
+            <SectionLabel>Repository sources</SectionLabel>
+            <span className="min-w-0 truncate text-[11px] text-muted-foreground">{summary}</span>
           </div>
 
           <TooltipProvider delayDuration={250}>
             <div className="max-h-[min(420px,70vh)] overflow-y-auto">
               {repos.length === 0 ? (
-                <div className="px-2 py-5 text-center font-mono text-[10.5px] text-muted-foreground">
+                <div className="px-2 py-5 text-center text-[12px] text-muted-foreground">
                   No repository sources configured
                 </div>
               ) : repos.map(repo => {
                 const isSyncing = syncingId === repo.id || repo.last_sync_status === 'syncing' || repo.last_sync_status === 'pending';
-                const statusTone = repoTone(repo, syncingId);
                 const purpose = repoPurpose(repo);
                 return (
                   <div key={repo.id} className="flex items-center gap-2.5 rounded-md px-2 py-2 hover:bg-muted/30">
-                    <span className="w-[5px] h-[5px] rounded-full shrink-0" style={{ background: statusTone }} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <Tooltip>
@@ -538,7 +445,7 @@ export function SourcesMenu({ repos, syncingId, onSync }: SourcesMenuProps) {
                             </span>
                           </TooltipTrigger>
                           <TooltipContent side="top" align="start" sideOffset={7} className="max-w-[320px] px-3 py-2">
-                            <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-primary">
+                            <div className="text-[11px] font-medium text-primary">
                               {purpose.kind}
                             </div>
                             <div className="mt-1 text-[11px] leading-relaxed text-popover-foreground">
@@ -546,47 +453,39 @@ export function SourcesMenu({ repos, syncingId, onSync }: SourcesMenuProps) {
                             </div>
                           </TooltipContent>
                         </Tooltip>
-                        <span className={cn('shrink-0 rounded border px-1 font-mono text-[9px] uppercase leading-[14px] tracking-[0.1em]', isFirstPartyRepo(repo) ? 'border-primary/30 bg-primary/10 text-primary' : 'border-border text-muted-foreground')}>
-                          {isFirstPartyRepo(repo) ? 'official' : 'retired'}
-                        </span>
-                        <span className="hidden shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground sm:inline">
+                        {!isFirstPartyRepo(repo) && <span className="shrink-0 text-[11px] text-warning">Retired</span>}
+                        <span className="hidden shrink-0 text-[11px] tabular-nums text-muted-foreground sm:inline">
                           {repoContentCount(repo)}
                         </span>
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-[10.5px] text-muted-foreground">{repo.url}</div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{repo.url}</div>
                     </div>
                     <div className="hidden shrink-0 flex-col items-end gap-0.5 sm:flex">
-                      <span className="font-mono text-[10.5px] text-muted-foreground">
-                        {repo.branch}
-                        {repo.last_sync_commit && <> · {repo.last_sync_commit.slice(0, 7)}</>}
+                      <span className="flex gap-2 font-mono text-[11px] text-muted-foreground">
+                        <span>{repo.branch}</span>
+                        {repo.last_sync_commit && <span>{repo.last_sync_commit.slice(0, 7)}</span>}
                       </span>
-                      <span className="font-mono text-[10px]" style={{ color: statusTone }}>
+                      <StatusText tone={HEALTH_TONE[getRepoHealth(repo, syncingId)]} className="text-[11px]">
                         {repoStatusLabel(repo, syncingId)}
-                      </span>
+                      </StatusText>
                     </div>
                     {onSync && <button
                       type="button"
                       onClick={() => onSync(repo.id)}
                       disabled={isSyncing}
                       aria-label={`Sync ${repo.name}`}
-                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-2 font-mono text-[10.5px] text-muted-foreground hover:bg-primary/10 hover:text-primary disabled:opacity-50"
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted-foreground hover:bg-primary/10 hover:text-primary disabled:opacity-50"
                     >
                       <RefreshCw className={cn('w-[10px] h-[10px]', isSyncing && 'animate-spin')} />
-                      sync
+                      Sync
                     </button>}
                   </div>
                 );
               })}
             </div>
           </TooltipProvider>
-
-          <div className="mt-1 flex items-center justify-between border-t border-border/60 px-2 pt-2 pb-1">
-<span />
-            <span className="font-mono text-[10px] text-muted-foreground/70">{repoCadenceLabel(repos)}</span>
-          </div>
-        </div>
-      )}
-    </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -602,10 +501,8 @@ export function Section({ icon, title, count, children }: SectionProps) {
     <section>
       <div className="flex items-center gap-2 mb-2.5">
         {icon}
-        <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-          {title}
-        </div>
-        <span className="font-mono text-[10px] text-muted-foreground/60 tabular-nums">· {count}</span>
+        <h2 className="text-[12.5px] font-semibold text-foreground">{title}</h2>
+        <span className="text-[11px] tabular-nums text-muted-foreground">{count}</span>
       </div>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
         {children}
@@ -616,13 +513,7 @@ export function Section({ icon, title, count, children }: SectionProps) {
 
 export function EmptyState() {
   return (
-    <div className="mt-8 bg-card border border-border/60 rounded-lg p-10 text-center shadow-none">
-      <SearchIcon className="w-6 h-6 text-muted-foreground/60 mx-auto mb-3" />
-      <div className="text-[14px] text-foreground">No integrations matched.</div>
-      <div className="text-[12px] text-muted-foreground mt-1">
-        Try clearing filters.
-      </div>
-    </div>
+    <Empty className="mt-8" title="No integrations matched." description="Try clearing filters." />
   );
 }
 
@@ -633,13 +524,13 @@ export function EmptyState() {
  */
 export function LoadErrorState({ what, onRetry, retrying = false }: { what: string; onRetry: () => void; retrying?: boolean }) {
   return (
-    <div role="alert" className="mt-8 bg-card border border-border/60 rounded-lg p-10 text-center shadow-none">
+    <div role="alert" className="mt-8 py-12 text-center">
       <AlertTriangle className="w-6 h-6 text-destructive/80 mx-auto mb-3" />
-      <div className="text-[14px] text-foreground">Could not load {what}.</div>
+      <div className="text-[12.5px] font-medium text-foreground">Could not load {what}.</div>
       <div className="text-[12px] text-muted-foreground mt-1">
         The list below is incomplete, not empty. Retry to load it again.
       </div>
-      <Button size="sm" variant="outline" className="mt-3 h-7 rounded-md text-[12px]" onClick={onRetry} disabled={retrying}>
+      <Button size="sm" variant="outline" className="mt-3 h-8 text-[12px]" onClick={onRetry} disabled={retrying}>
         <RefreshCw className={cn('w-3.5 h-3.5', retrying && 'animate-spin')} /> Retry
       </Button>
     </div>

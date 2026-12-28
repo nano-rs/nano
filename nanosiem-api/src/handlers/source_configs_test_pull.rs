@@ -30,8 +30,8 @@ use nano_connector::cloud_pull::peek::{
 };
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::parsers::CredentialRepository;
-use nanosiem_core::source_configs::repository::{
+use nanosiem_parsers::parsers::CredentialRepository;
+use nanosiem_parsers::source_configs::repository::{
     SourceConfigRepository, SourceConfigRepositoryError,
 };
 use serde::{Deserialize, Serialize};
@@ -487,7 +487,7 @@ pub async fn test_pull_source_config(
         );
         let meta = match cred_repo.get(cid).await {
             Ok(m) => m,
-            Err(nanosiem_core::parsers::CredentialRepositoryError::NotFound(_)) => {
+            Err(nanosiem_parsers::parsers::CredentialRepositoryError::NotFound(_)) => {
                 return Err(ApiError::NotFound("Cloud credential not found".to_string()));
             }
             Err(err) => {
@@ -506,7 +506,7 @@ pub async fn test_pull_source_config(
         }
         match cred_repo.get_decrypted(cid).await {
             Ok(v) => Some(v),
-            Err(nanosiem_core::parsers::CredentialRepositoryError::NotFound(_)) => {
+            Err(nanosiem_parsers::parsers::CredentialRepositoryError::NotFound(_)) => {
                 return Err(ApiError::NotFound("Cloud credential not found".to_string()));
             }
             Err(err) => {

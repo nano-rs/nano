@@ -134,7 +134,10 @@ impl SearchService {
     /// Kill an evaluator-owned set of exact ClickHouse query IDs in one
     /// cluster-aware round trip. Autonomous replay owns every ID up front, so
     /// timeout/error cleanup does not depend on local request tracking.
-    pub(crate) async fn cancel_exact_queries(
+    ///
+    /// Public for the detection engine only: pass IDs the caller itself issued.
+    #[doc(hidden)]
+    pub async fn cancel_exact_queries(
         &self,
         query_ids: &[String],
     ) -> Result<bool, SearchError> {

@@ -17,6 +17,12 @@ import type { BaselineEpisodeSummary } from '@/lib/api/baselines';
 import type { BaselinesUnusualSnapshot } from '@/pages/baselines/baselinesPivt';
 import { Button } from '@/components/ui/button';
 import {
+  InspectorCard,
+  InspectorFactGrid,
+  InspectorField,
+  MasterDetailLayout,
+} from '@/components/ui/inspector-card';
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -133,27 +139,18 @@ function EpisodeSummaryCard({
 
   if (loading && !episode) {
     return (
-      <aside
-        aria-label="Episode summary"
+      <InspectorCard
+        title="Loading episode..."
+        ariaLabel="Episode summary"
+        onClose={onClose}
+        closeLabel="Close episode summary"
         data-testid="episode-inspector-card"
-        className="w-full shrink-0 rounded-lg border border-border bg-card/70 p-4 lg:w-[310px] xl:w-[340px]"
       >
-        <div className="flex items-center justify-between gap-2 pb-3 border-b border-border/60">
-          <span className="text-[13px] font-medium text-muted-foreground">Loading episode...</span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close episode summary"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          >
-            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-          </button>
-        </div>
-        <div className="flex items-center gap-2 py-8 text-[12px] text-muted-foreground">
-          <LoadingIcon className="h-3.5 w-3.5" />
+        <div className="flex items-center gap-2 py-6 text-[12px] text-muted-foreground">
+          <LoadingIcon variant="sweep" className="h-3.5 w-3.5" />
           Loading episode details...
         </div>
-      </aside>
+      </InspectorCard>
     );
   }
 
@@ -182,33 +179,21 @@ function EpisodeSummaryCard({
   const fusedCount = episode.fusedSignalCount ?? 0;
 
   return (
-    <aside
-      aria-label={`Episode summary for ${episode.primarySubject}`}
+    <InspectorCard
+      title={episode.primarySubject}
+      titleMono
+      titleTooltip={episode.primarySubject}
+      ariaLabel={`Episode summary for ${episode.primarySubject}`}
+      onClose={onClose}
+      closeLabel="Close episode summary"
+      closeTestId="episode-inspector-close"
+      onInspectFull={onInspectFull}
+      inspectFullTestId="episode-inspect-full-btn"
       data-testid="episode-inspector-card"
-      className="w-full shrink-0 rounded-lg border border-border bg-card/70 p-4 lg:w-[310px] xl:w-[340px]"
     >
-      {/* Header: Subject + close */}
-      <div className="flex items-start justify-between gap-2 border-b border-border/60 pb-3">
-        <h2
-          className="min-w-0 break-all text-[15px] font-semibold leading-snug text-foreground"
-          title={episode.primarySubject}
-        >
-          {episode.primarySubject}
-        </h2>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close episode summary"
-          data-testid="episode-inspector-close"
-          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-        </button>
-      </div>
-
       {/* Headline + optional front-door correlation */}
-      <div className="mt-3">
-        <div className="text-[13px] font-medium text-foreground" title={episode.title}>
+      <div>
+        <div className="text-[12.5px] font-medium text-foreground" title={episode.title}>
           {unusualLabel}
         </div>
         {attributedRoute && (
@@ -225,106 +210,80 @@ function EpisodeSummaryCard({
       </div>
 
       {/* Key-value facts */}
-      <dl className="mt-4 grid grid-cols-[96px_1fr] gap-y-2 text-[12px]">
-        <dt className="text-muted-foreground">Status</dt>
-        <dd
-          data-testid="episode-inspector-status"
-          className={cn(
-            'min-w-0',
-            isEscalated ? 'text-destructive' : 'text-foreground',
+      <InspectorFactGrid className="mt-3.5">
+        <InspectorField
+          label="Status"
+          valueTestId="episode-inspector-status"
+          valueClassName={isEscalated ? 'text-destructive' : undefined}
+          value={
+            isEscalated ? (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
+                {statusLabel}
+              </span>
+            ) : (
+              statusLabel
+            )
+          }
+        />
+        <InspectorField
+          label="Surprise"
+          mono
+          value={`${formatSurpriseNumber(episode.maxSurpriseBits)} bits`}
+        />
+        <InspectorField
+          label="Signals"
+          mono
+          value={episode.deviationCount.toLocaleString()}
+        />
+        <InspectorField
+          label="Privileged"
+          value={episode.privileged ? 'Yes' : 'No'}
+        />
+        <InspectorField label="Family" value={familiesText} />
+        <InspectorField
+          label="Baseline"
+          tabular
+          valueTestId="episode-inspector-baseline"
+          valueClassName={
+            isLowCoverage(episode.coverage, episode.activeDays) ? 'text-warning' : undefined
+          }
+          value={baselineText}
+        />
+        <InspectorField label="Checks" value={checksText} />
+        <InspectorField
+          hidden={!tierLabel}
+          label="Tier"
+          valueTestId="episode-inspector-tier"
+          valueClassName={cn(
+            'font-medium',
+            episode.entityTier === 'tier0' ? 'text-destructive' : 'text-warning',
           )}
-        >
-          {isEscalated ? (
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
-              {statusLabel}
-            </span>
-          ) : (
-            statusLabel
-          )}
-        </dd>
-
-        <dt className="text-muted-foreground">Surprise</dt>
-        <dd className="font-mono text-[12px] tabular-nums text-foreground">
-          {formatSurpriseNumber(episode.maxSurpriseBits)} bits
-        </dd>
-
-        <dt className="text-muted-foreground">Signals</dt>
-        <dd className="font-mono text-[12px] tabular-nums text-foreground">
-          {episode.deviationCount.toLocaleString()}
-        </dd>
-
-        <dt className="text-muted-foreground">Privileged</dt>
-        <dd className="text-foreground">{episode.privileged ? 'Yes' : 'No'}</dd>
-
-        <dt className="text-muted-foreground">Family</dt>
-        <dd className="min-w-0 text-foreground">{familiesText}</dd>
-
-        <dt className="text-muted-foreground">Baseline</dt>
-        <dd
-          data-testid="episode-inspector-baseline"
-          className={cn(
-            'min-w-0 tabular-nums',
-            isLowCoverage(episode.coverage, episode.activeDays)
-              ? 'text-amber-600 dark:text-amber-400'
-              : 'text-foreground',
-          )}
-        >
-          {baselineText}
-        </dd>
-
-        <dt className="text-muted-foreground">Checks</dt>
-        <dd className="min-w-0 text-foreground">{checksText}</dd>
-
-        {tierLabel && (
-          <>
-            <dt className="text-muted-foreground">Tier</dt>
-            <dd
-              data-testid="episode-inspector-tier"
-              className={cn(
-                'font-medium',
-                episode.entityTier === 'tier0'
-                  ? 'text-destructive'
-                  : 'text-amber-600 dark:text-amber-400',
-              )}
-            >
-              {tierLabel}
-            </dd>
-          </>
-        )}
-
-        {episode.entityCohort && (
-          <>
-            <dt className="text-muted-foreground">Cohort</dt>
-            <dd
-              data-testid="episode-inspector-cohort"
-              className="min-w-0 truncate font-mono text-[11.5px] text-foreground"
-              title={episode.entityCohort}
-            >
-              {episode.entityCohort}
-            </dd>
-          </>
-        )}
-
-        {fusedCount > 0 && (
-          <>
-            <dt className="text-muted-foreground">Fused</dt>
-            <dd
-              data-testid="episode-inspector-fused"
-              className="font-mono text-[12px] tabular-nums text-foreground"
-            >
-              {fusedCount} signal{fusedCount === 1 ? '' : 's'}
-            </dd>
-          </>
-        )}
-
-        {episode.shadow && (
-          <>
-            <dt className="text-muted-foreground">Lane</dt>
-            <dd className="text-muted-foreground">Shadow soak</dd>
-          </>
-        )}
-      </dl>
+          value={tierLabel}
+        />
+        <InspectorField
+          hidden={!episode.entityCohort}
+          label="Cohort"
+          mono
+          truncate
+          title={episode.entityCohort ?? undefined}
+          valueTestId="episode-inspector-cohort"
+          value={episode.entityCohort}
+        />
+        <InspectorField
+          hidden={fusedCount <= 0}
+          label="Fused"
+          mono
+          valueTestId="episode-inspector-fused"
+          value={`${fusedCount} signal${fusedCount === 1 ? '' : 's'}`}
+        />
+        <InspectorField
+          hidden={!episode.shadow}
+          label="Lane"
+          valueClassName="text-muted-foreground"
+          value="Shadow soak"
+        />
+      </InspectorFactGrid>
 
       {/* Multi-episode subject switcher */}
       {groupEpisodes.length > 1 && currentIdx >= 0 && (
@@ -357,21 +316,7 @@ function EpisodeSummaryCard({
           </div>
         </div>
       )}
-
-      {/* Full details trigger */}
-      <div className="mt-4 border-t border-border/60 pt-3">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          data-testid="episode-inspect-full-btn"
-          onClick={onInspectFull}
-          className="h-8 w-full text-[12px]"
-        >
-          Inspect full details
-        </Button>
-      </div>
-    </aside>
+    </InspectorCard>
   );
 }
 
@@ -598,6 +543,12 @@ export function UnusualActivityTab({
 
   const showControlsDot = includeShadow || showNoisyNotice;
   const topNoisy = noisyLiveRelations[0] ?? null;
+  const visibleGroupKeys = useMemo(() => subjectGroups.map((g) => g.key), [subjectGroups]);
+  const selectedGroupKey = useMemo(() => {
+    if (!activeEpisodeId) return null;
+    const match = subjectGroups.find((g) => g.episodes.some((ep) => ep.id === activeEpisodeId));
+    return match ? match.key : activeEpisodeId;
+  }, [activeEpisodeId, subjectGroups]);
 
   return (
     <div className="flex flex-col gap-4 pt-4" data-testid="baselines-unusual-tab">
@@ -640,7 +591,7 @@ export function UnusualActivityTab({
             </SelectTrigger>
             <SelectContent>
               {FAMILY_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value} className="text-[12px]">
+                <SelectItem key={opt.value} value={opt.value}>
                   {opt.label}
                 </SelectItem>
               ))}
@@ -657,7 +608,7 @@ export function UnusualActivityTab({
             </SelectTrigger>
             <SelectContent>
               {ALL_STATUS_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value} className="text-[12px]">
+                <SelectItem key={opt.value} value={opt.value}>
                   {opt.label}
                 </SelectItem>
               ))}
@@ -677,7 +628,7 @@ export function UnusualActivityTab({
             </SelectTrigger>
             <SelectContent>
               {WINDOW_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={String(opt.value)} className="text-[12px]">
+                <SelectItem key={opt.value} value={String(opt.value)}>
                   {opt.label}
                 </SelectItem>
               ))}
@@ -702,7 +653,7 @@ export function UnusualActivityTab({
                   data-testid="baselines-controls-indicator"
                   className={cn(
                     'h-1.5 w-1.5 rounded-full',
-                    showNoisyNotice ? 'bg-amber-500' : 'bg-primary',
+                    showNoisyNotice ? 'bg-warning' : 'bg-primary',
                   )}
                 />
               )}
@@ -741,9 +692,9 @@ export function UnusualActivityTab({
         <div
           role="status"
           data-testid="baselines-noisy-health-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/[0.05] px-3 py-1.5 text-[12px]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-warning/10 px-3 py-1.5 text-[12px]"
         >
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-amber-800 dark:text-amber-300">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-warning">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
             <span>
               Low 30d precision on{' '}
@@ -775,7 +726,7 @@ export function UnusualActivityTab({
             >
               {moveToShadowMutation.isPending &&
                 moveToShadowMutation.variables === topNoisy.relation && (
-                  <LoadingIcon className="h-3 w-3" />
+                  <LoadingIcon variant="sweep" className="h-3 w-3" />
                 )}
               Move to shadow
             </button>
@@ -802,11 +753,31 @@ export function UnusualActivityTab({
       )}
 
       {/* Main split: open 5-column table + inline right-hand summary card */}
-      <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
-        <div className="min-w-0 flex-1">
+      <MasterDetailLayout
+        itemIds={visibleGroupKeys}
+        selectedId={selectedGroupKey}
+        onSelectId={(key) => {
+          const group = subjectGroups.find((g) => g.key === key);
+          if (group) selectEpisode(group.lead);
+        }}
+        onCloseInspector={() => selectEpisode(null)}
+        keyboardEnabled={!detailSheetOpen}
+        inspector={
+          activeEpisodeId ? (
+            <EpisodeSummaryCard
+              episode={selectedEpisode}
+              groupEpisodes={selectedGroupEpisodes}
+              loading={deepLinkedQuery.isLoading}
+              onSelectEpisode={(ep) => selectEpisode(ep)}
+              onClose={() => selectEpisode(null)}
+              onInspectFull={() => setDetailSheetOpen(true)}
+            />
+          ) : null
+        }
+      >
           {episodesQuery.isLoading ? (
             <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-muted-foreground">
-              <LoadingIcon className="h-4 w-4" />
+              <LoadingIcon variant="sweep" className="h-4 w-4" />
               Loading unusual activity...
             </div>
           ) : episodesQuery.isError ? (
@@ -1026,20 +997,7 @@ export function UnusualActivityTab({
               </div>
             </>
           )}
-        </div>
-
-        {/* Inline right-hand summary inspector card */}
-        {activeEpisodeId && (
-          <EpisodeSummaryCard
-            episode={selectedEpisode}
-            groupEpisodes={selectedGroupEpisodes}
-            loading={deepLinkedQuery.isLoading}
-            onSelectEpisode={(ep) => selectEpisode(ep)}
-            onClose={() => selectEpisode(null)}
-            onInspectFull={() => setDetailSheetOpen(true)}
-          />
-        )}
-      </div>
+      </MasterDetailLayout>
 
       {/* Full episode drilldown sheet (opened on demand via "Inspect full details") */}
       <EpisodeDetailSheet

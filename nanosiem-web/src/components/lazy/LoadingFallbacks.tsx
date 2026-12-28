@@ -8,7 +8,7 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 export function PageLoadingFallback() {
   return (
     <div className="min-h-[400px] flex items-center justify-center">
-      <LoadingIcon className="w-8 h-8 text-muted-foreground" />
+      <LoadingIcon variant="nano" className="w-8 h-8 text-muted-foreground" />
     </div>
   );
 }
@@ -34,7 +34,7 @@ export function EditorLoadingFallback() {
       <div className="flex-1 flex">
         <div className="flex-1 p-4">
           <div className="h-full bg-muted/30 rounded-lg border border-border flex items-center justify-center">
-            <LoadingIcon className="w-6 h-6 text-muted-foreground" />
+            <LoadingIcon variant="nano" className="w-6 h-6 text-muted-foreground" />
           </div>
         </div>
         {/* Side panel skeleton */}
@@ -71,7 +71,7 @@ export function ChartPageLoadingFallback() {
       </div>
       {/* Chart area */}
       <div className="h-80 bg-muted/30 rounded-lg border border-border flex items-center justify-center">
-        <LoadingIcon className="w-6 h-6 text-muted-foreground" />
+        <LoadingIcon variant="nano" className="w-6 h-6 text-muted-foreground" />
       </div>
       {/* Table skeleton */}
       <div className="space-y-2">
@@ -120,7 +120,7 @@ export function ListPageLoadingFallback() {
  */
 export function SettingsLoadingFallback() {
   return (
-    <div className="p-6 space-y-6 max-w-4xl">
+    <div className="w-full px-6 pt-5 pb-6 space-y-6">
       {/* Header */}
       <div className="space-y-2">
         <div className="h-8 w-48 bg-muted/50 rounded animate-pulse" />
@@ -185,7 +185,7 @@ export function DetailPageLoadingFallback() {
  */
 export function WizardLoadingFallback() {
   return (
-    <div className="p-6 space-y-6 max-w-4xl mx-auto">
+    <div className="w-full px-6 pt-5 pb-6 space-y-6">
       {/* Progress steps */}
       <div className="flex items-center justify-between">
         {[...Array(4)].map((_, i) => (

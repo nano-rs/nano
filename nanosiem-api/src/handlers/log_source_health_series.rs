@@ -12,20 +12,33 @@
 //!   hourly volume against a seasonal expected band, from the per-source
 //!   rollup, under the caller's source scope (NAN-2059).
 
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
+
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
     Extension, Json,
 };
+use chrono::{DateTime, Duration, Utc};
 use nanosiem_core::auth::permissions;
 use nanosiem_core::ingest_tokens::TokenDelivery;
-use nanosiem_core::log_sources::health_series::{
-    BucketAssessment, HealthSeriesPoint, HealthSeriesReader, LogSourceHealthSeries, SegmentDimension,
-    SegmentHealthSeries, SourceHealthState, DEFAULT_SERIES_HOURS,
+use nanosiem_core::log_sources::health_series::MAX_SERIES_HOURS;
+use nanosiem_parsers::log_sources::connect::{
+    claimed_route_keys_for_log_sources, scope_denies_log_source,
+};
+use nanosiem_parsers::log_sources::health_series::{
+    build_all_series_enriched, hour_floor, read_hours, source_route_keys, BucketAssessment,
+    HealthPolicy, HealthSeriesPoint, HealthSeriesReader, LogSourceHealthSeries, ParseRateSample,
+    SegmentDimension, SegmentHealthSeries, SmartSourceHealthState, SourceHealthState,
+    SourceHistoricalSummary, SourceHourlyBucket, DEFAULT_SERIES_HOURS,
 };
 use nanosiem_core::typeid::TypeIdParam;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
 
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
@@ -300,17 +313,422 @@ fn series_unavailable(error: String) -> ApiError {
     ApiError::ServiceUnavailable("Source health is unavailable (ClickHouse)".into())
 }
 
+/// Extract per-source 24h OCSF parse percentages (`class_uid > 0 / total_24h`)
+/// and per-route-key all-time historical summaries from a single RBAC-filtered
+/// NanoStore [`TelemetryOverview`].
+pub(crate) fn overview_parse_and_history(
+    overview: &nanosiem_search::nano_ocsf::TelemetryOverview,
+    sources: &[nanosiem_parsers::log_sources::LogSource],
+) -> (HashMap<Uuid, f64>, HashMap<String, SourceHistoricalSummary>) {
+    let mut historical_by_key: HashMap<String, SourceHistoricalSummary> = HashMap::new();
+    let mut parse_by_key: HashMap<String, (u64, u64)> = HashMap::new();
+    for src in &overview.sources {
+        let key = src.source_type.trim().to_lowercase();
+        let entry = historical_by_key.entry(key.clone()).or_default();
+        entry.total_events = entry.total_events.saturating_add(src.total_events);
+        if let Some(ms) = src.max_event_time_ms {
+            let ts = DateTime::<Utc>::from_timestamp_millis(ms);
+            entry.last_seen = entry.last_seen.max(ts);
+        }
+        let p = parse_by_key.entry(key).or_default();
+        p.0 = p.0.saturating_add(src.typed_ocsf_events_last_24h);
+        p.1 = p.1.saturating_add(src.unclassified_events_last_24h);
+    }
+
+    let mut parse_rates = HashMap::new();
+    for source in sources.iter().filter(|s| s.kind != "enrichment") {
+        let mut typed = 0u64;
+        let mut unclassified = 0u64;
+        for key in source_route_keys(source) {
+            if let Some(&(t, u)) = parse_by_key.get(&key) {
+                typed = typed.saturating_add(t);
+                unclassified = unclassified.saturating_add(u);
+            }
+        }
+        let attempts = typed.saturating_add(unclassified);
+        if attempts > 0 {
+            let pct = ((typed as f64 / attempts as f64) * 100.0).clamp(0.0, 100.0);
+            parse_rates.insert(source.id, pct);
+        }
+    }
+    (parse_rates, historical_by_key)
+}
+
+/// Extract recent 1-hour OCSF parse samples (`attempts`, `failed`, `parsed_pct`)
+/// per log source from a NanoStore [`TelemetryOverview`] for parse-failure alert
+/// evaluation (NAN-6187 P2-7).
+pub(crate) fn overview_recent_parse_samples(
+    overview: &nanosiem_search::nano_ocsf::TelemetryOverview,
+    sources: &[nanosiem_parsers::log_sources::LogSource],
+) -> HashMap<Uuid, ParseRateSample> {
+    let mut recent_by_key: HashMap<String, (u64, u64)> = HashMap::new();
+    for src in &overview.sources {
+        let key = src.source_type.trim().to_lowercase();
+        let p = recent_by_key.entry(key).or_default();
+        p.0 = p.0.saturating_add(src.typed_ocsf_events_last_hour);
+        p.1 = p.1.saturating_add(src.unclassified_events_last_hour);
+    }
+
+    let mut out = HashMap::new();
+    for source in sources.iter().filter(|s| s.kind != "enrichment") {
+        let mut typed = 0u64;
+        let mut unclassified = 0u64;
+        for key in source_route_keys(source) {
+            if let Some(&(t, u)) = recent_by_key.get(&key) {
+                typed = typed.saturating_add(t);
+                unclassified = unclassified.saturating_add(u);
+            }
+        }
+        let attempts = typed.saturating_add(unclassified);
+        if attempts > 0 {
+            let parsed_pct = ((typed as f64 / attempts as f64) * 100.0).clamp(0.0, 100.0);
+            out.insert(
+                source.id,
+                ParseRateSample {
+                    parsed_pct,
+                    attempts,
+                    failed: unclassified,
+                    window_hours: 1,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Summarize active bound token usage per source, masking any source denied by `scope`.
+pub(crate) fn scoped_token_usage(
+    sources: &[nanosiem_parsers::log_sources::LogSource],
+    tokens: &[nanosiem_core::ingest_tokens::IngestToken],
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> HashMap<Uuid, (Option<DateTime<Utc>>, u64)> {
+    let mut out = HashMap::new();
+    for source in sources.iter().filter(|s| s.kind != "enrichment") {
+        if scope_denies_log_source(scope, source) {
+            continue;
+        }
+        let mut last_used: Option<DateTime<Utc>> = None;
+        let mut requests = 0u64;
+        for t in tokens
+            .iter()
+            .filter(|t| t.state == "active" && t.source_id == Some(source.id))
+        {
+            last_used = last_used.max(t.last_used_at);
+            requests = requests.saturating_add(t.request_count.max(0) as u64);
+        }
+        if last_used.is_some() || requests > 0 {
+            out.insert(source.id, (last_used, requests));
+        }
+    }
+    out
+}
+
+/// Short TTL for bounded singleflight caches protecting `/api/log-sources/connect-status`
+/// and `/api/log-sources/health-series` from concurrent tab / poll stampedes (`NAN-6193`).
+pub(crate) const SOURCE_HEALTH_CACHE_TTL: StdDuration = StdDuration::from_secs(15);
+pub(crate) const SOURCE_HEALTH_CACHE_CAPACITY: usize = 64;
+
+/// Clamp user-supplied `hours` query parameter to `1..=MAX_SERIES_HOURS` before building any
+/// cache key so arbitrary query values (`?hours=1000001..1000064`) cannot evict the bounded cache.
+#[inline]
+pub(crate) fn clamp_series_hours(hours: Option<i64>) -> i64 {
+    hours.unwrap_or(DEFAULT_SERIES_HOURS).clamp(1, MAX_SERIES_HOURS)
+}
+
+/// Build collision-free per-source cache key entries binding each non-enrichment `source.id` and
+/// `source.deployed` directly to its own sorted `source_route_keys(s)` using `\0` separators
+/// (avoiding unescaped `:` delimiter ambiguity and catching route swaps between two sources!).
+/// Intentionally excludes metadata rendered outside the cache (`stale_threshold_minutes`,
+/// `first_live_at()`, source ordering, and live ingest token counters).
+pub(crate) fn bound_source_cache_keys(
+    sources: &[nanosiem_parsers::log_sources::LogSource],
+    include_claimed: bool,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(sources.len());
+    for s in sources.iter().filter(|s| s.kind != "enrichment") {
+        let mut rks = source_route_keys(s);
+        rks.sort();
+        rks.dedup();
+        let deployed_ts = nanosiem_parsers::log_sources::health_series::active_parser_published_at(s)
+            .map(|t| t.timestamp())
+            .unwrap_or(0);
+        keys.push(format!(
+            "src\0{}\0{}\0{}\0{}",
+            s.id,
+            s.deployed,
+            deployed_ts,
+            rks.join("\0")
+        ));
+    }
+    if include_claimed {
+        for k in claimed_route_keys_for_log_sources(sources) {
+            keys.push(format!("claimed\0{k}"));
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Exact fail-closed cache key isolating `(explicit_tenant_id, ScopeSet, window_hours,
+/// hour_bucket_secs, bound_sources)` on per-`AppState` caches — uses exact struct equality
+/// (zero hash-collision risk across tenants or RBAC scopes).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SourceHealthCacheKey {
+    explicit_tenant_id: Option<String>,
+    denied_sources: Vec<String>,
+    artifact_denied_sources: Vec<String>,
+    signals_denied: bool,
+    watch_tenant: Option<String>,
+    hours: i64,
+    /// UTC hour bucket (`hour_floor(now).timestamp()`) so the cache automatically rotates cleanly
+    /// at UTC hour boundaries with zero stale-hour bucket skew.
+    hour_bucket_secs: i64,
+    route_keys: Vec<String>,
+}
+
+impl SourceHealthCacheKey {
+    pub(crate) fn from_auth_and_scope(
+        auth: &AuthContext,
+        scope: &nanosiem_core::auth::ScopeSet,
+        hours: i64,
+        hour_bucket_secs: i64,
+        mut route_keys: Vec<String>,
+    ) -> Self {
+        route_keys.sort();
+        route_keys.dedup();
+        Self::from_parts(
+            auth.explicit_tenant_id(),
+            scope,
+            hours,
+            hour_bucket_secs,
+            route_keys,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        explicit_tenant_id: Option<String>,
+        scope: &nanosiem_core::auth::ScopeSet,
+        hours: i64,
+        hour_bucket_secs: i64,
+        mut route_keys: Vec<String>,
+    ) -> Self {
+        route_keys.sort();
+        route_keys.dedup();
+        Self {
+            explicit_tenant_id,
+            denied_sources: scope.deny_set().iter().cloned().collect(),
+            artifact_denied_sources: scope.artifact_deny_set().iter().cloned().collect(),
+            signals_denied: scope.signals_denied(),
+            watch_tenant: scope.watch_tenant().map(str::to_string),
+            hours,
+            hour_bucket_secs,
+            route_keys,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum InflightOutcome<V, E> {
+    Pending,
+    Ok(V),
+    Err(E),
+    Cancelled,
+}
+
+struct TtlSingleflightInner<K, V, E> {
+    tick: u64,
+    entries: HashMap<K, (Instant, u64, V)>,
+    inflight: HashMap<K, Arc<tokio::sync::watch::Sender<InflightOutcome<V, E>>>>,
+}
+
+/// Bounded short-TTL cache with level-triggered singleflight coalescing (`tokio::sync::watch`)
+/// and RAII drop cleanup:
+/// - Coalesced concurrent followers share BOTH `Ok(val)` and `Err(err)` from the single in-flight
+///   leader (preventing an N-way sequential retry storm during an outage).
+/// - Errors are NEVER stored in the TTL map, so subsequent requests after completion retry fresh.
+/// - Cancelled or panicked leaders send `InflightOutcome::Cancelled` via `Drop`, waking waiters to
+///   elect a new leader immediately with zero deadlock.
+pub(crate) struct ScopedTtlSingleflightCache<K, V, E = String> {
+    ttl: StdDuration,
+    capacity: usize,
+    inner: Mutex<TtlSingleflightInner<K, V, E>>,
+}
+
+struct InflightCleanupGuard<'a, K: Eq + Hash + Clone, V, E> {
+    cache: &'a ScopedTtlSingleflightCache<K, V, E>,
+    key: K,
+    tx: Arc<tokio::sync::watch::Sender<InflightOutcome<V, E>>>,
+    armed: bool,
+}
+
+impl<K: Eq + Hash + Clone, V, E> Drop for InflightCleanupGuard<'_, K, V, E> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut guard = self
+                .cache
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .inflight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.tx))
+            {
+                guard.inflight.remove(&self.key);
+            }
+        }
+        let _ = self.tx.send(InflightOutcome::Cancelled);
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone, E: Clone> ScopedTtlSingleflightCache<K, V, E> {
+    pub(crate) fn new(ttl: StdDuration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity: capacity.max(1),
+            inner: Mutex::new(TtlSingleflightInner {
+                tick: 0,
+                entries: HashMap::new(),
+                inflight: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) async fn get_or_try_compute<F, Fut>(&self, key: K, compute: F) -> Result<V, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<V, E>>,
+    {
+        // Fast path + singleflight leader election.
+        let leader_tx = loop {
+            let follower_rx = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if let Some((expires_at, _, _)) = guard.entries.get(&key) {
+                    if now >= *expires_at {
+                        guard.entries.remove(&key);
+                    }
+                }
+                let next_tick = guard.tick.wrapping_add(1);
+                if let Some((_, entry_tick, val)) = guard.entries.get_mut(&key) {
+                    let cloned = val.clone();
+                    *entry_tick = next_tick;
+                    guard.tick = next_tick;
+                    return Ok(cloned);
+                }
+                if let Some(existing_tx) = guard.inflight.get(&key) {
+                    Some(existing_tx.subscribe())
+                } else {
+                    let (tx, _rx) = tokio::sync::watch::channel(InflightOutcome::Pending);
+                    let tx = Arc::new(tx);
+                    guard.inflight.insert(key.clone(), Arc::clone(&tx));
+                    break tx;
+                }
+            };
+            if let Some(mut rx) = follower_rx {
+                if rx
+                    .wait_for(|o| !matches!(o, InflightOutcome::Pending))
+                    .await
+                    .is_ok()
+                {
+                    let outcome = rx.borrow().clone();
+                    match outcome {
+                        InflightOutcome::Ok(val) => return Ok(val),
+                        InflightOutcome::Err(err) => return Err(err),
+                        InflightOutcome::Cancelled | InflightOutcome::Pending => {}
+                    }
+                }
+            }
+        };
+
+        let mut cleanup = InflightCleanupGuard {
+            cache: self,
+            key: key.clone(),
+            tx: Arc::clone(&leader_tx),
+            armed: true,
+        };
+
+        let result = compute().await;
+        match result {
+            Ok(val) => {
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    guard.entries.retain(|_, (exp, _, _)| now < *exp);
+                    while guard.entries.len() >= self.capacity {
+                        if let Some(oldest_key) = guard
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, (_, tick, _))| *tick)
+                            .map(|(k, _)| k.clone())
+                        {
+                            guard.entries.remove(&oldest_key);
+                        } else {
+                            break;
+                        }
+                    }
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    guard
+                        .entries
+                        .insert(key.clone(), (now + self.ttl, tick, val.clone()));
+                    if guard
+                        .inflight
+                        .get(&key)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &leader_tx))
+                    {
+                        guard.inflight.remove(&key);
+                    }
+                }
+                cleanup.armed = false;
+                let _ = leader_tx.send(InflightOutcome::Ok(val.clone()));
+                Ok(val)
+            }
+            Err(err) => {
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .inflight
+                        .get(&key)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &leader_tx))
+                    {
+                        guard.inflight.remove(&key);
+                    }
+                }
+                // Disarm cleanup and share error with already-waiting coalesced followers WITHOUT
+                // storing `err` in `entries` so subsequent requests retry fresh.
+                cleanup.armed = false;
+                let _ = leader_tx.send(InflightOutcome::Err(err.clone()));
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Raw hourly telemetry cached on `AppState` for `GET /api/log-sources/health-series` (both
+/// NanoStore and ClickHouse). Final `LogSourceHealthSeries` assembly runs outside the cache with
+/// fresh `sources` and `token_usage` so policy edits (`stale_threshold_minutes`, `first_live_at`,
+/// source ordering) and live ingest token counters stay immediately fresh without busting cache!
+#[derive(Clone)]
+pub(crate) struct HealthSeriesTelemetry {
+    counts: Vec<nanosiem_parsers::log_sources::health_series::HourlyCount>,
+    data_start: DateTime<Utc>,
+    parse_rates: HashMap<Uuid, f64>,
+    historical_by_key: HashMap<String, SourceHistoricalSummary>,
+}
+
 async fn health_series_nano_ocsf(
     nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
-    sources: &[nanosiem_core::log_sources::LogSource],
+    sources: &[nanosiem_parsers::log_sources::LogSource],
     window_hours: i64,
     scope: &nanosiem_core::auth::ScopeSet,
     now: chrono::DateTime<chrono::Utc>,
+    token_usage_by_source: &HashMap<Uuid, (Option<DateTime<Utc>>, u64)>,
 ) -> Result<Vec<LogSourceHealthSeries>, ApiError> {
-    use nanosiem_core::log_sources::health_series::{
-        build_all_series, read_hours, source_route_keys, HealthPolicy,
-    };
-
     let keys: Vec<String> = sources
         .iter()
         .filter(|s| s.kind != "enrichment")
@@ -323,13 +741,23 @@ async fn health_series_nano_ocsf(
             .await
             .map_err(|e| ApiError::ServiceUnavailable(format!("Source health failed: {e}")))?
     };
-    Ok(build_all_series(
+    let nano_ov = std::sync::Arc::clone(nano);
+    let scope_ov = scope.clone();
+    let overview = tokio::task::spawn_blocking(move || nano_ov.telemetry_overview(&scope_ov, now))
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("Source telemetry overview failed: {e}")))?;
+    let (parse_rates, historical_by_key) = overview_parse_and_history(&overview, sources);
+    Ok(build_all_series_enriched(
         sources,
         &counts,
         data_start,
         window_hours,
         now,
         &HealthPolicy::default(),
+        &parse_rates,
+        &historical_by_key,
+        token_usage_by_source,
+        false,
     ))
 }
 
@@ -353,19 +781,115 @@ pub async fn list_health_series(
 ) -> Result<Json<Vec<LogSourceHealthSeries>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let sources = state.log_source_service.list(None).await?;
-    let window_hours = query.hours.unwrap_or(DEFAULT_SERIES_HOURS);
+    let tokens = state.ingest_token_service.list().await.unwrap_or_default();
+    let window_hours = clamp_series_hours(query.hours);
     let scope = auth.effective_viewer_scope();
+    let token_usage = scoped_token_usage(&sources, &tokens, &scope);
+    let now = chrono::Utc::now();
+    let hours = read_hours(window_hours);
+    let cache_key = SourceHealthCacheKey::from_auth_and_scope(
+        &auth,
+        &scope,
+        hours,
+        hour_floor(now).timestamp(),
+        bound_source_cache_keys(&sources, false),
+    );
     if let Some(ref nano) = state.nano_ocsf {
         let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
-        let series =
-            health_series_nano_ocsf(&scoped_nano, &sources, window_hours, &scope, chrono::Utc::now())
-                .await?;
+        let keys: Vec<String> = sources
+            .iter()
+            .filter(|s| s.kind != "enrichment")
+            .flat_map(source_route_keys)
+            .collect();
+        let telemetry = state
+            .health_series_cache
+            .get_or_try_compute(cache_key, || async {
+                let (counts, data_start) = if keys.is_empty() {
+                    (Vec::new(), now)
+                } else {
+                    scoped_nano
+                        .hourly_source_counts(Some(keys.clone()), hours, now, &scope)
+                        .await
+                        .map_err(|e| format!("Source health failed: {e}"))?
+                };
+                let nano_ov = Arc::clone(&scoped_nano);
+                let scope_ov = scope.clone();
+                let overview = tokio::task::spawn_blocking(move || {
+                    nano_ov.telemetry_overview(&scope_ov, now)
+                })
+                .await
+                .map_err(|e| format!("Source telemetry overview failed: {e}"))?;
+                let (parse_rates, historical_by_key) =
+                    overview_parse_and_history(&overview, &sources);
+                Ok::<_, String>(HealthSeriesTelemetry {
+                    counts,
+                    data_start,
+                    parse_rates,
+                    historical_by_key,
+                })
+            })
+            .await
+            .map_err(ApiError::ServiceUnavailable)?;
+        let series = build_all_series_enriched(
+            &sources,
+            &telemetry.counts,
+            telemetry.data_start,
+            window_hours,
+            now,
+            &HealthPolicy::default(),
+            &telemetry.parse_rates,
+            &telemetry.historical_by_key,
+            &token_usage,
+            false,
+        );
         return Ok(Json(series));
     }
-    let series = reader(&state)
-        .series(&sources, window_hours, &scope)
+    let telemetry = state
+        .health_series_cache
+        .get_or_try_compute(cache_key, || async {
+            let mut keys: Vec<String> = sources
+                .iter()
+                .filter(|s| s.kind != "enrichment")
+                .flat_map(source_route_keys)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let ch_reader = reader(&state);
+            let counts = ch_reader
+                .read_counts(&keys, hours, &scope)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "log source health series read failed");
+                    "Source health is unavailable (ClickHouse)".to_string()
+                })?;
+            let source_ids: Vec<Uuid> = sources
+                .iter()
+                .filter(|s| s.kind != "enrichment" && s.deployed)
+                .map(|s| s.id)
+                .collect();
+            let parse_rates = ch_reader.read_parse_rates_24h(&source_ids, &scope).await;
+            let data_start = hour_floor(now) - Duration::hours(hours);
+            Ok::<_, String>(HealthSeriesTelemetry {
+                counts,
+                data_start,
+                parse_rates,
+                historical_by_key: HashMap::new(),
+            })
+        })
         .await
-        .map_err(series_unavailable)?;
+        .map_err(ApiError::ServiceUnavailable)?;
+    let series = build_all_series_enriched(
+        &sources,
+        &telemetry.counts,
+        telemetry.data_start,
+        window_hours,
+        now,
+        &HealthPolicy::default(),
+        &telemetry.parse_rates,
+        &telemetry.historical_by_key,
+        &token_usage,
+        true,
+    );
     Ok(Json(series))
 }
 
@@ -391,8 +915,10 @@ pub async fn get_health_series(
 ) -> Result<Json<Vec<LogSourceHealthSeries>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let source = state.log_source_service.get(*id).await?;
-    let window_hours = query.hours.unwrap_or(DEFAULT_SERIES_HOURS);
+    let tokens = state.ingest_token_service.list().await.unwrap_or_default();
+    let window_hours = clamp_series_hours(query.hours);
     let scope = auth.effective_viewer_scope();
+    let token_usage = scoped_token_usage(std::slice::from_ref(&source), &tokens, &scope);
     let series = if let Some(ref nano) = state.nano_ocsf {
         let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
         health_series_nano_ocsf(
@@ -401,11 +927,17 @@ pub async fn get_health_series(
             window_hours,
             &scope,
             chrono::Utc::now(),
+            &token_usage,
         )
         .await?
     } else {
         reader(&state)
-            .series(std::slice::from_ref(&source), window_hours, &scope)
+            .series_with_tokens(
+                std::slice::from_ref(&source),
+                window_hours,
+                &scope,
+                &token_usage,
+            )
             .await
             .map_err(series_unavailable)?
     };
@@ -424,6 +956,8 @@ pub async fn get_health_series(
         LogSourceHealthSeries,
         SegmentHealthSeries,
         HealthSeriesPoint,
+        SourceHourlyBucket,
+        SmartSourceHealthState,
         SourceHealthState,
         BucketAssessment,
         SegmentDimension

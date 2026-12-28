@@ -71,7 +71,7 @@ it('lists unassigned keys and unbound tokens, explains legacy multiplex', async 
   expect(screen.getAllByTestId('unassigned-key')[0].textContent).toContain('4.2k / 24h');
   // A key unsafe for generated config is shown but not convertible.
   expect(screen.getAllByTestId('unassigned-key')[1].textContent).toContain('fix at sender');
-  expect(screen.getByTestId('unassigned-token').textContent).toContain('refused · source deleted');
+  expect(screen.getByTestId('unassigned-token').textContent).toContain('refused, source deleted');
 });
 
 it('converts a key into a draft with no token, then continues at Parse', async () => {

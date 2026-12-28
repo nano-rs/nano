@@ -33,6 +33,10 @@
 //!    (`range_gets`, `full_gets`, `head_ops`, `put_ops`, `delete_ops`, `list_ops`,
 //!    `bytes_transferred`, `cache_hits`, `simulated_rtt_ms`) for cold-S3 proof gates.
 
+use crate::storage::live_store::{query_fs_stats, FsDiskStats};
+use crate::storage::peer_cache::{
+    PeerFetchOutcome, PeerRangeCacheClient, MAX_PEER_CACHE_RANGE_BYTES,
+};
 use crate::storage::reader::{ByteRangeReader, IoTelemetry, LocalFileReader};
 use crate::storage::{hex_encode, sha256, Result, Sha256Hasher, StorageError};
 use serde::{Deserialize, Serialize};
@@ -42,7 +46,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const CACHE_FILE_MAGIC: [u8; 8] = *b"OCSFCCH1";
@@ -71,6 +75,27 @@ const OBJECT_STORE_RETRY_MAX_DELAY_MS: u64 = 5_000;
 pub const DEFAULT_S3_MULTIPART_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 /// Default part size for S3 Multipart Uploads (16 MiB, well above S3's 5 MiB minimum part size).
 pub const DEFAULT_S3_MULTIPART_PART_SIZE_BYTES: usize = 16 * 1024 * 1024;
+/// Default payload size threshold above which `AzureBlobObjectStore::put` / `put_if_match` uses
+/// chunked `Put Block` + `Put Block List` uploads (`64 MiB`).
+pub const DEFAULT_AZURE_BLOCK_UPLOAD_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+/// Default block size for Azure Blob Storage `Put Block` uploads (`16 MiB`).
+pub const DEFAULT_AZURE_BLOCK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper safety clamp for configurable Azure `Put Block` size (`100 MiB`).
+const AZURE_MAX_BLOCK_SIZE_BYTES: usize = 100 * 1024 * 1024;
+/// Environment override for [`AzureBlobConfig::block_upload_threshold_bytes`] (`0` disables chunking).
+pub const AZURE_BLOCK_UPLOAD_THRESHOLD_ENV: &str = "NANO_AZURE_BLOCK_UPLOAD_THRESHOLD_BYTES";
+/// Environment override for [`AzureBlobConfig::block_upload_chunk_bytes`].
+pub const AZURE_BLOCK_SIZE_ENV: &str = "NANO_AZURE_BLOCK_SIZE_BYTES";
+/// Azure Blob Storage REST API hard limit on blocks per BlockBlob (`50,000`).
+const AZURE_MAX_BLOCKS_PER_BLOB: usize = 50_000;
+/// Bounded retry attempts for Entra ID OIDC / IMDS token refresh exchanges.
+const AZURE_TOKEN_REFRESH_MAX_ATTEMPTS: usize = 3;
+/// Minimum total HTTP attempts allowed when Azure Blob responds with throttling (`429` or `503 ServerBusy`).
+const AZURE_THROTTLE_MIN_ATTEMPTS: usize = 6;
+/// Backoff base floor (ms) on Azure Blob throttling responses (still bounded by `op_deadline`).
+const AZURE_THROTTLE_BACKOFF_FLOOR_MS: u64 = 250;
+/// Explicit page size requested on Azure Blob `ListBlobs` calls (`5000` is the Azure REST maximum).
+const AZURE_LIST_MAX_RESULTS: &str = "5000";
 const LARGE_UPLOAD_TIMEOUT_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 const LARGE_UPLOAD_MIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Bounded streaming chunk size (`64 KiB`) used by `ObjectStore::download_to_path` so cold-tier
@@ -197,6 +222,49 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Returns `true` when an Azure Blob Storage HTTP response represents service-side throttling
+/// backpressure rather than an infrastructure outage:
+/// - HTTP `429`, OR
+/// - HTTP `503` with `x-ms-error-code` set to `ServerBusy` or `*OverAccountLimit`, OR
+/// - HTTP `503` with NO `x-ms-error-code` header when BOTH `Retry-After` and `x-ms-request-id`
+///   are present (confirming Azure Blob origin). Any non-throttling `x-ms-error-code` (e.g.
+///   `InternalError`) or proxy `503` without `x-ms-request-id` returns `false` so genuine outages
+///   still trip the circuit breaker.
+fn is_azure_throttling(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    if status == 429 {
+        return true;
+    }
+    if status != 503 {
+        return false;
+    }
+    if let Some(raw_code) = headers.get("x-ms-error-code") {
+        let Some(code) = raw_code.to_str().ok().map(str::trim) else {
+            return false;
+        };
+        return code.eq_ignore_ascii_case("ServerBusy")
+            || code.eq_ignore_ascii_case("IngressOverAccountLimit")
+            || code.eq_ignore_ascii_case("EgressOverAccountLimit")
+            || code.eq_ignore_ascii_case("OperationsPerSecondOverAccountLimit")
+            || code.to_ascii_lowercase().ends_with("overaccountlimit");
+    }
+    headers.contains_key("retry-after") && headers.contains_key("x-ms-request-id")
+}
+
+fn compute_azure_retry_backoff(
+    attempt_idx: usize,
+    base_delay: Duration,
+    seed: &str,
+    retry_after_secs: Option<u64>,
+    throttled: bool,
+) -> Duration {
+    let effective_base = if throttled && !base_delay.is_zero() {
+        base_delay.max(Duration::from_millis(AZURE_THROTTLE_BACKOFF_FLOOR_MS))
+    } else {
+        base_delay
+    };
+    compute_retry_backoff(attempt_idx, effective_base, seed, retry_after_secs)
 }
 
 /// Deterministic bounded exponential backoff + jitter (no RNG contention; honors `Retry-After`).
@@ -486,7 +554,7 @@ fn now_unix_ms() -> i64 {
 
 /// Strip surrounding quotes and weak-ETag `W/` prefix so ETags compare identically across
 /// AWS S3, Cloudflare R2, RustFS, GCS, and local stores.
-pub(crate) fn normalize_etag(raw: &str) -> String {
+pub fn normalize_etag(raw: &str) -> String {
     let trimmed = raw.trim();
     let no_weak = trimmed
         .strip_prefix("W/")
@@ -497,7 +565,7 @@ pub(crate) fn normalize_etag(raw: &str) -> String {
 
 /// Validate and normalize an object key (`a/b/c.seg`). Rejects path traversal (`..`), backslashes,
 /// NUL bytes, leading/trailing slashes, empty segments, and internal sidecar/temp suffixes.
-pub(crate) fn validate_object_key(key: &str) -> Result<String> {
+pub fn validate_object_key(key: &str) -> Result<String> {
     if key.is_empty() {
         return Err(StorageError::InvalidKey {
             key: key.to_string(),
@@ -790,6 +858,7 @@ impl SegmentByteSource for MemorySource {
 pub struct CachedObjectSource {
     store: Arc<dyn ObjectStore>,
     cache: Option<Arc<NvmeRangeCache>>,
+    peer_mesh: Option<Arc<PeerRangeCacheClient>>,
     meta: ObjectMeta,
     /// `NvmeRangeCache::invalidation_epoch()` captured when this source was opened so any
     /// later `invalidate_object(self.meta.key)` permanently prevents this stale handle from
@@ -809,6 +878,7 @@ impl CachedObjectSource {
         Ok(Self {
             store,
             cache,
+            peer_mesh: None,
             meta,
             source_invalidation_epoch,
         })
@@ -825,6 +895,7 @@ impl CachedObjectSource {
         Self {
             store,
             cache,
+            peer_mesh: None,
             meta,
             source_invalidation_epoch,
         }
@@ -841,9 +912,18 @@ impl CachedObjectSource {
         Self {
             store,
             cache,
+            peer_mesh: None,
             meta,
             source_invalidation_epoch,
         }
+    }
+
+    /// Attach an optional consistent-hash peer NVMe cache mesh client (NAN-6210).
+    /// Non-owner pods route cold misses through the deterministic HRW owner pod and populate
+    /// their local RAM tier only (zero writes to non-owner NVMe).
+    pub fn with_peer_mesh(mut self, peer_mesh: Option<Arc<PeerRangeCacheClient>>) -> Self {
+        self.peer_mesh = peer_mesh;
+        self
     }
 
     #[inline]
@@ -869,6 +949,15 @@ impl CachedObjectSource {
         if cache.is_key_retired_since(&self.meta.key, self.source_invalidation_epoch) {
             return Ok(());
         }
+        if self
+            .peer_mesh
+            .as_ref()
+            .and_then(|pm| pm.remote_owner_for(&self.meta.key))
+            .is_some()
+        {
+            // Non-owner pods never prefetch full segments into local NVMe.
+            return Ok(());
+        }
         if cache.has_full_segment(&self.meta.key, &self.meta.etag) {
             return Ok(());
         }
@@ -885,26 +974,120 @@ impl CachedObjectSource {
     }
 
     /// Read the full segment bytes in 1 HTTP `Range` GET (`0..size`, honoring `NEW-P0-7` zero-`get_all`
-    /// accounting), hitting local NVMe `FullSegment` cache when warm or caching as `FullSegment`
-    /// when cold. Ideal for tiny L1 segments (`<= 512 KiB`) so opening + scanning takes 1 GCS
+    /// accounting), hitting local NVMe `FullSegment` cache when warm, routing through the HRW peer
+    /// NVMe owner when non-owner (RAM-only fill on non-owner), or caching as `FullSegment` on the
+    /// owner when cold. Ideal for tiny L1 segments (`<= 512 KiB`) so opening + scanning takes 1
     /// range GET total instead of 5-10!
     pub fn read_full_segment_cached(&self) -> Result<Vec<u8>> {
         let total_len = usize::try_from(self.meta.size).map_err(|_| StorageError::Corrupt {
             kind: "CachedObjectSource",
             detail: format!("segment {} size {} exceeds usize", self.meta.key, self.meta.size),
         })?;
-        let fetch_epoch = if let Some(cache) = &self.cache {
+        if total_len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(cache) = &self.cache {
             if !cache.is_key_retired_since(&self.meta.key, self.source_invalidation_epoch) {
                 if let Some(bytes) = cache.get_range(&self.meta.key, &self.meta.etag, 0, total_len)?
                 {
                     self.store.record_cache_hit(bytes.len() as u64);
                     return Ok(bytes);
                 }
+                let remote_owner = self
+                    .peer_mesh
+                    .as_ref()
+                    .and_then(|pm| pm.remote_owner_for(&self.meta.key));
+                let via_peer = remote_owner.is_some();
+                let etag_norm = normalize_etag(&self.meta.etag);
+                let fkey = (self.meta.key.clone(), etag_norm, 0u64, total_len, true, via_peer);
+                let store = Arc::clone(&self.store);
+                let key_cl = self.meta.key.clone();
+                let etag_cl = self.meta.etag.clone();
+                let cache_cl = Arc::clone(cache);
+                let peer_mesh_cl = self.peer_mesh.clone();
+                let source_epoch = self.source_invalidation_epoch;
+                let size = self.meta.size;
+                let (arc_bytes, was_follower) = cache.fetch_range_singleflight(fkey, move || {
+                    if !cache_cl.is_key_retired_since(&key_cl, source_epoch) {
+                        if let Ok(Some(bytes)) =
+                            cache_cl.get_range(&key_cl, &etag_cl, 0, total_len)
+                        {
+                            store.record_cache_hit(bytes.len() as u64);
+                            return Ok(bytes);
+                        }
+                    }
+                    let fetch_epoch = cache_cl.invalidation_epoch();
+                    if let (Some(pm), Some(owner)) = (&peer_mesh_cl, &remote_owner) {
+                        if total_len <= MAX_PEER_CACHE_RANGE_BYTES {
+                            match pm.fetch_range(owner, &key_cl, &etag_cl, 0, total_len, size) {
+                                PeerFetchOutcome::Hit(bytes) => {
+                                    store.record_cache_hit(bytes.len() as u64);
+                                    let _ = cache_cl.put_ram_only_for_source_checked(
+                                        &key_cl,
+                                        &etag_cl,
+                                        0,
+                                        &bytes,
+                                        source_epoch,
+                                        fetch_epoch,
+                                    );
+                                    return Ok(bytes);
+                                }
+                                PeerFetchOutcome::Retired => {
+                                    // P0-1: GDPR / tombstone retirement on owner -> immediately
+                                    // retire local cache and NEVER fall back to ObjectStore!
+                                    let _ = cache_cl.invalidate_object(&key_cl);
+                                    return Err(StorageError::NotFound { key: key_cl });
+                                }
+                                PeerFetchOutcome::Fallback => {}
+                            }
+                        }
+                        let all = store.get_range(&key_cl, 0, total_len)?;
+                        if all.len() != total_len {
+                            return Err(StorageError::Corrupt {
+                                kind: "CachedObjectSource",
+                                detail: format!(
+                                    "short full-range read for {}: expected {total_len} bytes, got {}",
+                                    key_cl,
+                                    all.len()
+                                ),
+                            });
+                        }
+                        let _ = cache_cl.put_ram_only_for_source_checked(
+                            &key_cl,
+                            &etag_cl,
+                            0,
+                            &all,
+                            source_epoch,
+                            fetch_epoch,
+                        );
+                        return Ok(all);
+                    }
+                    let all = store.get_range(&key_cl, 0, total_len)?;
+                    if all.len() != total_len {
+                        return Err(StorageError::Corrupt {
+                            kind: "CachedObjectSource",
+                            detail: format!(
+                                "short full-range read for {}: expected {total_len} bytes, got {}",
+                                key_cl,
+                                all.len()
+                            ),
+                        });
+                    }
+                    let _ = cache_cl.put_full_segment_for_source_checked(
+                        &key_cl,
+                        &etag_cl,
+                        &all,
+                        source_epoch,
+                        fetch_epoch,
+                    );
+                    Ok(all)
+                })?;
+                if was_follower {
+                    self.store.record_cache_hit(arc_bytes.len() as u64);
+                }
+                return Ok(arc_bytes.as_ref().clone());
             }
-            Some(cache.invalidation_epoch())
-        } else {
-            None
-        };
+        }
         let all = self.store.get_range(&self.meta.key, 0, total_len)?;
         if all.len() != total_len {
             return Err(StorageError::Corrupt {
@@ -915,15 +1098,6 @@ impl CachedObjectSource {
                     all.len()
                 ),
             });
-        }
-        if let (Some(cache), Some(ep)) = (&self.cache, fetch_epoch) {
-            let _ = cache.put_full_segment_for_source_checked(
-                &self.meta.key,
-                &self.meta.etag,
-                &all,
-                self.source_invalidation_epoch,
-                ep,
-            );
         }
         Ok(all)
     }
@@ -973,15 +1147,23 @@ impl SegmentByteSource for CachedObjectSource {
                         );
                     }
                 }
-                // Keyed singleflight (`FP-5B`): coalesce concurrent cold GETs for the identical
-                // immutable `(key, etag, offset, len, cache_fill=true)` across queries sharing cache.
+                // Keyed singleflight (`FP-5B` + NAN-6210): coalesce concurrent cold GETs for the
+                // identical immutable `(key, etag, offset, len, cache_fill=true)` across queries
+                // sharing cache, routing non-owner reads through the deterministic HRW owner pod.
+                let remote_owner = self
+                    .peer_mesh
+                    .as_ref()
+                    .and_then(|pm| pm.remote_owner_for(&self.meta.key));
+                let via_peer = remote_owner.is_some();
                 let etag_norm = normalize_etag(&self.meta.etag);
-                let fkey = (self.meta.key.clone(), etag_norm, offset, len, true);
+                let fkey = (self.meta.key.clone(), etag_norm, offset, len, true, via_peer);
                 let store = Arc::clone(&self.store);
                 let key_cl = self.meta.key.clone();
                 let etag_cl = self.meta.etag.clone();
                 let cache_cl = Arc::clone(cache);
+                let peer_mesh_cl = self.peer_mesh.clone();
                 let source_epoch = self.source_invalidation_epoch;
+                let size = self.meta.size;
                 let (arc_bytes, was_follower) = cache.fetch_range_singleflight(fkey, move || {
                     // Re-check cache after winning leader slot in case a previous leader just populated it.
                     if !cache_cl.is_key_retired_since(&key_cl, source_epoch) {
@@ -993,6 +1175,54 @@ impl SegmentByteSource for CachedObjectSource {
                     // Capture invalidation epoch BEFORE issuing the remote GET so any concurrent
                     // `invalidate_object` aborts RAM + NVMe cache insertion under the lock (P1-17).
                     let fetch_epoch = cache_cl.invalidation_epoch();
+                    if let (Some(pm), Some(owner)) = (&peer_mesh_cl, &remote_owner) {
+                        if len <= MAX_PEER_CACHE_RANGE_BYTES {
+                            match pm.fetch_range(owner, &key_cl, &etag_cl, offset, len, size) {
+                                PeerFetchOutcome::Hit(bytes) => {
+                                    store.record_cache_hit(bytes.len() as u64);
+                                    // Non-owner populates RAM tier ONLY (zero writes to non-owner NVMe!).
+                                    let _ = cache_cl.put_ram_only_for_source_checked(
+                                        &key_cl,
+                                        &etag_cl,
+                                        offset,
+                                        &bytes,
+                                        source_epoch,
+                                        fetch_epoch,
+                                    );
+                                    return Ok(bytes);
+                                }
+                                PeerFetchOutcome::Retired => {
+                                    // P0-1: GDPR / tombstone retirement on owner -> immediately
+                                    // retire local cache and NEVER fall back to ObjectStore!
+                                    let _ = cache_cl.invalidate_object(&key_cl);
+                                    return Err(StorageError::NotFound { key: key_cl });
+                                }
+                                PeerFetchOutcome::Fallback => {}
+                            }
+                        }
+                        // Fallback directly to ObjectStore without polluting non-owner NVMe.
+                        let bytes = store.get_range(&key_cl, offset, len)?;
+                        if bytes.len() != len {
+                            return Err(StorageError::Corrupt {
+                                kind: "CachedObjectSource",
+                                detail: format!(
+                                    "short range read for {} at {offset}..{end}: expected {len} bytes, got {}",
+                                    key_cl,
+                                    bytes.len()
+                                ),
+                            });
+                        }
+                        let _ = cache_cl.put_ram_only_for_source_checked(
+                            &key_cl,
+                            &etag_cl,
+                            offset,
+                            &bytes,
+                            source_epoch,
+                            fetch_epoch,
+                        );
+                        return Ok(bytes);
+                    }
+
                     let bytes = store.get_range(&key_cl, offset, len)?;
                     if bytes.len() != len {
                         return Err(StorageError::Corrupt {
@@ -1018,7 +1248,7 @@ impl SegmentByteSource for CachedObjectSource {
                             key = %key_cl,
                             offset,
                             len = bytes.len(),
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "NvmeRangeCache::put_range failed; returning healthy object-store bytes without caching"
                         );
                     }
@@ -1103,11 +1333,41 @@ impl SegmentByteSource for CachedObjectSource {
             return Ok(Vec::new());
         }
         if let Some(cache) = &self.cache {
+            let remote_owner = if !cache.is_key_retired_since(
+                &self.meta.key,
+                self.source_invalidation_epoch,
+            ) {
+                self.peer_mesh
+                    .as_ref()
+                    .and_then(|pm| pm.remote_owner_for(&self.meta.key))
+            } else {
+                None
+            };
+            let via_peer = remote_owner.is_some();
             let etag_norm = normalize_etag(&self.meta.etag);
-            let fkey = (self.meta.key.clone(), etag_norm, offset, len, false);
+            let fkey = (self.meta.key.clone(), etag_norm, offset, len, false, via_peer);
             let store = Arc::clone(&self.store);
             let key_cl = self.meta.key.clone();
+            let etag_cl = self.meta.etag.clone();
+            let cache_cl = Arc::clone(cache);
+            let peer_mesh_cl = self.peer_mesh.clone();
+            let size = self.meta.size;
             let (arc_bytes, was_follower) = cache.fetch_range_singleflight(fkey, move || {
+                if let (Some(pm), Some(owner)) = (&peer_mesh_cl, &remote_owner) {
+                    if len <= MAX_PEER_CACHE_RANGE_BYTES {
+                        match pm.fetch_range(owner, &key_cl, &etag_cl, offset, len, size) {
+                            PeerFetchOutcome::Hit(bytes) => {
+                                store.record_cache_hit(bytes.len() as u64);
+                                return Ok(bytes);
+                            }
+                            PeerFetchOutcome::Retired => {
+                                let _ = cache_cl.invalidate_object(&key_cl);
+                                return Err(StorageError::NotFound { key: key_cl });
+                            }
+                            PeerFetchOutcome::Fallback => {}
+                        }
+                    }
+                }
                 let bytes = store.get_range(&key_cl, offset, len)?;
                 if bytes.len() != len {
                     return Err(StorageError::Corrupt {
@@ -1142,6 +1402,26 @@ impl SegmentByteSource for CachedObjectSource {
 
     fn cache_range_hint(&self, offset: u64, data: &[u8]) {
         if let Some(cache) = &self.cache {
+            if cache.is_key_retired_since(&self.meta.key, self.source_invalidation_epoch) {
+                return;
+            }
+            if self
+                .peer_mesh
+                .as_ref()
+                .and_then(|pm| pm.remote_owner_for(&self.meta.key))
+                .is_some()
+            {
+                let fetch_epoch = cache.invalidation_epoch();
+                let _ = cache.put_ram_only_for_source_checked(
+                    &self.meta.key,
+                    &self.meta.etag,
+                    offset,
+                    data,
+                    self.source_invalidation_epoch,
+                    fetch_epoch,
+                );
+                return;
+            }
             cache.put_range_background(&self.meta.key, &self.meta.etag, offset, data);
         }
     }
@@ -1218,6 +1498,21 @@ pub trait ObjectStore: Send + Sync {
 
     /// List objects matching `prefix`, sorted lexicographically by key.
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;
+
+    /// Stream objects matching `prefix` page-by-page without materializing the full listing in RAM.
+    ///
+    /// Return `Ok(true)` from `on_page` to continue pagination or `Ok(false)` to stop early.
+    fn list_prefix_pages(
+        &self,
+        prefix: &str,
+        on_page: &mut dyn FnMut(Vec<ObjectMeta>) -> Result<bool>,
+    ) -> Result<()> {
+        let all = self.list_prefix(prefix)?;
+        if !all.is_empty() {
+            let _ = on_page(all)?;
+        }
+        Ok(())
+    }
 
     /// Optional telemetry hook invoked by read-through caches on NVMe cache hits.
     fn record_cache_hit(&self, _bytes: u64) {}
@@ -1833,7 +2128,7 @@ pub(crate) fn s3_http_runtime_worker_threads(effective_cpus: usize, mem_mib: u64
 /// Dedicated lightweight multi-threaded Tokio runtime for S3/GCS/Azure HTTP calls so sync
 /// `ObjectStore` methods work seamlessly from both `rayon` I/O pool threads and existing async
 /// Tokio tasks!
-fn s3_http_runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn s3_http_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         let workers = s3_http_runtime_worker_threads(
@@ -1849,7 +2144,7 @@ fn s3_http_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn run_s3_async<F, T>(fut: F) -> T
+pub(crate) fn run_s3_async<F, T>(fut: F) -> T
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
@@ -5261,6 +5556,24 @@ impl ColdTierConfig {
                 let mut az_cfg = AzureBlobConfig::new(ep, account, container, auth)
                     .with_prefix(self.prefix.clone())
                     .with_timeout(self.timeout);
+                if let Ok(raw) = std::env::var(AZURE_BLOCK_UPLOAD_THRESHOLD_ENV) {
+                    let trimmed = raw.trim();
+                    if !nano_budget::is_auto_or_empty(trimmed) {
+                        if trimmed == "0" {
+                            az_cfg = az_cfg.with_block_upload_threshold_bytes(0);
+                        } else if let Some(bytes) = nano_budget::parse_human_memory_bytes(trimmed) {
+                            az_cfg = az_cfg.with_block_upload_threshold_bytes(bytes);
+                        }
+                    }
+                }
+                if let Ok(raw) = std::env::var(AZURE_BLOCK_SIZE_ENV) {
+                    let trimmed = raw.trim();
+                    if !nano_budget::is_auto_or_empty(trimmed) {
+                        if let Some(bytes) = nano_budget::parse_human_memory_bytes(trimmed) {
+                            az_cfg = az_cfg.with_block_upload_chunk_bytes(bytes);
+                        }
+                    }
+                }
                 if let Some(ref scope) = self.encryption_scope {
                     az_cfg = az_cfg.with_encryption_scope(scope.clone());
                 }
@@ -7769,9 +8082,23 @@ impl ObjectStore for S3CompatObjectStore {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let mut results = Vec::new();
+        self.list_prefix_pages(prefix, &mut |page| {
+            results.extend(page);
+            Ok(true)
+        })?;
+        results.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(results)
+    }
+
+    fn list_prefix_pages(
+        &self,
+        prefix: &str,
+        on_page: &mut dyn FnMut(Vec<ObjectMeta>) -> Result<bool>,
+    ) -> Result<()> {
         let prefix = validate_prefix(prefix)?;
         let full_prefix = self.full_key(prefix);
-        let mut results = Vec::new();
+        let mut fetched = 0usize;
         let mut continuation: Option<String> = None;
         let max_pages = self.config.max_list_pages.max(1);
         let mut completed = false;
@@ -7798,13 +8125,19 @@ impl ObjectStore for S3CompatObjectStore {
             }
             let xml = String::from_utf8_lossy(&body);
             let parsed = parse_list_objects_v2_xml(&xml)?;
+            let mut page = Vec::with_capacity(parsed.objects.len());
             for mut obj in parsed.objects {
                 if let Some(logical_key) = self.strip_prefix(&obj.key) {
                     if !logical_key.is_empty() && logical_key.starts_with(prefix) {
                         obj.key = logical_key;
-                        results.push(obj);
+                        page.push(obj);
                     }
                 }
+            }
+            fetched = fetched.saturating_add(page.len());
+            if !page.is_empty() && !on_page(page)? {
+                completed = true;
+                break;
             }
             if !parsed.is_truncated {
                 completed = true;
@@ -7816,14 +8149,13 @@ impl ObjectStore for S3CompatObjectStore {
                     tracing::error!(
                         backend = "S3CompatObjectStore",
                         prefix,
-                        fetched = results.len(),
+                        fetched,
                         "ListObjectsV2 reported IsTruncated=true without advancing NextContinuationToken"
                     );
                     return Err(StorageError::ObjectStore {
                         backend: "S3CompatObjectStore",
                         detail: format!(
-                            "ListObjectsV2 (prefix={prefix:?}) reported IsTruncated=true with missing or repeating NextContinuationToken after {} objects",
-                            results.len()
+                            "ListObjectsV2 (prefix={prefix:?}) reported IsTruncated=true with missing or repeating NextContinuationToken after {fetched} objects"
                         ),
                     });
                 }
@@ -7835,20 +8167,18 @@ impl ObjectStore for S3CompatObjectStore {
                 backend = "S3CompatObjectStore",
                 prefix,
                 max_pages,
-                fetched = results.len(),
+                fetched,
                 "ListObjectsV2 exceeded max pagination limit; refusing silently truncated listing"
             );
             return Err(StorageError::ObjectStore {
                 backend: "S3CompatObjectStore",
                 detail: format!(
-                    "ListObjectsV2 (prefix={prefix:?}) exceeded max pagination limit ({max_pages} pages, {} objects fetched); listing truncated",
-                    results.len()
+                    "ListObjectsV2 (prefix={prefix:?}) exceeded max pagination limit ({max_pages} pages, {fetched} objects fetched); listing truncated"
                 ),
             });
         }
 
-        results.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(results)
+        Ok(())
     }
 }
 
@@ -9931,9 +10261,23 @@ impl ObjectStore for GcsObjectStore {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let mut results = Vec::new();
+        self.list_prefix_pages(prefix, &mut |page| {
+            results.extend(page);
+            Ok(true)
+        })?;
+        results.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(results)
+    }
+
+    fn list_prefix_pages(
+        &self,
+        prefix: &str,
+        on_page: &mut dyn FnMut(Vec<ObjectMeta>) -> Result<bool>,
+    ) -> Result<()> {
         let prefix = validate_prefix(prefix)?;
         let full_prefix = self.full_key(prefix);
-        let mut results = Vec::new();
+        let mut fetched = 0usize;
         let mut next_token: Option<String> = None;
         let mut use_json_pagination = self.config.use_json_list;
         let max_pages = self.config.max_list_pages.max(1);
@@ -9986,13 +10330,19 @@ impl ObjectStore for GcsObjectStore {
             };
             use_json_pagination = parsed.is_json;
 
+            let mut page = Vec::with_capacity(parsed.objects.len());
             for mut obj in parsed.objects {
                 if let Some(logical_key) = self.strip_prefix(&obj.key) {
                     if !logical_key.is_empty() && logical_key.starts_with(prefix) {
                         obj.key = logical_key;
-                        results.push(obj);
+                        page.push(obj);
                     }
                 }
+            }
+            fetched = fetched.saturating_add(page.len());
+            if !page.is_empty() && !on_page(page)? {
+                completed = true;
+                break;
             }
 
             if !parsed.is_truncated && parsed.next_token.is_none() {
@@ -10005,14 +10355,13 @@ impl ObjectStore for GcsObjectStore {
                     tracing::error!(
                         backend = "GcsObjectStore",
                         prefix,
-                        fetched = results.len(),
+                        fetched,
                         "GCS list reported truncated response without advancing pagination token"
                     );
                     return Err(StorageError::ObjectStore {
                         backend: "GcsObjectStore",
                         detail: format!(
-                            "GCS list (prefix={prefix:?}) reported truncated listing with missing or repeating pagination token after {} objects",
-                            results.len()
+                            "GCS list (prefix={prefix:?}) reported truncated listing with missing or repeating pagination token after {fetched} objects"
                         ),
                     });
                 }
@@ -10024,20 +10373,18 @@ impl ObjectStore for GcsObjectStore {
                 backend = "GcsObjectStore",
                 prefix,
                 max_pages,
-                fetched = results.len(),
+                fetched,
                 "GCS list exceeded max pagination limit; refusing silently truncated listing"
             );
             return Err(StorageError::ObjectStore {
                 backend: "GcsObjectStore",
                 detail: format!(
-                    "GCS list (prefix={prefix:?}) exceeded max pagination limit ({max_pages} pages, {} objects fetched); listing truncated",
-                    results.len()
+                    "GCS list (prefix={prefix:?}) exceeded max pagination limit ({max_pages} pages, {fetched} objects fetched); listing truncated"
                 ),
             });
         }
 
-        results.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(results)
+        Ok(())
     }
 }
 
@@ -10126,6 +10473,11 @@ pub struct AzureBlobConfig {
     pub retry_base_delay: Duration,
     /// Hard upper bound on `ListBlobs` pages before failing loudly with `StorageError::ObjectStore` (default `10_000`).
     pub max_list_pages: usize,
+    /// Payload size threshold above which `put` / `put_if_match` switches from single-shot
+    /// `Put Blob` to chunked `Put Block` + `Put Block List` (`0` disables chunking; default `64 MiB`).
+    pub block_upload_threshold_bytes: usize,
+    /// Block size for chunked `Put Block` uploads (default `16 MiB`, clamped `>= 1`).
+    pub block_upload_chunk_bytes: usize,
     /// Optional default Azure Blob Storage encryption scope (`x-ms-encryption-scope`).
     pub encryption_scope: Option<String>,
     /// Optional per-tenant encryption scope map (`tenant-id -> scope-name`).
@@ -10145,6 +10497,8 @@ impl std::fmt::Debug for AzureBlobConfig {
             .field("max_attempts", &self.max_attempts)
             .field("retry_base_delay", &self.retry_base_delay)
             .field("max_list_pages", &self.max_list_pages)
+            .field("block_upload_threshold_bytes", &self.block_upload_threshold_bytes)
+            .field("block_upload_chunk_bytes", &self.block_upload_chunk_bytes)
             .field("encryption_scope", &self.encryption_scope)
             .field(
                 "tenant_encryption_scopes_count",
@@ -10172,6 +10526,8 @@ impl AzureBlobConfig {
             max_attempts: DEFAULT_OBJECT_STORE_MAX_ATTEMPTS,
             retry_base_delay: Duration::from_millis(DEFAULT_OBJECT_STORE_RETRY_BASE_MS),
             max_list_pages: MAX_S3_LIST_PAGES,
+            block_upload_threshold_bytes: DEFAULT_AZURE_BLOCK_UPLOAD_THRESHOLD_BYTES,
+            block_upload_chunk_bytes: DEFAULT_AZURE_BLOCK_SIZE_BYTES,
             encryption_scope: None,
             tenant_encryption_scopes: BTreeMap::new(),
         }
@@ -10286,6 +10642,16 @@ impl AzureBlobConfig {
 
     pub fn with_max_list_pages(mut self, max_list_pages: usize) -> Self {
         self.max_list_pages = max_list_pages.max(1);
+        self
+    }
+
+    pub fn with_block_upload_threshold_bytes(mut self, threshold_bytes: usize) -> Self {
+        self.block_upload_threshold_bytes = threshold_bytes;
+        self
+    }
+
+    pub fn with_block_upload_chunk_bytes(mut self, chunk_bytes: usize) -> Self {
+        self.block_upload_chunk_bytes = chunk_bytes.clamp(1, AZURE_MAX_BLOCK_SIZE_BYTES);
         self
     }
 
@@ -10660,43 +11026,130 @@ impl AzureBlobObjectStore {
                 }
             }
         }
-        let url = token_url.to_string();
-        let client = if is_link_local_or_loopback_cred_url(&url) {
+        let token_deadline = operation_retry_deadline(self.config.timeout, None);
+        let client_base = if is_link_local_or_loopback_cred_url(token_url) {
             self.metadata_client.clone()
         } else {
             self.client.clone()
         };
-        let (token, ttl) = run_s3_async(async move {
-            let resp = client
-                .get(&url)
-                .header("Metadata", "true")
-                .send()
-                .await
-                .map_err(|e| StorageError::ObjectStore {
-                    backend: "AzureBlobObjectStore",
-                    detail: format!(
-                        "Azure IMDS Managed Identity token request failed: {}",
-                        e.without_url()
-                    ),
-                })?;
-            let status = resp.status().as_u16();
-            let body = resp.bytes().await.map_err(|e| StorageError::ObjectStore {
-                backend: "AzureBlobObjectStore",
-                detail: format!(
-                    "failed reading Azure IMDS response body: {}",
-                    e.without_url()
-                ),
-            })?;
-            if !(200..=299).contains(&status) {
-                return Err(StorageError::ObjectStore {
-                    backend: "AzureBlobObjectStore",
-                    detail: format!(
-                        "Azure IMDS returned HTTP {status}: {}",
-                        sanitize_error_body_snippet(&body)
-                    ),
-                });
+        let mut parsed_token: Option<(String, Duration)> = None;
+        for attempt in 0..AZURE_TOKEN_REFRESH_MAX_ATTEMPTS {
+            let url = token_url.to_string();
+            let client = client_base.clone();
+            let send_res = run_s3_async(async move {
+                let resp = match client.get(&url).header("Metadata", "true").send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let retryable = is_retryable_reqwest_error(&e);
+                        return Err((
+                            retryable,
+                            StorageError::ObjectStore {
+                                backend: "AzureBlobObjectStore",
+                                detail: format!(
+                                    "Azure IMDS Managed Identity token request failed: {}",
+                                    e.without_url()
+                                ),
+                            },
+                        ));
+                    }
+                };
+                let status = resp.status().as_u16();
+                let headers = resp.headers().clone();
+                let body = match resp.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let retryable = is_retryable_reqwest_error(&e);
+                        return Err((
+                            retryable,
+                            StorageError::ObjectStore {
+                                backend: "AzureBlobObjectStore",
+                                detail: format!(
+                                    "failed reading Azure IMDS response body: {}",
+                                    e.without_url()
+                                ),
+                            },
+                        ));
+                    }
+                };
+                Ok((status, headers, body))
+            });
+
+            match send_res {
+                Ok((status, headers, body)) => {
+                    if (200..=299).contains(&status) {
+                        parsed_token =
+                            Some(parse_oauth_token_response("AzureBlobObjectStore", &body)?);
+                        break;
+                    }
+                    if attempt + 1 < AZURE_TOKEN_REFRESH_MAX_ATTEMPTS
+                        && is_retryable_http_status(status)
+                        && std::time::Instant::now() < token_deadline
+                    {
+                        let ra = parse_retry_after_secs(&headers);
+                        let delay = compute_retry_backoff(
+                            attempt,
+                            self.config.retry_base_delay,
+                            "azure-imds-token",
+                            ra,
+                        );
+                        let remaining =
+                            token_deadline.saturating_duration_since(std::time::Instant::now());
+                        if !remaining.is_zero() {
+                            let sleep_for = delay.min(remaining);
+                            tracing::warn!(
+                                backend = "AzureBlobObjectStore",
+                                status,
+                                attempt = attempt + 1,
+                                max_attempts = AZURE_TOKEN_REFRESH_MAX_ATTEMPTS,
+                                delay_ms = sleep_for.as_millis() as u64,
+                                "retrying transient Azure IMDS Managed Identity token HTTP error"
+                            );
+                            sleep_retry_backoff(sleep_for);
+                            continue;
+                        }
+                    }
+                    return Err(StorageError::ObjectStore {
+                        backend: "AzureBlobObjectStore",
+                        detail: format!(
+                            "Azure IMDS returned HTTP {status}: {}",
+                            sanitize_error_body_snippet(&body)
+                        ),
+                    });
+                }
+                Err((retryable, err)) => {
+                    if attempt + 1 < AZURE_TOKEN_REFRESH_MAX_ATTEMPTS
+                        && retryable
+                        && std::time::Instant::now() < token_deadline
+                    {
+                        let delay = compute_retry_backoff(
+                            attempt,
+                            self.config.retry_base_delay,
+                            "azure-imds-token",
+                            None,
+                        );
+                        let remaining =
+                            token_deadline.saturating_duration_since(std::time::Instant::now());
+                        if !remaining.is_zero() {
+                            let sleep_for = delay.min(remaining);
+                            tracing::warn!(
+                                backend = "AzureBlobObjectStore",
+                                attempt = attempt + 1,
+                                max_attempts = AZURE_TOKEN_REFRESH_MAX_ATTEMPTS,
+                                delay_ms = sleep_for.as_millis() as u64,
+                                error = %err,
+                                "retrying transient Azure IMDS Managed Identity token transport error"
+                            );
+                            sleep_retry_backoff(sleep_for);
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
             }
-            parse_oauth_token_response("AzureBlobObjectStore", &body)
+        }
+        let (token, ttl) = parsed_token.ok_or_else(|| StorageError::ObjectStore {
+            backend: "AzureBlobObjectStore",
+            detail: "Azure IMDS Managed Identity token refresh exhausted attempts".into(),
         })?;
         if let Ok(mut guard) = self.token_cache.lock() {
             *guard = Some(CachedBearerToken {
@@ -10729,56 +11182,183 @@ impl AzureBlobObjectStore {
                 }
             }
         }
-        let assertion = read_bounded_token_file(
-            "AzureBlobObjectStore",
-            federated_token_file,
-            "AZURE_FEDERATED_TOKEN_FILE",
-        )?;
-        let token_url = format!(
+        let token_deadline = operation_retry_deadline(self.config.timeout, None);
+        let token_url_base = format!(
             "{}/{}/oauth2/v2.0/token",
             authority_host.trim_end_matches('/'),
             tenant_id.trim()
         );
-        let form_body = build_query_string(&[
-            ("grant_type", "client_credentials"),
-            ("client_id", client_id.trim()),
-            ("client_assertion_type", AZURE_CLIENT_ASSERTION_TYPE),
-            ("client_assertion", assertion.as_str()),
-            ("scope", AZURE_STORAGE_OAUTH_SCOPE),
-        ]);
-        let client = self.client.clone();
-        let (token, ttl) = run_s3_async(async move {
-            let resp = client
-                .post(&token_url)
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(form_body)
-                .send()
-                .await
-                .map_err(|e| StorageError::ObjectStore {
-                    backend: "AzureBlobObjectStore",
-                    detail: format!(
-                        "Azure AKS Workload Identity token exchange failed: {}",
-                        e.without_url()
-                    ),
-                })?;
-            let status = resp.status().as_u16();
-            let body = resp.bytes().await.map_err(|e| StorageError::ObjectStore {
-                backend: "AzureBlobObjectStore",
-                detail: format!(
-                    "failed reading Azure Workload Identity token response: {}",
-                    e.without_url()
-                ),
-            })?;
-            if !(200..=299).contains(&status) {
-                return Err(StorageError::ObjectStore {
-                    backend: "AzureBlobObjectStore",
-                    detail: format!(
-                        "Azure AKS Workload Identity token exchange returned HTTP {status}: {}",
-                        sanitize_error_body_snippet(&body)
-                    ),
-                });
+        let mut parsed_token: Option<(String, Duration)> = None;
+        let mut rotated_jwt_retried = false;
+        let mut preloaded_assertion: Option<String> = None;
+        for attempt in 0..AZURE_TOKEN_REFRESH_MAX_ATTEMPTS {
+            // Re-read `AZURE_FEDERATED_TOKEN_FILE` on every attempt so AKS projected OIDC JWT
+            // rotation is picked up cleanly between retries.
+            let assertion = match preloaded_assertion.take() {
+                Some(a) => a,
+                None => read_bounded_token_file(
+                    "AzureBlobObjectStore",
+                    federated_token_file,
+                    "AZURE_FEDERATED_TOKEN_FILE",
+                )?,
+            };
+            let form_body = build_query_string(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", client_id.trim()),
+                ("client_assertion_type", AZURE_CLIENT_ASSERTION_TYPE),
+                ("client_assertion", assertion.as_str()),
+                ("scope", AZURE_STORAGE_OAUTH_SCOPE),
+            ]);
+            let token_url = token_url_base.clone();
+            let client = self.client.clone();
+            let send_res = run_s3_async(async move {
+                let resp = match client
+                    .post(&token_url)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(form_body)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let retryable = is_retryable_reqwest_error(&e);
+                        return Err((
+                            retryable,
+                            StorageError::ObjectStore {
+                                backend: "AzureBlobObjectStore",
+                                detail: format!(
+                                    "Azure AKS Workload Identity token exchange failed: {}",
+                                    e.without_url()
+                                ),
+                            },
+                        ));
+                    }
+                };
+                let status = resp.status().as_u16();
+                let headers = resp.headers().clone();
+                let body = match resp.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let retryable = is_retryable_reqwest_error(&e);
+                        return Err((
+                            retryable,
+                            StorageError::ObjectStore {
+                                backend: "AzureBlobObjectStore",
+                                detail: format!(
+                                    "failed reading Azure Workload Identity token response: {}",
+                                    e.without_url()
+                                ),
+                            },
+                        ));
+                    }
+                };
+                Ok((status, headers, body))
+            });
+
+            match send_res {
+                Ok((status, headers, body)) => {
+                    if (200..=299).contains(&status) {
+                        parsed_token =
+                            Some(parse_oauth_token_response("AzureBlobObjectStore", &body)?);
+                        break;
+                    }
+                    if attempt + 1 < AZURE_TOKEN_REFRESH_MAX_ATTEMPTS
+                        && is_retryable_http_status(status)
+                        && std::time::Instant::now() < token_deadline
+                    {
+                        let ra = parse_retry_after_secs(&headers);
+                        let delay = compute_retry_backoff(
+                            attempt,
+                            self.config.retry_base_delay,
+                            "azure-oidc-token",
+                            ra,
+                        );
+                        let remaining =
+                            token_deadline.saturating_duration_since(std::time::Instant::now());
+                        if !remaining.is_zero() {
+                            let sleep_for = delay.min(remaining);
+                            tracing::warn!(
+                                backend = "AzureBlobObjectStore",
+                                status,
+                                attempt = attempt + 1,
+                                max_attempts = AZURE_TOKEN_REFRESH_MAX_ATTEMPTS,
+                                delay_ms = sleep_for.as_millis() as u64,
+                                "retrying transient Azure AKS Workload Identity token HTTP error"
+                            );
+                            sleep_retry_backoff(sleep_for);
+                            continue;
+                        }
+                    }
+                    // Handle kubelet projected OIDC JWT rotation racing right across `exp`:
+                    // Entra ID rejects expired assertions with HTTP 400 (`AADSTS700024`) or 401.
+                    // Allow at most 1 retry if re-reading `AZURE_FEDERATED_TOKEN_FILE` yields a
+                    // different token string than the assertion we just sent.
+                    if (status == 400 || status == 401)
+                        && !rotated_jwt_retried
+                        && attempt + 1 < AZURE_TOKEN_REFRESH_MAX_ATTEMPTS
+                        && std::time::Instant::now() < token_deadline
+                    {
+                        if let Ok(fresh_assertion) = read_bounded_token_file(
+                            "AzureBlobObjectStore",
+                            federated_token_file,
+                            "AZURE_FEDERATED_TOKEN_FILE",
+                        ) {
+                            if fresh_assertion != assertion {
+                                rotated_jwt_retried = true;
+                                preloaded_assertion = Some(fresh_assertion);
+                                tracing::warn!(
+                                    backend = "AzureBlobObjectStore",
+                                    status,
+                                    attempt = attempt + 1,
+                                    max_attempts = AZURE_TOKEN_REFRESH_MAX_ATTEMPTS,
+                                    "retrying Azure AKS Workload Identity token exchange after projected OIDC JWT file rotated"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(StorageError::ObjectStore {
+                        backend: "AzureBlobObjectStore",
+                        detail: format!(
+                            "Azure AKS Workload Identity token exchange returned HTTP {status}: {}",
+                            sanitize_error_body_snippet(&body)
+                        ),
+                    });
+                }
+                Err((retryable, err)) => {
+                    if attempt + 1 < AZURE_TOKEN_REFRESH_MAX_ATTEMPTS
+                        && retryable
+                        && std::time::Instant::now() < token_deadline
+                    {
+                        let delay = compute_retry_backoff(
+                            attempt,
+                            self.config.retry_base_delay,
+                            "azure-oidc-token",
+                            None,
+                        );
+                        let remaining =
+                            token_deadline.saturating_duration_since(std::time::Instant::now());
+                        if !remaining.is_zero() {
+                            let sleep_for = delay.min(remaining);
+                            tracing::warn!(
+                                backend = "AzureBlobObjectStore",
+                                attempt = attempt + 1,
+                                max_attempts = AZURE_TOKEN_REFRESH_MAX_ATTEMPTS,
+                                delay_ms = sleep_for.as_millis() as u64,
+                                error = %err,
+                                "retrying transient Azure AKS Workload Identity token transport error"
+                            );
+                            sleep_retry_backoff(sleep_for);
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
             }
-            parse_oauth_token_response("AzureBlobObjectStore", &body)
+        }
+        let (token, ttl) = parsed_token.ok_or_else(|| StorageError::ObjectStore {
+            backend: "AzureBlobObjectStore",
+            detail: "Azure AKS Workload Identity token exchange exhausted attempts".into(),
         })?;
         if let Ok(mut guard) = self.token_cache.lock() {
             *guard = Some(CachedBearerToken {
@@ -10799,11 +11379,13 @@ impl AzureBlobObjectStore {
         if_match: Option<&str>,
         if_none_match: Option<&str>,
         extra_xms: &[(&str, &str)],
-        body: Vec<u8>,
+        body: Option<axum::body::Bytes>,
     ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
         let (canonical_path, full_url) = self.build_target(blob_full_key, query_params);
         let max_attempts = self.config.max_attempts.max(1);
-        let timeout_override = if body.len() >= LARGE_UPLOAD_TIMEOUT_THRESHOLD_BYTES {
+        let throttle_max_attempts = max_attempts.max(AZURE_THROTTLE_MIN_ATTEMPTS);
+        let body_len = body.as_ref().map_or(0, |b| b.len());
+        let timeout_override = if body_len >= LARGE_UPLOAD_TIMEOUT_THRESHOLD_BYTES {
             Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT))
         } else {
             None
@@ -10818,7 +11400,7 @@ impl AzureBlobObjectStore {
         let mut auth_refreshed = false;
         let mut attempt = 0usize;
 
-        while attempt < max_attempts {
+        loop {
             // Recompute fresh `x-ms-date` & SharedKey/IMDS/WorkloadIdentity auth on every attempt.
             let x_ms_date = chrono::Utc::now()
                 .format("%a, %d %b %Y %H:%M:%S GMT")
@@ -10836,7 +11418,7 @@ impl AzureBlobObjectStore {
                     AzureAuth::SharedKey { account_name, .. } => {
                         let key = self.decoded_shared_key.as_deref().unwrap_or(&[]);
                         let clen = if method == reqwest::Method::PUT {
-                            Some(body.len() as u64)
+                            Some(body_len as u64)
                         } else {
                             None
                         };
@@ -10888,9 +11470,10 @@ impl AzureBlobObjectStore {
             let ct_owned = content_type.map(str::to_string);
             let im_owned = if_match.map(str::to_string);
             let inm_owned = if_none_match.map(str::to_string);
-            let send_zero_cl = method == reqwest::Method::PUT && body.is_empty();
+            let send_zero_cl = method == reqwest::Method::PUT && body_len == 0;
             // Never leak SAS tokens in HTTP error strings!
             let safe_path_for_err = canonical_path.clone();
+            // O(1) ref-counted clone: never copy multi-megabyte segments in RAM across retries!
             let attempt_body = body.clone();
 
             let send_res = run_s3_async(async move {
@@ -10916,8 +11499,10 @@ impl AzureBlobObjectStore {
                 if send_zero_cl {
                     req = req.header("content-length", "0");
                 }
-                if !attempt_body.is_empty() {
-                    req = req.body(attempt_body);
+                if let Some(b) = attempt_body {
+                    if !b.is_empty() {
+                        req = req.body(b);
+                    }
                 }
                 let resp = match req.send().await {
                     Ok(r) => r,
@@ -10977,18 +11562,26 @@ impl AzureBlobObjectStore {
                             continue;
                         }
                     }
-                    if attempt + 1 < max_attempts
-                        && is_retryable_http_status(status)
+                    let throttled = is_azure_throttling(status, &headers);
+                    let effective_max_attempts = if throttled {
+                        throttle_max_attempts
+                    } else {
+                        max_attempts
+                    };
+                    if attempt + 1 < effective_max_attempts
+                        && (throttled || is_retryable_http_status(status))
                         && std::time::Instant::now() < op_deadline
                     {
                         let ra = parse_retry_after_secs(&headers);
-                        let delay = compute_retry_backoff(
+                        let delay = compute_azure_retry_backoff(
                             attempt,
                             self.config.retry_base_delay,
                             &canonical_path,
                             ra,
+                            throttled,
                         );
-                        let remaining = op_deadline.saturating_duration_since(std::time::Instant::now());
+                        let remaining =
+                            op_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -10996,8 +11589,9 @@ impl AzureBlobObjectStore {
                                 method = %method,
                                 path = %canonical_path,
                                 status,
+                                throttled,
                                 attempt = attempt + 1,
-                                max_attempts,
+                                max_attempts = effective_max_attempts,
                                 delay_ms = sleep_for.as_millis() as u64,
                                 "retrying transient Azure Blob HTTP error"
                             );
@@ -11006,7 +11600,11 @@ impl AzureBlobObjectStore {
                             continue;
                         }
                     }
-                    if status >= 500 {
+                    if throttled {
+                        // Azure 429 / 503 ServerBusy throttling is backpressure, NOT a backend
+                        // outage: do not increment consecutive outage failures or trip the breaker.
+                        drop(cb_guard);
+                    } else if status >= 500 {
                         cb_guard.record_outage_failure();
                     } else {
                         cb_guard.record_success();
@@ -11024,7 +11622,8 @@ impl AzureBlobObjectStore {
                             &canonical_path,
                             None,
                         );
-                        let remaining = op_deadline.saturating_duration_since(std::time::Instant::now());
+                        let remaining =
+                            op_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -11047,7 +11646,140 @@ impl AzureBlobObjectStore {
                 }
             }
         }
-        unreachable!("max_attempts >= 1 guarantees loop returns")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_block_blob_chunked(
+        &self,
+        norm: &str,
+        full: &str,
+        data: &[u8],
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+        expected_norm: Option<String>,
+    ) -> Result<ObjectMeta> {
+        let upload_nonce = *uuid::Uuid::new_v4().as_bytes();
+        self.put_block_blob_chunked_with_nonce(
+            norm,
+            full,
+            data,
+            if_match,
+            if_none_match,
+            expected_norm,
+            upload_nonce,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_block_blob_chunked_with_nonce(
+        &self,
+        norm: &str,
+        full: &str,
+        data: &[u8],
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+        expected_norm: Option<String>,
+        upload_nonce: [u8; 16],
+    ) -> Result<ObjectMeta> {
+        let min_block_for_limit = data.len().div_ceil(AZURE_MAX_BLOCKS_PER_BLOB).max(1);
+        let block_size = self
+            .config
+            .block_upload_chunk_bytes
+            .max(min_block_for_limit)
+            .max(1);
+        let encryption_scope = self.resolve_encryption_scope(norm);
+        let mut block_xms: Vec<(&str, &str)> = Vec::new();
+        if let Some(scope) = encryption_scope {
+            block_xms.push(("x-ms-encryption-scope", scope));
+        }
+
+        let num_blocks = data.len().div_ceil(block_size);
+        let mut block_ids: Vec<String> = Vec::with_capacity(num_blocks);
+
+        // 1. Stage each block with `PUT ?comp=block&blockid=<base64([nonce(16) || idx_be(8)])>`.
+        //    Every block ID has an identical 24-byte pre-encoded length (32 Base64 chars, zero
+        //    `=` padding, <= 64 bytes) and a per-upload random 128-bit nonce so concurrent
+        //    uploads to the same key NEVER collide or splice blocks across writers.
+        for (block_idx, chunk) in data.chunks(block_size).enumerate() {
+            let mut raw_id = [0u8; 24];
+            raw_id[..16].copy_from_slice(&upload_nonce);
+            raw_id[16..24].copy_from_slice(&(block_idx as u64).to_be_bytes());
+            let block_id = base64_encode(&raw_id);
+            let (status, _headers, body) = self.execute_azure(
+                reqwest::Method::PUT,
+                Some(full),
+                &[("comp", "block"), ("blockid", block_id.as_str())],
+                Some("application/octet-stream"),
+                None,
+                None,
+                &block_xms,
+                Some(axum::body::Bytes::copy_from_slice(chunk)),
+            )?;
+            if !(200..=299).contains(&status) {
+                return Err(StorageError::ObjectStore {
+                    backend: "AzureBlobObjectStore",
+                    detail: format!(
+                        "PUT Block {norm} (block {block_idx}/{num_blocks}) failed with HTTP {status}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                });
+            }
+            block_ids.push(block_id);
+        }
+
+        // 2. Commit ONLY this upload's staged blocks atomically with `<Uncommitted>` in
+        //    `PUT ?comp=blocklist` (never `<Latest>`), preventing cross-upload block splicing.
+        let mut xml = String::with_capacity(64 + block_ids.len() * 60);
+        xml.push_str(r#"<?xml version="1.0" encoding="utf-8"?><BlockList>"#);
+        for bid in &block_ids {
+            xml.push_str("<Uncommitted>");
+            xml.push_str(bid);
+            xml.push_str("</Uncommitted>");
+        }
+        xml.push_str("</BlockList>");
+
+        let mut commit_xms: Vec<(&str, &str)> =
+            vec![("x-ms-blob-content-type", "application/octet-stream")];
+        if let Some(scope) = encryption_scope {
+            commit_xms.push(("x-ms-encryption-scope", scope));
+        }
+
+        let (status, headers, body) = self.execute_azure(
+            reqwest::Method::PUT,
+            Some(full),
+            &[("comp", "blocklist")],
+            Some("application/xml; charset=utf-8"),
+            if_match,
+            if_none_match,
+            &commit_xms,
+            Some(axum::body::Bytes::from(xml.into_bytes())),
+        )?;
+        match status {
+            200..=299 => {
+                let etag =
+                    parse_header_etag(&headers).unwrap_or_else(|| hex_encode(&sha256(data)));
+                Ok(ObjectMeta {
+                    key: norm.to_string(),
+                    size: data.len() as u64,
+                    etag,
+                    last_modified_ms: Some(now_unix_ms()),
+                })
+            }
+            409 | 412 if if_match.is_some() || if_none_match.is_some() => {
+                Err(StorageError::CasConflict {
+                    key: norm.to_string(),
+                    expected: expected_norm,
+                    actual: parse_header_etag(&headers),
+                })
+            }
+            code => Err(StorageError::ObjectStore {
+                backend: "AzureBlobObjectStore",
+                detail: format!(
+                    "PUT Block List {norm} ({num_blocks} blocks) failed with HTTP {code}: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+            }),
+        }
     }
 
     fn execute_azure_get_to_path(
@@ -11057,6 +11789,7 @@ impl AzureBlobObjectStore {
     ) -> Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome)> {
         let (canonical_path, full_url) = self.build_target(Some(blob_full_key), &[]);
         let max_attempts = self.config.max_attempts.max(1);
+        let throttle_max_attempts = max_attempts.max(AZURE_THROTTLE_MIN_ATTEMPTS);
         let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
         let is_probe = self.circuit_breaker.allow_request("AzureBlobObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
@@ -11068,7 +11801,7 @@ impl AzureBlobObjectStore {
         let mut auth_refreshed = false;
         let mut attempt = 0usize;
 
-        while attempt < max_attempts {
+        loop {
             let x_ms_date = chrono::Utc::now()
                 .format("%a, %d %b %Y %H:%M:%S GMT")
                 .to_string();
@@ -11186,16 +11919,23 @@ impl AzureBlobObjectStore {
                             continue;
                         }
                     }
-                    if attempt + 1 < max_attempts
-                        && is_retryable_http_status(status)
+                    let throttled = is_azure_throttling(status, &headers);
+                    let effective_max_attempts = if throttled {
+                        throttle_max_attempts
+                    } else {
+                        max_attempts
+                    };
+                    if attempt + 1 < effective_max_attempts
+                        && (throttled || is_retryable_http_status(status))
                         && std::time::Instant::now() < op_deadline
                     {
                         let ra = parse_retry_after_secs(&headers);
-                        let delay = compute_retry_backoff(
+                        let delay = compute_azure_retry_backoff(
                             attempt,
                             self.config.retry_base_delay,
                             &canonical_path,
                             ra,
+                            throttled,
                         );
                         let remaining =
                             op_deadline.saturating_duration_since(std::time::Instant::now());
@@ -11206,8 +11946,9 @@ impl AzureBlobObjectStore {
                                 method = "GET",
                                 path = %canonical_path,
                                 status,
+                                throttled,
                                 attempt = attempt + 1,
-                                max_attempts,
+                                max_attempts = effective_max_attempts,
                                 delay_ms = sleep_for.as_millis() as u64,
                                 "retrying transient Azure Blob streaming GET error"
                             );
@@ -11216,7 +11957,9 @@ impl AzureBlobObjectStore {
                             continue;
                         }
                     }
-                    if status >= 500 {
+                    if throttled {
+                        drop(cb_guard);
+                    } else if status >= 500 {
                         cb_guard.record_outage_failure();
                     } else {
                         cb_guard.record_success();
@@ -11258,7 +12001,6 @@ impl AzureBlobObjectStore {
                 }
             }
         }
-        unreachable!("max_attempts >= 1 guarantees loop returns")
     }
 }
 
@@ -11274,7 +12016,7 @@ impl ObjectStore for AzureBlobObjectStore {
             None,
             None,
             &[],
-            Vec::new(),
+            None,
         )?;
         match status {
             200..=299 => {
@@ -11327,7 +12069,7 @@ impl ObjectStore for AzureBlobObjectStore {
             None,
             None,
             &[("x-ms-range", &range_val)],
-            Vec::new(),
+            None,
         )?;
         match status {
             206 => {
@@ -11390,7 +12132,7 @@ impl ObjectStore for AzureBlobObjectStore {
             None,
             None,
             &[],
-            Vec::new(),
+            None,
         )?;
         match status {
             200..=299 => Ok(body),
@@ -11429,6 +12171,11 @@ impl ObjectStore for AzureBlobObjectStore {
     fn put(&self, key: &str, data: &[u8]) -> Result<ObjectMeta> {
         let norm = validate_object_key(key)?;
         let full = self.full_key(&norm);
+        if self.config.block_upload_threshold_bytes > 0
+            && data.len() > self.config.block_upload_threshold_bytes
+        {
+            return self.put_block_blob_chunked(&norm, &full, data, None, None, None);
+        }
         let mut extra_xms: Vec<(&str, &str)> = vec![("x-ms-blob-type", "BlockBlob")];
         if let Some(scope) = self.resolve_encryption_scope(&norm) {
             extra_xms.push(("x-ms-encryption-scope", scope));
@@ -11441,7 +12188,7 @@ impl ObjectStore for AzureBlobObjectStore {
             None,
             None,
             &extra_xms,
-            data.to_vec(),
+            Some(axum::body::Bytes::copy_from_slice(data)),
         )?;
         match status {
             200..=299 => {
@@ -11481,6 +12228,18 @@ impl ObjectStore for AzureBlobObjectStore {
                 (Some(quoted_etag.as_str()), None)
             }
         };
+        if self.config.block_upload_threshold_bytes > 0
+            && data.len() > self.config.block_upload_threshold_bytes
+        {
+            return self.put_block_blob_chunked(
+                &norm,
+                &full,
+                data,
+                if_match,
+                if_none_match,
+                expected_norm,
+            );
+        }
 
         let mut extra_xms: Vec<(&str, &str)> = vec![("x-ms-blob-type", "BlockBlob")];
         if let Some(scope) = self.resolve_encryption_scope(&norm) {
@@ -11494,7 +12253,7 @@ impl ObjectStore for AzureBlobObjectStore {
             if_match,
             if_none_match,
             &extra_xms,
-            data.to_vec(),
+            Some(axum::body::Bytes::copy_from_slice(data)),
         )?;
         match status {
             200..=299 => {
@@ -11533,7 +12292,7 @@ impl ObjectStore for AzureBlobObjectStore {
             None,
             None,
             &[],
-            Vec::new(),
+            None,
         )?;
         match status {
             200..=299 | 404 => Ok(()),
@@ -11548,15 +12307,33 @@ impl ObjectStore for AzureBlobObjectStore {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let mut results = Vec::new();
+        self.list_prefix_pages(prefix, &mut |page| {
+            results.extend(page);
+            Ok(true)
+        })?;
+        results.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(results)
+    }
+
+    fn list_prefix_pages(
+        &self,
+        prefix: &str,
+        on_page: &mut dyn FnMut(Vec<ObjectMeta>) -> Result<bool>,
+    ) -> Result<()> {
         let prefix = validate_prefix(prefix)?;
         let full_prefix = self.full_key(prefix);
-        let mut results = Vec::new();
+        let mut fetched = 0usize;
         let mut marker: Option<String> = None;
         let max_pages = self.config.max_list_pages.max(1);
         let mut completed = false;
 
         for _ in 0..max_pages {
-            let mut params: Vec<(&str, &str)> = vec![("restype", "container"), ("comp", "list")];
+            let mut params: Vec<(&str, &str)> = vec![
+                ("restype", "container"),
+                ("comp", "list"),
+                ("maxresults", AZURE_LIST_MAX_RESULTS),
+            ];
             if !full_prefix.is_empty() {
                 params.push(("prefix", full_prefix.as_str()));
             }
@@ -11572,7 +12349,7 @@ impl ObjectStore for AzureBlobObjectStore {
                 None,
                 None,
                 &[],
-                Vec::new(),
+                None,
             )?;
             if !(200..=299).contains(&status) {
                 return Err(StorageError::ObjectStore {
@@ -11586,13 +12363,19 @@ impl ObjectStore for AzureBlobObjectStore {
 
             let xml = String::from_utf8_lossy(&body);
             let parsed = parse_azure_list_blobs_xml(&xml)?;
+            let mut page = Vec::with_capacity(parsed.objects.len());
             for mut obj in parsed.objects {
                 if let Some(logical_key) = self.strip_prefix(&obj.key) {
                     if !logical_key.is_empty() && logical_key.starts_with(prefix) {
                         obj.key = logical_key;
-                        results.push(obj);
+                        page.push(obj);
                     }
                 }
+            }
+            fetched = fetched.saturating_add(page.len());
+            if !page.is_empty() && !on_page(page)? {
+                completed = true;
+                break;
             }
 
             match parsed.next_marker {
@@ -11605,14 +12388,13 @@ impl ObjectStore for AzureBlobObjectStore {
                     tracing::error!(
                         backend = "AzureBlobObjectStore",
                         prefix,
-                        fetched = results.len(),
+                        fetched,
                         "Azure ListBlobs returned repeating NextMarker"
                     );
                     return Err(StorageError::ObjectStore {
                         backend: "AzureBlobObjectStore",
                         detail: format!(
-                            "Azure ListBlobs (prefix={prefix:?}) returned repeating NextMarker after {} objects",
-                            results.len()
+                            "Azure ListBlobs (prefix={prefix:?}) returned repeating NextMarker after {fetched} objects"
                         ),
                     });
                 }
@@ -11624,20 +12406,18 @@ impl ObjectStore for AzureBlobObjectStore {
                 backend = "AzureBlobObjectStore",
                 prefix,
                 max_pages,
-                fetched = results.len(),
+                fetched,
                 "Azure ListBlobs exceeded max pagination limit; refusing silently truncated listing"
             );
             return Err(StorageError::ObjectStore {
                 backend: "AzureBlobObjectStore",
                 detail: format!(
-                    "Azure ListBlobs (prefix={prefix:?}) exceeded max pagination limit ({max_pages} pages, {} objects fetched); listing truncated",
-                    results.len()
+                    "Azure ListBlobs (prefix={prefix:?}) exceeded max pagination limit ({max_pages} pages, {fetched} objects fetched); listing truncated"
                 ),
             });
         }
 
-        results.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(results)
+        Ok(())
     }
 }
 
@@ -11663,6 +12443,21 @@ impl NvmeCacheConfig {
     }
 }
 
+/// Env var configuring the proactive filesystem usage high-water percentage for `NvmeRangeCache`
+/// (default `85`). When `statvfs` reports `used_pct >= high_water_pct`, oldest `.rng` entries are
+/// evicted down to [`NANO_CACHE_DISK_LOW_WATER_PCT_ENV`] before writing new cache files.
+pub const NANO_CACHE_DISK_HIGH_WATER_PCT_ENV: &str = "NANO_CACHE_DISK_HIGH_WATER_PCT";
+/// Env var configuring the proactive filesystem usage low-water target percentage for
+/// `NvmeRangeCache` (default `75`).
+pub const NANO_CACHE_DISK_LOW_WATER_PCT_ENV: &str = "NANO_CACHE_DISK_LOW_WATER_PCT";
+/// Default proactive disk-pressure high-water mark (`85%`).
+pub const DEFAULT_RANGE_CACHE_DISK_HIGH_WATER_PCT: u8 = 85;
+/// Default proactive disk-pressure low-water target (`75%`).
+pub const DEFAULT_RANGE_CACHE_DISK_LOW_WATER_PCT: u8 = 75;
+
+const RANGE_CACHE_DISK_STATS_INTERVAL: Duration = Duration::from_secs(1);
+const RANGE_CACHE_DISK_STATS_WRITE_STRIDE: u64 = 64;
+
 /// Snapshot of `NvmeRangeCache` hit/miss/eviction metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NvmeCacheMetrics {
@@ -11674,6 +12469,52 @@ pub struct NvmeCacheMetrics {
     pub bytes_evicted: u64,
     pub current_bytes: u64,
     pub entry_count: usize,
+    pub disk_pressure_evictions: u64,
+    pub enospc_evictions: u64,
+}
+
+#[inline]
+fn is_enospc_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::StorageFull || err.raw_os_error() == Some(28)
+}
+
+#[inline]
+fn is_enospc_storage_error(err: &StorageError) -> bool {
+    matches!(err, StorageError::Io(io_err) if is_enospc_io_error(io_err))
+}
+
+fn configured_range_cache_disk_watermarks() -> (u8, u8) {
+    let high = std::env::var(NANO_CACHE_DISK_HIGH_WATER_PCT_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v.clamp(1, 99))
+        .unwrap_or(DEFAULT_RANGE_CACHE_DISK_HIGH_WATER_PCT);
+    let low_raw = std::env::var(NANO_CACHE_DISK_LOW_WATER_PCT_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(DEFAULT_RANGE_CACHE_DISK_LOW_WATER_PCT);
+    let low = if low_raw < high {
+        low_raw
+    } else {
+        high.saturating_sub(10).min(high.saturating_sub(1))
+    };
+    (high, low)
+}
+
+type FsStatsProvider = Arc<dyn Fn(&Path) -> Option<FsDiskStats> + Send + Sync>;
+
+#[derive(Default)]
+struct DiskStatsState {
+    last_checked: Option<Instant>,
+    last_stats: Option<FsDiskStats>,
+    provider_override: Option<FsStatsProvider>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertDiskOutcome {
+    Published,
+    SkippedDiskCapacity,
+    RejectedStale,
 }
 
 const COMPACT_FULL_SEG_BIT: u64 = 1u64 << 63;
@@ -12024,8 +12865,16 @@ enum PendingIndexLogOp {
     CompactBytes(Vec<u8>),
 }
 
-type RangeFlightKey = (String, String, u64, usize, bool);
-type RangeFlightState = Arc<(Mutex<Option<std::result::Result<Arc<Vec<u8>>, String>>>, Condvar)>;
+/// `(key, etag_norm, offset, len, cache_fill, via_peer)` — isolating `via_peer` guarantees an
+/// outbound peer-cache fetch leader can never deadlock on an inbound `/internal/cache/range`
+/// singleflight slot (P0-3).
+type RangeFlightKey = (String, String, u64, usize, bool, bool);
+#[derive(Clone)]
+enum RangeFlightError {
+    NotFound(String),
+    Other(String),
+}
+type RangeFlightState = Arc<(Mutex<Option<std::result::Result<Arc<Vec<u8>>, RangeFlightError>>>, Condvar)>;
 
 struct RangeFlightLeaderGuard<'a> {
     map: &'a Mutex<HashMap<RangeFlightKey, RangeFlightState>>,
@@ -12039,7 +12888,9 @@ impl Drop for RangeFlightLeaderGuard<'_> {
         if !self.completed {
             if let Ok(mut st) = self.state.0.lock() {
                 if st.is_none() {
-                    *st = Some(Err("range singleflight leader panicked".to_string()));
+                    *st = Some(Err(RangeFlightError::Other(
+                        "range singleflight leader panicked".to_string(),
+                    )));
                 }
             }
             self.state.1.notify_all();
@@ -12233,6 +13084,13 @@ pub struct NvmeRangeCache {
     max_bytes: u64,
     max_entries: usize,
     max_index_ram_bytes: usize,
+    disk_high_water_pct: u8,
+    disk_low_water_pct: u8,
+    /// Serializes proactive high-water disk-pressure eviction checks so concurrent writers never
+    /// stampede and over-evict 100% of the NVMe cache (P1-1).
+    pressure_evict_lock: Mutex<()>,
+    disk_stats_state: Mutex<DiskStatsState>,
+    disk_stats_writes: AtomicU64,
     index: Arc<Mutex<NvmeCacheIndex>>,
     /// Separate lock for `index.log` append & compaction so filesystem I/O NEVER blocks readers
     /// acquiring `self.index` (`FP-5B`).
@@ -12256,6 +13114,12 @@ pub struct NvmeRangeCache {
     bytes_hit: AtomicU64,
     bytes_written: AtomicU64,
     bytes_evicted: AtomicU64,
+    disk_pressure_evictions: AtomicU64,
+    enospc_evictions: AtomicU64,
+    #[cfg(test)]
+    enospc_inject_range_writes: AtomicUsize,
+    #[cfg(test)]
+    enospc_inject_index_log_writes: AtomicUsize,
 }
 
 impl std::fmt::Debug for NvmeRangeCache {
@@ -12420,11 +13284,18 @@ impl NvmeRangeCache {
                 });
         }
 
+        let (disk_high_water_pct, disk_low_water_pct) = configured_range_cache_disk_watermarks();
+
         Ok(Self {
             cache_dir: dir,
             max_bytes,
             max_entries,
             max_index_ram_bytes,
+            disk_high_water_pct,
+            disk_low_water_pct,
+            pressure_evict_lock: Mutex::new(()),
+            disk_stats_state: Mutex::new(DiskStatsState::default()),
+            disk_stats_writes: AtomicU64::new(0),
             index: shared_index,
             index_log_file: Mutex::new(log_file),
             index_log_needs_reopen_compact: AtomicBool::new(false),
@@ -12440,6 +13311,12 @@ impl NvmeRangeCache {
             bytes_hit: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             bytes_evicted: AtomicU64::new(init_evicted_bytes),
+            disk_pressure_evictions: AtomicU64::new(0),
+            enospc_evictions: AtomicU64::new(0),
+            #[cfg(test)]
+            enospc_inject_range_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            enospc_inject_index_log_writes: AtomicUsize::new(0),
         })
     }
 
@@ -12958,8 +13835,9 @@ impl NvmeRangeCache {
     /// Drain all queued `index.log` mutations in exact FIFO mutation order under
     /// `self.index_log_file` (lock hierarchy: `index_log_file` -> brief `index` swap only, NEVER
     /// the reverse — zero deadlocks, zero disk I/O under `self.index`, zero write reordering!).
-    /// Automatically reopens and rewrites a compacted `index.log` on transient write errors so
-    /// persistence never stays permanently disabled after a temporary disk/FD error (`D30-13`).
+    /// Automatically reopens and rewrites a compacted `index.log` on transient write errors and
+    /// performs emergency LRU eviction + one retry on `ENOSPC` so persistence self-heals cleanly
+    /// (`D30-13`, NAN-6210).
     fn flush_pending_index_log_ops(&self) {
         let Ok(mut f_guard) = self.index_log_file.lock() else {
             return;
@@ -12971,92 +13849,349 @@ impl NvmeRangeCache {
             std::mem::take(&mut idx.pending_log_ops)
         };
         let index_log_path = self.cache_dir.join(CACHE_INDEX_LOG_NAME);
-        let mut need_reopen_compact =
+        let need_reopen_compact =
             self.index_log_needs_reopen_compact.load(Ordering::Acquire) || f_guard.is_none();
         if ops.is_empty() && !need_reopen_compact {
             return;
         }
         if need_reopen_compact {
-            let compacted = {
-                let Ok(mut idx) = self.index.lock() else {
-                    return;
-                };
-                let buf = Self::encode_compacted_index_log(&idx);
-                idx.index_log_ops = idx.entries.len();
-                buf
-            };
-            *f_guard = None;
-            if atomic_write_file(&index_log_path, &compacted, false).is_ok() {
-                if let Ok(reopened) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&index_log_path)
-                {
-                    *f_guard = Some(reopened);
-                    self.index_log_needs_reopen_compact
-                        .store(false, Ordering::Release);
-                    need_reopen_compact = false;
-                }
-            }
-            if need_reopen_compact {
-                // Still unable to rewrite/reopen; keep flag set for retry on next flush.
-                self.index_log_needs_reopen_compact
-                    .store(true, Ordering::Release);
-                return;
-            }
-            // Fresh compacted snapshot already includes every state change from `ops`.
+            self.rewrite_compacted_index_log_with_enospc_retry(&index_log_path, &mut f_guard);
             return;
         }
         for op in ops {
             match op {
                 PendingIndexLogOp::Append(batch) => {
-                    if let Some(ref mut f) = *f_guard {
-                        if f.write_all(&batch).is_err() {
-                            *f_guard = None;
-                            // Immediately attempt one clean compacted reopen so transient FD errors
-                            // self-heal without leaving a torn tail in `index.log` (`D30-13`).
-                            let compacted = {
-                                let Ok(mut idx) = self.index.lock() else {
-                                    self.index_log_needs_reopen_compact
-                                        .store(true, Ordering::Release);
-                                    return;
-                                };
-                                let buf = Self::encode_compacted_index_log(&idx);
-                                idx.index_log_ops = idx.entries.len();
-                                buf
-                            };
-                            if atomic_write_file(&index_log_path, &compacted, false).is_ok() {
-                                *f_guard = OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(&index_log_path)
-                                    .ok();
-                            }
+                    let write_res = if let Some(ref mut f) = *f_guard {
+                        self.append_index_log_batch(f, &batch)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = write_res {
+                        if is_enospc_io_error(&err) {
+                            let min_bytes = (batch.len() as u64).max(4096);
+                            let _ = self.emergency_evict_for_enospc(min_bytes, false);
+                        }
+                        self.rewrite_compacted_index_log_with_enospc_retry(
+                            &index_log_path,
+                            &mut f_guard,
+                        );
+                        return;
+                    }
+                }
+                PendingIndexLogOp::CompactBytes(compacted) => {
+                    *f_guard = None;
+                    match self.write_index_log_file(&index_log_path, &compacted) {
+                        Ok(()) => {
+                            *f_guard = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&index_log_path)
+                                .ok();
                             if f_guard.is_none() {
                                 self.index_log_needs_reopen_compact
                                     .store(true, Ordering::Release);
                                 return;
                             }
+                        }
+                        Err(err) if is_enospc_storage_error(&err) => {
+                            let min_bytes = (compacted.len() as u64).max(4096);
+                            let _ = self.emergency_evict_for_enospc(min_bytes, false);
+                            self.rewrite_compacted_index_log_with_enospc_retry(
+                                &index_log_path,
+                                &mut f_guard,
+                            );
+                            // P1-2: `rewrite_compacted_index_log_with_enospc_retry` already
+                            // persisted the full live index state; stop so trailing queued ops
+                            // are NEVER replayed onto the fresh compacted log.
+                            return;
+                        }
+                        Err(_) => {
+                            self.index_log_needs_reopen_compact
+                                .store(true, Ordering::Release);
                             return;
                         }
                     }
                 }
-                PendingIndexLogOp::CompactBytes(compacted) => {
-                    *f_guard = None;
-                    if atomic_write_file(&index_log_path, &compacted, false).is_ok() {
-                        *f_guard = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&index_log_path)
-                            .ok();
-                    }
-                    if f_guard.is_none() {
-                        self.index_log_needs_reopen_compact
-                            .store(true, Ordering::Release);
-                    }
-                }
             }
         }
+    }
+
+    fn rewrite_compacted_index_log_with_enospc_retry(
+        &self,
+        index_log_path: &Path,
+        f_guard: &mut Option<File>,
+    ) {
+        let encode_now = || -> Option<Vec<u8>> {
+            let Ok(mut idx) = self.index.lock() else {
+                return None;
+            };
+            let buf = Self::encode_compacted_index_log(&idx);
+            idx.index_log_ops = idx.entries.len();
+            // Compacted snapshot supersedes any queued delta ops (including emergency DELs).
+            idx.pending_log_ops.clear();
+            Some(buf)
+        };
+        let Some(compacted) = encode_now() else {
+            self.index_log_needs_reopen_compact
+                .store(true, Ordering::Release);
+            return;
+        };
+        *f_guard = None;
+        let write_res = match self.write_index_log_file(index_log_path, &compacted) {
+            Ok(()) => Ok(()),
+            Err(err) if is_enospc_storage_error(&err) => {
+                let min_bytes = (compacted.len() as u64).max(4096);
+                let (ev_cnt, ev_bytes) = self.emergency_evict_for_enospc(min_bytes, false);
+                tracing::warn!(
+                    cache_dir = %self.cache_dir.display(),
+                    evicted_entries = ev_cnt,
+                    reclaimed_bytes = ev_bytes,
+                    error = %format!("{err:#}"),
+                    "NvmeRangeCache hit ENOSPC rewriting index.log; performed emergency LRU eviction and retrying once"
+                );
+                match encode_now() {
+                    Some(smaller) => self.write_index_log_file(index_log_path, &smaller),
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = write_res {
+            tracing::warn!(
+                cache_dir = %self.cache_dir.display(),
+                error = %format!("{err:#}"),
+                "NvmeRangeCache failed rewriting compacted index.log; will retry on next flush"
+            );
+            self.index_log_needs_reopen_compact
+                .store(true, Ordering::Release);
+            return;
+        }
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(index_log_path)
+        {
+            Ok(reopened) => {
+                *f_guard = Some(reopened);
+                self.index_log_needs_reopen_compact
+                    .store(false, Ordering::Release);
+            }
+            Err(_) => {
+                self.index_log_needs_reopen_compact
+                    .store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn consume_injected_enospc(counter: &AtomicUsize) -> bool {
+        let mut cur = counter.load(Ordering::Acquire);
+        while cur > 0 {
+            match counter.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+
+    fn write_range_file(&self, target_path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if Self::consume_injected_enospc(&self.enospc_inject_range_writes) {
+            return Err(StorageError::Io(std::io::Error::from_raw_os_error(28)));
+        }
+        atomic_write_file(target_path, bytes, false)
+    }
+
+    fn write_index_log_file(&self, index_log_path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if Self::consume_injected_enospc(&self.enospc_inject_index_log_writes) {
+            return Err(StorageError::Io(std::io::Error::from_raw_os_error(28)));
+        }
+        atomic_write_file(index_log_path, bytes, false)
+    }
+
+    fn append_index_log_batch(&self, f: &mut File, batch: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if Self::consume_injected_enospc(&self.enospc_inject_index_log_writes) {
+            return Err(std::io::Error::from_raw_os_error(28));
+        }
+        f.write_all(batch)
+    }
+
+    /// Inject a custom `FsDiskStats` provider for deterministic disk-pressure testing (`None`
+    /// restores the real `statvfs` probe).
+    pub fn set_fs_stats_provider(&self, provider: Option<FsStatsProvider>) {
+        if let Ok(mut st) = self.disk_stats_state.lock() {
+            st.provider_override = provider;
+            st.last_checked = None;
+            st.last_stats = None;
+        }
+    }
+
+    fn sample_disk_stats(&self) -> Option<FsDiskStats> {
+        let writes = self.disk_stats_writes.fetch_add(1, Ordering::Relaxed);
+        let provider_override = {
+            let Ok(st) = self.disk_stats_state.lock() else {
+                return None;
+            };
+            if let Some(ref custom) = st.provider_override {
+                Some(Arc::clone(custom))
+            } else {
+                let fresh = st
+                    .last_checked
+                    .is_some_and(|ts| ts.elapsed() < RANGE_CACHE_DISK_STATS_INTERVAL)
+                    && !writes.is_multiple_of(RANGE_CACHE_DISK_STATS_WRITE_STRIDE);
+                if fresh {
+                    return st.last_stats;
+                }
+                None
+            }
+        };
+        let stats = match provider_override {
+            Some(ref provider) => provider(&self.cache_dir),
+            None => query_fs_stats(&self.cache_dir),
+        };
+        if let Ok(mut st) = self.disk_stats_state.lock() {
+            st.last_checked = Some(Instant::now());
+            st.last_stats = stats;
+        }
+        stats
+    }
+
+    /// Unthrottled fresh `statvfs` / provider probe used inside `pressure_evict_lock` so
+    /// concurrent writers observe space already reclaimed by the first evictor (P1-1).
+    fn sample_disk_stats_fresh(&self) -> Option<FsDiskStats> {
+        let provider_override = self
+            .disk_stats_state
+            .lock()
+            .ok()
+            .and_then(|st| st.provider_override.clone());
+        let stats = match provider_override {
+            Some(ref provider) => provider(&self.cache_dir),
+            None => query_fs_stats(&self.cache_dir),
+        };
+        if let Ok(mut st) = self.disk_stats_state.lock() {
+            st.last_checked = Some(Instant::now());
+            st.last_stats = stats;
+        }
+        stats
+    }
+
+    fn invalidate_disk_stats_cache(&self) {
+        if let Ok(mut st) = self.disk_stats_state.lock() {
+            st.last_checked = None;
+        }
+    }
+
+    fn evict_lru_for_pressure(
+        &self,
+        target_reclaim_bytes: u64,
+        flush_log_now: bool,
+        is_enospc: bool,
+    ) -> (u64, u64) {
+        if target_reclaim_bytes == 0 {
+            return (0, 0);
+        }
+        let mut evicted: Vec<RemovedEntry> = Vec::new();
+        let mut evicted_count = 0u64;
+        let mut evicted_bytes = 0u64;
+        let mut has_log_ops = false;
+        {
+            let Ok(mut guard) = self.index.lock() else {
+                return (0, 0);
+            };
+            let mut log_batch = Vec::new();
+            let mut ops_added = 0usize;
+            while evicted_bytes < target_reclaim_bytes {
+                let Some((_, oldest_key)) = guard.lru_order.pop_first() else {
+                    break;
+                };
+                if let Some(ev) = guard.remove_entry(&oldest_key, &self.cache_dir) {
+                    evicted_count += 1;
+                    evicted_bytes = evicted_bytes.saturating_add(ev.meta.disk_bytes);
+                    Self::encode_index_del_parts(ev.ckey, &ev.key, &ev.etag, &mut log_batch);
+                    evicted.push(ev);
+                    ops_added += 1;
+                }
+            }
+            if ops_added > 0 {
+                has_log_ops = Self::enqueue_index_log_op(&mut guard, log_batch, ops_added);
+            }
+        }
+
+        // Unlink evicted files & mirror evictions to RAM tier strictly OUTSIDE `self.index` mutex!
+        for ev in &evicted {
+            self.ram_evict_removed(ev);
+        }
+        for ev in evicted {
+            let _ = fs::remove_file(ev.path);
+        }
+        if has_log_ops && flush_log_now {
+            self.flush_pending_index_log_ops();
+        }
+        if evicted_count > 0 {
+            self.evictions.fetch_add(evicted_count, Ordering::Relaxed);
+            self.bytes_evicted
+                .fetch_add(evicted_bytes, Ordering::Relaxed);
+            if is_enospc {
+                self.enospc_evictions
+                    .fetch_add(evicted_count, Ordering::Relaxed);
+            } else {
+                self.disk_pressure_evictions
+                    .fetch_add(evicted_count, Ordering::Relaxed);
+            }
+        }
+        self.invalidate_disk_stats_cache();
+        (evicted_count, evicted_bytes)
+    }
+
+    fn emergency_evict_for_enospc(&self, min_write_bytes: u64, flush_log_now: bool) -> (u64, u64) {
+        let current_bytes = self
+            .index
+            .lock()
+            .map(|g| g.current_bytes)
+            .unwrap_or(0);
+        let emergency_target = (current_bytes / 4)
+            .max(min_write_bytes.saturating_mul(4))
+            .max(min_write_bytes);
+        self.evict_lru_for_pressure(emergency_target, flush_log_now, true)
+    }
+
+    /// Render `NvmeRangeCache` disk-pressure and `ENOSPC` emergency eviction counters in
+    /// Prometheus text exposition format (`text/plain; version=0.0.4`).
+    pub fn render_prometheus_pressure_metrics(&self) -> String {
+        use std::fmt::Write as FmtWrite;
+        let dp = self.disk_pressure_evictions.load(Ordering::Relaxed);
+        let enospc = self.enospc_evictions.load(Ordering::Relaxed);
+        let mut out = String::with_capacity(256);
+        let _ = writeln!(
+            out,
+            "# HELP nanostore_range_cache_disk_pressure_evictions_total NvmeRangeCache entries proactively evicted on statvfs high-water disk pressure."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE nanostore_range_cache_disk_pressure_evictions_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "nanostore_range_cache_disk_pressure_evictions_total {dp}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP nanostore_range_cache_enospc_evictions_total NvmeRangeCache entries emergency-evicted upon ENOSPC / StorageFull."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE nanostore_range_cache_enospc_evictions_total counter"
+        );
+        let _ = writeln!(out, "nanostore_range_cache_enospc_evictions_total {enospc}");
+        out
     }
 
     /// Coalesce concurrent cold fetches for the exact same `(key, etag, offset, len)` so N
@@ -13096,7 +14231,8 @@ impl NvmeRangeCache {
             }
             return match guard.as_ref().unwrap() {
                 Ok(arc) => Ok((Arc::clone(arc), true)),
-                Err(msg) => Err(StorageError::ObjectStore {
+                Err(RangeFlightError::NotFound(k)) => Err(StorageError::NotFound { key: k.clone() }),
+                Err(RangeFlightError::Other(msg)) => Err(StorageError::ObjectStore {
                     backend: "NvmeRangeCache",
                     detail: msg.clone(),
                 }),
@@ -13121,9 +14257,12 @@ impl NvmeRangeCache {
                 Ok((arc, false))
             }
             Err(err) => {
-                let msg = err.to_string();
+                let flight_err = match &err {
+                    StorageError::NotFound { key } => RangeFlightError::NotFound(key.clone()),
+                    other => RangeFlightError::Other(other.to_string()),
+                };
                 if let Ok(mut st) = state.0.lock() {
-                    *st = Some(Err(msg));
+                    *st = Some(Err(flight_err));
                 }
                 leader_guard.completed = true;
                 state.1.notify_all();
@@ -13161,6 +14300,8 @@ impl NvmeRangeCache {
             bytes_evicted: self.bytes_evicted.load(Ordering::Relaxed),
             current_bytes,
             entry_count,
+            disk_pressure_evictions: self.disk_pressure_evictions.load(Ordering::Relaxed),
+            enospc_evictions: self.enospc_evictions.load(Ordering::Relaxed),
         }
     }
 
@@ -13171,6 +14312,8 @@ impl NvmeRangeCache {
         self.bytes_hit.store(0, Ordering::Relaxed);
         self.bytes_written.store(0, Ordering::Relaxed);
         self.bytes_evicted.store(0, Ordering::Relaxed);
+        self.disk_pressure_evictions.store(0, Ordering::Relaxed);
+        self.enospc_evictions.store(0, Ordering::Relaxed);
     }
 
     fn ram_get(&self, key: &str, etag_norm: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -13614,7 +14757,7 @@ impl NvmeRangeCache {
             return Ok(());
         }
         let etag_norm = normalize_etag(etag);
-        let published = self.insert_entry_for_source_checked(
+        let outcome = self.insert_entry_for_source_checked(
             CACHE_KIND_RANGE,
             key,
             &etag_norm,
@@ -13624,7 +14767,7 @@ impl NvmeRangeCache {
             None,
             true,
         )?;
-        if published {
+        if outcome != InsertDiskOutcome::RejectedStale {
             self.ram_put(key, &etag_norm, offset, data);
         }
         Ok(())
@@ -13659,7 +14802,7 @@ impl NvmeRangeCache {
             return Ok(());
         }
         let etag_norm = normalize_etag(etag);
-        let published = self.insert_entry_for_source_checked(
+        let outcome = self.insert_entry_for_source_checked(
             CACHE_KIND_RANGE,
             key,
             &etag_norm,
@@ -13669,7 +14812,7 @@ impl NvmeRangeCache {
             Some(source_epoch),
             true,
         )?;
-        if published {
+        if outcome != InsertDiskOutcome::RejectedStale {
             let _ = self.ram_put_for_source_checked(
                 key,
                 &etag_norm,
@@ -13680,6 +14823,33 @@ impl NvmeRangeCache {
             );
         }
         Ok(())
+    }
+
+    /// Epoch- and retired-key-fenced RAM-only range insert (NAN-6210): populates the bounded
+    /// in-RAM range tier WITHOUT writing any `.rng` file to local NVMe disk. Used by non-owner
+    /// pods in the consistent-hash peer NVMe cache mesh so each segment occupies local NVMe on
+    /// only its single HRW owner pod while still preserving GDPR retirement fencing.
+    pub fn put_ram_only_for_source_checked(
+        &self,
+        key: &str,
+        etag: &str,
+        offset: u64,
+        data: &[u8],
+        source_epoch: u64,
+        fetch_epoch: u64,
+    ) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let etag_norm = normalize_etag(etag);
+        self.ram_put_for_source_checked(
+            key,
+            &etag_norm,
+            offset,
+            data,
+            Some(fetch_epoch),
+            Some(source_epoch),
+        )
     }
 
     /// Query-hot-path best-effort range caching: immediately inserts into the bounded RAM range
@@ -13756,7 +14926,7 @@ impl NvmeRangeCache {
             return Ok(());
         }
         let etag_norm = normalize_etag(etag);
-        let _ = self.insert_entry_for_source_checked(
+        let outcome = self.insert_entry_for_source_checked(
             CACHE_KIND_FULL_SEG,
             key,
             &etag_norm,
@@ -13766,6 +14936,16 @@ impl NvmeRangeCache {
             Some(source_epoch),
             true,
         )?;
+        if outcome != InsertDiskOutcome::RejectedStale {
+            let _ = self.ram_put_for_source_checked(
+                key,
+                &etag_norm,
+                0,
+                data,
+                Some(fetch_epoch),
+                Some(source_epoch),
+            );
+        }
         Ok(())
     }
 
@@ -13804,23 +14984,23 @@ impl NvmeRangeCache {
         expected_invalidation_epoch: Option<u64>,
         source_epoch: Option<u64>,
         flush_log_now: bool,
-    ) -> Result<bool> {
+    ) -> Result<InsertDiskOutcome> {
         let is_stale = || {
             expected_invalidation_epoch
                 .is_some_and(|ep| self.invalidation_epoch.load(Ordering::Acquire) != ep)
                 || source_epoch.is_some_and(|se| self.is_key_retired_since(key, se))
         };
         if is_stale() {
-            return Ok(false);
+            return Ok(InsertDiskOutcome::RejectedStale);
         }
         let header = Self::encode_header(kind, key, etag_norm, offset, data.len() as u64);
         let total_disk_bytes = (header.len() + data.len()) as u64;
         if total_disk_bytes > self.max_bytes {
             // Single entry exceeds entire cache budget; skip to avoid thrashing existing entries.
-            return Ok(false);
+            return Ok(InsertDiskOutcome::SkippedDiskCapacity);
         }
         let Ok(data_offset_u32) = u32::try_from(header.len()) else {
-            return Ok(false);
+            return Ok(InsertDiskOutcome::SkippedDiskCapacity);
         };
 
         let rel_path = Self::cache_rel_path(kind, key, etag_norm, offset, data.len());
@@ -13839,7 +15019,7 @@ impl NvmeRangeCache {
                 detail: "cache index lock poisoned".into(),
             })?;
             if is_stale() {
-                return Ok(false);
+                return Ok(InsertDiskOutcome::RejectedStale);
             }
 
             // If this exact immutable `(key, etag, range)` is already cached on disk, simply bump
@@ -13857,7 +15037,7 @@ impl NvmeRangeCache {
                             .is_some_and(|p| p.is_file())
                     {
                         let _ = Self::touch_entry(&mut guard, &existing_ckey);
-                        return Ok(true);
+                        return Ok(InsertDiskOutcome::Published);
                     }
                 }
             }
@@ -13865,7 +15045,7 @@ impl NvmeRangeCache {
             if guard.inflight_write_bytes.saturating_add(total_disk_bytes) > self.max_bytes {
                 // Concurrent in-flight writes already occupy the cache byte budget; skip caching
                 // this miss rather than overshooting `max_bytes`.
-                return Ok(false);
+                return Ok(InsertDiskOutcome::SkippedDiskCapacity);
             }
 
             let mut pre_log_batch = Vec::new();
@@ -13927,7 +15107,7 @@ impl NvmeRangeCache {
                 .fetch_add(pre_evicted_bytes, Ordering::Relaxed);
         }
         if !reserved {
-            return Ok(false);
+            return Ok(InsertDiskOutcome::SkippedDiskCapacity);
         }
 
         let mut inflight_guard = InflightWriteGuard {
@@ -13936,12 +15116,129 @@ impl NvmeRangeCache {
             rel_path: Some(rel_path.clone()),
         };
 
+        // NAN-6210 GAP 1 + P1-1: Throttled `statvfs` disk-pressure high-water guard (`85% -> 75%`
+        // or `< 4x` headroom) — fast-path check outside lock, then serialized under
+        // `pressure_evict_lock` with a fresh re-probe so concurrent writers NEVER stampede-wipe
+        // 100% of the NVMe cache!
+        if let Some(fs_hint) = self.sample_disk_stats() {
+            let min_avail_needed = total_disk_bytes.saturating_mul(4);
+            if fs_hint.total_bytes > 0
+                && (fs_hint.used_pct() >= self.disk_high_water_pct
+                    || fs_hint.available_bytes < min_avail_needed)
+            {
+                let _pressure_guard = self
+                    .pressure_evict_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(fs) = self.sample_disk_stats_fresh() {
+                    if fs.total_bytes > 0 {
+                        let high_water_hit = fs.used_pct() >= self.disk_high_water_pct;
+                        let low_avail_hit = fs.available_bytes < min_avail_needed;
+                        if high_water_hit || low_avail_hit {
+                            let target_used = ((fs.total_bytes as u128)
+                                .saturating_mul(self.disk_low_water_pct as u128)
+                                / 100) as u64;
+                            let reclaim_for_water = if high_water_hit {
+                                fs.used_bytes()
+                                    .saturating_add(total_disk_bytes)
+                                    .saturating_sub(target_used)
+                            } else {
+                                0
+                            };
+                            let reclaim_for_avail = if low_avail_hit {
+                                min_avail_needed.saturating_sub(fs.available_bytes)
+                            } else {
+                                0
+                            };
+                            let target_reclaim = reclaim_for_water
+                                .max(reclaim_for_avail)
+                                .max(total_disk_bytes);
+                            let (ev_cnt, ev_bytes) =
+                                self.evict_lru_for_pressure(target_reclaim, flush_log_now, false);
+                            if ev_cnt > 0 {
+                                tracing::warn!(
+                                    cache_dir = %self.cache_dir.display(),
+                                    used_pct = fs.used_pct(),
+                                    high_water_pct = self.disk_high_water_pct,
+                                    low_water_pct = self.disk_low_water_pct,
+                                    available_bytes = fs.available_bytes,
+                                    evicted_entries = ev_cnt,
+                                    reclaimed_bytes = ev_bytes,
+                                    "NvmeRangeCache proactive disk-pressure LRU eviction triggered"
+                                );
+                            }
+                            let projected_used = fs
+                                .used_bytes()
+                                .saturating_sub(ev_bytes)
+                                .saturating_add(total_disk_bytes);
+                            let projected_avail = fs
+                                .available_bytes
+                                .saturating_add(ev_bytes)
+                                .saturating_sub(total_disk_bytes);
+                            let projected_pct = (((projected_used as u128) * 100)
+                                / (fs.total_bytes as u128))
+                                .min(100) as u8;
+                            if projected_pct >= self.disk_high_water_pct
+                                || projected_avail < total_disk_bytes
+                            {
+                                tracing::warn!(
+                                    cache_dir = %self.cache_dir.display(),
+                                    projected_used_pct = projected_pct,
+                                    high_water_pct = self.disk_high_water_pct,
+                                    projected_avail_bytes = projected_avail,
+                                    total_disk_bytes,
+                                    "NvmeRangeCache skipping disk write because volume remains under high-water pressure after eviction"
+                                );
+                                return Ok(InsertDiskOutcome::SkippedDiskCapacity);
+                            }
+                            // Refresh cached disk stats so subsequent fast-path checks observe
+                            // relieved pressure without re-entering `pressure_evict_lock`.
+                            let _ = self.sample_disk_stats_fresh();
+                        }
+                    }
+                }
+            }
+        }
+
         let mut full_payload = Vec::with_capacity(header.len() + data.len());
         full_payload.extend_from_slice(&header);
         full_payload.extend_from_slice(data);
 
         // Atomic write-temp + rename inside 256-hex prefix subdir (no fsync needed for cache).
-        atomic_write_file(&target_path, &full_payload, false)?;
+        // NAN-6210 GAP 1: Catch `ENOSPC` / `StorageFull`, emergency-evict oldest
+        // `max(25% current_bytes, 4 * total_disk_bytes)` outside mutex, retry ONCE; if still
+        // `ENOSPC`, skip disk caching cleanly without erroring readers!
+        if let Err(err) = self.write_range_file(&target_path, &full_payload) {
+            if is_enospc_storage_error(&err) {
+                let (ev_cnt, ev_bytes) =
+                    self.emergency_evict_for_enospc(total_disk_bytes, flush_log_now);
+                tracing::warn!(
+                    cache_dir = %self.cache_dir.display(),
+                    key = %key,
+                    total_disk_bytes,
+                    evicted_entries = ev_cnt,
+                    reclaimed_bytes = ev_bytes,
+                    error = %format!("{err:#}"),
+                    "NvmeRangeCache hit ENOSPC writing range file; performed emergency LRU eviction and retrying once"
+                );
+                match self.write_range_file(&target_path, &full_payload) {
+                    Ok(()) => {}
+                    Err(err2) if is_enospc_storage_error(&err2) => {
+                        tracing::warn!(
+                            cache_dir = %self.cache_dir.display(),
+                            key = %key,
+                            total_disk_bytes,
+                            error = %format!("{err2:#}"),
+                            "NvmeRangeCache ENOSPC persisted after emergency eviction; skipping disk cache write cleanly"
+                        );
+                        return Ok(InsertDiskOutcome::SkippedDiskCapacity);
+                    }
+                    Err(err2) => return Err(err2),
+                }
+            } else {
+                return Err(err);
+            }
+        }
         self.bytes_written
             .fetch_add(data.len() as u64, Ordering::Relaxed);
 
@@ -13965,7 +15262,7 @@ impl NvmeRangeCache {
             if is_stale() {
                 drop(guard);
                 let _ = fs::remove_file(&target_path);
-                return Ok(false);
+                return Ok(InsertDiskOutcome::RejectedStale);
             }
 
             let seq = guard.next_seq;
@@ -14036,7 +15333,7 @@ impl NvmeRangeCache {
                 .fetch_add(evicted_bytes, Ordering::Relaxed);
         }
 
-        Ok(true)
+        Ok(InsertDiskOutcome::Published)
     }
 
     fn touch_entry(index: &mut NvmeCacheIndex, ckey: &CompactEntryKey) -> Option<CompactEntryMeta> {
@@ -14561,6 +15858,15 @@ impl ObjectStore for SimulatedS3Store {
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         self.telemetry.list_ops.fetch_add(1, Ordering::Relaxed);
         self.inner.list_prefix(prefix)
+    }
+
+    fn list_prefix_pages(
+        &self,
+        prefix: &str,
+        on_page: &mut dyn FnMut(Vec<ObjectMeta>) -> Result<bool>,
+    ) -> Result<()> {
+        self.telemetry.list_ops.fetch_add(1, Ordering::Relaxed);
+        self.inner.list_prefix_pages(prefix, on_page)
     }
 
     fn record_cache_hit(&self, _bytes: u64) {
@@ -21373,5 +22679,1891 @@ mod tests {
         ssec_a.delete("live/enc.seg").unwrap();
         ssec_a.delete("live/mp.seg").unwrap();
         plain.delete("live/legacy.seg").unwrap();
+    }
+
+    #[test]
+    fn test_nan6212_azure_token_refresh_retries_imds_and_workload_identity_with_jwt_rotation() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{any, get, post};
+        use axum::Router;
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct TokenMockState {
+            imds_attempts: Arc<AtomicUsize>,
+            oidc_attempts: Arc<AtomicUsize>,
+            oidc_seen_assertions: Arc<Mutex<Vec<String>>>,
+            jwt_file_path: Arc<PathBuf>,
+        }
+
+        async fn handle_imds(State(st): State<TokenMockState>, headers: HeaderMap) -> Response {
+            if headers.get("metadata").and_then(|v| v.to_str().ok()) != Some("true") {
+                return (StatusCode::BAD_REQUEST, "missing Metadata: true").into_response();
+            }
+            let n = st.imds_attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return (StatusCode::SERVICE_UNAVAILABLE, "transient imds 503").into_response();
+            }
+            if n == 1 {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "0")],
+                    "transient imds 429",
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({ "access_token": "imds-tok-attempt-3", "expires_in": "3600" }).to_string(),
+            )
+                .into_response()
+        }
+
+        async fn handle_oidc(State(st): State<TokenMockState>, body: String) -> Response {
+            let n = st.oidc_attempts.fetch_add(1, Ordering::SeqCst);
+            let assertion = body
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("client_assertion="))
+                .unwrap_or("")
+                .to_string();
+            st.oidc_seen_assertions.lock().unwrap().push(assertion);
+            if n == 0 {
+                // Simulate AKS rotating the projected OIDC JWT file before attempt 2!
+                std::fs::write(st.jwt_file_path.as_ref(), "rotated-aks-jwt-v2").unwrap();
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "0")],
+                    "entra 429 throttle",
+                )
+                    .into_response();
+            }
+            if n == 1 {
+                return (StatusCode::SERVICE_UNAVAILABLE, "entra 503 blip").into_response();
+            }
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({ "access_token": "oidc-tok-attempt-3", "expires_in": 3600 }).to_string(),
+            )
+                .into_response()
+        }
+
+        async fn handle_blob_ok(headers: HeaderMap) -> Response {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer imds-tok-attempt-3" || auth == "Bearer oidc-tok-attempt-3" {
+                (StatusCode::OK, "ok-from-azure").into_response()
+            } else {
+                (StatusCode::UNAUTHORIZED, "bad bearer").into_response()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let jwt_path = tmp.path().join("federated_token");
+        std::fs::write(&jwt_path, "initial-aks-jwt-v1").unwrap();
+
+        let state = TokenMockState {
+            imds_attempts: Arc::new(AtomicUsize::new(0)),
+            oidc_attempts: Arc::new(AtomicUsize::new(0)),
+            oidc_seen_assertions: Arc::new(Mutex::new(Vec::new())),
+            jwt_file_path: Arc::new(jwt_path.clone()),
+        };
+        let check = state.clone();
+
+        let (addr, shutdown_tx) = run_s3_async(async move {
+            let app = Router::new()
+                .route("/imds/token", get(handle_imds))
+                .route(
+                    "/11111111-1111-1111-1111-111111111111/oauth2/v2.0/token",
+                    post(handle_oidc),
+                )
+                .route("/{container}/{*key}", any(handle_blob_ok))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx)
+        });
+
+        // 1. IMDS Managed Identity succeeds on attempt 3 after 503 + 429.
+        let imds_store = AzureBlobObjectStore::new(
+            AzureBlobConfig::new(
+                format!("http://{addr}"),
+                "acmesa",
+                "siem",
+                AzureAuth::ManagedIdentity {
+                    token_url: format!("http://{addr}/imds/token"),
+                },
+            )
+            .with_retry_config(2, Duration::ZERO),
+        )
+        .unwrap();
+        assert_eq!(imds_store.get_all("a.seg").unwrap(), b"ok-from-azure");
+        assert_eq!(check.imds_attempts.load(Ordering::SeqCst), 3);
+
+        // 2. AKS Workload Identity retries on 429 + 503 AND re-reads rotated JWT on attempt 2/3.
+        let wi_store = AzureBlobObjectStore::new(
+            AzureBlobConfig::new(
+                format!("http://{addr}"),
+                "acmesa",
+                "siem",
+                AzureAuth::WorkloadIdentity {
+                    tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+                    client_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                    federated_token_file: jwt_path.to_string_lossy().to_string(),
+                    authority_host: format!("http://{addr}"),
+                },
+            )
+            .with_retry_config(2, Duration::ZERO),
+        )
+        .unwrap();
+        assert_eq!(wi_store.get_all("b.seg").unwrap(), b"ok-from-azure");
+        assert_eq!(check.oidc_attempts.load(Ordering::SeqCst), 3);
+        let assertions = check.oidc_seen_assertions.lock().unwrap().clone();
+        assert_eq!(
+            assertions,
+            vec![
+                "initial-aks-jwt-v1".to_string(),
+                "rotated-aks-jwt-v2".to_string(),
+                "rotated-aks-jwt-v2".to_string(),
+            ],
+            "Workload Identity refresh MUST re-read AZURE_FEDERATED_TOKEN_FILE on every attempt"
+        );
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_nan6212_azure_503_server_busy_throttling_retries_without_tripping_circuit_breaker() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::any;
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Pure unit checks on `is_azure_throttling` and 250ms throttle backoff floor.
+        let empty = reqwest::header::HeaderMap::new();
+        assert!(is_azure_throttling(429, &empty));
+        assert!(!is_azure_throttling(503, &empty));
+        assert!(!is_azure_throttling(500, &empty));
+
+        for code in [
+            "ServerBusy",
+            "IngressOverAccountLimit",
+            "EgressOverAccountLimit",
+            "OperationsPerSecondOverAccountLimit",
+            "AccountBandwidthOverAccountLimit",
+        ] {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert("x-ms-error-code", code.parse().unwrap());
+            assert!(is_azure_throttling(503, &h), "503 {code} must classify as throttling");
+            assert!(!is_azure_throttling(500, &h));
+        }
+        let mut h_ra_only = reqwest::header::HeaderMap::new();
+        h_ra_only.insert("retry-after", "2".parse().unwrap());
+        assert!(
+            !is_azure_throttling(503, &h_ra_only),
+            "proxy 503 with Retry-After but without x-ms-request-id must NOT classify as Azure throttling"
+        );
+        let mut h_ra_azure = reqwest::header::HeaderMap::new();
+        h_ra_azure.insert("retry-after", "2".parse().unwrap());
+        h_ra_azure.insert("x-ms-request-id", "req-az-1".parse().unwrap());
+        assert!(
+            is_azure_throttling(503, &h_ra_azure),
+            "503 with Retry-After + x-ms-request-id and no x-ms-error-code must classify as throttling"
+        );
+        let mut h_internal_ra = reqwest::header::HeaderMap::new();
+        h_internal_ra.insert("x-ms-error-code", "InternalError".parse().unwrap());
+        h_internal_ra.insert("retry-after", "2".parse().unwrap());
+        h_internal_ra.insert("x-ms-request-id", "req-az-2".parse().unwrap());
+        assert!(
+            !is_azure_throttling(503, &h_internal_ra),
+            "503 with non-throttling x-ms-error-code=InternalError must NOT classify as throttling even with Retry-After"
+        );
+
+        let throttled_delay = compute_azure_retry_backoff(
+            0,
+            Duration::from_millis(50),
+            "/siem/a.seg",
+            None,
+            true,
+        );
+        assert!(
+            throttled_delay >= Duration::from_millis(AZURE_THROTTLE_BACKOFF_FLOOR_MS),
+            "throttled backoff must enforce >= 250ms floor (got {throttled_delay:?})"
+        );
+        let ra_delay = compute_azure_retry_backoff(
+            0,
+            Duration::from_millis(50),
+            "/siem/a.seg",
+            Some(2),
+            true,
+        );
+        assert!(ra_delay >= Duration::from_secs(2));
+
+        // 2. Live mock server verifying:
+        //    (a) 503 ServerBusy allows up to 6 attempts even when max_attempts=2 and succeeds on attempt 6
+        //    (b) persistent 503 OperationsPerSecondOverAccountLimit across 8 calls does NOT open breaker
+        //    (c) download_to_path also retries 5x 503 ServerBusy -> succeeds on attempt 6
+        //    (d) genuine unattributed 503 outage DOES trip circuit breaker
+        #[derive(Clone)]
+        struct ThrottleMockState {
+            burst_5_left: Arc<AtomicUsize>,
+            stream_5_left: Arc<AtomicUsize>,
+            burst_hits: Arc<AtomicUsize>,
+            always_throttle_hits: Arc<AtomicUsize>,
+        }
+
+        async fn handle_blob(
+            State(st): State<ThrottleMockState>,
+            AxumPath((_container, key)): AxumPath<(String, String)>,
+            _headers: HeaderMap,
+        ) -> Response {
+            match key.as_str() {
+                "burst.seg" => {
+                    st.burst_hits.fetch_add(1, Ordering::SeqCst);
+                    let prev = st.burst_5_left.try_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |v| v.checked_sub(1),
+                    );
+                    if prev.is_ok() {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [("x-ms-error-code", "ServerBusy")],
+                            "ServerBusy",
+                        )
+                            .into_response();
+                    }
+                    (StatusCode::OK, "recovered-after-5-throttles").into_response()
+                }
+                "stream.seg" => {
+                    let prev = st.stream_5_left.try_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |v| v.checked_sub(1),
+                    );
+                    if prev.is_ok() {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [("x-ms-error-code", "IngressOverAccountLimit"), ("retry-after", "0")],
+                            "IngressOverAccountLimit",
+                        )
+                            .into_response();
+                    }
+                    (StatusCode::OK, "stream-recovered-ok").into_response()
+                }
+                "always-throttle.seg" => {
+                    st.always_throttle_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("x-ms-error-code", "OperationsPerSecondOverAccountLimit")],
+                        "throttled",
+                    )
+                        .into_response()
+                }
+                "azure-ra-no-code.seg" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "0"), ("x-ms-request-id", "req-az-ra")],
+                    "azure throttle without error code",
+                )
+                    .into_response(),
+                "internal-error-ra.seg" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [
+                        ("x-ms-error-code", "InternalError"),
+                        ("retry-after", "0"),
+                        ("x-ms-request-id", "req-az-ie"),
+                    ],
+                    "azure internal error",
+                )
+                    .into_response(),
+                "proxy-503-ra.seg" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "0")],
+                    "corporate proxy unavailable",
+                )
+                    .into_response(),
+                "real-outage.seg" => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "gateway down").into_response()
+                }
+                _ => (StatusCode::OK, "healthy").into_response(),
+            }
+        }
+
+        let state = ThrottleMockState {
+            burst_5_left: Arc::new(AtomicUsize::new(5)),
+            stream_5_left: Arc::new(AtomicUsize::new(5)),
+            burst_hits: Arc::new(AtomicUsize::new(0)),
+            always_throttle_hits: Arc::new(AtomicUsize::new(0)),
+        };
+        let check = state.clone();
+
+        let (addr, shutdown_tx) = run_s3_async(async move {
+            let app = Router::new()
+                .route("/{container}/{*key}", any(handle_blob))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx)
+        });
+
+        let az = AzureBlobObjectStore::new(
+            AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                .with_endpoint(format!("http://{addr}"))
+                .with_retry_config(2, Duration::ZERO),
+        )
+        .unwrap();
+
+        // (a) 5x 503 ServerBusy + 200 on attempt 6 succeeds despite max_attempts=2.
+        assert_eq!(az.get_all("burst.seg").unwrap(), b"recovered-after-5-throttles");
+        assert_eq!(check.burst_hits.load(Ordering::SeqCst), 6);
+        assert!(!az.circuit_breaker.is_open());
+
+        // (b) Streaming download_to_path also retries 5x 503 throttling and succeeds on attempt 6.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (nbytes, _) = az.download_to_path("stream.seg", tmp.path()).unwrap();
+        assert_eq!(nbytes, b"stream-recovered-ok".len() as u64);
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), b"stream-recovered-ok");
+        assert!(!az.circuit_breaker.is_open());
+
+        // (c) 8 consecutive fully-exhausted throttled calls MUST NOT trip circuit breaker!
+        for _ in 0..8 {
+            assert!(az.get_all("always-throttle.seg").is_err());
+        }
+        assert!(
+            !az.circuit_breaker.is_open(),
+            "Azure 503 throttling MUST NOT trip the circuit breaker!"
+        );
+        assert_eq!(check.always_throttle_hits.load(Ordering::SeqCst), 8 * 6);
+        assert_eq!(az.get_all("healthy.seg").unwrap(), b"healthy");
+
+        // (c2) Azure 503 + Retry-After + x-ms-request-id (no x-ms-error-code) does NOT trip breaker.
+        for _ in 0..DEFAULT_OBJECT_STORE_CB_THRESHOLD {
+            assert!(az.get_all("azure-ra-no-code.seg").is_err());
+        }
+        assert!(
+            !az.circuit_breaker.is_open(),
+            "Azure 503 with Retry-After + x-ms-request-id (no error code) must NOT open circuit breaker"
+        );
+
+        // (d) Genuine unattributed 503 outage STILL trips the circuit breaker cleanly.
+        for _ in 0..DEFAULT_OBJECT_STORE_CB_THRESHOLD {
+            assert!(az.get_all("real-outage.seg").is_err());
+        }
+        assert!(
+            az.circuit_breaker.is_open(),
+            "genuine unattributed 503 outage must still open circuit breaker"
+        );
+
+        // (e) 503 + x-ms-error-code: InternalError + Retry-After STILL trips the circuit breaker!
+        let az_internal = AzureBlobObjectStore::new(
+            AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                .with_endpoint(format!("http://{addr}"))
+                .with_retry_config(2, Duration::ZERO),
+        )
+        .unwrap();
+        for _ in 0..DEFAULT_OBJECT_STORE_CB_THRESHOLD {
+            assert!(az_internal.get_all("internal-error-ra.seg").is_err());
+        }
+        assert!(
+            az_internal.circuit_breaker.is_open(),
+            "503 with x-ms-error-code=InternalError + Retry-After MUST still trip circuit breaker"
+        );
+
+        // (f) Proxy 503 + Retry-After (no x-ms-request-id) STILL trips the circuit breaker!
+        let az_proxy = AzureBlobObjectStore::new(
+            AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                .with_endpoint(format!("http://{addr}"))
+                .with_retry_config(2, Duration::ZERO),
+        )
+        .unwrap();
+        for _ in 0..DEFAULT_OBJECT_STORE_CB_THRESHOLD {
+            assert!(az_proxy.get_all("proxy-503-ra.seg").is_err());
+        }
+        assert!(
+            az_proxy.circuit_breaker.is_open(),
+            "proxy 503 with Retry-After but no x-ms-request-id MUST still trip circuit breaker"
+        );
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_nan6212_azure_chunked_block_blob_upload_retry_and_cas() {
+        use axum::body::Bytes;
+        use axum::extract::{Path as AxumPath, Query, State};
+        use axum::http::{HeaderMap, Method, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::any;
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        type StagedBlockMap = Arc<Mutex<HashMap<String, HashMap<String, Vec<u8>>>>>;
+
+        #[derive(Clone)]
+        struct BlockBlobMock {
+            store: Arc<InMemoryObjectStore>,
+            // key -> (block_id -> bytes)
+            staged: StagedBlockMap,
+            put_block_calls: Arc<AtomicUsize>,
+            put_blocklist_calls: Arc<AtomicUsize>,
+            single_put_calls: Arc<AtomicUsize>,
+            fail_block_idx_1_once: Arc<std::sync::atomic::AtomicBool>,
+            seen_block_ids: Arc<Mutex<Vec<String>>>,
+            seen_commit_scope: Arc<Mutex<Option<String>>>,
+            seen_commit_blob_ct: Arc<Mutex<Option<String>>>,
+        }
+
+        async fn handle_blob(
+            State(st): State<BlockBlobMock>,
+            AxumPath((_container, key)): AxumPath<(String, String)>,
+            method: Method,
+            Query(params): Query<HashMap<String, String>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            match method {
+                Method::PUT => match params.get("comp").map(String::as_str) {
+                    Some("block") => {
+                        let call = st.put_block_calls.fetch_add(1, Ordering::SeqCst);
+                        // Put Block must NOT send x-ms-blob-type, and MUST carry encryption scope.
+                        if headers.contains_key("x-ms-blob-type") {
+                            return (StatusCode::BAD_REQUEST, "unexpected x-ms-blob-type on Put Block")
+                                .into_response();
+                        }
+                        if headers
+                            .get("x-ms-encryption-scope")
+                            .and_then(|v| v.to_str().ok())
+                            != Some("tenant-scope-a")
+                        {
+                            return (StatusCode::BAD_REQUEST, "missing x-ms-encryption-scope on Put Block")
+                                .into_response();
+                        }
+                        let Some(bid) = params.get("blockid").cloned() else {
+                            return (StatusCode::BAD_REQUEST, "missing blockid").into_response();
+                        };
+                        // Fail block #1 once with 503 ServerBusy to prove per-block zero-copy retry!
+                        if call == 1
+                            && st
+                                .fail_block_idx_1_once
+                                .swap(false, Ordering::SeqCst)
+                        {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                [("x-ms-error-code", "ServerBusy")],
+                                "retry block 1",
+                            )
+                                .into_response();
+                        }
+                        st.seen_block_ids.lock().unwrap().push(bid.clone());
+                        st.staged
+                            .lock()
+                            .unwrap()
+                            .entry(key)
+                            .or_default()
+                            .insert(bid, body.to_vec());
+                        StatusCode::CREATED.into_response()
+                    }
+                    Some("blocklist") => {
+                        st.put_blocklist_calls.fetch_add(1, Ordering::SeqCst);
+                        *st.seen_commit_scope.lock().unwrap() = headers
+                            .get("x-ms-encryption-scope")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *st.seen_commit_blob_ct.lock().unwrap() = headers
+                            .get("x-ms-blob-content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let xml = String::from_utf8_lossy(&body);
+                        if xml.contains("<Latest>") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                "Put Block List must commit <Uncommitted>, never <Latest>",
+                            )
+                                .into_response();
+                        }
+                        let mut reassembled = Vec::new();
+                        let mut rest = xml.as_ref();
+                        let staged_map = st
+                            .staged
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_default();
+                        while let Some(s) = rest.find("<Uncommitted>") {
+                            let after = &rest[s + "<Uncommitted>".len()..];
+                            let Some(e) = after.find("</Uncommitted>") else {
+                                break;
+                            };
+                            let bid = &after[..e];
+                            let Some(chunk) = staged_map.get(bid) else {
+                                return (StatusCode::BAD_REQUEST, "unknown blockid").into_response();
+                            };
+                            reassembled.extend_from_slice(chunk);
+                            rest = &after[e + "</Uncommitted>".len()..];
+                        }
+                        let inm = headers
+                            .get("if-none-match")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim);
+                        let im = headers
+                            .get("if-match")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim);
+                        let res = if inm == Some("*") {
+                            st.store.put_if_match(&key, &reassembled, None)
+                        } else if let Some(exp) = im {
+                            st.store.put_if_match(&key, &reassembled, Some(exp))
+                        } else {
+                            st.store.put(&key, &reassembled)
+                        };
+                        match res {
+                            Ok(meta) => (
+                                StatusCode::CREATED,
+                                [("etag", format!("\"{}\"", meta.etag))],
+                            )
+                                .into_response(),
+                            Err(StorageError::CasConflict { .. }) => {
+                                StatusCode::PRECONDITION_FAILED.into_response()
+                            }
+                            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        }
+                    }
+                    _ => {
+                        st.single_put_calls.fetch_add(1, Ordering::SeqCst);
+                        let meta = st.store.put(&key, &body).unwrap();
+                        (
+                            StatusCode::CREATED,
+                            [("etag", format!("\"{}\"", meta.etag))],
+                        )
+                            .into_response()
+                    }
+                },
+                Method::GET => match st.store.get_all(&key) {
+                    Ok(b) => (StatusCode::OK, b).into_response(),
+                    Err(_) => StatusCode::NOT_FOUND.into_response(),
+                },
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }
+
+        let state = BlockBlobMock {
+            store: Arc::new(InMemoryObjectStore::new()),
+            staged: Arc::new(Mutex::new(HashMap::new())),
+            put_block_calls: Arc::new(AtomicUsize::new(0)),
+            put_blocklist_calls: Arc::new(AtomicUsize::new(0)),
+            single_put_calls: Arc::new(AtomicUsize::new(0)),
+            fail_block_idx_1_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            seen_block_ids: Arc::new(Mutex::new(Vec::new())),
+            seen_commit_scope: Arc::new(Mutex::new(None)),
+            seen_commit_blob_ct: Arc::new(Mutex::new(None)),
+        };
+        let check = state.clone();
+
+        let (addr, shutdown_tx) = run_s3_async(async move {
+            let app = Router::new()
+                .route("/{container}/{*key}", any(handle_blob))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx)
+        });
+
+        let az = AzureBlobObjectStore::new(
+            AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                .with_endpoint(format!("http://{addr}"))
+                .with_retry_config(4, Duration::ZERO)
+                .with_encryption_scope("tenant-scope-a")
+                .with_block_upload_threshold_bytes(8 * 1024)
+                .with_block_upload_chunk_bytes(4 * 1024),
+        )
+        .unwrap();
+
+        // Tight-cap boundary: exact threshold (8 KiB) uses single-shot Put Blob.
+        let exact_threshold = vec![0x42u8; 8 * 1024];
+        az.put("exact.seg", &exact_threshold).unwrap();
+        assert_eq!(check.single_put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(check.put_block_calls.load(Ordering::SeqCst), 0);
+
+        // Above threshold (15 KiB + 37 bytes -> 4 blocks of 4 KiB / 4 KiB / 4 KiB / 3 KiB+37):
+        // Block #1 hits transient 503 ServerBusy once and retries cleanly (5 total Put Block HTTP calls).
+        let payload: Vec<u8> = (0..(15 * 1024 + 37)).map(|i| ((i * 31) % 251) as u8).collect();
+        let meta = az.put("chunked.seg", &payload).unwrap();
+        assert_eq!(meta.size, payload.len() as u64);
+        assert_eq!(check.put_block_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(check.put_blocklist_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(az.get_all("chunked.seg").unwrap(), payload);
+        assert_eq!(
+            check.seen_commit_scope.lock().unwrap().as_deref(),
+            Some("tenant-scope-a")
+        );
+        assert_eq!(
+            check.seen_commit_blob_ct.lock().unwrap().as_deref(),
+            Some("application/octet-stream")
+        );
+        // Every block ID has uniform 32-char Base64 length (24 raw bytes: 16B nonce + 8B idx, zero '=').
+        let bids = check.seen_block_ids.lock().unwrap().clone();
+        assert_eq!(bids.len(), 4);
+        assert!(bids.iter().all(|b| b.len() == 32 && !b.contains('=')));
+
+        // Conditional `put_if_match` on chunked upload preserves If-None-Match CAS semantics!
+        let cas_payload = vec![0xABu8; 9 * 1024];
+        let created = az.put_if_match("cas-chunked.seg", &cas_payload, None).unwrap();
+        assert_eq!(created.size, cas_payload.len() as u64);
+        assert!(matches!(
+            az.put_if_match("cas-chunked.seg", &cas_payload, None),
+            Err(StorageError::CasConflict { .. })
+        ));
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_nan6212_list_prefix_pages_streaming_azure_s3_gcs() {
+        use axum::extract::{Path as AxumPath, Query, State};
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct ListMock {
+            az_requests: Arc<AtomicUsize>,
+            az_saw_maxresults_5000: Arc<AtomicUsize>,
+            s3_requests: Arc<AtomicUsize>,
+            gcs_requests: Arc<AtomicUsize>,
+        }
+
+        async fn handle_azure_list(
+            State(st): State<ListMock>,
+            AxumPath(_container): AxumPath<String>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Response {
+            st.az_requests.fetch_add(1, Ordering::SeqCst);
+            if params.get("maxresults").map(String::as_str) == Some("5000") {
+                st.az_saw_maxresults_5000.fetch_add(1, Ordering::SeqCst);
+            }
+            let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+            if prefix == "repeat/" {
+                let xml = r#"<EnumerationResults><Blobs><Blob><Name>repeat/a.seg</Name><Properties><Content-Length>1</Content-Length><Etag>"e1"</Etag></Properties></Blob></Blobs><NextMarker>stuck</NextMarker></EnumerationResults>"#;
+                return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
+            }
+            if prefix == "trunc/" {
+                let p: usize = params.get("marker").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let xml = format!(
+                    r#"<EnumerationResults><Blobs><Blob><Name>trunc/k{p}.seg</Name><Properties><Content-Length>1</Content-Length><Etag>"e{p}"</Etag></Properties></Blob></Blobs><NextMarker>{}</NextMarker></EnumerationResults>"#,
+                    p + 1
+                );
+                return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
+            }
+            let page: usize = params.get("marker").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let next = if page < 3 {
+                format!("<NextMarker>{}</NextMarker>", page + 1)
+            } else {
+                "<NextMarker />".to_string()
+            };
+            let xml = format!(
+                r#"<EnumerationResults><Blobs>
+                    <Blob><Name>seg/p{page}_a.seg</Name><Properties><Content-Length>10</Content-Length><Etag>"e{page}a"</Etag></Properties></Blob>
+                    <Blob><Name>seg/p{page}_b.seg</Name><Properties><Content-Length>20</Content-Length><Etag>"e{page}b"</Etag></Properties></Blob>
+                </Blobs>{next}</EnumerationResults>"#
+            );
+            (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
+        }
+
+        async fn handle_s3_list(
+            State(st): State<ListMock>,
+            AxumPath(_bucket): AxumPath<String>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Response {
+            st.s3_requests.fetch_add(1, Ordering::SeqCst);
+            let page: usize = params
+                .get("continuation-token")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let trunc = page < 2;
+            let next = if trunc {
+                format!("<NextContinuationToken>{}</NextContinuationToken>", page + 1)
+            } else {
+                String::new()
+            };
+            let xml = format!(
+                r#"<ListBucketResult><IsTruncated>{trunc}</IsTruncated>{next}<Contents><Key>seg/s{page}.seg</Key><Size>12</Size><ETag>"s{page}"</ETag></Contents></ListBucketResult>"#
+            );
+            (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
+        }
+
+        async fn handle_gcs_list(
+            State(st): State<ListMock>,
+            AxumPath(_bucket): AxumPath<String>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Response {
+            st.gcs_requests.fetch_add(1, Ordering::SeqCst);
+            let page: usize = params
+                .get("pageToken")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let body = if page < 2 {
+                serde_json::json!({
+                    "items": [{"name": format!("seg/g{page}.seg"), "size": "15", "etag": format!("g{page}")}],
+                    "nextPageToken": (page + 1).to_string()
+                })
+            } else {
+                serde_json::json!({
+                    "items": [{"name": format!("seg/g{page}.seg"), "size": "15", "etag": format!("g{page}")}]
+                })
+            };
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                body.to_string(),
+            )
+                .into_response()
+        }
+
+        let state = ListMock {
+            az_requests: Arc::new(AtomicUsize::new(0)),
+            az_saw_maxresults_5000: Arc::new(AtomicUsize::new(0)),
+            s3_requests: Arc::new(AtomicUsize::new(0)),
+            gcs_requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let check = state.clone();
+
+        let (addr, shutdown_tx) = run_s3_async(async move {
+            let app = Router::new()
+                .route("/az/{container}", get(handle_azure_list))
+                .route("/s3/{bucket}", get(handle_s3_list))
+                .route("/storage/v1/b/{bucket}/o", get(handle_gcs_list))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx)
+        });
+
+        // 1. Azure multi-page streaming + maxresults=5000 + early stop + repeat/truncation guards.
+        let az = AzureBlobObjectStore::new(
+            AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                .with_endpoint(format!("http://{addr}/az"))
+                .with_max_list_pages(3),
+        )
+        .unwrap();
+        let mut pages_seen = Vec::new();
+        az.list_prefix_pages("seg/", &mut |page| {
+            pages_seen.push(page.len());
+            Ok(pages_seen.len() < 2) // stop early after page 2 of 4!
+        })
+        .unwrap();
+        assert_eq!(pages_seen, vec![2, 2]);
+        assert_eq!(
+            check.az_requests.load(Ordering::SeqCst),
+            2,
+            "early stop Ok(false) must NOT fetch pages 3-4 over HTTP"
+        );
+        assert_eq!(check.az_saw_maxresults_5000.load(Ordering::SeqCst), 2);
+
+        // Full 4-page listing with max_list_pages=4 succeeds and delivers 8 objects across 4 pages.
+        let az4 = AzureBlobObjectStore::new(
+            AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                .with_endpoint(format!("http://{addr}/az"))
+                .with_max_list_pages(4),
+        )
+        .unwrap();
+        let mut all_pages = 0usize;
+        let mut all_objs = 0usize;
+        az4.list_prefix_pages("seg/", &mut |p| {
+            all_pages += 1;
+            all_objs += p.len();
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(all_pages, 4);
+        assert_eq!(all_objs, 8);
+
+        // Repeating NextMarker fails loudly.
+        let rep_err = az4.list_prefix_pages("repeat/", &mut |_| Ok(true)).unwrap_err();
+        assert!(rep_err.to_string().contains("repeating NextMarker"));
+
+        // Exceeding max_list_pages fails loudly (no silent truncation).
+        let trunc_err = az.list_prefix_pages("trunc/", &mut |_| Ok(true)).unwrap_err();
+        assert!(trunc_err.to_string().contains("exceeded max pagination limit"));
+
+        // 2. S3 native streaming + early stop.
+        let s3 = S3CompatObjectStore::new(
+            S3Config::new(format!("http://{addr}/s3"), "bkt", "us-east-1", "ak", "sk")
+                .with_path_style(true),
+        )
+        .unwrap();
+        let mut s3_pages = 0usize;
+        s3.list_prefix_pages("seg/", &mut |_| {
+            s3_pages += 1;
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(s3_pages, 1);
+        assert_eq!(check.s3_requests.load(Ordering::SeqCst), 1);
+
+        // 3. GCS JSON native streaming + early stop.
+        let gcs = GcsObjectStore::new(
+            GcsConfig::with_bearer("bkt", "tok")
+                .with_endpoint(format!("http://{addr}"))
+                .with_json_list(true),
+        )
+        .unwrap();
+        let mut gcs_pages = 0usize;
+        gcs.list_prefix_pages("seg/", &mut |_| {
+            gcs_pages += 1;
+            Ok(gcs_pages < 2)
+        })
+        .unwrap();
+        assert_eq!(gcs_pages, 2);
+        assert_eq!(check.gcs_requests.load(Ordering::SeqCst), 2);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_nan6212_azure_chunked_concurrent_interleaved_put_if_match_no_splicing() {
+        use axum::body::Bytes;
+        use axum::extract::{Path as AxumPath, Query, State};
+        use axum::http::{HeaderMap, Method, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::any;
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        type StagedBlockMap = Arc<Mutex<HashMap<String, HashMap<String, Vec<u8>>>>>;
+
+        #[derive(Clone)]
+        struct RaceMock {
+            store: Arc<InMemoryObjectStore>,
+            // Shared per-blob uncommitted block staging map (matches real Azure Blob Storage).
+            staged: StagedBlockMap,
+            // Synchronizes the 2 racing writers so their Put Block calls interleave before commit.
+            first_block_barrier: Arc<tokio::sync::Barrier>,
+            commit_barrier: Arc<tokio::sync::Barrier>,
+            first_block_seen: Arc<AtomicUsize>,
+        }
+
+        async fn handle_race(
+            State(st): State<RaceMock>,
+            AxumPath((_container, key)): AxumPath<(String, String)>,
+            method: Method,
+            Query(params): Query<HashMap<String, String>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            match method {
+                Method::PUT => match params.get("comp").map(String::as_str) {
+                    Some("block") => {
+                        let Some(bid) = params.get("blockid").cloned() else {
+                            return (StatusCode::BAD_REQUEST, "missing blockid").into_response();
+                        };
+                        {
+                            let mut map = st.staged.lock().unwrap();
+                            map.entry(key).or_default().insert(bid, body.to_vec());
+                        }
+                        // Force both writers to stage block 0 concurrently before proceeding so
+                        // their block uploads interleave inside the shared uncommitted map.
+                        if st.first_block_seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                            st.first_block_barrier.wait().await;
+                        }
+                        StatusCode::CREATED.into_response()
+                    }
+                    Some("blocklist") => {
+                        // Wait until both writers have staged ALL their blocks before either commits.
+                        st.commit_barrier.wait().await;
+                        let xml = String::from_utf8_lossy(&body);
+                        if xml.contains("<Latest>") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                "must commit <Uncommitted>, never <Latest>",
+                            )
+                                .into_response();
+                        }
+                        let staged_map = st
+                            .staged
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut reassembled = Vec::new();
+                        let mut rest = xml.as_ref();
+                        while let Some(s) = rest.find("<Uncommitted>") {
+                            let after = &rest[s + "<Uncommitted>".len()..];
+                            let Some(e) = after.find("</Uncommitted>") else {
+                                break;
+                            };
+                            let bid = &after[..e];
+                            let Some(chunk) = staged_map.get(bid) else {
+                                return (StatusCode::BAD_REQUEST, "unknown uncommitted blockid")
+                                    .into_response();
+                            };
+                            reassembled.extend_from_slice(chunk);
+                            rest = &after[e + "</Uncommitted>".len()..];
+                        }
+                        let inm = headers
+                            .get("if-none-match")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim);
+                        let res = if inm == Some("*") {
+                            st.store.put_if_match(&key, &reassembled, None)
+                        } else {
+                            st.store.put(&key, &reassembled)
+                        };
+                        match res {
+                            Ok(meta) => (
+                                StatusCode::CREATED,
+                                [("etag", format!("\"{}\"", meta.etag))],
+                            )
+                                .into_response(),
+                            Err(StorageError::CasConflict { .. }) => {
+                                StatusCode::PRECONDITION_FAILED.into_response()
+                            }
+                            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        }
+                    }
+                    _ => (StatusCode::BAD_REQUEST, "expected chunked upload").into_response(),
+                },
+                Method::GET => match st.store.get_all(&key) {
+                    Ok(b) => (StatusCode::OK, b).into_response(),
+                    Err(_) => StatusCode::NOT_FOUND.into_response(),
+                },
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }
+
+        let run_race = |key: &'static str, use_cas: bool| {
+            let state = RaceMock {
+                store: Arc::new(InMemoryObjectStore::new()),
+                staged: Arc::new(Mutex::new(HashMap::new())),
+                first_block_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+                commit_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+                first_block_seen: Arc::new(AtomicUsize::new(0)),
+            };
+            let check = state.clone();
+            let (addr, shutdown_tx) = run_s3_async(async move {
+                let app = Router::new()
+                    .route("/{container}/{*key}", any(handle_race))
+                    .with_state(state);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async {
+                            let _ = rx.await;
+                        })
+                        .await;
+                });
+                (addr, tx)
+            });
+
+            let az = Arc::new(
+                AzureBlobObjectStore::new(
+                    AzureBlobConfig::bearer("acmesa", "siem", "tok")
+                        .with_endpoint(format!("http://{addr}"))
+                        .with_retry_config(2, Duration::ZERO)
+                        .with_block_upload_threshold_bytes(8 * 1024)
+                        .with_block_upload_chunk_bytes(4 * 1024),
+                )
+                .unwrap(),
+            );
+
+            // 3 distinct 4 KiB blocks per writer (12 KiB > 8 KiB threshold).
+            let payload_a: Vec<u8> = (0..(12 * 1024)).map(|i| 0xA0u8 | ((i / 4096) as u8)).collect();
+            let payload_b: Vec<u8> = (0..(12 * 1024)).map(|i| 0xB0u8 | ((i / 4096) as u8)).collect();
+
+            let az1 = Arc::clone(&az);
+            let pa = payload_a.clone();
+            let t1 = std::thread::spawn(move || {
+                if use_cas {
+                    az1.put_if_match(key, &pa, None)
+                } else {
+                    az1.put(key, &pa)
+                }
+            });
+            let az2 = Arc::clone(&az);
+            let pb = payload_b.clone();
+            let t2 = std::thread::spawn(move || {
+                if use_cas {
+                    az2.put_if_match(key, &pb, None)
+                } else {
+                    az2.put(key, &pb)
+                }
+            });
+
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+
+            // Both writers staged 3 blocks each with disjoint nonce-prefixed IDs => 6 unique IDs!
+            let staged_count = check
+                .staged
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert_eq!(
+                staged_count, 6,
+                "concurrent writers must stage 6 completely disjoint block IDs (zero collision)"
+            );
+
+            let stored = az.get_all(key).unwrap();
+            if use_cas {
+                match (r1, r2) {
+                    (Ok(_), Err(StorageError::CasConflict { .. })) => {
+                        assert_eq!(stored, payload_a, "winner A payload must be exact, zero splicing");
+                    }
+                    (Err(StorageError::CasConflict { .. }), Ok(_)) => {
+                        assert_eq!(stored, payload_b, "winner B payload must be exact, zero splicing");
+                    }
+                    (a, b) => panic!("expected exactly 1 Ok + 1 CasConflict, got ({a:?}, {b:?})"),
+                }
+            } else {
+                r1.unwrap();
+                r2.unwrap();
+                assert!(
+                    stored == payload_a || stored == payload_b,
+                    "concurrent unconditional puts must never splice blocks across writers"
+                );
+            }
+
+            let _ = shutdown_tx.send(());
+        };
+
+        run_race("raced-cas.seg", true);
+        run_race("raced-uncond.seg", false);
+    }
+
+    #[test]
+    fn test_nan6212_azure_shared_key_block_upload_percent_encoding_and_list_maxresults() {
+        use axum::body::Bytes;
+        use axum::extract::{OriginalUri, Path as AxumPath, Query, State};
+        use axum::http::{HeaderMap, Method, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::any;
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Direct wire percent-encoding check for `+`, `/`, `=` in query params (e.g. blockid).
+        assert_eq!(
+            build_query_string(&[("comp", "block"), ("blockid", "+//+/w==")]),
+            "comp=block&blockid=%2B%2F%2F%2B%2Fw%3D%3D"
+        );
+
+        let raw_key = b"0123456789abcdef0123456789abcdef".to_vec();
+        let account_key_b64 = base64_encode(&raw_key);
+
+        type StagedBlockMap = Arc<Mutex<HashMap<String, HashMap<String, Vec<u8>>>>>;
+
+        #[derive(Clone)]
+        struct SharedKeyMock {
+            account_name: String,
+            account_key: Vec<u8>,
+            store: Arc<InMemoryObjectStore>,
+            staged: StagedBlockMap,
+            verified_put_blocks: Arc<AtomicUsize>,
+            verified_plus_slash_encoded: Arc<AtomicUsize>,
+            verified_blocklists: Arc<AtomicUsize>,
+            verified_lists: Arc<AtomicUsize>,
+            verified_encoded_marker: Arc<AtomicUsize>,
+        }
+
+        fn verify_shared_key(
+            st: &SharedKeyMock,
+            method: &Method,
+            canonical_path: &str,
+            params: &HashMap<String, String>,
+            headers: &HeaderMap,
+            body_len: usize,
+        ) -> std::result::Result<(), String> {
+            let got_auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "missing Authorization header".to_string())?;
+            let q_vec: Vec<(&str, &str)> = params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let xms_owned: Vec<(String, String)> = headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    let ks = k.as_str().to_ascii_lowercase();
+                    if ks.starts_with("x-ms-") {
+                        v.to_str().ok().map(|vs| (ks, vs.to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let xms_refs: Vec<(&str, &str)> = xms_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let ct = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let im = headers
+                .get("if-match")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let inm = headers
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let clen = if *method == Method::PUT {
+                Some(body_len as u64)
+            } else {
+                None
+            };
+            let (expected_auth, sts) = sign_azure_shared_key(
+                method.as_str(),
+                &st.account_name,
+                &st.account_key,
+                canonical_path,
+                &q_vec,
+                clen,
+                ct,
+                im,
+                inm,
+                &xms_refs,
+            );
+            if got_auth != expected_auth {
+                return Err(format!(
+                    "SharedKey HMAC mismatch: got={got_auth} expected={expected_auth} sts={sts:?}"
+                ));
+            }
+            Ok(())
+        }
+
+        async fn handle_container(
+            State(st): State<SharedKeyMock>,
+            OriginalUri(uri): OriginalUri,
+            AxumPath(_container): AxumPath<String>,
+            method: Method,
+            Query(params): Query<HashMap<String, String>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            if let Err(msg) = verify_shared_key(&st, &method, uri.path(), &params, &headers, body.len())
+            {
+                return (StatusCode::FORBIDDEN, msg).into_response();
+            }
+            let raw_q = uri.query().unwrap_or("");
+            if !raw_q.contains("maxresults=5000") || params.get("maxresults").map(String::as_str) != Some("5000") {
+                return (StatusCode::BAD_REQUEST, "missing maxresults=5000").into_response();
+            }
+            st.verified_lists.fetch_add(1, Ordering::SeqCst);
+            if let Some(m) = params.get("marker") {
+                if m == "tok+1/2==" && raw_q.contains("marker=tok%2B1%2F2%3D%3D") {
+                    st.verified_encoded_marker.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("unexpected marker encoding: decoded={m:?} raw_q={raw_q:?}"),
+                    )
+                        .into_response();
+                }
+                let xml = r#"<EnumerationResults><Blobs><Blob><Name>sharedkey/p2.seg</Name><Properties><Content-Length>10</Content-Length><Etag>"e2"</Etag></Properties></Blob></Blobs><NextMarker /></EnumerationResults>"#;
+                return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
+            }
+            let xml = r#"<EnumerationResults><Blobs><Blob><Name>sharedkey/p1.seg</Name><Properties><Content-Length>10</Content-Length><Etag>"e1"</Etag></Properties></Blob></Blobs><NextMarker>tok+1/2==</NextMarker></EnumerationResults>"#;
+            (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
+        }
+
+        async fn handle_blob(
+            State(st): State<SharedKeyMock>,
+            OriginalUri(uri): OriginalUri,
+            AxumPath((_container, key)): AxumPath<(String, String)>,
+            method: Method,
+            Query(params): Query<HashMap<String, String>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            if let Err(msg) = verify_shared_key(&st, &method, uri.path(), &params, &headers, body.len())
+            {
+                return (StatusCode::FORBIDDEN, msg).into_response();
+            }
+            match method {
+                Method::PUT => match params.get("comp").map(String::as_str) {
+                    Some("block") => {
+                        let Some(bid) = params.get("blockid").cloned() else {
+                            return (StatusCode::BAD_REQUEST, "missing blockid").into_response();
+                        };
+                        let raw_q = uri.query().unwrap_or("");
+                        let raw_bid = raw_q
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("blockid="))
+                            .unwrap_or("");
+                        if raw_bid.contains('+') || raw_bid.contains('/') || raw_bid.contains('=') {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                format!("unencoded +, /, or = in wire blockid: {raw_bid}"),
+                            )
+                                .into_response();
+                        }
+                        if bid.contains('+') && bid.contains('/') && raw_bid.contains("%2B") && raw_bid.contains("%2F") {
+                            st.verified_plus_slash_encoded.fetch_add(1, Ordering::SeqCst);
+                        }
+                        st.verified_put_blocks.fetch_add(1, Ordering::SeqCst);
+                        st.staged
+                            .lock()
+                            .unwrap()
+                            .entry(key)
+                            .or_default()
+                            .insert(bid, body.to_vec());
+                        StatusCode::CREATED.into_response()
+                    }
+                    Some("blocklist") => {
+                        st.verified_blocklists.fetch_add(1, Ordering::SeqCst);
+                        let xml = String::from_utf8_lossy(&body);
+                        let staged_map = st
+                            .staged
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut reassembled = Vec::new();
+                        let mut rest = xml.as_ref();
+                        while let Some(s) = rest.find("<Uncommitted>") {
+                            let after = &rest[s + "<Uncommitted>".len()..];
+                            let Some(e) = after.find("</Uncommitted>") else {
+                                break;
+                            };
+                            let bid = &after[..e];
+                            let Some(chunk) = staged_map.get(bid) else {
+                                return (StatusCode::BAD_REQUEST, "unknown blockid").into_response();
+                            };
+                            reassembled.extend_from_slice(chunk);
+                            rest = &after[e + "</Uncommitted>".len()..];
+                        }
+                        let meta = st.store.put(&key, &reassembled).unwrap();
+                        (
+                            StatusCode::CREATED,
+                            [("etag", format!("\"{}\"", meta.etag))],
+                        )
+                            .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                },
+                Method::GET => match st.store.get_all(&key) {
+                    Ok(b) => (StatusCode::OK, b).into_response(),
+                    Err(_) => StatusCode::NOT_FOUND.into_response(),
+                },
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }
+
+        let state = SharedKeyMock {
+            account_name: "acmesa".to_string(),
+            account_key: raw_key,
+            store: Arc::new(InMemoryObjectStore::new()),
+            staged: Arc::new(Mutex::new(HashMap::new())),
+            verified_put_blocks: Arc::new(AtomicUsize::new(0)),
+            verified_plus_slash_encoded: Arc::new(AtomicUsize::new(0)),
+            verified_blocklists: Arc::new(AtomicUsize::new(0)),
+            verified_lists: Arc::new(AtomicUsize::new(0)),
+            verified_encoded_marker: Arc::new(AtomicUsize::new(0)),
+        };
+        let check = state.clone();
+
+        let (addr, shutdown_tx) = run_s3_async(async move {
+            let app = Router::new()
+                .route("/{container}", any(handle_container))
+                .route("/{container}/{*key}", any(handle_blob))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx)
+        });
+
+        let az = AzureBlobObjectStore::new(
+            AzureBlobConfig::shared_key("acmesa", "siem", &account_key_b64)
+                .with_endpoint(format!("http://{addr}"))
+                .with_retry_config(2, Duration::ZERO)
+                .with_block_upload_threshold_bytes(8 * 1024)
+                .with_block_upload_chunk_bytes(4 * 1024),
+        )
+        .unwrap();
+
+        // Deterministic nonce `[0xfb, 0xff, 0xfe, ...]` produces Base64 containing BOTH `+` and `/`!
+        let payload: Vec<u8> = (0..(10 * 1024 + 19)).map(|i| ((i * 17) % 253) as u8).collect();
+        let plus_slash_nonce = [
+            0xfb, 0xff, 0xfe, 0x3f, 0xfb, 0xff, 0xfe, 0x3f,
+            0xef, 0xbf, 0xfb, 0xff, 0xfe, 0x3f, 0xfb, 0xff,
+        ];
+        let meta = az
+            .put_block_blob_chunked_with_nonce(
+                "sharedkey-det.seg",
+                "sharedkey-det.seg",
+                &payload,
+                None,
+                None,
+                None,
+                plus_slash_nonce,
+            )
+            .unwrap();
+        assert_eq!(meta.size, payload.len() as u64);
+        assert_eq!(az.get_all("sharedkey-det.seg").unwrap(), payload);
+        assert_eq!(check.verified_put_blocks.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            check.verified_plus_slash_encoded.load(Ordering::SeqCst),
+            3,
+            "every Put Block with + and / in blockid must percent-encode %2B and %2F on wire and pass SharedKey HMAC"
+        );
+        assert_eq!(check.verified_blocklists.load(Ordering::SeqCst), 1);
+
+        // Also exercise public `put` (random UUID nonce) and `list_prefix_pages` (`maxresults=5000`
+        // + NextMarker containing `+`, `/`, `=` percent-encoded on wire) under SharedKey HMAC!
+        az.put("sharedkey-rand.seg", &payload).unwrap();
+        assert_eq!(az.get_all("sharedkey-rand.seg").unwrap(), payload);
+        assert_eq!(check.verified_put_blocks.load(Ordering::SeqCst), 6);
+        assert_eq!(check.verified_blocklists.load(Ordering::SeqCst), 2);
+
+        let mut listed = Vec::new();
+        az.list_prefix_pages("sharedkey/", &mut |page| {
+            listed.extend(page.into_iter().map(|m| m.key));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(listed, vec!["sharedkey/p1.seg", "sharedkey/p2.seg"]);
+        assert_eq!(check.verified_lists.load(Ordering::SeqCst), 2);
+        assert_eq!(check.verified_encoded_marker.load(Ordering::SeqCst), 1);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_nan6212_azure_workload_identity_400_401_jwt_rotation_retry() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{any, post};
+        use axum::Router;
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct RotationMock {
+            attempts: Arc<AtomicUsize>,
+            seen: Arc<Mutex<Vec<String>>>,
+            jwt_path: Arc<PathBuf>,
+            // (first_status, rotate_on_first_to, fail_second_with_and_rotate_to)
+            first_status: StatusCode,
+            rotate_on_first: Option<&'static str>,
+            fail_second: Option<(StatusCode, &'static str)>,
+        }
+
+        async fn handle_oidc(
+            State(st): State<RotationMock>,
+            AxumPath(_tenant): AxumPath<String>,
+            body: String,
+        ) -> Response {
+            let n = st.attempts.fetch_add(1, Ordering::SeqCst);
+            let assertion = body
+                .split('&')
+                .find_map(|p| p.strip_prefix("client_assertion="))
+                .unwrap_or("")
+                .to_string();
+            st.seen.lock().unwrap().push(assertion);
+            if n == 0 {
+                if let Some(next_jwt) = st.rotate_on_first {
+                    std::fs::write(st.jwt_path.as_ref(), next_jwt).unwrap();
+                }
+                return (st.first_status, "AADSTS700024: expired client assertion").into_response();
+            }
+            if n == 1 {
+                if let Some((second_status, third_jwt)) = st.fail_second {
+                    std::fs::write(st.jwt_path.as_ref(), third_jwt).unwrap();
+                    return (second_status, "still invalid assertion").into_response();
+                }
+            }
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                json!({ "access_token": "rotated-ok-tok", "expires_in": "3600" }).to_string(),
+            )
+                .into_response()
+        }
+
+        async fn handle_blob(headers: HeaderMap) -> Response {
+            if headers.get("authorization").and_then(|v| v.to_str().ok())
+                == Some("Bearer rotated-ok-tok")
+            {
+                (StatusCode::OK, "ok").into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        }
+
+        let run_case = |first_status: StatusCode,
+                        rotate_on_first: Option<&'static str>,
+                        fail_second: Option<(StatusCode, &'static str)>|
+         -> (Result<Vec<u8>>, usize, Vec<String>) {
+            let tmp = tempfile::tempdir().unwrap();
+            let jwt_path = tmp.path().join("projected_jwt");
+            std::fs::write(&jwt_path, "expired-jwt-v1").unwrap();
+
+            let st = RotationMock {
+                attempts: Arc::new(AtomicUsize::new(0)),
+                seen: Arc::new(Mutex::new(Vec::new())),
+                jwt_path: Arc::new(jwt_path.clone()),
+                first_status,
+                rotate_on_first,
+                fail_second,
+            };
+            let check = st.clone();
+            let (addr, shutdown_tx) = run_s3_async(async move {
+                let app = Router::new()
+                    .route("/{tenant}/oauth2/v2.0/token", post(handle_oidc))
+                    .route("/{container}/{*key}", any(handle_blob))
+                    .with_state(st);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async {
+                            let _ = rx.await;
+                        })
+                        .await;
+                });
+                (addr, tx)
+            });
+
+            let store = AzureBlobObjectStore::new(
+                AzureBlobConfig::new(
+                    format!("http://{addr}"),
+                    "acmesa",
+                    "siem",
+                    AzureAuth::WorkloadIdentity {
+                        tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+                        client_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                        federated_token_file: jwt_path.to_string_lossy().to_string(),
+                        authority_host: format!("http://{addr}"),
+                    },
+                )
+                .with_retry_config(2, Duration::ZERO),
+            )
+            .unwrap();
+            let res = store.get_all("k.seg");
+            let attempts = check.attempts.load(Ordering::SeqCst);
+            let seen = check.seen.lock().unwrap().clone();
+            let _ = shutdown_tx.send(());
+            (res, attempts, seen)
+        };
+
+        // 1. HTTP 401 + kubelet rotates JWT file -> retries once with rotated JWT and succeeds!
+        let (res, attempts, seen) = run_case(StatusCode::UNAUTHORIZED, Some("fresh-jwt-v2"), None);
+        assert_eq!(res.unwrap(), b"ok");
+        assert_eq!(attempts, 2);
+        assert_eq!(seen, vec!["expired-jwt-v1", "fresh-jwt-v2"]);
+
+        // 2. HTTP 400 (Entra AADSTS700024) + kubelet rotates JWT file -> retries once and succeeds!
+        let (res, attempts, seen) = run_case(StatusCode::BAD_REQUEST, Some("fresh-jwt-v2"), None);
+        assert_eq!(res.unwrap(), b"ok");
+        assert_eq!(attempts, 2);
+        assert_eq!(seen, vec!["expired-jwt-v1", "fresh-jwt-v2"]);
+
+        // 3. HTTP 401 / 400 when file did NOT change -> fast-fail after 1 attempt (no spurious retry).
+        for st_code in [StatusCode::UNAUTHORIZED, StatusCode::BAD_REQUEST] {
+            let (res, attempts, seen) = run_case(st_code, None, None);
+            assert!(res.is_err());
+            assert_eq!(attempts, 1, "unchanged JWT file must fail immediately on HTTP {st_code}");
+            assert_eq!(seen, vec!["expired-jwt-v1"]);
+        }
+
+        // 4. Strictly at most 1 rotation retry even if the file rotates a second time.
+        let (res, attempts, seen) = run_case(
+            StatusCode::UNAUTHORIZED,
+            Some("fresh-jwt-v2"),
+            Some((StatusCode::UNAUTHORIZED, "fresh-jwt-v3")),
+        );
+        assert!(res.is_err());
+        assert_eq!(attempts, 2, "must allow at most 1 JWT-rotation retry");
+        assert_eq!(seen, vec!["expired-jwt-v1", "fresh-jwt-v2"]);
+    }
+
+    #[test]
+    fn nan_6210_nvme_range_cache_proactive_disk_pressure_evicts_85_to_75_and_spills_transparently() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SimulatedS3Store::new(Arc::new(InMemoryObjectStore::new()), Duration::ZERO)
+                .with_real_sleep(false),
+        );
+        // Cache max_bytes is generous (8 MiB), while the synthetic filesystem is 1 MiB so disk
+        // pressure (85% -> 75%) fires well before `max_bytes`!
+        let cache = Arc::new(NvmeRangeCache::open(dir.path(), 8 * 1024 * 1024).unwrap());
+
+        let chunk_len = 32 * 1024usize;
+        let mut metas = Vec::new();
+        for i in 0..8usize {
+            let payload: Vec<u8> = (0..chunk_len).map(|b| ((b + i * 17) % 251) as u8).collect();
+            let key = format!("segments/day=2026-12-26/hot_{i:02}.seg");
+            let meta = store.put(&key, &payload).unwrap();
+            metas.push((key, meta, payload));
+        }
+
+        // Healthy disk initially (50% used on 1 MiB volume) -> all 6 initial segments cache cleanly.
+        let disk_total = 1024 * 1024u64; // 1 MiB
+        let simulated_used = Arc::new(AtomicU64::new(disk_total / 2));
+        let sim_cl = Arc::clone(&simulated_used);
+        cache.set_fs_stats_provider(Some(Arc::new(move |_| {
+            let used = sim_cl.load(Ordering::Acquire).min(disk_total);
+            Some(FsDiskStats {
+                total_bytes: disk_total,
+                available_bytes: disk_total.saturating_sub(used),
+            })
+        })));
+
+        for (_, meta, payload) in &metas[0..6] {
+            let src = CachedObjectSource::from_meta(
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                Some(Arc::clone(&cache)),
+                meta.clone(),
+            );
+            assert_eq!(src.read_range(0, chunk_len).unwrap(), *payload);
+        }
+        assert_eq!(cache.metrics().entry_count, 6);
+        assert_eq!(cache.metrics().disk_pressure_evictions, 0);
+
+        // Push simulated filesystem usage to 88% (>= 85% high-water): writing segment 6 must
+        // proactively evict oldest entries down to <= 75% (reclaiming >= 13% + new entry = ~165 KiB,
+        // i.e. 5-6 oldest entries!) BEFORE writing segment 6!
+        simulated_used.store((disk_total * 88) / 100, Ordering::Release);
+        let src6 = CachedObjectSource::from_meta(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Some(Arc::clone(&cache)),
+            metas[6].1.clone(),
+        );
+        assert_eq!(src6.read_range(0, chunk_len).unwrap(), metas[6].2);
+
+        let m = cache.metrics();
+        assert!(
+            m.disk_pressure_evictions >= 4,
+            "expected >= 4 entries proactively evicted from 88% -> 75%, got {}",
+            m.disk_pressure_evictions
+        );
+        assert!(
+            m.entry_count < 6,
+            "expected resident entries to shrink under disk pressure, got {}",
+            m.entry_count
+        );
+
+        // Drop pressure back to 50% and verify oldest evicted segment 0 still reads transparently
+        // from ObjectStore (2-fold 7d hot + early spill invariant!).
+        simulated_used.store(disk_total / 2, Ordering::Release);
+        let gets_before = store.snapshot().range_gets + store.snapshot().full_gets;
+        let src0 = CachedObjectSource::from_meta(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Some(Arc::clone(&cache)),
+            metas[0].1.clone(),
+        );
+        assert_eq!(src0.read_range(0, chunk_len).unwrap(), metas[0].2);
+        assert_eq!(
+            store.snapshot().range_gets + store.snapshot().full_gets,
+            gets_before + 1,
+            "evicted segment 0 must transparently re-fetch from ObjectStore"
+        );
+
+        // External consumer fills volume to 96%: even after evicting all cached files, projected
+        // usage stays >= 85% -> cache skips disk writes cleanly without failing readers!
+        simulated_used.store((disk_total * 96) / 100, Ordering::Release);
+        let src7 = CachedObjectSource::from_meta(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Some(Arc::clone(&cache)),
+            metas[7].1.clone(),
+        );
+        assert_eq!(src7.read_range(0, chunk_len).unwrap(), metas[7].2);
+        assert_eq!(
+            cache.metrics().entry_count,
+            0,
+            "cache must evict all entries and skip disk write when shared disk stays >= 85%"
+        );
+    }
+
+    #[test]
+    fn nan_6210_nvme_range_cache_enospc_emergency_evicts_retries_and_never_fails_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache = Arc::new(NvmeRangeCache::open(dir.path(), 8 * 1024 * 1024).unwrap());
+
+        // Disable real host statvfs interference so only ENOSPC triggers here.
+        cache.set_fs_stats_provider(Some(Arc::new(|_| {
+            Some(FsDiskStats {
+                total_bytes: 100 * 1024 * 1024,
+                available_bytes: 50 * 1024 * 1024,
+            })
+        })));
+
+        let chunk_len = 16 * 1024usize;
+        for i in 0..8usize {
+            let data = vec![(i as u8).wrapping_add(1); chunk_len];
+            cache
+                .put_range(&format!("seg/enospc_{i}.seg"), "e1", 0, &data)
+                .unwrap();
+        }
+        assert_eq!(cache.metrics().entry_count, 8);
+
+        // 1. Transient ENOSPC (1 write fails -> emergency evicts >= 25% -> single retry succeeds!).
+        cache.enospc_inject_range_writes.store(1, Ordering::Release);
+        let new_data = vec![0x77u8; chunk_len];
+        cache
+            .put_range("seg/enospc_recover.seg", "e1", 0, &new_data)
+            .unwrap();
+        let m1 = cache.metrics();
+        assert!(
+            m1.enospc_evictions >= 2,
+            "expected >= 25% (at least 2 of 8) entries emergency-evicted on ENOSPC, got {}",
+            m1.enospc_evictions
+        );
+        assert_eq!(
+            cache
+                .get_range("seg/enospc_recover.seg", "e1", 0, chunk_len)
+                .unwrap()
+                .as_deref(),
+            Some(new_data.as_slice()),
+            "retry after emergency eviction must persist the new entry"
+        );
+
+        // 2. Persistent ENOSPC (both initial attempt and retry return ENOSPC) -> skips disk
+        //    caching cleanly without returning an error to readers, and still populates RAM!
+        let payload = vec![0x99u8; chunk_len];
+        let meta = store.put("seg/enospc_persistent.seg", &payload).unwrap();
+        cache.enospc_inject_range_writes.store(2, Ordering::Release);
+        let src = CachedObjectSource::from_meta(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Some(Arc::clone(&cache)),
+            meta,
+        );
+        let got = src.read_range(0, chunk_len).unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(
+            cache.get_ram_range("seg/enospc_persistent.seg", &src.meta().etag, 0, chunk_len),
+            Some(payload),
+            "persistent ENOSPC must still serve and RAM-cache healthy ObjectStore bytes"
+        );
+
+        // 3. Simulated ENOSPC during `flush_pending_index_log_ops` -> emergency-evicts and
+        //    rewrites compacted index.log cleanly on retry!
+        for i in 10..16usize {
+            let data = vec![i as u8; chunk_len];
+            cache
+                .put_range(&format!("seg/log_{i}.seg"), "e1", 0, &data)
+                .unwrap();
+        }
+        let enospc_before = cache.metrics().enospc_evictions;
+        cache
+            .enospc_inject_index_log_writes
+            .store(1, Ordering::Release);
+        cache
+            .put_range("seg/log_trigger.seg", "e1", 0, &vec![0x55u8; chunk_len])
+            .unwrap();
+        assert!(
+            cache.metrics().enospc_evictions > enospc_before,
+            "ENOSPC during index.log flush must trigger emergency eviction"
+        );
+        let prom = cache.render_prometheus_pressure_metrics();
+        assert!(prom.contains("nanostore_range_cache_enospc_evictions_total"));
+        assert!(prom.contains("nanostore_range_cache_disk_pressure_evictions_total"));
+    }
+
+    #[test]
+    fn nan_6210_p1_1_concurrent_disk_pressure_eviction_does_not_stampede_wipe_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(NvmeRangeCache::open(dir.path(), 16 * 1024 * 1024).unwrap());
+
+        // Populate 20 resident 32 KiB entries (~640 KiB total on a synthetic 2 MiB disk).
+        let chunk_len = 32 * 1024usize;
+        let disk_total = 2 * 1024 * 1024u64; // 2 MiB
+        // Start with 1 MiB base non-cache usage + live `cache.metrics().current_bytes`.
+        let base_non_cache_used = Arc::new(AtomicU64::new(500 * 1024));
+        let base_cl = Arc::clone(&base_non_cache_used);
+        let cache_weak = Arc::downgrade(&cache);
+        cache.set_fs_stats_provider(Some(Arc::new(move |_| {
+            let live_cache_bytes = cache_weak
+                .upgrade()
+                .map(|c| c.index.lock().map(|g| g.current_bytes).unwrap_or(0))
+                .unwrap_or(0);
+            let used = base_cl
+                .load(Ordering::Acquire)
+                .saturating_add(live_cache_bytes)
+                .min(disk_total);
+            Some(FsDiskStats {
+                total_bytes: disk_total,
+                available_bytes: disk_total.saturating_sub(used),
+            })
+        })));
+
+        for i in 0..20usize {
+            cache
+                .put_range(&format!("seg/seed_{i:02}.seg"), "e1", 0, &vec![i as u8; chunk_len])
+                .unwrap();
+        }
+        assert_eq!(cache.metrics().entry_count, 20);
+
+        // Bump non-cache usage so total used crosses 86% (1.76 MiB / 2 MiB).
+        // Evicting down to 75% (1.50 MiB) needs ~260 KiB (~8-9 entries), leaving >= 10 entries!
+        // Without `pressure_evict_lock`, 8 concurrent threads would each try to reclaim 260 KiB
+        // and wipe 100% of the 20 cached entries!
+        base_non_cache_used.store(1_140 * 1024, Ordering::Release);
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                c.put_range(
+                    &format!("seg/conc_{t}.seg"),
+                    "e1",
+                    0,
+                    &vec![0xA0 + (t as u8); chunk_len],
+                )
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let m = cache.metrics();
+        assert!(
+            m.disk_pressure_evictions > 0,
+            "at least one proactive disk-pressure eviction must have run"
+        );
+        assert!(
+            m.entry_count >= 10,
+            "serialized disk-pressure eviction must NOT stampede-wipe the cache (only {} entries left!)",
+            m.entry_count
+        );
+    }
+
+    #[test]
+    fn nan_6210_p1_2_compact_bytes_enospc_does_not_replay_trailing_append_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = NvmeRangeCache::open(dir.path(), 8 * 1024 * 1024).unwrap();
+        cache.set_fs_stats_provider(Some(Arc::new(|_| {
+            Some(FsDiskStats {
+                total_bytes: 100 * 1024 * 1024,
+                available_bytes: 50 * 1024 * 1024,
+            })
+        })));
+
+        let chunk = vec![0x33u8; 16 * 1024];
+        for i in 0..6usize {
+            cache
+                .put_range(&format!("seg/c_{i}.seg"), "e1", 0, &chunk)
+                .unwrap();
+        }
+
+        // Queue a CompactBytes followed by a stale Append(PUT of seg/c_0.seg) — simulating a
+        // batch where CompactBytes hits ENOSPC, emergency-evicts oldest `seg/c_0.seg`, and
+        // rewrites compacted index.log. Without `return;` in the CompactBytes Err arm, the
+        // trailing Append would replay `seg/c_0.seg` onto the freshly compacted log!
+        {
+            let mut idx = cache.index.lock().unwrap();
+            let compacted = NvmeRangeCache::encode_compacted_index_log(&idx);
+            let c0_obj = idx.lookup_obj_id("seg/c_0.seg", "e1").unwrap();
+            let c0_key = CompactEntryKey::range(c0_obj, 0, chunk.len());
+            let c0_meta = *idx.entries.get(&c0_key).unwrap();
+            let rel_path = NvmeRangeCache::cache_rel_path(
+                CACHE_KIND_RANGE,
+                "seg/c_0.seg",
+                "e1",
+                0,
+                chunk.len(),
+            );
+            let mut stale_put = Vec::new();
+            NvmeRangeCache::encode_index_put_parts(
+                CACHE_KIND_RANGE,
+                "seg/c_0.seg",
+                "e1",
+                0,
+                &c0_meta,
+                &rel_path,
+                &mut stale_put,
+            );
+            idx.pending_log_ops
+                .push_back(PendingIndexLogOp::CompactBytes(compacted));
+            idx.pending_log_ops
+                .push_back(PendingIndexLogOp::Append(stale_put));
+        }
+
+        cache
+            .enospc_inject_index_log_writes
+            .store(1, Ordering::Release);
+        cache.flush_index_log();
+
+        // Confirm `seg/c_0.seg` was emergency-evicted from live index AND does NOT resurrect
+        // when reloading `index.log` on restart!
+        assert!(
+            cache.get_range("seg/c_0.seg", "e1", 0, chunk.len()).unwrap().is_none(),
+            "seg/c_0.seg should be evicted by CompactBytes ENOSPC emergency eviction"
+        );
+        drop(cache);
+
+        let reopened = NvmeRangeCache::open(dir.path(), 8 * 1024 * 1024).unwrap();
+        assert!(reopened.loaded_from_index_log());
+        assert!(
+            reopened
+                .get_range("seg/c_0.seg", "e1", 0, chunk.len())
+                .unwrap()
+                .is_none(),
+            "reopened index.log MUST NOT resurrect seg/c_0.seg from trailing Append op"
+        );
     }
 }

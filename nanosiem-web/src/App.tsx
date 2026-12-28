@@ -5,32 +5,16 @@ import { PivtSessionGuard } from '@/enterprise/components/pivt/PivtSessionGuard'
 import { SessionQueryCacheGuard } from '@/components/session/SessionQueryCacheGuard';
 import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
 import { useTier, TierProvider } from '@/hooks/use-tier';
-import { useState, useEffect, lazy, Suspense, ComponentType } from 'react';
+import { useEffect, Suspense } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider } from '@/components/theme-provider';
 import { sourceOnboardingPermission } from '@/lib/add-data-sources';
-import { reloadRouteChunk } from '@/lib/reload-route-chunk';
+import { lazyWithRetry, lazyWithRetryNamed } from '@/lib/lazyWithRetry';
+import { preloadPage, registerPages } from '@/lib/route-preload';
 import { inboxPathForLegacyCases } from '@/lib/inbox-links';
 import { QueryPreservingRedirect } from '@/components/routing/QueryPreservingRedirect';
+import { SetupRedirect } from '@/components/routing/SetupRedirect';
 import { getEnclaveBasePath, registerEnclaveQueryClient } from '@/lib/enclave-isolation';
-
-// Helper to handle chunk load failures after deployments
-// When a new version is deployed, old chunk files may no longer exist
-// This wrapper auto-refreshes the page to load the new bundle
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function lazyWithRetry<T extends ComponentType<any>>(
-  importFn: () => Promise<{ default: T }>
-): React.LazyExoticComponent<T> {
-  return lazy(() =>
-    importFn().catch((err) => {
-      // Chunk failed to load - likely a new deployment
-      // Refresh to get the new bundle (#7041: never replaying a ?q= URL)
-      reloadRouteChunk(err);
-      // Return a never-resolving promise to prevent error flash
-      return new Promise(() => {});
-    })
-  );
-}
 
 /**
  * NAN-4922 (main's NAN-4847): the old Add Feed wizard address. A deep link
@@ -44,40 +28,6 @@ function LegacyAddDataRedirect() {
     ? '/ingestion/log-sources/new'
     : '/ingestion/log-sources';
   return <Navigate replace to={target + search} />;
-}
-
-// Variant for named exports
-// NAN-998: throw loudly if the named export is missing (e.g. caller mismatched
-// `lazyWithRetryNamed(...'Foo')` against a file with only `export default`).
-// Previously this silently resolved to `{ default: undefined }`, which paints
-// a blank page with React error #306 at render time — hard to trace.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function lazyWithRetryNamed<K extends string, T extends ComponentType<any>>(
-  importFn: () => Promise<Record<K, T>>,
-  namedExport: K
-): React.LazyExoticComponent<T> {
-  return lazy(() =>
-    importFn()
-      .then((module) => {
-        const exported = module[namedExport];
-        if (exported === undefined) {
-          throw new Error(
-            `lazyWithRetryNamed: module is missing named export '${namedExport}'. ` +
-              `Did the file only export default? Use lazyWithRetry instead.`,
-          );
-        }
-        return { default: exported as T };
-      })
-      .catch((err) => {
-        // If it's our own "missing named export" diagnostic, rethrow so the
-        // error surfaces in dev + Sentry instead of triggering a refresh loop.
-        if (err instanceof Error && err.message.startsWith('lazyWithRetryNamed:')) {
-          throw err;
-        }
-        reloadRouteChunk(err);
-        return new Promise(() => {});
-      })
-  );
 }
 
 // Create a QueryClient instance for React Query
@@ -114,6 +64,7 @@ import { PageContextProvider } from '@/contexts/PageContext';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { SupportDialogHost } from '@/components/support/SupportDialog';
+import { LoadingIconScope } from '@/components/icons/LoadingIcon';
 // Loading fallbacks
 import {
   PageLoadingFallback,
@@ -237,12 +188,6 @@ const OnboardingWizard = lazyWithRetryNamed(() => import('@/pages/OnboardingWiza
 // `CaseSearch.tsx` ships only a default export, so use the plain
 // `lazyWithRetry` here. (NAN-1071 originally used the named variant.)
 const CaseSearch = lazyWithRetry(() => import('@/enterprise/pages/CaseSearch'));
-// NAN-443: Playbooks library (read-only surface)
-const Playbooks = lazyWithRetryNamed(() => import('@/enterprise/pages/Playbooks'), 'Playbooks');
-// NAN-444: Playbook authoring wizard (three-phase: Start / Build / Review)
-const PlaybookNew = lazyWithRetryNamed(() => import('@/enterprise/pages/PlaybookNew'), 'PlaybookNew');
-// NAN-470: Playbook repositories admin page (Settings → Playbook Repositories)
-const PlaybookRepositories = lazyWithRetryNamed(() => import('@/enterprise/pages/PlaybookRepositories'), 'PlaybookRepositories');
 const Marketplace = lazyWithRetryNamed(() => import('@/pages/Marketplace'), 'Marketplace');
 // NAN-1111: AgentEnrichmentDetail (and the only provider it dispatched,
 // VirusTotal) sunset to the marketplace path; the route is now handled by
@@ -254,6 +199,7 @@ const LegacySourceConfigRedirect = lazyWithRetryNamed(() => import('@/pages/Lega
 const LegacyCredentialNewRedirect = lazyWithRetryNamed(() => import('@/pages/LegacyIngestionRedirects'), 'LegacyCredentialNewRedirect');
 const LegacyPullFeedsRedirect = lazyWithRetryNamed(() => import('@/pages/LegacyIngestionRedirects'), 'LegacyPullFeedsRedirect');
 const ConnectorFeeds = lazyWithRetryNamed(() => import('@/pages/ConnectorFeeds'), 'ConnectorFeeds');
+const ConnectSource = lazyWithRetryNamed(() => import('@/pages/ConnectSource'), 'ConnectSource');
 // NAN-998: Upload.tsx is a default export — must use lazyWithRetry, not the
 // Named variant. Previously crashed with React error #306 on /upload because
 // module['Upload'] was undefined.
@@ -290,59 +236,59 @@ const GdprAnonymization = lazyWithRetryNamed(() => import('@/pages/Settings/Gdpr
 const LicenseSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/License'), 'LicenseSettings');
 const EvidencePack = lazyWithRetryNamed(() => import('@/enterprise/pages/EvidencePack'), 'EvidencePack');
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
-
-interface SetupStatus {
-  initialized: boolean;
-  has_users: boolean;
-}
-
-// Component to check setup status and redirect if needed
-function SetupRedirect({ children }: { children: React.ReactNode }) {
-  const [isChecking, setIsChecking] = useState(true);
-  const [needsSetup, setNeedsSetup] = useState(false);
-  const location = useLocation();
-
-  useEffect(() => {
-    // Skip check if already on setup page
-    if (location.pathname === '/setup') {
-      setIsChecking(false);
-      return;
-    }
-
-    const checkSetupStatus = async () => {
-      try {
-        const response = await fetch(`${API_BASE_URL || getEnclaveBasePath()}/api/setup/status`);
-        if (response.ok) {
-          const status: SetupStatus = await response.json();
-          // Need setup if not initialized AND no users exist
-          setNeedsSetup(!status.initialized && !status.has_users);
-        }
-      } catch {
-        // If we can't check, assume setup is done
-        setNeedsSetup(false);
-      } finally {
-        setIsChecking(false);
-      }
-    };
-
-    checkSetupStatus();
-  }, [location.pathname]);
-
-  if (isChecking) {
-    return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
-        <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
-  }
-
-  if (needsSetup && location.pathname !== '/setup') {
-    return <Navigate to="/setup" replace />;
-  }
-
-  return <>{children}</>;
-}
+// Pages worth fetching before the click: the rails' links and what they lead to.
+// Nothing here grants access; a path missing here only loads on click.
+registerPages({
+  '/': Dashboard,
+  '/getting-started': OnboardingWizard,
+  '/search': Search,
+  '/dashboards': Dashboards,
+  '/dashboards/:id': DashboardView,
+  '/reports': Reports,
+  '/alerts': Alerts,
+  '/alerts/:id': AlertDetail,
+  '/observability': ObservabilityConsole,
+  '/observability/:tab': ObservabilityConsole,
+  '/inbox': CaseInvestigate,
+  '/cases/search': CaseSearch,
+  '/cases/:id': CaseDetail,
+  '/notebooks': Notebooks,
+  '/notebooks/:id': NotebookDetail,
+  '/risk': Risk,
+  '/baselines': Baselines,
+  '/prevalence': Baselines,
+  '/platform/health': SiemHealth,
+  '/rules': Rules,
+  '/rules/editor': RuleEditorRedesign,
+  '/rules/editor/:id': RuleEditorRedesign,
+  '/rules/:id/matches': Matches,
+  '/rules/repositories': RuleRepositories,
+  '/rules/lookup-tables': LookupTables,
+  '/rules/ioc-lists': IocLists,
+  '/rules/coverage': MitreCoverage,
+  '/rules/tuning': TuningDashboard,
+  '/rules/ideas': HuntRuleIdeasRoute,
+  '/hunts': HuntsListRoute,
+  '/hunts/leads': HuntLeadsRoute,
+  '/hunts/escalations': HuntEscalationsRoute,
+  '/hunts/actors': HuntActorsRoute,
+  '/hunts/knowledge': HuntKnowledgeRoute,
+  '/automation/runs': AutomationRunsRoute,
+  '/automation/flows': AutomationFlowsRoute,
+  '/automation/approvals': AutomationApprovalsRoute,
+  '/automation/capabilities': AutomationCapabilitiesRoute,
+  '/marketplace': Marketplace,
+  '/ingestion/log-sources': LogSources,
+  '/ingestion/log-sources/connect': ConnectSource,
+  '/ingestion/log-sources/:id': LogSourceDetail,
+  '/ingestion/pipelines': Pipelines,
+  '/ingestion/migration': SiemMigrationHub,
+  '/settings': SettingsLandingPage,
+  '/settings/ai': MelodSettings,
+  '/settings/storage': RetentionSettings,
+  '/settings/access-control': AccessControlPage,
+  '/settings/notifications': NotificationSettings,
+});
 
 // Helper component to wrap routes with permission checks
 function PermissionRoute({
@@ -377,29 +323,15 @@ function NotFoundPage() {
     // NAN-1934: stable hook for the E2E 404 crawler. The SPA returns HTTP 200
     // for dead routes (React decides 404 client-side), so tests/e2e/crawl-404.mjs
     // keys off this marker rather than brittle copy or HTTP status.
-    <div data-testid="not-found-404" className="flex flex-col items-center justify-center h-full text-center px-8 select-none">
-      <div className="relative mb-8">
-        <span className="text-[10rem] font-black leading-none tracking-tighter bg-gradient-to-b from-muted-foreground/40 to-muted-foreground/10 bg-clip-text text-transparent">
-          404
-        </span>
-        <div className="absolute inset-0 flex items-center justify-center">
-          <div className="p-4 rounded-2xl bg-primary/10 backdrop-blur-sm">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className="w-10 h-10 text-primary">
-              <circle cx="11" cy="11" r="8" />
-              <path d="m21 21-4.3-4.3" />
-              <path d="M8 11h6" />
-            </svg>
-          </div>
-        </div>
-      </div>
-      <h1 className="text-2xl font-bold text-foreground mb-2">Nothing here, detective</h1>
-      <p className="text-muted-foreground mb-1 max-w-md">
+    <div data-testid="not-found-404" className="flex flex-col items-center justify-center h-full text-center px-6">
+      <h1 className="text-[20px] font-semibold leading-tight text-foreground">Nothing here, detective</h1>
+      <p className="mt-2 text-[12px] text-muted-foreground">
         The page you're looking for doesn't exist or has been moved.
       </p>
-      <code className="text-xs text-muted-foreground/60 font-mono mb-8">{location.pathname}</code>
+      <code className="mt-1 font-mono text-[11.5px] text-muted-foreground">{location.pathname}</code>
       <Link
         to="/"
-        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground font-medium text-sm hover:bg-primary/90 transition-colors"
+        className="mt-4 inline-flex h-8 items-center rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground transition-colors hover:bg-primary/90"
       >
         Back to Home
       </Link>
@@ -443,8 +375,8 @@ function ReportDetailRedirect() {
 }
 
 // Resolve `/automation` to the first Automation surface this user can open so
-// partial-permission users (e.g. playbooks:view-only or settings:system-only)
-// or deployments with SOAR switched off don't hit Access Denied or a disabled gate.
+// partial-permission users or deployments with SOAR switched off don't hit
+// Access Denied or a disabled gate.
 function AutomationIndexRedirect() {
   const { capabilities } = useCapabilities();
   const { hasPermission, isDemoUser } = useAuth();
@@ -455,9 +387,6 @@ function AutomationIndexRedirect() {
   }
   if (capabilities.soar && hasPermission('soar:view') && soarEnabled) {
     return <Navigate to="/automation/runs" replace />;
-  }
-  if (capabilities.playbooks && hasPermission('playbooks:view')) {
-    return <Navigate to="/playbooks" replace />;
   }
   if (!isDemoUser && capabilities.soar && (hasPermission('settings:system') || hasPermission('soar:view'))) {
     return <Navigate to="/settings/soar" replace />;
@@ -517,10 +446,22 @@ function ExternalRedirect({ url }: { url: string }) {
   return null;
 }
 
+const LANDING_PATHS: Record<string, string> = {
+  search: '/search',
+  cases: '/inbox',
+  dashboards: '/dashboards',
+  rules: '/rules',
+};
+
 function LandingPageRedirect() {
   const { landingPage } = useUserPreferences();
   const { isDemoUser, hasPermission } = useAuth();
   const { data: onboardingProgress, loading: onboardingLoading } = useOnboardingProgress();
+
+  const target = LANDING_PATHS[landingPage] ?? '/';
+  useEffect(() => {
+    void preloadPage(target);
+  }, [target]);
 
   // While loading onboarding state, show nothing to avoid flash
   if (onboardingLoading && !isDemoUser) return null;
@@ -541,19 +482,12 @@ function LandingPageRedirect() {
     return <Navigate to="/getting-started" replace />;
   }
 
-  switch (landingPage) {
-    case 'search':
-      return <Navigate to="/search" replace />;
-    case 'cases':
-      return <Navigate to="/inbox" replace />;
-    case 'dashboards':
-      return <Navigate to="/dashboards" replace />;
-    case 'rules':
-      return <Navigate to="/rules" replace />;
-    case 'home':
-    default:
-      return <Suspense fallback={<ChartPageLoadingFallback />}><Dashboard /></Suspense>;
-  }
+  if (target !== '/') return <Navigate to={target} replace />;
+  return (
+    <LoadingIconScope variant="stripes">
+      <Suspense fallback={<ChartPageLoadingFallback />}><Dashboard /></Suspense>
+    </LoadingIconScope>
+  );
 }
 
 // Protected app routes with layout - uses useAuth so must be inside AuthProvider
@@ -592,33 +526,41 @@ function ProtectedAppRoutes() {
 
           {/* Onboarding Wizard */}
           <Route path="/getting-started" element={
-            <Suspense fallback={<WizardLoadingFallback />}>
-              <OnboardingWizard />
-            </Suspense>
+            <LoadingIconScope variant="nano">
+              <Suspense fallback={<WizardLoadingFallback />}>
+                <OnboardingWizard />
+              </Suspense>
+            </LoadingIconScope>
           } />
 
           {/* Dashboards */}
           <Route path="/dashboards" element={
             <PermissionRoute permission="dashboards:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Dashboards key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Dashboards key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/dashboards/:id" element={
             <PermissionRoute permission="dashboards:view" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <DashboardView key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <DashboardView key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Scheduled reports (NAN-1793) */}
           <Route path="/reports" element={
             <PermissionRoute permission="search:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Reports key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Reports key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/reports/:id" element={<ReportDetailRedirect />} />
@@ -626,18 +568,22 @@ function ProtectedAppRoutes() {
           {/* Search */}
           <Route path="/search" element={
             <PermissionRoute permission="search:view" element={
-              <Suspense fallback={<PageLoadingFallback />}>
-                <Search key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="tail">
+                <Suspense fallback={<PageLoadingFallback />}>
+                  <Search key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* OpenTelemetry distributed trace (NAN-1528) */}
           <Route path="/trace/:traceId" element={
             <PermissionRoute permission="search:execute" element={
-              <Suspense fallback={<PageLoadingFallback />}>
-                <TracePage key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="tail">
+                <Suspense fallback={<PageLoadingFallback />}>
+                  <TracePage key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -647,69 +593,87 @@ function ProtectedAppRoutes() {
               state; bare /observability lands on Services. */}
           <Route path="/observability" element={
             <PermissionRoute permission="search:execute" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <ObservabilityConsole key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <ObservabilityConsole key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/observability/:tab" element={
             <PermissionRoute permission="search:execute" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <ObservabilityConsole key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <ObservabilityConsole key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Rules */}
           <Route path="/rules" element={
             <PermissionRoute permission="detections:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Rules key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Rules key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/editor" element={
             <PermissionRoute permission="detections:create" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <RuleEditorRedesign key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="tail">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <RuleEditorRedesign key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/editor/new" element={
             <PermissionRoute permission="detections:create" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <RuleEditorRedesign key={`new-${resetKey ?? ''}`} />
-              </Suspense>
+              <LoadingIconScope variant="tail">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <RuleEditorRedesign key={`new-${resetKey ?? ''}`} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/editor/:id" element={
             <PermissionRoute permission="detections:edit" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <RuleEditorRedesign key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="tail">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <RuleEditorRedesign key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/:id/matches" element={
             <PermissionRoute permission="detections:view" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <Matches key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="tail">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <Matches key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-1791: auto retro-hunt rules. Static "retro-hunt" segment outranks
               the `/rules/:id` dynamic route in React Router's specificity order. */}
           <Route path="/rules/retro-hunt/new" element={
             <PermissionRoute permission="detections:create" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <RetroHunt key={`new-${resetKey ?? ''}`} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <RetroHunt key={`new-${resetKey ?? ''}`} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/retro-hunt/:id" element={
             <PermissionRoute permission="detections:view" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <RetroHunt key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <RetroHunt key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Redirect /rules/:id to /rules/editor/:id */}
@@ -718,9 +682,11 @@ function ProtectedAppRoutes() {
           {/* MITRE ATT&CK Coverage */}
           <Route path="/rules/coverage" element={
             <PermissionRoute permission="detections:view" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <MitreCoverage />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <MitreCoverage />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -728,9 +694,11 @@ function ProtectedAppRoutes() {
               page's own API (`GET /api/rule-repositories`) checks. */}
           <Route path="/rules/repositories" element={
             <PermissionRoute permission="rule_repositories:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <RuleRepositories />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <RuleRepositories />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-958: shareable-link alias — `/rules/marketplace` used to
@@ -742,25 +710,31 @@ function ProtectedAppRoutes() {
           {/* Parser Repositories */}
           <Route path="/ingestion/log-sources/repositories" element={
             <PermissionRoute permission="parsers:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <ParserRepositories />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <ParserRepositories />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* AI Detection Tuning */}
           <Route path="/rules/tuning" element={
             <PermissionRoute permission="detections:view" capability="aiTuning" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <TuningDashboard key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <TuningDashboard key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/tuning/:id" element={
             <PermissionRoute permission="detections:view" capability="aiTuning" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <TuningDetail key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <TuningDetail key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-5850: Rule ideas live under Detections, next to AI Tuning
@@ -768,18 +742,22 @@ function ProtectedAppRoutes() {
               the paid-plan stub). */}
           <Route path="/rules/ideas" element={
             <PermissionRoute permission="hunts:view" capability="hunts" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <HuntRuleIdeasRoute key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <HuntRuleIdeasRoute key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Risk */}
           <Route path="/risk" element={
             <PermissionRoute permission="risk:view" capability="risk" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <Risk key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <Risk key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Hunts (enterprise, NAN-5545 / NAN-5547 / NAN-5850): library,
@@ -801,9 +779,11 @@ function ProtectedAppRoutes() {
           ] as const).map(([path, Page]) => (
             <Route key={path} path={path} element={
               <PermissionRoute permission="hunts:view" capability="hunts" element={
-                <Suspense fallback={<ListPageLoadingFallback />}>
-                  <Page key={resetKey} />
-                </Suspense>
+                <LoadingIconScope variant="sweep">
+                  <Suspense fallback={<ListPageLoadingFallback />}>
+                    <Page key={resetKey} />
+                  </Suspense>
+                </LoadingIconScope>
               } />
             } />
           ))}
@@ -815,9 +795,11 @@ function ProtectedAppRoutes() {
           ] as const).map(([path, Page]) => (
             <Route key={path} path={path} element={
               <PermissionRoute permission="hunts:view" capability="hunts" element={
-                <Suspense fallback={<SettingsLoadingFallback />}>
-                  <Page key={resetKey} />
-                </Suspense>
+                <LoadingIconScope variant="sweep">
+                  <Suspense fallback={<SettingsLoadingFallback />}>
+                    <Page key={resetKey} />
+                  </Suspense>
+                </LoadingIconScope>
               } />
             } />
           ))}
@@ -852,18 +834,22 @@ function ProtectedAppRoutes() {
           ] as const).map(([path, Page]) => (
             <Route key={path} path={path} element={
               <PermissionRoute permission="soar:view" capability="soar" element={
-                <Suspense fallback={<ListPageLoadingFallback />}>
-                  <Page key={resetKey} />
-                </Suspense>
+                <LoadingIconScope variant="join">
+                  <Suspense fallback={<ListPageLoadingFallback />}>
+                    <Page key={resetKey} />
+                  </Suspense>
+                </LoadingIconScope>
               } />
             } />
           ))}
           {/* Settings > Workspace > Automation (SOAR + AI Case Triage). */}
           <Route path="/settings/soar" element={
             <PermissionRoute anyPermission={['settings:system', 'soar:view']} capability="soar" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <SoarSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <SoarSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Legacy path redirected into Settings > Automation while preserving RBAC / edition gating. */}
@@ -875,16 +861,20 @@ function ProtectedAppRoutes() {
           {/* NAN-3228: risk watchlists */}
           <Route path="/risk/watchlists" element={
             <PermissionRoute permission="risk:watchlists" capability="risk" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <RiskWatchlists key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <RiskWatchlists key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/risk" element={
             <PermissionRoute permission="risk:configure" capability="risk" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <RiskSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <RiskSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-5360: Agent Lane switch and agentlane tokens (enterprise).
@@ -892,9 +882,11 @@ function ProtectedAppRoutes() {
               state, where revoke and switch-off stay available. */}
           <Route path="/settings/agentlane" element={
             <PermissionRoute permission="agentlane:manage" capability="agentLane" openWhenLicensePaused element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <AgentLaneSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <AgentLaneSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -903,9 +895,11 @@ function ProtectedAppRoutes() {
               standing in for a 403 (NAN-2357). */}
           <Route path="/platform/health" element={
             <PermissionRoute permission="settings:system" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <SiemHealth key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <SiemHealth key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -914,39 +908,49 @@ function ProtectedAppRoutes() {
               so existing links, bookmarks, and e2e tests keep working. */}
           <Route path="/baselines" element={
             <PermissionRoute permission="prevalence:view" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <Baselines key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <Baselines key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/prevalence" element={
             <PermissionRoute permission="prevalence:view" element={
-              <Suspense fallback={<ChartPageLoadingFallback />}>
-                <Baselines key={resetKey} defaultTab="rarity" />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ChartPageLoadingFallback />}>
+                  <Baselines key={resetKey} defaultTab="rarity" />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/prevalence" element={
             <PermissionRoute permission="prevalence:configure" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <PrevalenceSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <PrevalenceSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Alerts — NAN-746 Phase 5 Stream B: open-core triage list. */}
           <Route path="/alerts" element={
             <PermissionRoute permission="alerts:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Alerts key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Alerts key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/alerts/:id" element={
             <PermissionRoute permission="alerts:view" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <AlertDetail key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <AlertDetail key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -956,18 +960,22 @@ function ProtectedAppRoutes() {
               the table/kanban surface, reachable via the Browse-all link. */}
           <Route path="/inbox" element={
             <PermissionRoute permission="cases:view" capability="cases" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <CaseInvestigate />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <CaseInvestigate />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-1071: Case search — cross-cutting query surface. Must
               come before the /cases redirect so /cases/search matches first. */}
           <Route path="/cases/search" element={
             <PermissionRoute permission="cases:view" capability="cases" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <CaseSearch key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <CaseSearch key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-1070: /cases is redundant with the inbox — the All tab on
@@ -976,73 +984,57 @@ function ProtectedAppRoutes() {
               automatically. Cases.tsx stays in the tree for the moment so
               we can revive if something turns out to need it. */}
           <Route path="/cases" element={<CasesRedirect />} />
-          {/* NAN-443: Playbooks library (under Automation nav; /automation/playbooks alias preserved) */}
-          <Route path="/playbooks" element={
-            <PermissionRoute permission="playbooks:view" capability="playbooks" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Playbooks key={resetKey} />
-              </Suspense>
-            } />
-          } />
-          <Route path="/automation/playbooks" element={
-            <PermissionRoute permission="playbooks:view" capability="playbooks" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Playbooks key={resetKey} />
-              </Suspense>
-            } />
-          } />
-          {/* NAN-444: Playbook authoring wizard — /playbooks/new (Phase 3). */}
-          <Route path="/playbooks/new" element={
-            <PermissionRoute permission="playbooks:manage" capability="playbooks" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <PlaybookNew key={resetKey} />
-              </Suspense>
-            } />
-          } />
-          {/* NAN-470: Playbook Repositories admin page. */}
-          <Route path="/playbooks/repositories" element={
-            <PermissionRoute permission="playbook_repositories:view" capability="playbooks" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <PlaybookRepositories />
-              </Suspense>
-            } />
-          } />
+          {/* NAN-6156: legacy Playbooks retired into SOAR Automation Flows; keep redirects for bookmarks. */}
+          <Route path="/playbooks" element={<Navigate to="/automation/flows" replace />} />
+          <Route path="/automation/playbooks" element={<Navigate to="/automation/flows" replace />} />
+          <Route path="/playbooks/new" element={<Navigate to="/automation/flows" replace />} />
+          <Route path="/playbooks/repositories" element={<Navigate to="/automation/flows" replace />} />
 
           <Route path="/settings/cases" element={
             <PermissionRoute permission="settings:system" capability="cases" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <CaseSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <CaseSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/cases/queues" element={
             <PermissionRoute permission="settings:system" capability="cases" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <QueueSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <QueueSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/cases/:id" element={
             <PermissionRoute permission="cases:view" capability="cases" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <CaseDetail key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <CaseDetail key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Notebooks */}
           <Route path="/notebooks" element={
             <PermissionRoute permission="notebooks:view" capability="notebooks" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Notebooks key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Notebooks key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/notebooks/:id" element={
             <PermissionRoute permission="notebooks:view" capability="notebooks" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <NotebookDetail key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="join">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <NotebookDetail key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -1050,9 +1042,11 @@ function ProtectedAppRoutes() {
           {/* Marketplace (top-level) */}
           <Route path="/marketplace" element={
             <PermissionRoute permission="enrichments:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Marketplace key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Marketplace key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Legacy /enrichments → /marketplace. Deep-link routes
@@ -1071,32 +1065,40 @@ function ProtectedAppRoutes() {
           {/* Custom Enrichments */}
           <Route path="/enrichments/custom/new" element={
             <PermissionRoute permission="enrichments:custom:create" capability="customEnrichment" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <CustomEnrichmentWizard key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <CustomEnrichmentWizard key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/enrichments/custom/:id" element={
             <PermissionRoute permission="enrichments:view" capability="customEnrichment" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <CustomEnrichmentWizard key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <CustomEnrichmentWizard key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Custom scheduled API integrations */}
           <Route path="/integrations/custom/new" element={
             <PermissionRoute permission="log_sources:create" capability="customEnrichment" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <CustomIntegrationWizard key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <CustomIntegrationWizard key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/integrations/custom/:id" element={
             <PermissionRoute permission="log_sources:view" capability="customEnrichment" element={
-              <Suspense fallback={<EditorLoadingFallback />}>
-                <CustomIntegrationWizard key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<EditorLoadingFallback />}>
+                  <CustomIntegrationWizard key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -1104,81 +1106,112 @@ function ProtectedAppRoutes() {
           {/* NAN-5329: the Ingestion rail group has no page of its own. */}
           <Route path="/ingestion" element={<Navigate to="/ingestion/log-sources" replace />} />
           <Route path="/ingestion/log-sources" element={
-            <PermissionRoute permission="log_sources:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <LogSources key={resetKey} />
-              </Suspense>
+            <PermissionRoute anyPermission={['log_sources:view', 'parsers:view']} element={
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <LogSources key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Nano Pipe (NAN-4919): every edition and deployment. */}
           <Route path="/ingestion/pipelines" element={
             <PermissionRoute permission="log_sources:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <Pipelines key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <Pipelines key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/ingestion/pipelines/:id" element={
             <PermissionRoute permission="log_sources:view" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <Pipelines key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <Pipelines key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* SIEM Migration Hub & Source Onboarding Tracker */}
           <Route path="/ingestion/migration" element={
             <PermissionRoute anyPermission={['log_sources:view', 'detections:view']} element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <SiemMigrationHub key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <SiemMigrationHub key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-4922: Log Sources → Credentials replaced the Ingest tokens page. */}
           <Route path="/ingestion/ingest-tokens" element={<Navigate to="/ingestion/log-sources/credentials" replace />} />
           <Route path="/ingestion/log-sources/onboarding" element={<QueryPreservingRedirect to="/ingestion/migration?tab=onboarding" />} />
+          {/* NAN-6188: Unified Connect a source flow (around untouched AddFeed wizard). */}
+          <Route path="/ingestion/log-sources/connect" element={
+            <PermissionRoute anyPermission={['log_sources:create', 'source_configs:create']} element={
+              <Suspense fallback={<WizardLoadingFallback />}>
+                <ConnectSource key={resetKey} />
+              </Suspense>
+            } />
+          } />
+          <Route path="/log-sources/connect" element={
+            <QueryPreservingRedirect to="/ingestion/log-sources/connect" />
+          } />
           {/* NAN-4922 (main's NAN-4847): one "Add source" flow; the old Add Feed wizard route redirects into it. */}
           <Route path="/ingestion/log-sources/new" element={
             <PermissionRoute permission={sourceOnboardingPermission(location.search)} element={
-              <Suspense fallback={<WizardLoadingFallback />}>
-                <AddFeed key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<WizardLoadingFallback />}>
+                  <AddFeed key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/ingestion/log-sources/wizard" element={<LegacyAddDataRedirect />} />
           <Route path="/ingestion/log-sources/credentials" element={
             <PermissionRoute anyPermission={['log_sources:view', 'credentials:view']} element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <IngestCredentials key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <IngestCredentials key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/ingestion/log-sources/cloud-pull" element={
             <PermissionRoute anyPermission={['source_configs:view', 'credentials:view']} element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <CloudPull key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <CloudPull key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-4941: Pull feeds and source configuration detail live under Log Sources. */}
           <Route path="/ingestion/log-sources/pull-feeds" element={
             <PermissionRoute anyPermission={['log_sources:view', 'credentials:view']} element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <ConnectorFeeds key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <ConnectorFeeds key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/ingestion/log-sources/inputs/:id" element={
             <PermissionRoute permission="source_configs:view" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <SourceConfigurationDetail key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <SourceConfigurationDetail key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/ingestion/log-sources/:id" element={
             <PermissionRoute permission="log_sources:view" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <LogSourceDetail key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <LogSourceDetail key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -1192,37 +1225,47 @@ function ProtectedAppRoutes() {
           {/* Upload & Lookup */}
           <Route path="/upload" element={
             <PermissionRoute permission="lookup:view" element={
-              <Suspense fallback={<PageLoadingFallback />}>
-                <Upload key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<PageLoadingFallback />}>
+                  <Upload key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/ioc-lists" element={
             <PermissionRoute permission="enrichments:view" capability="iocLists" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <IocLists key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="sweep">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <IocLists key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/lookup-tables" element={
             <PermissionRoute permission="lookup:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <LookupTables key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <LookupTables key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/lookup-tables/new" element={
             <PermissionRoute permission="lookup:create" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <LookupTableCreate key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <LookupTableCreate key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/rules/lookup-tables/:name" element={
             <PermissionRoute permission="lookup:view" element={
-              <Suspense fallback={<DetailPageLoadingFallback />}>
-                <LookupTableView key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<DetailPageLoadingFallback />}>
+                  <LookupTableView key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -1234,53 +1277,67 @@ function ProtectedAppRoutes() {
               Settings shell at its first visible section instead. */}
           <Route path="/settings" element={
             <PermissionRoute anyPermission={['settings:view', 'settings:system', 'settings:ai', 'settings:ai_providers', 'settings:agent_models', 'settings:retention', 'settings:webhooks', 'users:view', 'groups:view', 'roles:view', 'apikeys:view', 'audit:view']} element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <SettingsLandingPage key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <SettingsLandingPage key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Notification channels — unified Slack/Teams/PagerDuty/generic surface (NAN-1790). */}
           <Route path="/settings/notifications" element={
             <PermissionRoute permission="settings:webhooks" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <NotificationSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <NotificationSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/search" element={
             <PermissionRoute permission="settings:system" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <SearchSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <SearchSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/etch" element={
             <PermissionRoute anyPermission={['settings:view', 'settings:system', 'parsers:view']} element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <EtchSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="parse">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <EtchSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Per-source RBAC scoping — source-visibility registry + grants (NAN-1802). */}
           <Route path="/settings/source-scopes" element={
             <PermissionRoute permission="source_scopes:view" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <SourceScopes key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <SourceScopes key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/storage" element={
             <PermissionRoute permission="settings:retention" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <RetentionSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <RetentionSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/ai" element={
             <PermissionRoute anyPermission={['settings:ai', 'settings:ai_providers', 'settings:agent_models']} capability="melod" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <MelodSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <MelodSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Webhooks were absorbed into the unified Notifications surface
@@ -1292,16 +1349,20 @@ function ProtectedAppRoutes() {
           {/* NAN-5443: lookup URL allowlist (open core). */}
           <Route path="/settings/lookup-urls" element={
             <PermissionRoute anyPermission={['settings:view', 'settings:system']} element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <LookupUrls key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <LookupUrls key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/gdpr" element={
             <PermissionRoute permission="gdpr:anonymize" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <GdprAnonymization key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <GdprAnonymization key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* Air-gapped Import stub retired in favor of direct imports on Marketplace & License (UI-009). */}
@@ -1312,25 +1373,31 @@ function ProtectedAppRoutes() {
               build stubs the page and hides its Settings entry. */}
           <Route path="/settings/compliance/evidence-pack" element={
             <PermissionRoute permission="compliance:export" capability="complianceExport" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <EvidencePack key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <EvidencePack key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           <Route path="/settings/license" element={
             <PermissionRoute permission="settings:system" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <LicenseSettings key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <LicenseSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
           {/* Access Control - requires user management permissions */}
           <Route path="/settings/access-control" element={
             <PermissionRoute anyPermission={['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'sessions:admin']} element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <AccessControlPage key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <AccessControlPage key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
 
@@ -1402,11 +1469,13 @@ function ProtectedAppRoutes() {
               OIDC API, so render a notice instead of a page that 404s. */}
           <Route path="/settings/oidc" element={
             <PermissionRoute permission="settings:system" capability="sso" element={
-              <SsoRouteGate>
-                <Suspense fallback={<ListPageLoadingFallback />}>
-                  <OidcProvidersPage key={resetKey} />
-                </Suspense>
-              </SsoRouteGate>
+              <LoadingIconScope variant="stripes">
+                <SsoRouteGate>
+                  <Suspense fallback={<ListPageLoadingFallback />}>
+                    <OidcProvidersPage key={resetKey} />
+                  </Suspense>
+                </SsoRouteGate>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-1005: `/settings/sso` is the spec'd path; the canonical
@@ -1422,9 +1491,11 @@ function ProtectedAppRoutes() {
           } />
           <Route path="/settings/audit" element={
             <PermissionRoute permission="audit:view" element={
-              <Suspense fallback={<ListPageLoadingFallback />}>
-                <AuditLogPage key={resetKey} />
-              </Suspense>
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<ListPageLoadingFallback />}>
+                  <AuditLogPage key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
             } />
           } />
           {/* NAN-1005: `/settings/audit-log` was the spec'd path; canonical
@@ -1439,9 +1510,11 @@ function ProtectedAppRoutes() {
 
           {/* User Settings - accessible to all authenticated users */}
           <Route path="/settings/user" element={
-            <Suspense fallback={<SettingsLoadingFallback />}>
-              <UserSettings key={resetKey} />
-            </Suspense>
+            <LoadingIconScope variant="stripes">
+              <Suspense fallback={<SettingsLoadingFallback />}>
+                <UserSettings key={resetKey} />
+              </Suspense>
+            </LoadingIconScope>
           } />
 
           {/* Docs - redirect to external docs site */}
@@ -1490,14 +1563,16 @@ function App() {
               <SetupRedirect>
                 <Routes>
                 {/* Public routes - outside ProtectedRoute */}
-                <Route path="/login" element={<Login />} />
-                <Route path="/mfa-setup" element={<MfaSetup />} />
-                <Route path="/demo" element={<Demo />} />
-                <Route path="/d/:token" element={<DemoClaim />} />
+                <Route path="/login" element={<LoadingIconScope variant="nano"><Login /></LoadingIconScope>} />
+                <Route path="/mfa-setup" element={<LoadingIconScope variant="nano"><MfaSetup /></LoadingIconScope>} />
+                <Route path="/demo" element={<LoadingIconScope variant="nano"><Demo /></LoadingIconScope>} />
+                <Route path="/d/:token" element={<LoadingIconScope variant="nano"><DemoClaim /></LoadingIconScope>} />
                 <Route path="/denied" element={<Denied />} />
-                <Route path="/setup" element={<Setup />} />
+                <Route path="/setup" element={<LoadingIconScope variant="nano"><Setup /></LoadingIconScope>} />
                 <Route path="/auth/callback/:provider" element={
-                  <CapabilityRoute capability="sso"><AuthCallback /></CapabilityRoute>
+                  <LoadingIconScope variant="nano">
+                    <CapabilityRoute capability="sso"><AuthCallback /></CapabilityRoute>
+                  </LoadingIconScope>
                 } />
 
                 {/* Protected routes - require authentication */}

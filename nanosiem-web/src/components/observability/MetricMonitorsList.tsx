@@ -116,7 +116,7 @@ export function MetricMonitorsList({ reloadKey = 0 }: MetricMonitorsListProps) {
         </span>
         <div className="flex-1" />
         {loading ? (
-          <LoadingIcon className="w-3.5 h-3.5 text-fg-4" />
+          <LoadingIcon variant="stripes" className="w-3.5 h-3.5 text-fg-4" />
         ) : (
           <span className="font-mono text-[10.5px] text-fg-4 tabular-nums">
             {monitors.length}

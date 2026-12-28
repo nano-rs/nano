@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::AppState;
-use nanosiem_core::{
+use nanosiem_parsers::{
     ParserService, PublicationOutcome, SourceConfigService, VectorConfigPublicationError,
 };
 use std::time::Duration;
@@ -11,9 +11,9 @@ pub enum VectorConfigReconcileError {
     #[error("publication error: {0}")]
     Publication(#[from] VectorConfigPublicationError),
     #[error("source config render failed: {0}")]
-    Source(#[from] nanosiem_core::source_configs::SourceConfigServiceError),
+    Source(#[from] nanosiem_parsers::source_configs::SourceConfigServiceError),
     #[error("parser render failed: {0}")]
-    Parser(#[from] nanosiem_core::ParserServiceError),
+    Parser(#[from] nanosiem_parsers::ParserServiceError),
     #[error("could not fence the older APIs' install lease scopes: {0}")]
     LegacyLeaseFence(sqlx::Error),
 }
@@ -35,8 +35,8 @@ impl AppState {
         // `install_lease::MIN_VECTOR_RELEASE`). Fail closed: never publish
         // unfenced. The fence lapses `LEGACY_FENCE_TTL_SECS` after the last
         // v2.0.36 API stops, which is how a rollback recovers.
-        if nanosiem_core::parsers::vector_config_remote_delivery::generation_delivery_configured() {
-            nanosiem_core::parsers::vector_config_remote_delivery::install_lease::fence_legacy_scope(
+        if nanosiem_parsers::parsers::vector_config_remote_delivery::generation_delivery_configured() {
+            nanosiem_parsers::parsers::vector_config_remote_delivery::install_lease::fence_legacy_scope(
                 &self.pool,
             )
             .await
@@ -86,7 +86,7 @@ impl AppState {
     /// hosts' consumers to acknowledge it". Installed after boot-time source
     /// sync so that sync does not wait on consumers that are still starting.
     pub fn install_generation_delivery(&self) {
-        use nanosiem_core::parsers::vector_config_remote_delivery as remote;
+        use nanosiem_parsers::parsers::vector_config_remote_delivery as remote;
         if !remote::generation_delivery_configured() {
             return;
         }
@@ -192,7 +192,7 @@ impl AppState {
 /// [`AppState`] as the generation publisher for role-split deploys.
 struct StatePublisher(AppState);
 
-impl nanosiem_core::parsers::vector_config_remote_delivery::GenerationPublisher for StatePublisher {
+impl nanosiem_parsers::parsers::vector_config_remote_delivery::GenerationPublisher for StatePublisher {
     fn publish_current(&self) -> futures::future::BoxFuture<'_, Result<i64, String>> {
         Box::pin(async move {
             // A render that raced another revision bump is Stale: render again.

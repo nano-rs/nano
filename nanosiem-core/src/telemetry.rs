@@ -52,9 +52,16 @@ pub fn init_tracing(service_name: &str) -> TracingGuard {
 
     // NAN-5798: after the panic hook above, so Sentry's panic hook chains it.
     let error_tracking = crate::error_tracking::init_from_env(service_name);
-    // NAN-6099: opt-in Envelope v7 Sentry telemetry (`SENTRY_DSN`). Zero-overhead
-    // no-op when unset, and idempotent if `main.rs` also calls `init_from_env`.
-    let sentry_telemetry = crate::sentry_telemetry::init_from_env(service_name);
+    // NAN-6099 / NAN-6208: opt-in Envelope v7 Sentry telemetry (`SENTRY_DSN` ONLY).
+    // Strictly skipped whenever `error_tracking` is active OR `NANO_SENTRY_DSN` is set
+    // so we NEVER spawn a duplicate background thread or second panic hook.
+    let sentry_telemetry = if should_init_sentry_telemetry(error_tracking.is_some(), |k| {
+        std::env::var(k).ok()
+    }) {
+        crate::sentry_telemetry::init_from_env(service_name)
+    } else {
+        None
+    };
 
     if log_format.eq_ignore_ascii_case("json") {
         build_json_subscriber(forwarding_layer, &error_tracking, env_filter).init();
@@ -93,8 +100,7 @@ pub fn init_tracing(service_name: &str) -> TracingGuard {
     }
 }
 
-/// Build the JSON tracing subscriber stack with both `error_tracking` and
-/// `sentry_telemetry::tracing_layer()` attached.
+/// Build the JSON tracing subscriber stack with deduplicated Sentry error forwarding.
 fn build_json_subscriber(
     forwarding_layer: SiemForwardingLayer,
     error_tracking: &Option<crate::error_tracking::ErrorTracking>,
@@ -109,12 +115,12 @@ fn build_json_subscriber(
         )
         .with(forwarding_layer)
         .with(sentry_layer(error_tracking))
-        .with(crate::sentry_telemetry::tracing_layer())
+        .with(sentry_telemetry_tracing_layer(error_tracking))
         .with(env_filter)
 }
 
-/// Build the plaintext (`OneLineStdout`) tracing subscriber stack with both
-/// `error_tracking` and `sentry_telemetry::tracing_layer()` attached.
+/// Build the plaintext (`OneLineStdout`) tracing subscriber stack with deduplicated
+/// Sentry error forwarding.
 fn build_plaintext_subscriber(
     forwarding_layer: SiemForwardingLayer,
     error_tracking: &Option<crate::error_tracking::ErrorTracking>,
@@ -126,8 +132,39 @@ fn build_plaintext_subscriber(
         .with(tracing_subscriber::fmt::layer().with_writer(OneLineStdout))
         .with(forwarding_layer)
         .with(sentry_layer(error_tracking))
-        .with(crate::sentry_telemetry::tracing_layer())
+        .with(sentry_telemetry_tracing_layer(error_tracking))
         .with(env_filter)
+}
+
+/// NAN-6208: Return `true` only when `sentry_telemetry` should initialize (`SENTRY_DSN`-only
+/// deploys). Whenever `error_tracking` is active OR `NANO_SENTRY_DSN` is non-empty,
+/// `error_tracking` owns Sentry exclusively so neither tracing errors nor panics double-post.
+fn should_init_sentry_telemetry(
+    error_tracking_active: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if error_tracking_active {
+        return false;
+    }
+    let nano_dsn_set = lookup(crate::error_tracking::DSN_VAR)
+        .is_some_and(|v| !v.trim().is_empty());
+    !nano_dsn_set
+}
+
+/// NAN-6208: Deduplicate tracing ERROR forwarding when `error_tracking` (`NANO_SENTRY_DSN`)
+/// is already active. `error_tracking` attaches `sentry::integrations::tracing::ErrorLayer`
+/// (plus breadcrumbs, spans, and logs); because `sentry_telemetry` also reads `NANO_SENTRY_DSN`
+/// as a fallback, attaching both tracing layers caused every `tracing::error!` to double-post
+/// twin Sentry issues (`platform: native` + `platform: other`). When `error_tracking` is off
+/// (`SENTRY_DSN`-only deploys), `sentry_telemetry::tracing_layer()` remains active.
+fn sentry_telemetry_tracing_layer(
+    error_tracking: &Option<crate::error_tracking::ErrorTracking>,
+) -> crate::sentry_telemetry::SentryTracingLayer {
+    if error_tracking.is_some() {
+        crate::sentry_telemetry::SentryTracingLayer::disabled()
+    } else {
+        crate::sentry_telemetry::tracing_layer()
+    }
 }
 
 /// NAN-5798: the Sentry tracing layer, or a no-op `Identity` layer when error
@@ -629,5 +666,154 @@ mod sentry_wiring_tests {
         });
 
         assert!(!crate::sentry_telemetry::is_enabled());
+    }
+
+    #[test]
+    fn both_error_tracking_and_sentry_telemetry_capture_single_tracing_error_once() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        #[derive(Default)]
+        struct CaptureTransport(StdMutex<Vec<sentry::Envelope>>);
+
+        impl sentry::Transport for CaptureTransport {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                self.0.lock().unwrap().push(envelope);
+            }
+        }
+
+        impl sentry::TransportFactory for CaptureTransport {
+            fn create_transport_with_options(
+                &self,
+                _: sentry::TransportOptions,
+            ) -> Arc<dyn sentry::Transport> {
+                unreachable!("wrapped in Arc<CaptureTransport>")
+            }
+        }
+
+        struct ArcFactory(Arc<CaptureTransport>);
+        impl sentry::TransportFactory for ArcFactory {
+            fn create_transport_with_options(
+                &self,
+                _: sentry::TransportOptions,
+            ) -> Arc<dyn sentry::Transport> {
+                self.0.clone()
+            }
+        }
+
+        let _lock = crate::sentry_telemetry::TEST_GLOBAL_SENTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for branch in ["json", "plaintext"] {
+            // Configure BOTH `sentry_telemetry` (global client enabled) AND `error_tracking`
+            // (scoped Hub with in-memory capturing transport so `Hub::main()` stays untouched).
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind dummy loopback");
+            let port = listener.local_addr().unwrap().port();
+            let dsn = format!("http://test_pub_key@127.0.0.1:{port}/9001");
+            let sentry_guard = crate::sentry_telemetry::init_from_lookup("nanosiem-api", |k| {
+                (k == crate::sentry_telemetry::ENV_SENTRY_DSN).then(|| dsn.clone())
+            })
+            .expect("sentry_telemetry guard initialized");
+            assert!(crate::sentry_telemetry::is_enabled());
+
+            let transport = Arc::new(CaptureTransport::default());
+            let settings = crate::error_tracking::Settings::from_lookup("nanosiem-api", |k| {
+                (k == crate::error_tracking::DSN_VAR)
+                    .then(|| "https://public@example.invalid/1".to_string())
+            })
+            .expect("error_tracking settings");
+            let mut options = crate::error_tracking::client_options(
+                &settings,
+                Arc::new(ArcFactory(Arc::clone(&transport))),
+            )
+            .expect("client options");
+            options.default_integrations = false;
+            let client = Arc::new(sentry::Client::from(options));
+            let hub = Arc::new(sentry::Hub::new(Some(client.clone()), Arc::new(Default::default())));
+            let error_tracking = Some(crate::error_tracking::ErrorTracking::test_stub_without_global_hub(
+                false,
+                None,
+            ));
+
+            sentry::Hub::run(hub, || {
+                let filter = tracing_subscriber::EnvFilter::new("info");
+                if branch == "json" {
+                    let subscriber = build_json_subscriber(
+                        noop_forwarding_layer("nanosiem-api"),
+                        &error_tracking,
+                        filter,
+                    );
+                    tracing::subscriber::with_default(subscriber, || {
+                        tracing::error!(target: "nanosiem_api::dedup_test", "single json error");
+                    });
+                } else {
+                    let subscriber = build_plaintext_subscriber(
+                        noop_forwarding_layer("nanosiem-api"),
+                        &error_tracking,
+                        filter,
+                    );
+                    tracing::subscriber::with_default(subscriber, || {
+                        tracing::error!(target: "nanosiem_api::dedup_test", "single plaintext error");
+                    });
+                }
+            });
+
+            client.flush(Some(Duration::from_secs(1)));
+            let captured_error_tracking = transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|env| env.event())
+                .count();
+            let enqueued_sentry_telemetry = sentry_guard.client().stats().enqueued;
+
+            drop(sentry_guard);
+            drop(listener);
+            assert!(!crate::sentry_telemetry::is_enabled());
+
+            assert_eq!(
+                captured_error_tracking, 1,
+                "{branch}: error_tracking must capture the tracing::error! exactly once"
+            );
+            assert_eq!(
+                enqueued_sentry_telemetry, 0,
+                "{branch}: sentry_telemetry must NOT double-post when error_tracking is active"
+            );
+            assert_eq!(
+                captured_error_tracking as u64 + enqueued_sentry_telemetry,
+                1,
+                "{branch}: total Sentry captures across both layers must be exactly 1"
+            );
+        }
+    }
+
+    #[test]
+    fn nano_sentry_dsn_skips_sentry_telemetry_init_completely() {
+        // When `error_tracking` is active, sentry_telemetry MUST NOT initialize.
+        assert!(!should_init_sentry_telemetry(true, |_| None));
+        // Even if error_tracking failed to initialize (e.g. bad DSN or proxy refusal),
+        // `NANO_SENTRY_DSN` still prevents sentry_telemetry from spawning a second worker/hook.
+        assert!(!should_init_sentry_telemetry(false, |k| {
+            (k == crate::error_tracking::DSN_VAR)
+                .then(|| "https://pub@o1.ingest.sentry.io/1".to_string())
+        }));
+        assert!(!should_init_sentry_telemetry(false, |k| match k {
+            crate::error_tracking::DSN_VAR => {
+                Some("https://pub@o1.ingest.sentry.io/1".to_string())
+            }
+            crate::sentry_telemetry::ENV_SENTRY_DSN => {
+                Some("https://other@o2.ingest.sentry.io/2".to_string())
+            }
+            _ => None,
+        }));
+        // SENTRY_DSN-only deploys (NANO_SENTRY_DSN unset/blank) allow sentry_telemetry.
+        assert!(should_init_sentry_telemetry(false, |k| {
+            (k == crate::sentry_telemetry::ENV_SENTRY_DSN)
+                .then(|| "https://pub@o1.ingest.sentry.io/1".to_string())
+        }));
+        assert!(should_init_sentry_telemetry(false, |k| {
+            (k == crate::error_tracking::DSN_VAR).then(|| "   ".to_string())
+        }));
     }
 }

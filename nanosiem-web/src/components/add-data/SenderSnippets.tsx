@@ -4,7 +4,15 @@ import { useMemo, useState } from 'react';
 import type { IngestEndpoint } from '@/lib/api/types';
 import { renderSenderTemplate, senderValuesFromEndpoint, templatesForProtocol } from '@/lib/sender-config';
 import { cn } from '@/lib/utils';
+import { CodeBlock, type CodeBlockLanguage } from '@/components/ui/code-block';
 import { CopyButton } from './CopyButton';
+
+function snippetLanguage(format: string | undefined): CodeBlockLanguage {
+  const f = (format ?? '').trim().toLowerCase();
+  if (f === 'yaml' || f === 'yml') return 'yaml';
+  if (f === 'json' || f === 'ndjson') return 'json';
+  return 'text';
+}
 
 /**
  * Copy-paste sender configurations for one ingest token, filled in the
@@ -37,7 +45,7 @@ export function SenderSnippets({
     return <div className="text-[11px] text-muted-foreground">No sender templates for this protocol.</div>;
   }
   return (
-    <div className="rounded-md border border-border bg-card" data-testid="sender-snippets">
+    <div className="rounded-md border border-border" data-testid="sender-snippets">
       {(!linear || templates.length > 1) && (
         <div className="flex items-center gap-0.5 px-1.5 h-8 border-b border-border overflow-x-auto" role="tablist" aria-label="Sender">
           {templates.map((t) => (
@@ -59,18 +67,21 @@ export function SenderSnippets({
       )}
       <div className="flex items-center gap-2 px-3 h-7 border-b border-border/60">
         <span className="text-[11.5px] text-foreground">{active.title}</span>
-        <span className="font-mono text-[10.5px] text-muted-foreground/70">{active.format}</span>
+        <span className="font-mono text-[11px] text-muted-foreground/70">{active.format}</span>
         <span className="flex-1" />
         <CopyButton text={body} aria-label={`Copy ${active.sender_name} config`} />
       </div>
       <div className="px-3 py-2">
         <div className="text-[11px] text-muted-foreground mb-1.5">{active.description}</div>
-        <pre
-          className="max-h-[260px] overflow-auto scrollbar-thin font-mono text-[11px] leading-[1.55] text-foreground/90 bg-background border border-border rounded p-2 whitespace-pre"
+        <CodeBlock
+          code={body}
+          language={snippetLanguage(active.format)}
+          borderless
+          wrap={false}
+          maxHeightClassName="max-h-[260px]"
+          preClassName="p-0 bg-transparent text-[11px] leading-[1.55]"
           data-testid="sender-snippet-body"
-        >
-          {body}
-        </pre>
+        />
       </div>
     </div>
   );

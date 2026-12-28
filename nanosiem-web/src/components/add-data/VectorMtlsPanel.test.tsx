@@ -202,7 +202,7 @@ it('shows Disabled listener badge when NANO_VECTOR_NATIVE_ADDRESS is not enabled
   renderPanel();
   await waitFor(() =>
     expect(screen.getByTestId('vector-mtls-listener-badge').textContent).toContain(
-      'Disabled — set NANO_VECTOR_NATIVE_ADDRESS',
+      'Disabled: set NANO_VECTOR_NATIVE_ADDRESS',
     ),
   );
 });

@@ -4,7 +4,7 @@
 //! the same diagnostics for a plain program, `stage N: ...` for a chain, and
 //! a stored Nano Pipe plan resolved and compiled as its deployed program.
 
-use nanosiem_core::parsers::{test_sandbox::register_worker_executable, VrlValidator};
+use nanosiem_parsers::parsers::{test_sandbox::register_worker_executable, VrlValidator};
 use std::path::Path;
 
 fn validator() -> VrlValidator {
@@ -73,7 +73,7 @@ async fn isolated_validation_through_the_worker_matches_validate_vrl() {
 }
 
 fn stored_plan(steps: &[(&str, serde_json::Value)]) -> String {
-    use nanosiem_core::parsers::pipe::{Plan, Step};
+    use nanosiem_parsers::parsers::pipe::{Plan, Step};
     Plan {
         version: 2,
         revision: 1,

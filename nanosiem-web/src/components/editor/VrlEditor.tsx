@@ -20,6 +20,7 @@ export interface VrlEditorRef {
   focus: () => void;
   getValue: () => string;
   setValue: (value: string) => void;
+  scrollToLine: (line: number) => void;
 }
 
 export interface VrlEditorProps {
@@ -28,6 +29,10 @@ export interface VrlEditorProps {
   readOnly?: boolean;
   className?: string;
   placeholder?: string;
+  /** Optional 1-based line number to center and focus in the editor. */
+  highlightedLine?: number | null;
+  /** Monotonic sequence bumped whenever the caller explicitly re-requests a jump to `highlightedLine`. */
+  highlightSeq?: number;
 }
 
 /**
@@ -40,6 +45,8 @@ export function VrlEditor({
   readOnly = false,
   className = '',
   placeholder,
+  highlightedLine = null,
+  highlightSeq = 0,
   ref,
 }: VrlEditorProps & { ref?: React.Ref<VrlEditorRef> }) {
     const containerRef = useRef<HTMLDivElement>(null);
@@ -155,6 +162,23 @@ export function VrlEditor({
       });
     }, [readOnly]);
 
+    // Handle highlightedLine jumps
+    const scrollViewToLine = useCallback((line: number) => {
+      const view = viewRef.current;
+      if (!view || line < 1 || line > view.state.doc.lines) return;
+      const lineInfo = view.state.doc.line(line);
+      view.dispatch({
+        selection: { anchor: lineInfo.from },
+        effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+      });
+    }, []);
+
+    useEffect(() => {
+      if (highlightedLine != null && highlightedLine > 0) {
+        scrollViewToLine(highlightedLine);
+      }
+    }, [highlightedLine, highlightSeq, scrollViewToLine]);
+
     // Expose ref methods
     useImperativeHandle(ref, () => ({
       focus: () => {
@@ -177,7 +201,8 @@ export function VrlEditor({
         });
         isInternalChange.current = false;
       },
-    }), []);
+      scrollToLine: scrollViewToLine,
+    }), [scrollViewToLine]);
 
   return (
     <div

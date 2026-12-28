@@ -338,6 +338,26 @@ async function issueWith(ingest_ready: object) {
   return screen.getByTestId('issue-ingest-token-dialog');
 }
 
+it('keeps the one-time token focus and close rules in the issue sheet', async () => {
+  const dialog = await issueWith({ ready: true, delivery: 'shared_volume', waited_ms: 10 });
+  const token = within(dialog).getByTestId('issued-ingest-token').textContent ?? '';
+  expect(token).not.toBe('');
+  // Copy takes the focus once the value is on screen, never the title's Term.
+  expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: 'Copy' }));
+
+  // Esc closes without asking, and the value is gone for good.
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByTestId('issue-ingest-token-dialog')).toBeNull());
+  expect(document.body.textContent).not.toContain(token);
+
+  // Reopening starts blank, on the name field.
+  fireEvent.click(screen.getByRole('button', { name: 'New token' }));
+  const again = await screen.findByTestId('issue-ingest-token-dialog');
+  const name = within(again).getByLabelText('Name') as HTMLInputElement;
+  expect(name.value).toBe('');
+  await waitFor(() => expect(document.activeElement).toBe(name));
+});
+
 it('says the issued token is live only when the API confirms it (NAN-5395)', async () => {
   const dialog = await issueWith({ ready: true, delivery: 'shared_volume', waited_ms: 2100 });
   expect(dialog.textContent).toContain('Ingest already accepts it.');
@@ -548,4 +568,61 @@ it('supports issuing direct_ocsf tokens, shows direct ocsf badge, and uses live 
   expect(guidance.textContent).not.toContain('source_type=');
   expect(guidance.textContent).not.toContain(':8088');
   expect(guidance.textContent).not.toContain(':8080');
+});
+
+it('rejects sheet dismissal via Cancel, Escape, outside interaction, or Close while token issuance is pending', async () => {
+  let resolveCreate!: (value: {
+    credential: typeof ACTIVE;
+    token: string;
+    ingest_ready: { ready: boolean; delivery: string; waited_ms: number };
+  }) => void;
+  calls.create.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveCreate = resolve;
+      }),
+  );
+
+  renderPage();
+  fireEvent.click(await screen.findByRole('button', { name: /New token/ }));
+  const dialog = await screen.findByTestId('issue-ingest-token-dialog');
+  fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'pending-sender' } });
+  await pick(dialog, 'Source', /pan_traffic/);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Issue token' }));
+
+  await waitFor(() =>
+    expect(within(dialog).getByRole('button', { name: 'Issuing…' })).toBeTruthy(),
+  );
+
+  // Cancel must be disabled and clicking it cannot dismiss the sheet.
+  const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+  expect(cancelBtn.disabled).toBe(true);
+  fireEvent.click(cancelBtn);
+  expect(screen.getByTestId('issue-ingest-token-dialog')).toBeTruthy();
+
+  // Escape must not dismiss while pending.
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  fireEvent.keyDown(document.body, { key: 'Escape' });
+  expect(screen.getByTestId('issue-ingest-token-dialog')).toBeTruthy();
+
+  // Outside interaction (pointerDown on overlay/body) and header Close X must not dismiss while pending.
+  fireEvent.pointerDown(document.body);
+  fireEvent.click(document.body);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+  expect(screen.getByTestId('issue-ingest-token-dialog')).toBeTruthy();
+
+  // Once the server answers, the one-time secret is still revealed on screen.
+  resolveCreate({
+    credential: { ...ACTIVE, credential_id: '0b8f6a52-6f1e-4c55-9a3e-2f1d7c9b1a99', name: 'pending-sender' },
+    token: 'nit_PENDINGSECRETVALUE1234567890',
+    ingest_ready: { ready: true, delivery: 'http', waited_ms: 10 },
+  });
+  expect((await screen.findByTestId('issued-ingest-token')).textContent).toBe(
+    'nit_PENDINGSECRETVALUE1234567890',
+  );
+
+  // After issuance finishes, Done closes cleanly and wipes the secret.
+  fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+  await waitFor(() => expect(screen.queryByTestId('issue-ingest-token-dialog')).toBeNull());
+  expect(document.body.textContent).not.toContain('nit_PENDINGSECRETVALUE');
 });

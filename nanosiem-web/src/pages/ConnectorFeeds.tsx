@@ -14,7 +14,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowUpCircle, CloudDownload, KeyRound, Pause, Play, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import { ArrowUpCircle, KeyRound, Pause, Play, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
@@ -31,14 +31,9 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { InfoTip } from '@/components/ui/info-tip';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { cn } from '@/lib/utils';
@@ -69,8 +64,8 @@ import {
 } from '@/components/connector-feeds/ConnectorFields';
 import { scheduleDefaultText } from '@/components/connector-feeds/schedule';
 
-const FIELD_LABEL = 'text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground';
-const HELP_TEXT = 'text-[10.5px] text-muted-foreground leading-relaxed';
+const FIELD_LABEL = 'text-[11.5px] text-muted-foreground';
+const HELP_TEXT = 'text-[11px] text-muted-foreground leading-relaxed';
 const NEW_CREDENTIAL = '__new__';
 
 function errorText(error: unknown): string {
@@ -78,35 +73,31 @@ function errorText(error: unknown): string {
 }
 
 function formatUtcTimestamp(iso: string | null | undefined): string {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
 }
 
 function relative(iso: string | null): string {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const diff = Date.now() - new Date(iso).getTime();
   const abs = Math.abs(diff);
   const unit = abs < 60_000 ? `${Math.round(abs / 1000)}s` : abs < 3_600_000 ? `${Math.round(abs / 60_000)}m` : abs < 86_400_000 ? `${Math.round(abs / 3_600_000)}h` : `${Math.round(abs / 86_400_000)}d`;
   return diff >= 0 ? `${unit} ago` : `in ${unit}`;
 }
 
-function StatusPill({ feed }: { feed: ConnectorFeed }) {
-  const [label, cls] = !feed.enabled
-    ? ['paused', 'text-muted-foreground border-border']
+function FeedStatus({ feed }: { feed: ConnectorFeed }) {
+  const [label, tone]: [string, StatusTone] = !feed.enabled
+    ? ['Paused', 'neutral']
     : feed.running
-      ? ['running', 'text-sky-600 dark:text-sky-400 border-sky-600/40']
+      ? ['Running', 'info']
       : feed.last_status === 'success'
-        ? ['healthy', 'text-emerald-600 dark:text-emerald-400 border-emerald-600/40']
+        ? ['Healthy', 'success']
         : feed.last_status
-          ? [feed.last_status, 'text-red-600 dark:text-red-400 border-red-600/40']
-          : ['pending', 'text-muted-foreground border-border'];
-  return (
-    <span className={cn('inline-flex items-center rounded border px-1.5 py-px font-mono text-[10.5px] uppercase tracking-wider', cls)}>
-      {label}
-    </span>
-  );
+          ? [feed.last_status.charAt(0).toUpperCase() + feed.last_status.slice(1), 'danger']
+          : ['Pending', 'neutral'];
+  return <StatusText tone={tone}>{label}</StatusText>;
 }
 
 export function ConnectorFeeds() {
@@ -304,20 +295,19 @@ export function ConnectorFeeds() {
   return (
     <LogSourcesPageShell active="pull-feeds" testId="pull-feeds-page">
       <LogSourcesPageHeader
-        icon={CloudDownload}
         title={<Term id="pull-feed">3rd-Party Feeds</Term>}
         description="Configure scheduled API pull connectors for SaaS, identity, and security platforms."
         actions={
           <>
             {canViewFeeds && (
-              <Button size="sm" variant="outline" className="h-7 gap-1.5 text-[11.5px]" onClick={() => feedsQuery.refetch()}>
+              <Button size="sm" variant="outline" className="h-8 gap-1.5 text-[12px]" onClick={() => feedsQuery.refetch()}>
                 <RefreshCw className="h-3 w-3" strokeWidth={1.5} /> Refresh
               </Button>
             )}
             {canCreate && (
               <Button
                 size="sm"
-                className="h-7 gap-1.5 text-[11.5px]"
+                className="h-8 gap-1.5 text-[12px]"
                 onClick={() => setCreateOpen(true)}
                 disabled={specsQuery.isLoading || specsQuery.isError || specs.length === 0}
                 title={
@@ -338,7 +328,7 @@ export function ConnectorFeeds() {
         }
         meta={canViewFeeds ? <>
           <span>{feeds.length} feeds</span>
-          <span className={cn(failing > 0 && 'text-red-600 dark:text-red-400')}>{failing} failing</span>
+          <span className={cn(failing > 0 && 'text-destructive')}>{failing} failing</span>
           <InfoTip label="About pull feeds" side="bottom" contentClassName="max-w-[300px]">
             Each feed fetches one SaaS app&apos;s audit logs on a schedule. A new feed starts at current activity, and it
             only moves forward once nano has safely received the events.
@@ -346,97 +336,98 @@ export function ConnectorFeeds() {
         </> : undefined}
       />
 
-      <div className="px-5 py-4 space-y-4">
+      <div className="space-y-4">
       {canViewFeeds && specsQuery.isError && (
-        <div
+        <Notice
+          tone="danger"
           role="alert"
           data-testid="connector-specs-error"
-          className="flex items-center justify-between gap-3 rounded-md border border-red-600/40 bg-red-500/[0.06] px-3 py-2 text-[12px]"
+          actions={
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-[11.5px]"
+              onClick={() => void specsQuery.refetch()}
+            >
+              Retry
+            </Button>
+          }
         >
-          <div className="min-w-0">
-            <span className="font-medium text-red-600 dark:text-red-400">
-              Could not load connector catalog:
-            </span>{' '}
-            <span className="text-muted-foreground">{errorText(specsQuery.error)}</span>
-          </div>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-[11.5px] shrink-0"
-            onClick={() => void specsQuery.refetch()}
-          >
-            Retry
-          </Button>
-        </div>
+          <span className="font-medium text-destructive">
+            Could not load connector catalog:
+          </span>{' '}
+          <span className="text-muted-foreground">{errorText(specsQuery.error)}</span>
+        </Notice>
       )}
       {fix && (
-        <div
+        <Notice
+          tone="danger"
           role="alert"
           data-testid="feed-fix-setup"
-          className="flex items-center gap-3 rounded-md border border-red-600/40 bg-red-500/[0.06] px-3 py-2 text-[12px]"
+          title="Some log sources this feed needs are missing"
+          actions={
+            <>
+              {canEdit && canDeploy && (
+                <Button size="sm" className="h-7 text-[11.5px]" disabled={laneSetup.isPending} onClick={() => runFix(fix)}>
+                  Fix setup
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" className="h-7 text-[11.5px]" onClick={() => setFix(null)}>
+                Dismiss
+              </Button>
+            </>
+          }
         >
-          <div className="min-w-0 flex-1">
-            <div className="font-medium text-foreground">Some log sources this feed needs are missing</div>
-            <div className="text-[11px] text-muted-foreground">
-              <span className="font-mono">{fix.feed.name}</span>: {fix.message}
-            </div>
+          <div className="text-[11.5px] text-muted-foreground">
+            <span className="text-foreground">{fix.feed.name}</span>: {fix.message}
           </div>
-          {canEdit && canDeploy && (
-            <Button size="sm" className="h-7 text-[11.5px]" disabled={laneSetup.isPending} onClick={() => runFix(fix)}>
-              Fix setup
-            </Button>
-          )}
-          <Button size="sm" variant="ghost" className="h-7 text-[11.5px]" onClick={() => setFix(null)}>
-            Dismiss
-          </Button>
-        </div>
+        </Notice>
       )}
       {canViewFeeds && (
-      <div className="rounded-md border border-border bg-card overflow-x-auto" data-testid="pull-feeds-region">
-
+      <div className="overflow-x-auto" data-testid="pull-feeds-region">
         {feedsQuery.isLoading ? (
-          <div className="p-5 text-[12px] text-muted-foreground">Loading…</div>
+          <div className="py-5 text-[12px] text-muted-foreground">Loading…</div>
         ) : feedsQuery.isError ? (
-          <div className="p-5 text-[12px] text-red-600 dark:text-red-400">{errorText(feedsQuery.error)}</div>
+          <div className="py-5 text-[12px] text-destructive">{errorText(feedsQuery.error)}</div>
         ) : feeds.length === 0 ? (
-          <div className="p-5 text-[12px] text-muted-foreground">
+          <div className="py-5 text-[12px] text-muted-foreground">
             No pull feeds yet. Create one with New pull feed; nano sets up the log sources it needs.
           </div>
         ) : (
           <table className="w-full text-[12px]">
-            <thead className="sticky top-0 bg-card">
+            <thead>
               <tr className="border-b border-border text-left">
                 {['Name', 'Connector', 'Lane', 'Status', 'Credential', 'Schedule', 'Last success', 'Next run', ''].map((h) => (
-                  <th key={h} className={cn(FIELD_LABEL, 'px-3 py-1.5 font-normal')}>{h}</th>
+                  <th key={h} className={cn(FIELD_LABEL, 'px-3 py-1.5 font-medium')}>{h}</th>
                 ))}
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-border/60">
               {feeds.map((feed) => (
-                <tr key={feed.id} className="h-7 border-b border-border align-middle hover:bg-muted/30">
+                <tr key={feed.id} className="h-8 align-middle hover:bg-card/50">
                   <td className="px-3">
-                    <div className="text-foreground">
+                    <div className="text-[12.5px] font-medium text-foreground">
                       {feed.name}
                       {feed.spec_update_available && (
                         <span
-                          className="ml-2 rounded-sm border border-amber-500/40 px-1 font-mono text-[10px] text-amber-600 dark:text-amber-400"
+                          className="ml-2 text-[11px] font-medium text-warning"
                           data-testid="feed-spec-update"
                           title="This version of nano has a newer recipe for this feed. Adopting it resets where the feed left off."
                         >
-                          update available
+                          Update available
                         </span>
                       )}
                     </div>
                     {feed.last_error && feed.enabled && (
-                      <div className="font-mono text-[10.5px] text-red-600 dark:text-red-400 truncate max-w-[420px]" title={feed.last_error}>
+                      <div className="text-[11.5px] text-destructive truncate max-w-[640px]" title={feed.last_error}>
                         {feed.last_error}
                       </div>
                     )}
                   </td>
-                  <td className="px-3 font-mono text-[11px]">{specByName.get(feed.connector)?.display_name ?? feed.connector}</td>
-                  <td className="px-3 font-mono text-[11px]">{feed.source_type}</td>
-                  <td className="px-3"><StatusPill feed={feed} /></td>
-                  <td className="px-3 font-mono text-[11px]">
+                  <td className="px-3">{specByName.get(feed.connector)?.display_name ?? feed.connector}</td>
+                  <td className="px-3 font-mono text-[11.5px]">{feed.source_type}</td>
+                  <td className="px-3"><FeedStatus feed={feed} /></td>
+                  <td className="px-3 text-[11.5px]">
                     {feed.credential_id ? (
                       <span className="inline-flex items-center gap-1.5">
                         <KeyRound className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
@@ -458,40 +449,40 @@ export function ConnectorFeeds() {
                           <Button
                             size="sm"
                             variant="ghost"
-                            className="h-5 px-1.5 text-[10.5px]"
+                            className="h-7 px-1.5 text-[11.5px]"
                             onClick={() => setRotateTarget(credentialById.get(feed.credential_id!) ?? null)}
                           >
                             Rotate
                           </Button>
                         )}
                       </span>
-                    ) : '—'}
+                    ) : '-'}
                   </td>
                   <td className="px-3 font-mono text-[11px]">{feed.effective_schedule}</td>
-                  <td className="px-3 font-mono text-[11px]" title={formatUtcTimestamp(feed.last_success_at)}>
+                  <td className="px-3 text-[11px] tabular-nums" title={formatUtcTimestamp(feed.last_success_at)}>
                     {relative(feed.last_success_at)}
                   </td>
-                  <td className="px-3 font-mono text-[11px]" title={feed.enabled ? formatUtcTimestamp(feed.next_run_at) : undefined}>
-                    {feed.enabled ? relative(feed.next_run_at) : '—'}
+                  <td className="px-3 text-[11px] tabular-nums" title={feed.enabled ? formatUtcTimestamp(feed.next_run_at) : undefined}>
+                    {feed.enabled ? relative(feed.next_run_at) : '-'}
                   </td>
                   <td className="px-3 text-right whitespace-nowrap">
                     {canEdit && (!feed.enabled ? canDeploy : true) && (
-                      <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => toggle.mutate(feed)} disabled={toggle.isPending}>
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-[11.5px]" onClick={() => toggle.mutate(feed)} disabled={toggle.isPending}>
                         {feed.enabled ? <><Pause className="h-3 w-3 mr-1" />Pause</> : <><Play className="h-3 w-3 mr-1" />Resume</>}
                       </Button>
                     )}
                     {canEdit && canDeploy && feed.spec_update_available && (
-                      <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => setAdoptTarget(feed)}>
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-[11.5px]" onClick={() => setAdoptTarget(feed)}>
                         <ArrowUpCircle className="h-3 w-3 mr-1" />Adopt update
                       </Button>
                     )}
                     {canEdit && (
-                      <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => setResetTarget(feed)}>
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-[11.5px]" onClick={() => setResetTarget(feed)}>
                         <RotateCcw className="h-3 w-3 mr-1" />Reset
                       </Button>
                     )}
                     {canDelete && (
-                      <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px] text-red-600 dark:text-red-400" onClick={() => setRemoveTarget(feed)}>
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-[11.5px] text-destructive" onClick={() => setRemoveTarget(feed)}>
                         <Trash2 className="h-3 w-3 mr-1" />Remove
                       </Button>
                     )}
@@ -623,23 +614,23 @@ function ResetDialog({
             Loading checkpoints…
           </div>
         ) : detail.isError ? (
-          <div
+          <Notice
+            tone="danger"
             role="alert"
             data-testid="reset-dialog-error"
-            className="flex items-center justify-between gap-2 rounded-md border border-red-600/40 bg-red-500/[0.06] px-2.5 py-2 text-[11.5px]"
+            actions={
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-[11.5px]"
+                onClick={() => void detail.refetch()}
+              >
+                Retry
+              </Button>
+            }
           >
-            <span className="text-red-600 dark:text-red-400">
-              Could not load checkpoints: {errorText(detail.error)}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-6 text-[11px] shrink-0"
-              onClick={() => void detail.refetch()}
-            >
-              Retry
-            </Button>
-          </div>
+            Could not load checkpoints: {errorText(detail.error)}
+          </Notice>
         ) : (
           <Select value={stream} onValueChange={setStream}>
             <SelectTrigger className="h-8 text-[12px] font-mono">
@@ -647,8 +638,8 @@ function ResetDialog({
             </SelectTrigger>
             <SelectContent>
               {streams.map((s) => (
-                <SelectItem key={s.stream_id} value={s.stream_id} className="text-[12px] font-mono">
-                  {s.stream_id} · {s.kind} · {s.commits} commits
+                <SelectItem key={s.stream_id} value={s.stream_id} className="font-mono">
+                  {s.stream_id} ({s.kind}, {s.commits} commits)
                 </SelectItem>
               ))}
             </SelectContent>
@@ -731,28 +722,22 @@ function CreateFeedSheet({
   };
 
   return (
-    <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent
-        side="right"
-        data-testid="new-pull-feed-sheet"
-        className="w-[520px] sm:max-w-[520px] gap-0 p-0 bg-card border-l border-border text-foreground flex flex-col"
-      >
-        <SheetHeader className="border-b border-border px-5 py-4 space-y-1 text-left">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-md border border-border bg-foreground/[0.03] flex items-center justify-center">
-              <CloudDownload className="w-[14px] h-[14px] text-muted-foreground" strokeWidth={1.5} />
-            </div>
-            <div className="flex-1 min-w-0">
-              <SheetTitle className="text-[14px] font-semibold leading-tight">New pull feed</SheetTitle>
-              <SheetDescription className="text-[11.5px] leading-relaxed text-muted-foreground">
-                {spec?.kind === 'identity'
-                  ? 'Directory feeds copy users and group memberships into the user directory. They need no log source.'
-                  : 'Collects the app\'s audit logs on a schedule. If the logs need a log source that is not set up yet, nano sets it up too, and asks you first.'}
-              </SheetDescription>
-            </div>
-          </div>
-        </SheetHeader>
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
+    <FormSheet
+      open
+      onOpenChange={(open) => !open && onClose()}
+      data-testid="new-pull-feed-sheet"
+      title="New pull feed"
+      description={
+        spec?.kind === 'identity'
+          ? 'Directory feeds copy users and group memberships into the user directory. They need no log source.'
+          : 'Collects the app\'s audit logs on a schedule. If the logs need a log source that is not set up yet, nano sets it up too, and asks you first.'
+      }
+      onSubmit={submit}
+      submitOnEnter={false}
+      submitLabel="Create feed"
+      pending={create.isPending}
+      submitDisabled={!spec || !name.trim() || emptyList}
+    >
           <div className="space-y-3">
             <div className="space-y-1.5">
               <Label className={FIELD_LABEL}>Connector</Label>
@@ -769,7 +754,7 @@ function CreateFeedSheet({
                 <SelectTrigger className="h-8 text-[12px]"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {specs.map((s) => (
-                    <SelectItem key={s.name} value={s.name} className="text-[12px]">{s.display_name}</SelectItem>
+                    <SelectItem key={s.name} value={s.name}>{s.display_name}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -780,7 +765,7 @@ function CreateFeedSheet({
                   ) : (
                     <>Sends events as <span className="font-mono">{spec.source_type.replace('{{item}}', '<item>')}</span></>
                   )}
-                  {spec.schedule && <> · {scheduleDefaultText(spec.schedule).toLowerCase()}</>}
+                  {spec.schedule && <>, {scheduleDefaultText(spec.schedule).toLowerCase()}</>}
                 </p>
               )}
             </div>
@@ -800,15 +785,15 @@ function CreateFeedSheet({
               />
             ))}
             {spec && spec.credential_fields.length > 0 && (
-              <div className="space-y-2 border-l border-border pl-3">
+              <div className="space-y-2">
                 <div className="space-y-1.5">
                   <Label className={FIELD_LABEL}>Credential ({spec.credential_provider})</Label>
                   <Select value={effectiveChoice} onValueChange={setCredentialChoice}>
                     <SelectTrigger className="h-8 text-[12px]"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {canCreateCredential && <SelectItem value={NEW_CREDENTIAL} className="text-[12px]">Enter a new credential</SelectItem>}
+                      {canCreateCredential && <SelectItem value={NEW_CREDENTIAL}>Enter a new credential</SelectItem>}
                       {matching.map((c) => (
-                        <SelectItem key={c.id} value={c.id} className="text-[12px]">
+                        <SelectItem key={c.id} value={c.id}>
                           {c.name} <span className="font-mono text-muted-foreground">v{c.active_version}</span>
                         </SelectItem>
                       ))}
@@ -876,23 +861,7 @@ function CreateFeedSheet({
               />
             </div>
           </div>
-        </div>
-        <SheetFooter className="border-t border-border px-5 py-3">
-          {create.confirm}
-          <Button variant="outline" size="sm" className="h-8 text-[11.5px]" onClick={onClose} disabled={create.isPending}>
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 text-[11.5px] gap-1.5"
-            onClick={submit}
-            disabled={!spec || !name.trim() || create.isPending || emptyList}
-          >
-            <Plus className="w-[12px] h-[12px]" strokeWidth={1.5} />
-            Create feed
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+      {create.confirm}
+    </FormSheet>
   );
 }

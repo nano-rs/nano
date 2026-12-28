@@ -14,7 +14,7 @@ use rand::Rng;
 
 use crate::entity::Entity;
 use crate::event::Event;
-use crate::generators::stable_hash;
+use crate::generators::{format_uuid_v4, stable_hash};
 
 const CORP_TENANT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
@@ -280,6 +280,156 @@ impl AzureSigninGenerator {
             timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             source_type: "azure_signin".to_string(),
             display_label: format!("[azure_signin] {upn} -> {app_name} ({auth_protocol})"),
+        }
+    }
+
+    /// Generate an enterprise-weight Microsoft Entra ID Sign-in diagnostic JSON event
+    /// (~2.0–2.6 KB) for `--payload-profile enterprise`.
+    ///
+    /// Includes realistic `appliedConditionalAccessPolicies[]`,
+    /// `authenticationProcessingDetails[]`, `networkLocationDetails[]`,
+    /// `authenticationDetails[]`, `geoCoordinates`, `userAgent`, and token metadata
+    /// accepted by `deploy/parsers-ocsf/azure_signin/parser.yaml`.
+    pub fn generate_enterprise(
+        &self,
+        ts: DateTime<Utc>,
+        entity: &Entity,
+        _oom_stress_rate: f64,
+        rng: &mut impl Rng,
+    ) -> Event {
+        let user_base = entity
+            .user
+            .split('\\')
+            .next_back()
+            .unwrap_or(&entity.user)
+            .to_ascii_lowercase();
+        let upn = format!("{user_base}@corp.example");
+        let h = stable_hash(&upn);
+        let (asn, country, city, state, ip_prefix) = CORP_EGRESS_NETS[h % CORP_EGRESS_NETS.len()];
+        let (lat, lon) = match h % 4 {
+            0 => (42.3601, -71.0589),
+            1 => (30.2672, -97.7431),
+            2 => (39.7392, -104.9903),
+            _ => (43.6532, -79.3832),
+        };
+        let ip = format!("{ip_prefix}.{}", (h % 200) + 10);
+        let (app_id, app_name, auth_protocol) =
+            SSO_SAAS_APPS[(h + rng.random_range(0..SSO_SAAS_APPS.len())) % SSO_SAAS_APPS.len()];
+        let ts_str = ts.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+        let session_id = format_uuid_v4(rng);
+        let corr_id = format_uuid_v4(rng);
+        let failed = rng.random_bool(0.03);
+        let error_code: u32 = if failed { 50126 } else { 0 };
+        let failure_reason = if failed {
+            "Error validating credentials due to invalid username or password."
+        } else {
+            ""
+        };
+        let ca_status = if failed { "notApplied" } else { "success" };
+
+        let ca_policies = serde_json::json!([
+            {
+                "id": "ca001-1111-4111-8111-000000000001",
+                "displayName": "CA001 - Require MFA for All Corporate Users",
+                "enforcedGrantControls": ["Mfa"],
+                "enforcedSessionControls": ["SignInFrequency"],
+                "result": ca_status
+            },
+            {
+                "id": "ca002-1111-4111-8111-000000000002",
+                "displayName": "CA002 - Require Compliant Hybrid Joined Device",
+                "enforcedGrantControls": ["RequireCompliantDevice"],
+                "result": ca_status
+            }
+        ]);
+        let auth_processing_details = serde_json::json!([
+            {"key": "Login Hint Present", "value": "True"},
+            {"key": "Oauth Scope Info", "value": "openid profile email User.Read"},
+            {"key": "IsCAEToken", "value": "True"}
+        ]);
+        let network_location_details = serde_json::json!([
+            {
+                "networkType": "namedNetwork",
+                "networkNames": ["Corp-HQ-Egress-Trusted"]
+            }
+        ]);
+        let device_detail = serde_json::json!({
+            "deviceId": format!("dev-{:08x}-{:04x}", stable_hash(&entity.hostname) as u32, h as u16),
+            "displayName": entity.hostname,
+            "operatingSystem": "Windows 11",
+            "browser": "Edge 131.0",
+            "isCompliant": true,
+            "isManaged": true,
+            "trustType": "Hybrid Azure AD joined",
+        });
+        let location_obj = serde_json::json!({
+            "city": city,
+            "state": state,
+            "countryOrRegion": country,
+            "geoCoordinates": {
+                "latitude": lat,
+                "longitude": lon,
+            }
+        });
+        let status_obj = serde_json::json!({
+            "errorCode": error_code,
+            "failureReason": failure_reason,
+            "additionalDetails": if failed {
+                "Invalid credentials submitted during interactive sign-in"
+            } else {
+                "MFA requirement satisfied by claim in the token"
+            },
+        });
+        let properties = serde_json::json!({
+            "id": session_id,
+            "createdDateTime": ts_str,
+            "userDisplayName": format!("{user_base} (Corp)"),
+            "userPrincipalName": upn,
+            "userId": format!("uid-{:012x}", h as u64),
+            "appId": app_id,
+            "appDisplayName": app_name,
+            "resourceDisplayName": app_name,
+            "ipAddress": ip,
+            "status": status_obj,
+            "clientAppUsed": "Browser",
+            "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/131.0.0.0",
+            "deviceDetail": device_detail,
+            "location": location_obj,
+            "correlationId": corr_id,
+            "conditionalAccessStatus": ca_status,
+            "appliedConditionalAccessPolicies": ca_policies,
+            "authenticationProcessingDetails": auth_processing_details,
+            "networkLocationDetails": network_location_details,
+            "isInteractive": true,
+            "tokenIssuerType": "AzureAD",
+            "riskState": "none",
+            "authenticationRequirement": "multiFactorAuthentication",
+            "mfaDetail": { "authMethod": "Mobile app notification", "authDetail": "Microsoft Authenticator" },
+            "autonomousSystemNumber": asn,
+            "processingTimeInMs": rng.random_range(45u32..240),
+            "authenticationProtocol": auth_protocol,
+        });
+        let payload = serde_json::json!({
+            "time": ts_str,
+            "resourceId": format!("/tenants/{CORP_TENANT_ID}/providers/Microsoft.aadiam"),
+            "operationName": "Sign-in activity",
+            "category": "SignInLogs",
+            "tenantId": CORP_TENANT_ID,
+            "resultType": error_code.to_string(),
+            "resultDescription": failure_reason,
+            "durationMs": rng.random_range(65u32..340),
+            "correlationId": corr_id,
+            "identity": user_base,
+            "callerIpAddress": ip,
+            "location": country,
+            "properties": properties,
+        });
+
+        Event {
+            message: serde_json::to_string(&payload).unwrap(),
+            timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            source_type: "azure_signin".to_string(),
+            display_label: format!("[azure_signin:ent] {upn} -> {app_name} ({auth_protocol})"),
         }
     }
 }

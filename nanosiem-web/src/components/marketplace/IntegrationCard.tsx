@@ -7,6 +7,7 @@ import type { MarketplaceCatalogEntry } from '@/lib/api/marketplace';
 import { isIpInfoEntry, CC_BY_SA_4_URL } from '@/lib/api/marketplace';
 import { MonoSwatch, getCategoryTone } from './MonoSwatch';
 import { humanizeEnum } from '@/lib/marketplace-labels';
+import { StatusText } from '@/components/ui/status-text';
 
 export type IntegrationState =
   | 'not'         // not installed
@@ -37,29 +38,14 @@ interface StateBadgeProps {
 
 export function StateBadge({ state }: StateBadgeProps) {
   const map = {
-    installed:  { label: 'INSTALLED',     bg: 'bg-muted/40',     bd: 'border-border',           fg: 'text-muted-foreground' },
-    configured: { label: 'ACTIVE',        bg: 'bg-emerald-500/10', bd: 'border-emerald-500/30', fg: 'text-emerald-500' },
-    notconfig:  { label: 'NOT CONFIGURED',bg: 'bg-amber-500/10',   bd: 'border-amber-500/30',   fg: 'text-amber-500' },
-    update:     { label: 'UPDATE',        bg: 'bg-primary/12',     bd: 'border-primary/40',     fg: 'text-primary' },
-    not:        { label: 'NOT INSTALLED', bg: 'bg-muted/40',       bd: 'border-border',         fg: 'text-muted-foreground' },
+    installed:  { label: 'Installed',      tone: 'neutral' },
+    configured: { label: 'Active',         tone: 'success' },
+    notconfig:  { label: 'Not configured', tone: 'warning' },
+    update:     { label: 'Update',         tone: 'info' },
+    not:        { label: 'Not installed',  tone: 'neutral' },
   } as const;
   const m = map[state];
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[9.5px] uppercase tracking-[0.1em] border whitespace-nowrap',
-        m.bg, m.bd, m.fg,
-      )}
-    >
-      {state === 'configured' && (
-        <span
-          className="w-1 h-1 rounded-full bg-emerald-500"
-          style={{ boxShadow: '0 0 4px currentColor' }}
-        />
-      )}
-      {m.label}
-    </span>
-  );
+  return <StatusText tone={m.tone} dot={state === 'configured'} className="whitespace-nowrap text-[11px]">{m.label}</StatusText>;
 }
 
 /**
@@ -73,7 +59,7 @@ export function AirgapBadge({ requiresNetwork }: { requiresNetwork: boolean }) {
     return (
       <span
         title="Live sync needs internet access. On an air-gapped install, import a signed data bundle instead."
-        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[9.5px] uppercase tracking-[0.1em] border whitespace-nowrap bg-muted/40 border-border text-muted-foreground"
+        className="inline-flex items-center gap-1 text-[11px] whitespace-nowrap text-muted-foreground"
       >
         <WifiOff className="w-[10px] h-[10px]" />
         Requires connectivity
@@ -83,7 +69,7 @@ export function AirgapBadge({ requiresNetwork }: { requiresNetwork: boolean }) {
   return (
     <span
       title="Runs without internet access, so it works on an air-gapped install."
-      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[9.5px] uppercase tracking-[0.1em] border whitespace-nowrap bg-emerald-500/10 border-emerald-500/30 text-emerald-500"
+      className="inline-flex items-center gap-1 text-[11px] whitespace-nowrap text-success"
     >
       <Wifi className="w-[10px] h-[10px]" />
       Available offline
@@ -115,7 +101,7 @@ export function IntegrationCard({ entry, onOpen, onInstall, airGap = false, onIm
     <button
       type="button"
       onClick={() => onOpen(entry.slug)}
-      className="bg-card border border-border/60 rounded-lg p-3.5 text-left hover:border-border hover:bg-muted/20 transition-colors group relative shadow-none"
+      className="bg-card border border-border/60 rounded-md p-3.5 text-left hover:border-border hover:bg-muted/20 transition-colors group relative shadow-none"
       data-mp-card
       data-mp-slug={entry.slug}
     >
@@ -123,12 +109,12 @@ export function IntegrationCard({ entry, onOpen, onInstall, airGap = false, onIm
         <MonoSwatch ch={monogram} tone={tone} size={38} />
         <div className="flex-1 min-w-0">
           <div className="text-[13.5px] font-semibold text-foreground leading-tight truncate">{entry.name}</div>
-          <div className="flex items-center gap-1.5 mt-1 text-[10.5px] font-mono text-muted-foreground uppercase tracking-[0.08em] flex-wrap">
+          <div className="flex items-center gap-1.5 mt-1 text-[11px] text-muted-foreground flex-wrap">
             <span style={{ color: tone }}>{CATEGORY_LABEL[entry.category] || humanizeEnum(entry.category)}</span>
             {entry.execution_backend === 'bulk_feed' && (
               <span
                 data-testid="bulk-feed-badge"
-                className="inline-flex items-center h-[15px] px-1 rounded-sm border border-primary/30 bg-primary/10 text-primary text-[9.5px] normal-case tracking-normal"
+                className="inline-flex items-center h-[15px] px-1 rounded-sm border border-primary/30 bg-primary/10 text-primary text-[11px]"
               >
                 Declarative Bulk Feed
               </span>
@@ -148,7 +134,7 @@ export function IntegrationCard({ entry, onOpen, onInstall, airGap = false, onIm
       {artifacts.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-1">
           {artifacts.map(a => (
-            <span key={a} className="text-[10px] font-mono text-muted-foreground px-1.5 py-0.5 rounded bg-muted/40 border border-border/60">
+            <span key={a} className="text-[11px] font-mono text-muted-foreground px-1.5 py-0.5 rounded bg-muted/40 border border-border/60">
               {a}
             </span>
           ))}
@@ -179,8 +165,8 @@ export function IntegrationCard({ entry, onOpen, onInstall, airGap = false, onIm
  */
 export function IpInfoCredit({ className }: { className?: string }) {
   return (
-    <div className={cn('text-[10.5px] text-muted-foreground leading-tight', className)}>
-      Data © IPinfo ·{' '}
+    <div className={cn('text-[11px] text-muted-foreground leading-tight', className)}>
+      Data © IPinfo,{' '}
       <a
         href={CC_BY_SA_4_URL}
         target="_blank"
@@ -259,7 +245,7 @@ function FooterStatus({ state, entry }: { state: IntegrationState; entry: Market
   }
   if (state === 'notconfig') {
     return (
-      <span className="text-[11px] text-amber-500 font-mono inline-flex items-center gap-1">
+      <span className="text-[11px] text-warning font-mono inline-flex items-center gap-1">
         <AlertTriangle className="w-[10px] h-[10px]" /> needs config
       </span>
     );
@@ -297,7 +283,7 @@ function FooterStatus({ state, entry }: { state: IntegrationState; entry: Market
     const full = entry.last_error || 'sync failed';
     return (
       <span
-        className="text-[11px] text-red-500 font-mono inline-flex items-center gap-1"
+        className="text-[11px] text-destructive font-mono inline-flex items-center gap-1"
         title={full}
       >
         <AlertTriangle className="w-[10px] h-[10px]" />
@@ -314,11 +300,11 @@ function FooterStatus({ state, entry }: { state: IntegrationState; entry: Market
       : '';
     return (
       <span
-        className="text-[11px] text-emerald-500 font-mono inline-flex items-center gap-1"
+        className="text-[11px] text-success font-mono inline-flex items-center gap-1"
         title={`Last sync: ${formatUTC(entry.last_sync_at)}`}
       >
         <span
-          className="w-1 h-1 rounded-full bg-emerald-500"
+          className="w-1 h-1 rounded-full bg-success"
           style={{ boxShadow: '0 0 4px currentColor' }}
         />
         synced {ago}{count}
@@ -354,7 +340,7 @@ function FooterAction({
   }
   if (state === 'notconfig') {
     return (
-      <span className="h-6 px-2 rounded inline-flex items-center gap-1 text-[11px] text-amber-500 font-mono">
+      <span className="h-6 px-2 rounded inline-flex items-center gap-1 text-[11px] text-warning font-mono">
         <Settings className="w-[10px] h-[10px]" /> configure
       </span>
     );

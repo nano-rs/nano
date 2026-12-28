@@ -253,7 +253,7 @@ it('a still-failing repair keeps publishing blocked', async () => {
   fireEvent.click(screen.getByTestId('parse-continue'));
   const publish = await screen.findByRole('button', { name: /Publish source/ });
   expect((publish as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getAllByText(/VRL syntax · 1 error/).length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/VRL syntax: 1 error/).length).toBeGreaterThan(0);
   expect(mocks.deployLogSource).not.toHaveBeenCalled();
 });
 

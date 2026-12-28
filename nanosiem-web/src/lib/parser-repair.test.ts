@@ -196,7 +196,17 @@ describe('testParserVrl and checkParserVrl serialization', () => {
       const pending = testParserVrl('.class_uid = 1007', ['s1']);
       await vi.advanceTimersByTimeAsync(1600);
       const results = await pending;
-      expect(results).toEqual([{ name: 'sample 1', status: 'pass', extracted: 3, error: undefined }]);
+      expect(results).toEqual([
+        {
+          name: 'sample 1',
+          input: 's1',
+          status: 'pass',
+          extracted: 3,
+          error: undefined,
+          output: { class_uid: 1007 },
+          schemaValidation: undefined,
+        },
+      ]);
     } finally {
       vi.useRealTimers();
     }
@@ -217,8 +227,24 @@ describe('testParserVrl and checkParserVrl serialization', () => {
       expect(batchFn).toHaveBeenCalledWith('.class_uid = 1007', ['s1', 's2'], undefined, true);
       expect(mockApi.testLogSourceVrl).not.toHaveBeenCalled();
       expect(results).toEqual([
-        { name: 'sample 1', status: 'pass', extracted: 6, error: undefined },
-        { name: 'sample 2', status: 'fail', extracted: 0, error: 'OCSF validation failed: missing time' },
+        {
+          name: 'sample 1',
+          input: 's1',
+          status: 'pass',
+          extracted: 6,
+          error: undefined,
+          output: { class_uid: 1007 },
+          schemaValidation: undefined,
+        },
+        {
+          name: 'sample 2',
+          input: 's2',
+          status: 'fail',
+          extracted: 0,
+          error: 'OCSF validation failed: missing time',
+          output: undefined,
+          schemaValidation: undefined,
+        },
       ]);
     } finally {
       mockApi.testLogSourceVrlBatch = undefined;

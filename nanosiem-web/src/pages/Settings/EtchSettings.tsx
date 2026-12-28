@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  AlertTriangle,
-  ExternalLink,
-  Eye,
-  RefreshCw,
-  RotateCcw,
-  Save,
-  ShieldCheck,
-  Wrench,
-} from 'lucide-react';
+import { AlertTriangle, ExternalLink, Eye, RefreshCw, RotateCcw, Save } from 'lucide-react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
@@ -39,6 +30,8 @@ import { SettingsGroup, SettingsPageHeader, SettingsRow } from '@/components/set
 import { formatUTC, formatUTCCompact } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
 import { EtchProposalSheet, ProposalStatusBadge } from './EtchProposalSheet';
+import { Notice } from '@/components/ui/notice';
+import { StatusText } from '@/components/ui/status-text';
 
 const DEFAULT_MIGRATE_SURFACES: EtchMigrateSurface[] = [
   'detection_rule',
@@ -80,7 +73,7 @@ const IMPACT_POLICY_OPTIONS: Array<{
     value: 'pivt_auto_migrate',
     label: IMPACT_POLICY_LABELS.pivt_auto_migrate,
     description:
-      'Automatically rewrite impacted queries on eligible surfaces. Every rewritten query is parsed, live-executed, and regression-checked before promotion — failing closed to human review if any item fails.',
+      'Automatically rewrite impacted queries on eligible surfaces. Every rewritten query is parsed, live-executed, and regression-checked before promotion. If any item fails, nothing is promoted and a human must review it.',
     requiresPivt: true,
   },
   {
@@ -150,8 +143,17 @@ export function EtchSettings() {
   const [pivtAutoMigrate, setPivtAutoMigrate] = useState<boolean>(DEFAULTS.pivt_auto_migrate);
   const [migrateSurfaces, setMigrateSurfaces] = useState<EtchMigrateSurface[]>(defaultSurfaces);
 
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlProposalId = searchParams.get('proposal')?.trim() || null;
   const [queueFilter, setQueueFilter] = useState<ProposalQueueFilter>('pending_review');
-  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(() => urlProposalId);
+
+  // Sync `?proposal=<id>` deep-links into selectedProposalId.
+  useEffect(() => {
+    if (urlProposalId) {
+      setSelectedProposalId(urlProposalId);
+    }
+  }, [urlProposalId]);
 
   useEffect(() => {
     if (settings) {
@@ -213,6 +215,19 @@ export function EtchSettings() {
   const inspectedProposal = proposalDetail?.proposal ?? selectedListProposal;
   const inspectedItems = proposalDetail?.items ?? [];
 
+  // If a deep-linked proposal is no longer pending_review, switch the table behind the sheet
+  // to 'all' so the inspected row is visible in context.
+  useEffect(() => {
+    if (
+      urlProposalId &&
+      proposalDetail?.proposal?.id === urlProposalId &&
+      proposalDetail.proposal.status !== 'pending_review' &&
+      queueFilter === 'pending_review'
+    ) {
+      setQueueFilter('all');
+    }
+  }, [urlProposalId, proposalDetail?.proposal?.id, proposalDetail?.proposal?.status, queueFilter]);
+
   const saveMutation = useMutation<EtchAutoHealSettings, Error, UpdateEtchAutoHealSettingsRequest>({
     mutationFn: (req) => api.parsersForge.updateAutoHealSettings(req),
     onSuccess: (updated) => {
@@ -256,8 +271,8 @@ export function EtchSettings() {
   const pivtUnavailableReason =
     settings?.pivt_unavailable_reason ||
     (!capabilities.melod
-      ? 'pivt AI is not enabled in this deployment.'
-      : 'Configure a pivt AI provider to enable automatic query migration.');
+      ? 'pivt is not enabled in this deployment.'
+      : 'Configure an AI provider for pivt to enable automatic query migration.');
 
   const pendingReviewCount =
     proposalsData?.pending_review_count ?? settings?.pending_review_count ?? 0;
@@ -409,31 +424,31 @@ export function EtchSettings() {
   if (isLoading && !settings) {
     return (
       <div className="flex items-center justify-center py-12">
-        <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+        <LoadingIcon variant="parse" className="w-5 h-5 text-muted-foreground" />
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="px-6 py-5">
-        <div className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-4 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
-          <div className="flex-1 min-w-0">
-            <div className="text-[12.5px] font-medium text-red-700 dark:text-red-400">
-              Failed to load nano/etch settings
-            </div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">{error.message}</div>
+      <div className="w-full px-6 pt-5 pb-6">
+        <Notice
+          tone="danger"
+          title="Failed to load nano/etch settings"
+          icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+          actions={
             <Button
               onClick={() => void refetch()}
               variant="outline"
               size="sm"
-              className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-700 dark:text-red-400"
+              className="h-8 text-[12px] px-2.5"
             >
               Try again
             </Button>
-          </div>
-        </div>
+          }
+        >
+          {error.message}
+        </Notice>
       </div>
     );
   }
@@ -444,43 +459,39 @@ export function EtchSettings() {
   const proposals = proposalsData?.proposals ?? [];
 
   return (
-    <div className="px-6 py-5 space-y-7 max-w-5xl">
+    <div className="w-full px-6 pt-5 pb-6 space-y-7">
       <SettingsPageHeader
         title="nano/etch Auto-Heal"
         description="Automatically synthesize OCSF 1.10.0 parsers for quarantined unknown sources and repair parsers when live schema drift or Base Event fallbacks spike."
       />
 
       {envLockedOff && (
-        <div
+        <Notice
           role="status"
+          tone="warning"
           data-testid="etch-env-override-banner"
-          className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px]"
+          icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
         >
-          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
-          <div className="text-foreground/90">
             Locked off by environment variable{' '}
             <code className="font-mono text-[11px]">NANO_ETCH_AUTO_HEAL_ENABLED=false</code>.
             Remove or change that setting in <code className="font-mono text-[11px]">.env</code> and
             restart <code className="font-mono text-[11px]">nano-jobs</code> to re-enable.
-          </div>
-        </div>
+        </Notice>
       )}
 
       {!ingestConfigured && (
-        <div
+        <Notice
           role="status"
+          tone="warning"
           data-testid="etch-no-ingest-banner"
-          className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px]"
+          icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
         >
-          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
-          <div className="text-foreground/90">
             No <code className="font-mono text-[11px]">nano/spool</code> ingest node is configured (
             <code className="font-mono text-[11px]">NANO_OCSF_INGEST_URL</code> is unset). Settings
             below are saved in PostgreSQL, but background drift/quarantine scans are skipped until a{' '}
             <code className="font-mono text-[11px]">nano/spool</code>{' '}
             <Term id="ingest-endpoint">ingest endpoint</Term> is attached.
-          </div>
-        </div>
+        </Notice>
       )}
 
       <SettingsGroup title="Autonomous parser healing">
@@ -552,7 +563,7 @@ export function EtchSettings() {
       </SettingsGroup>
 
       <SettingsGroup
-        title="Change Impact & pivt Auto-Migration"
+        title="Change impact and pivt auto-migration"
         description="Control what happens when automatic nano/etch drift repairs remove, rename, or re-type an OCSF field referenced by detections, hunts, dashboards, saved searches, or reports."
         testId="etch-impact-policy-group"
       >
@@ -560,9 +571,9 @@ export function EtchSettings() {
           <div className="border-b border-border/60 py-3 space-y-2.5">
             <div>
               <div className="text-[12.5px] font-medium text-foreground">
-                Breaking Change Policy
+                Breaking change policy
               </div>
-              <div className="mt-0.5 text-[11px] text-muted-foreground">
+              <div className="mt-0.5 text-[11.5px] text-muted-foreground">
                 Applies to automatic nano/etch drift repairs with breaking downstream field impact
                 (manual promote and repair are unaffected).
               </div>
@@ -578,7 +589,7 @@ export function EtchSettings() {
                 handleSelectPolicy(policy);
               }}
               disabled={!canEdit || envLockedOff || !enabled}
-              className="grid grid-cols-1 gap-2"
+              className="grid grid-cols-1 gap-1"
             >
               {IMPACT_POLICY_OPTIONS.map((option) => {
                 const optionBlockedByPivt = Boolean(option.requiresPivt && !pivtAvailable);
@@ -593,10 +604,10 @@ export function EtchSettings() {
                     htmlFor={radioId}
                     data-testid={`etch-policy-option-${option.value}`}
                     className={cn(
-                      'flex items-start gap-2.5 rounded border px-3 py-2.5 transition-colors',
+                      '-mx-2 flex items-start gap-2.5 rounded-md px-2 py-2 transition-colors',
                       isSelected
-                        ? 'border-primary/70 bg-primary/5'
-                        : 'border-border bg-card/40 hover:bg-accent/30',
+                        ? 'bg-muted'
+                        : 'hover:bg-card/50',
                       optionDisabled ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer',
                     )}
                   >
@@ -613,27 +624,21 @@ export function EtchSettings() {
                           {option.label}
                         </span>
                         {option.requiresPivt && (
-                          <span
+                          <StatusText
                             data-testid="etch-pivt-policy-status"
-                            className={cn(
-                              'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]',
-                              pivtAvailable
-                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                                : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
-                            )}
+                            tone={pivtAvailable ? 'success' : 'warning'}
                           >
-                            <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
                             {pivtAvailable ? 'pivt ready' : 'Unavailable'}
-                          </span>
+                          </StatusText>
                         )}
                       </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground leading-relaxed">
+                      <p className="mt-0.5 text-[11.5px] text-muted-foreground leading-relaxed">
                         {option.description}
                       </p>
                       {optionBlockedByPivt && (
                         <p
                           data-testid="etch-pivt-unavailable-reason"
-                          className="mt-1 font-mono text-[10.5px] text-amber-700 dark:text-amber-400"
+                          className="mt-1 text-[11.5px] text-warning"
                         >
                           {pivtUnavailableReason}
                         </p>
@@ -647,7 +652,7 @@ export function EtchSettings() {
 
           {showSurfaceCheckboxes && (
             <SettingsRow
-              label="Eligible Surfaces for Auto-Migration"
+              label="Eligible surfaces for auto-migration"
               hint="Choose which content surfaces pivt may automatically rewrite and validate. Unchecked surfaces fail closed to manual review."
               testId="etch-migrate-surfaces-row"
             >
@@ -685,52 +690,46 @@ export function EtchSettings() {
 
       {settings && (
         <SettingsGroup title="Live status">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 py-2 text-[12px]">
-            <div className="rounded border border-border bg-card/40 px-3 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                State
-              </div>
-              <div
+          <div className="flex flex-wrap gap-x-10 gap-y-3 py-3 text-[12px]">
+            <div>
+              <div className="text-[11.5px] text-muted-foreground">State</div>
+              <StatusText
                 data-testid="etch-effective-state"
-                className={`mt-0.5 font-mono text-[13px] font-semibold ${
+                tone={
                   settings.effective_enabled && ingestConfigured
-                    ? 'text-emerald-600 dark:text-emerald-400'
+                    ? 'success'
                     : settings.effective_enabled
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-muted-foreground'
-                }`}
+                      ? 'warning'
+                      : 'neutral'
+                }
+                className="mt-0.5 text-[12.5px]"
               >
                 {!settings.effective_enabled
                   ? 'Disabled'
                   : ingestConfigured
                     ? 'Active'
                     : 'Inactive (no nano/spool ingest)'}
-              </div>
+              </StatusText>
             </div>
-            <div className="rounded border border-border bg-card/40 px-3 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                Heals today (UTC)
-              </div>
-              <div className="mt-0.5 font-mono text-[13px] font-semibold tabular-nums text-foreground">
+            <div>
+              <div className="text-[11.5px] text-muted-foreground">Heals today (UTC)</div>
+              <div className="mt-0.5 text-[12.5px] font-medium tabular-nums text-foreground">
                 {settings.heals_today} / {settings.max_heals_per_day}
               </div>
             </div>
-            <div className="rounded border border-border bg-card/40 px-3 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                Last scan (UTC)
-              </div>
+            <div>
+              <div className="text-[11.5px] text-muted-foreground">Last scan (UTC)</div>
               <div
                 data-testid="etch-last-cycle-at"
-                className="mt-0.5 font-mono text-[11.5px] text-foreground truncate"
+                className={cn('mt-0.5 text-[12px] text-foreground', settings.last_cycle_at && 'font-mono')}
               >
                 {settings.last_cycle_at ? formatUTC(settings.last_cycle_at) : 'Pending first cycle'}
               </div>
             </div>
           </div>
           {settings.last_action && (
-            <div className="text-[11.5px] text-muted-foreground pb-2 flex items-center gap-1.5">
-              <Wrench className="w-3.5 h-3.5 text-primary shrink-0" />
-              <span>Last action: {settings.last_action}</span>
+            <div className="text-[11.5px] text-muted-foreground pb-2">
+              Last action: {settings.last_action}
             </div>
           )}
           <div className="pt-1 pb-2">
@@ -771,7 +770,7 @@ export function EtchSettings() {
       )}
 
       <SettingsGroup
-        title="Parser Change Proposals & Impact Queue"
+        title="Parser change proposals and impact queue"
         description="Inspect field-level parser diffs, validate downstream nPL query migrations, promote approved changes, or roll back promoted revisions."
         testId="etch-proposals-queue-group"
         actions={
@@ -781,7 +780,7 @@ export function EtchSettings() {
             variant="outline"
             disabled={proposalsFetching}
             onClick={() => void refetchProposals()}
-            className="h-7 px-2.5 text-[11px]"
+            className="h-8 px-2.5 text-[12px]"
           >
             <RefreshCw className={cn('w-3 h-3 mr-1.5', proposalsFetching && 'animate-spin')} />
             Refresh
@@ -806,10 +805,10 @@ export function EtchSettings() {
                   aria-pressed={active}
                   onClick={() => setQueueFilter(tab.key)}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                    'inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors',
                     active
-                      ? 'border-primary/70 bg-primary/10 text-foreground'
-                      : 'border-border bg-card/40 text-muted-foreground hover:bg-accent/40 hover:text-foreground',
+                      ? 'bg-muted text-foreground'
+                      : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
                   )}
                 >
                   <span>{tab.label}</span>
@@ -817,10 +816,8 @@ export function EtchSettings() {
                     <span
                       data-testid="etch-pending-review-count"
                       className={cn(
-                        'rounded px-1 py-0.25 font-mono text-[10px] tabular-nums',
-                        tab.badge > 0
-                          ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
-                          : 'bg-muted text-muted-foreground',
+                        'text-[11px] tabular-nums',
+                        tab.badge > 0 ? 'text-warning' : 'text-muted-foreground',
                       )}
                     >
                       {tab.badge}
@@ -832,30 +829,32 @@ export function EtchSettings() {
           </div>
 
           {proposalsLoading ? (
-            <div className="flex items-center justify-center gap-2 rounded border border-border bg-card/30 py-8 text-[11.5px] text-muted-foreground">
-              <LoadingIcon className="w-4 h-4" />
+            <div className="flex items-center justify-center gap-2 py-8 text-[11.5px] text-muted-foreground">
+              <LoadingIcon variant="parse" className="w-4 h-4" />
               <span>Loading parser change proposals…</span>
             </div>
           ) : proposalsError ? (
-            <div className="rounded border border-red-500/30 bg-red-500/10 px-3.5 py-3 flex items-center justify-between gap-2 text-[11.5px]">
-              <div className="flex items-center gap-2 text-red-700 dark:text-red-400">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>Failed to load proposals: {proposalsError.message}</span>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => void refetchProposals()}
-                className="h-7 text-[11px]"
-              >
-                Retry
-              </Button>
-            </div>
+            <Notice
+              tone="danger"
+              icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+              actions={
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void refetchProposals()}
+                  className="h-8 text-[12px]"
+                >
+                  Retry
+                </Button>
+              }
+            >
+              Failed to load proposals: {proposalsError.message}
+            </Notice>
           ) : proposals.length === 0 ? (
             <div
               data-testid="etch-proposals-empty"
-              className="rounded border border-border bg-card/30 px-4 py-6 text-center text-[11.5px] text-muted-foreground"
+              className="px-4 py-6 text-center text-[12px] text-muted-foreground"
             >
               {queueFilter === 'pending_review'
                 ? 'No parser change proposals awaiting review.'
@@ -864,10 +863,10 @@ export function EtchSettings() {
                   : 'No parser change proposals recorded yet.'}
             </div>
           ) : (
-            <div className="overflow-x-auto rounded border border-border bg-card/30">
+            <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-[12px]">
                 <thead>
-                  <tr className="border-b border-border bg-card/60 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+                  <tr className="border-b border-border text-[11.5px] text-muted-foreground">
                     <th className="px-3 py-2 font-medium">Parser / Log source</th>
                     <th className="px-2.5 py-2 font-medium">Trigger</th>
                     <th className="px-2.5 py-2 font-medium">Field diff</th>
@@ -887,24 +886,24 @@ export function EtchSettings() {
                         key={proposal.id}
                         data-testid={`etch-proposal-row-${proposal.id}`}
                         onClick={() => setSelectedProposalId(proposal.id)}
-                        className="cursor-pointer transition-colors hover:bg-accent/35"
+                        className="cursor-pointer transition-colors hover:bg-card/50"
                       >
                         <td className="px-3 py-2 align-middle">
                           <div className="font-mono text-[12px] font-medium text-foreground">
                             {proposal.parser_name}
                           </div>
-                          <div className="font-mono text-[10.5px] text-muted-foreground">
+                          <div className="font-mono text-[11px] text-muted-foreground">
                             {proposal.source_type}
                           </div>
                         </td>
-                        <td className="px-2.5 py-2 align-middle font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                        <td className="px-2.5 py-2 align-middle text-[11.5px] text-muted-foreground whitespace-nowrap">
                           {formatEtchProposalTrigger(proposal.trigger_kind)}
                         </td>
                         <td className="px-2.5 py-2 align-middle font-mono text-[11px] whitespace-nowrap">
                           <span
                             className={
                               diff.added_fields.length > 0
-                                ? 'text-emerald-600 dark:text-emerald-400'
+                                ? 'text-success'
                                 : 'text-muted-foreground'
                             }
                           >
@@ -914,7 +913,7 @@ export function EtchSettings() {
                           <span
                             className={
                               diff.removed_fields.length > 0
-                                ? 'text-red-600 dark:text-red-400'
+                                ? 'text-destructive'
                                 : 'text-muted-foreground'
                             }
                           >
@@ -924,7 +923,7 @@ export function EtchSettings() {
                           <span
                             className={
                               diff.moved_fields.length > 0
-                                ? 'text-amber-600 dark:text-amber-400'
+                                ? 'text-warning'
                                 : 'text-muted-foreground'
                             }
                           >
@@ -935,18 +934,17 @@ export function EtchSettings() {
                           <span
                             className={
                               proposal.breaking_count > 0
-                                ? 'text-red-600 dark:text-red-400 font-medium'
+                                ? 'text-destructive font-medium'
                                 : 'text-muted-foreground'
                             }
                           >
                             {proposal.breaking_count} breaking
                           </span>
-                          <span className="text-muted-foreground/60 mx-1">·</span>
                           <span
                             className={
                               proposal.beneficial_count > 0
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-muted-foreground'
+                                ? 'ml-3 text-success'
+                                : 'ml-3 text-muted-foreground'
                             }
                           >
                             {proposal.beneficial_count} unblocked
@@ -955,7 +953,7 @@ export function EtchSettings() {
                         <td className="px-2.5 py-2 align-middle">
                           <ProposalStatusBadge status={proposal.status} />
                         </td>
-                        <td className="px-2.5 py-2 align-middle font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
+                        <td className="px-2.5 py-2 align-middle font-mono text-[11px] text-muted-foreground whitespace-nowrap">
                           {formatUTCCompact(proposal.updated_at || proposal.created_at)}
                         </td>
                         <td className="px-3 py-2 align-middle text-right">
@@ -968,7 +966,7 @@ export function EtchSettings() {
                               e.stopPropagation();
                               setSelectedProposalId(proposal.id);
                             }}
-                            className="h-6 px-2 text-[11px]"
+                            className="h-7 px-2 text-[12px]"
                           >
                             <Eye className="w-3 h-3 mr-1" />
                             Inspect
@@ -987,7 +985,14 @@ export function EtchSettings() {
       <EtchProposalSheet
         open={selectedProposalId !== null}
         onOpenChange={(open) => {
-          if (!open) setSelectedProposalId(null);
+          if (!open) {
+            setSelectedProposalId(null);
+            if (searchParams.has('proposal')) {
+              const next = new URLSearchParams(searchParams);
+              next.delete('proposal');
+              setSearchParams(next, { replace: true });
+            }
+          }
         }}
         proposal={inspectedProposal}
         items={inspectedItems}

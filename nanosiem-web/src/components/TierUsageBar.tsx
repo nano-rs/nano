@@ -14,7 +14,7 @@ interface TierUsageBarProps {
  * Compact usage indicator showing current/max with a colored progress bar.
  * Only renders when a compatibility deployment limit is non-null.
  *
- * Colors: green (0-79%), yellow (80-94%), red (95-100%)
+ * Colors: success (0-79%), warning (80-94%), destructive (95-100%)
  */
 export function TierUsageBar({ label, current, limit, className }: TierUsageBarProps) {
   if (limit === null || limit === undefined) return null;
@@ -22,15 +22,15 @@ export function TierUsageBar({ label, current, limit, className }: TierUsageBarP
   const percent = Math.min(Math.round((current / limit) * 100), 100);
 
   const barColor = percent >= 95
-    ? 'bg-red-400 dark:bg-red-400'
+    ? 'bg-destructive'
     : percent >= 80
-    ? 'bg-yellow-400 dark:bg-yellow-400'
-    : 'bg-emerald-400 dark:bg-emerald-400';
+    ? 'bg-warning'
+    : 'bg-success';
 
   const textColor = percent >= 95
-    ? 'text-red-700 dark:text-red-400'
+    ? 'text-destructive'
     : percent >= 80
-    ? 'text-amber-700 dark:text-yellow-400'
+    ? 'text-warning'
     : 'text-muted-foreground/70';
 
   const tooltipText = percent >= 95
@@ -43,7 +43,7 @@ export function TierUsageBar({ label, current, limit, className }: TierUsageBarP
     <TooltipProvider>
       <Tooltip>
         <TooltipTrigger asChild>
-          <div className={cn('flex items-center gap-2 text-xs cursor-default', className)}>
+          <div className={cn('flex items-center gap-2 text-[11.5px] cursor-default', className)}>
             <span className={cn('tabular-nums whitespace-nowrap', textColor)}>
               {current} / {limit} {label}
             </span>

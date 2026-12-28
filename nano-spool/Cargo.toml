@@ -15,6 +15,7 @@ parquet = { version = "60.2.0", default-features = false, features = ["arrow", "
 
 # Native VRL compiler/runtime (matches nanosiem-core v2.0.36 for 100% parity with ../parsers/parsers-ocsf)
 vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
+convert_case = "0.12"
 
 # Compression & immutable filters
 zstd = "0.14"

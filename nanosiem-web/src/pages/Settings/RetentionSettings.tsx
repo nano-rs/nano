@@ -1,21 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
-import {
-  Database,
-  Calendar,
-  Archive,
-  Gauge,
-  Trash2,
-  Activity,
-  PauseCircle,
-  PlayCircle,
-  Clock,
-  AlertTriangle,
-  RefreshCw,
-} from 'lucide-react';
+import { PauseCircle, PlayCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import {
   api,
@@ -39,6 +27,9 @@ import { StatGrid, type StatCell } from '@/components/settings/StatGrid';
 import { StorageTieringPanel } from '@/enterprise/components/settings/StorageTieringPanel';
 import { Term } from '@/components/ui/term';
 import { DOCS_PAGES } from '@/lib/glossary/types';
+import { Notice } from '@/components/ui/notice';
+import { Stat, StatStrip } from '@/components/ui/stat-strip';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 
 const LEGACY_STORAGE_TABS = new Set(['nanostore', 'postgres', 'clickhouse']);
 
@@ -136,8 +127,7 @@ export function RetentionSettings() {
   });
 
   return (
-    <div className="h-full overflow-y-auto scrollbar-thin">
-      <div className="px-6 py-5 space-y-5">
+    <div className="w-full px-6 pt-5 pb-6 space-y-5">
         <SettingsPageHeader
           title="Storage & Retention"
           description="Where OCSF events are stored (nano/spool), how long they are kept, and optional cold storage."
@@ -148,24 +138,24 @@ export function RetentionSettings() {
           </div>
         ) : loadError && !overview ? (
           <div data-testid="storage-load-error">
-            <div className="rounded-md border border-red-500/30 bg-red-500/5 p-4 flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5 min-w-0">
-                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-[12.5px] font-medium text-foreground">Failed to load storage overview</p>
-                  <p className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed">{loadError}</p>
-                </div>
-              </div>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 text-[11.5px] shrink-0"
-                onClick={() => void loadOverview()}
-              >
-                <RefreshCw className="w-3.5 h-3.5 mr-1" />
-                Retry
-              </Button>
-            </div>
+            <Notice
+              tone="danger"
+              title="Failed to load storage overview"
+              icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+              actions={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-[12px] shrink-0"
+                  onClick={() => void loadOverview()}
+                >
+                  <RefreshCw className="w-3.5 h-3.5 mr-1" />
+                  Retry
+                </Button>
+              }
+            >
+              {loadError}
+            </Notice>
           </div>
         ) : (
           <div className="space-y-5">
@@ -191,7 +181,9 @@ export function RetentionSettings() {
                 }
               />
             )}
-            {overview?.disk_pressure && <DiskPressurePanel status={overview.disk_pressure} />}
+            {overview?.disk_pressure && (
+              <DiskPressurePanel status={overview.disk_pressure} showIngestion={!overview.ingestion} />
+            )}
 
             {overview?.clickhouse ? (
               <>
@@ -249,8 +241,6 @@ export function RetentionSettings() {
                 {/* Enterprise + licensed only: the open stub renders nothing (NAN-2356 gate). */}
                 {capabilities.storageTiering && <StorageTieringPanel />}
                 <HelperNote
-                  icon={Archive}
-                  iconColor="text-cyan-600 dark:text-cyan-400"
                   title="How retention works"
                   body={
                     <>
@@ -270,27 +260,22 @@ export function RetentionSettings() {
               </>
             ) : overview?.clickhouse_enabled ? (
               <HelperNote
-                icon={Database}
-                iconColor="text-amber-600 dark:text-yellow-400"
                 title="No log data yet"
                 body="No OCSF logs ingested yet."
               />
             ) : (
               <HelperNote
-                icon={Database}
-                iconColor="text-muted-foreground"
                 title="nano/spool not configured"
                 body="OCSF event storage is not enabled for this deployment."
               />
             )}
             {overview?.postgres && (
               <div
-                className="flex items-center justify-between gap-3 pt-4 border-t border-border/60 text-[12px]"
+                className="flex flex-wrap items-baseline gap-x-6 gap-y-1 pt-4 border-t border-border/60 text-[12px]"
                 data-testid="metadata-db-size"
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <Database className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                  <span className="font-medium text-foreground">
+                <div className="flex items-baseline gap-2 min-w-0">
+                  <span className="text-[12.5px] font-medium text-foreground">
                     <Term id="metadata-storage">Metadata</Term> database size
                   </span>
                   <span className="text-[11px] text-muted-foreground truncate">
@@ -305,30 +290,15 @@ export function RetentionSettings() {
             </div>
           </div>
         )}
-      </div>
     </div>
   );
 }
 
-
-function HelperNote({
-  icon: Icon,
-  iconColor,
-  title,
-  body,
-}: {
-  icon: ComponentType<{ className?: string }>;
-  iconColor: string;
-  title: string;
-  body: ReactNode;
-}) {
+function HelperNote({ title, body }: { title: string; body: ReactNode }) {
   return (
-    <div className="rounded-md border border-border bg-card/40 p-3 flex items-start gap-2.5">
-      <Icon className={`w-4 h-4 ${iconColor} mt-0.5 shrink-0`} />
-      <div className="min-w-0">
-        <p className="text-[12.5px] font-medium text-foreground">{title}</p>
-        <p className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed">{body}</p>
-      </div>
+    <div className="min-w-0">
+      <p className="text-[12.5px] font-medium text-foreground">{title}</p>
+      <p className="text-[12px] text-muted-foreground mt-0.5 leading-relaxed">{body}</p>
     </div>
   );
 }
@@ -417,7 +387,6 @@ export function RetentionPanel({
     <section className="space-y-2 pb-4 border-b border-border/60" aria-label="Event retention">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Clock className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium text-foreground">
               <Term id="event-retention">Event retention</Term>{' '}
@@ -425,10 +394,10 @@ export function RetentionPanel({
                 {current != null ? `${current} days` : 'unknown'}
               </span>
             </p>
-            <p className="font-mono text-[10.5px] text-muted-foreground mt-0.5 truncate">
+            <p className="text-[11.5px] text-muted-foreground mt-0.5 truncate first-letter:uppercase">
               {sourceLabel}
               {diskDays != null && current != null && diskDays < current
-                ? ` · disk holds ~${Math.floor(diskDays)} days at the current rate`
+                ? `, disk holds ~${Math.floor(diskDays)} days at the current rate`
                 : ''}
             </p>
           </div>
@@ -448,10 +417,10 @@ export function RetentionPanel({
               inputMode="numeric"
               value={value}
               onChange={(e) => setValue(e.target.value)}
-              className="h-7 w-20 font-mono text-[12px] tabular-nums"
+              className="h-8 w-20 font-mono text-[12px] tabular-nums"
             />
             <span className="text-[11.5px] text-muted-foreground">days</span>
-            <Button type="submit" size="sm" variant="outline" className="h-7 text-[11.5px]" disabled={!changed || busy}>
+            <Button type="submit" size="sm" variant="outline" className="h-8 text-[12px]" disabled={!changed || busy}>
               Save
             </Button>
           </form>
@@ -459,7 +428,7 @@ export function RetentionPanel({
       </div>
       {pendingDays != null && (
         <p
-          className="text-[11.5px] text-amber-600 dark:text-yellow-400 leading-relaxed"
+          className="text-[11.5px] text-warning leading-relaxed"
           data-testid="retention-pending-notice"
         >
           Pending engine apply: requested <span className="font-mono">{pendingDays} days</span> saved,
@@ -468,12 +437,12 @@ export function RetentionPanel({
         </p>
       )}
       {value.trim() !== '' && !valid && (
-        <p className="text-[11.5px] text-red-600 dark:text-red-400">
+        <p className="text-[11.5px] text-destructive">
           Enter a whole number of days, {MIN_RETENTION_DAYS}-{MAX_RETENTION_DAYS}.
         </p>
       )}
       {valid && parsed < SHORT_RETENTION_DAYS && (
-        <p className="text-[11.5px] text-amber-600 dark:text-yellow-400">
+        <p className="text-[11.5px] text-warning">
           Under {SHORT_RETENTION_DAYS} days leaves little history for investigations and detection tuning.
         </p>
       )}
@@ -515,7 +484,7 @@ function EventStoreStats({ stats }: { stats: ClickHouseStorageStats }) {
     },
     {
       label: 'Segments',
-      value: hasDetailedStats ? stats.parts_count.toLocaleString() : '—',
+      value: hasDetailedStats ? stats.parts_count.toLocaleString() : '-',
       sub: hasDetailedStats
         ? `${stats.partition_count.toLocaleString()} UTC ${stats.partition_count === 1 ? 'day' : 'days'}`
         : null,
@@ -542,16 +511,23 @@ export function formatStorageBytesBinary(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
-function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
+function DiskPressurePanel({
+  status,
+  showIngestion,
+}: {
+  status: DiskPressureStatus;
+  /** Only when the ingestion panel, which owns that fact, is not on the page. */
+  showIngestion: boolean;
+}) {
   const formatBytes = formatStorageBytesBinary;
 
   const usagePct = (status.usage_fraction * 100).toFixed(1);
 
-  const levelConfig: Record<string, { bg: string; text: string; border: string; bar: string; label: string }> = {
-    normal:    { bg: 'bg-emerald-500/10', text: 'text-emerald-600 dark:text-emerald-400', border: 'border-emerald-500/20', bar: 'bg-emerald-500', label: 'Normal' },
-    elevated:  { bg: 'bg-yellow-500/10',  text: 'text-amber-600 dark:text-yellow-400',    border: 'border-yellow-500/20',  bar: 'bg-yellow-500',  label: 'Elevated' },
-    critical:  { bg: 'bg-orange-500/10',  text: 'text-orange-600 dark:text-orange-400',   border: 'border-orange-500/20',  bar: 'bg-orange-500',  label: 'Critical' },
-    emergency: { bg: 'bg-red-500/10',     text: 'text-red-600 dark:text-red-400',         border: 'border-red-500/20',     bar: 'bg-red-500',     label: 'Emergency' },
+  const levelConfig: Record<string, { tone: StatusTone; bar: string; label: string }> = {
+    normal: { tone: 'success', bar: 'bg-success', label: 'Normal' },
+    elevated: { tone: 'warning', bar: 'bg-warning', label: 'Elevated' },
+    critical: { tone: 'warning', bar: 'bg-warning', label: 'Critical' },
+    emergency: { tone: 'danger', bar: 'bg-destructive', label: 'Emergency' },
   };
   const level = levelConfig[status.level] ?? levelConfig.normal;
   const clampPct = (fraction: number) => Math.max(0, Math.min(100, fraction * 100));
@@ -565,21 +541,14 @@ function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
   return (
     <section className="space-y-3 pb-4 border-b border-border/60">
       {/* Header row */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <Gauge className={`w-4 h-4 ${level.text} shrink-0`} />
-          <div className="min-w-0">
-            <p className="text-[12.5px] font-medium text-foreground"><Term id="disk-pressure">Disk pressure</Term></p>
-            <p className="font-mono text-[10.5px] text-muted-foreground mt-0.5">
-              {formatBytes(status.used_bytes)} of {formatBytes(status.total_bytes)} used ({usagePct}%)
-            </p>
-          </div>
+      <div className="min-w-0">
+        <div className="flex items-center gap-3">
+          <p className="text-[12.5px] font-medium text-foreground"><Term id="disk-pressure">Disk pressure</Term></p>
+          <StatusText tone={level.tone}>{level.label}</StatusText>
         </div>
-        <span
-          className={`font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border ${level.bg} ${level.text} ${level.border}`}
-        >
-          {level.label}
-        </span>
+        <p className="font-mono text-[11.5px] text-muted-foreground mt-0.5">
+          {formatBytes(status.used_bytes)} of {formatBytes(status.total_bytes)} used ({usagePct}%)
+        </p>
       </div>
 
       {/* Usage bar with accurately positioned watermark ticks + non-colliding legend (UI-025) */}
@@ -600,34 +569,32 @@ function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
           <div
             data-testid="disk-tick-high"
             title={`High watermark (${highLabel}%)`}
-            className="absolute top-0 h-2 w-px bg-amber-500/80"
+            className="absolute top-0 h-2 w-px bg-warning/80"
             style={{ left: `${highPos}%` }}
           />
           <div
             data-testid="disk-tick-critical"
             title={`Critical threshold (${criticalLabel}%)`}
-            className="absolute top-0 h-2 w-px bg-red-500/80"
+            className="absolute top-0 h-2 w-px bg-destructive/80"
             style={{ left: `${criticalPos}%` }}
           />
         </div>
         <div
-          className="flex items-center justify-between gap-2 mt-1.5 font-mono text-[10px] text-muted-foreground tabular-nums"
+          className="flex items-center justify-between gap-2 mt-1.5 font-mono text-[11px] text-muted-foreground tabular-nums"
           data-testid="disk-thresholds-legend"
         >
           <span>0%</span>
-          <span className="flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5">
+          <span className="flex flex-wrap items-center justify-end gap-x-4 gap-y-0.5">
             <span className="inline-flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-foreground/45" aria-hidden="true" />
               low {lowLabel}%
             </span>
-            <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+              <span className="w-1.5 h-1.5 rounded-full bg-warning" aria-hidden="true" />
               high {highLabel}%
             </span>
-            <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-red-500" aria-hidden="true" />
+              <span className="w-1.5 h-1.5 rounded-full bg-destructive" aria-hidden="true" />
               critical {criticalLabel}%
             </span>
           </span>
@@ -635,43 +602,28 @@ function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
       </div>
 
       {/* Stats row */}
-      <div className="grid grid-cols-3 gap-3">
-        {[
-          {
-            icon: Calendar,
-            label: 'Est. retention',
-            value:
-              status.estimated_retention_days != null
-                ? status.estimated_retention_days > 3650
-                  ? '10+ years'
-                  : status.estimated_retention_days > 365
+      <StatStrip>
+        <Stat
+          label="Est. retention"
+          value={
+            status.estimated_retention_days != null
+              ? status.estimated_retention_days > 3650
+                ? '10+ years'
+                : status.estimated_retention_days > 365
                   ? `${(status.estimated_retention_days / 365).toFixed(1)} years`
                   : `${status.estimated_retention_days.toFixed(0)} days`
-                : '—',
-          },
-          { icon: Trash2, label: 'Segments dropped', value: String(status.partitions_dropped) },
-          {
-            icon: Activity,
-            label: 'Ingestion',
-            value: status.ingestion_paused ? 'Paused' : 'Active',
-            valueColor: status.ingestion_paused
-              ? 'text-red-600 dark:text-red-400'
-              : 'text-emerald-600 dark:text-emerald-400',
-          },
-        ].map(({ icon: Icon, label, value, valueColor }) => (
-          <div key={label} className="flex items-center gap-1.5 min-w-0">
-            <Icon className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-            <div className="min-w-0">
-              <p className="font-mono text-[10px] text-muted-foreground uppercase tracking-[0.08em]">
-                {label}
-              </p>
-              <p className={`font-mono text-[12.5px] font-medium mt-0.5 truncate ${valueColor || 'text-foreground'}`}>
-                {value}
-              </p>
-            </div>
-          </div>
-        ))}
-      </div>
+              : '-'
+          }
+        />
+        <Stat label="Segments dropped" value={String(status.partitions_dropped)} />
+        {showIngestion && (
+          <Stat
+            label="Ingestion"
+            value={status.ingestion_paused ? 'Paused' : 'Active'}
+            valueClassName={status.ingestion_paused ? 'text-destructive' : undefined}
+          />
+        )}
+      </StatStrip>
     </section>
   );
 }
@@ -710,7 +662,7 @@ function IngestionPausePanel({
     status.source === 'manual'
       ? 'manual'
       : status.source === 'disk_pressure' || status.paused
-        ? 'automatic · disk pressure'
+        ? 'automatic (disk pressure)'
         : null;
   const guardLabel: Record<IngestionPauseStatus['clickhouse_guard'], string> = {
     applied: 'nano/spool refusing ingest writes',
@@ -722,23 +674,14 @@ function IngestionPausePanel({
     <section className="space-y-2 pb-4 border-b border-border/60">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Activity
-            className={`w-4 h-4 shrink-0 ${
-              status.paused ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'
-            }`}
-          />
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium text-foreground">
               Ingestion{' '}
-              <span
-                className={`font-mono ${
-                  status.paused ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'
-                }`}
-              >
+              <StatusText tone={status.paused ? 'danger' : 'success'} className="ml-2">
                 {status.paused ? 'Paused' : 'Active'}
-              </span>
+              </StatusText>
             </p>
-            <p className="font-mono text-[10.5px] text-muted-foreground mt-0.5 truncate">
+            <p className="text-[11.5px] text-muted-foreground mt-0.5 truncate first-letter:uppercase">
               {status.paused
                 ? [
                     sourceLabel,
@@ -746,8 +689,8 @@ function IngestionPausePanel({
                     guardLabel[status.clickhouse_guard],
                   ]
                     .filter(Boolean)
-                    .join(' · ')
-                : `auto-pause at emergency disk level: ${status.auto_pause_enabled ? 'on' : 'off'} · ${guardLabel[status.clickhouse_guard]}`}
+                    .join(', ')
+                : `auto-pause at emergency disk level: ${status.auto_pause_enabled ? 'on' : 'off'}, ${guardLabel[status.clickhouse_guard]}`}
             </p>
             {status.paused && status.reason && (
               <p className="text-[11.5px] text-muted-foreground mt-0.5 truncate">{status.reason}</p>
@@ -758,7 +701,7 @@ function IngestionPausePanel({
           <Button
             size="sm"
             variant="outline"
-            className="h-7 text-[11.5px] shrink-0"
+            className="h-8 text-[12px] shrink-0"
             disabled={busy}
             onClick={() => setConfirm('resume')}
           >
@@ -769,7 +712,7 @@ function IngestionPausePanel({
           <Button
             size="sm"
             variant="outline"
-            className="h-7 text-[11.5px] shrink-0"
+            className="h-8 text-[12px] shrink-0"
             disabled={busy}
             onClick={() => setConfirm('pause')}
           >

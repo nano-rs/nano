@@ -21,14 +21,15 @@ use nano_spool::ingest::pipeline_control::{
 };
 use nano_spool::ingest::registry::is_privileged_internal_source_type;
 use nanosiem_core::auth::ScopeSet;
-use nanosiem_core::log_sources::connect::source_route_key;
-use nanosiem_core::log_sources::deploy_jobs::{DeployPhase, DeployProgress};
-use nanosiem_core::log_sources::{
+use nanosiem_parsers::log_sources::connect::source_route_key;
+use nanosiem_parsers::log_sources::health_series::source_route_keys;
+use nanosiem_parsers::log_sources::deploy_jobs::{DeployPhase, DeployProgress};
+use nanosiem_parsers::log_sources::{
     DeploymentAction, DeploymentResult, LogSource, LogSourceRepositoryError, LogSourceService,
     LogSourceServiceError, LogSourceVersion, NanostorePipelineBatchLockGuard,
     NanostorePipelineLockGuard, FORGED_VERSION_CHANGE_REASON,
 };
-use nanosiem_core::parsers::pipe;
+use nanosiem_parsers::parsers::pipe;
 use nanosiem_core::typeid;
 use nanosiem_core::vector_naming::safe_name;
 use serde::{Deserialize, Serialize};
@@ -1453,7 +1454,7 @@ async fn publish_nanostore_pipeline_locked(
     if let Some(expected) = expected_updated_at {
         if source.updated_at != expected {
             return Err(LogSourceServiceError::RepositoryError(
-                nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(id),
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::StaleVersion(id),
             )
             .into());
         }
@@ -1558,7 +1559,7 @@ async fn publish_nanostore_pipeline_locked(
     }
 }
 
-/// Mirror `nanosiem_core::log_sources::service::ocsf_attestation::source_parser_sha256` so
+/// Mirror `nanosiem_parsers::log_sources::service::ocsf_attestation::source_parser_sha256` so
 /// `deploy_nanostore_pipeline_locked` can verify the exact attested parser generation under the
 /// deployment lock before compiling or fanning out (`P1-07`).
 fn compute_source_parser_sha256(source: &LogSource) -> String {
@@ -1573,7 +1574,7 @@ fn compute_source_parser_sha256(source: &LogSource) -> String {
     hash_part(&mut digest, b"nano.log-source.ocsf-parser-attestation.v1");
     hash_part(
         &mut digest,
-        nanosiem_core::parsers::ocsf_validation_version().as_bytes(),
+        nanosiem_parsers::parsers::ocsf_validation_version().as_bytes(),
     );
     hash_part(&mut digest, source.parser_vrl.as_bytes());
     hash_part(&mut digest, &[u8::from(source.extension_enabled)]);
@@ -1651,7 +1652,7 @@ async fn deploy_nanostore_pipeline_locked(
             && source.updated_at != expected
         {
             return Err(LogSourceServiceError::RepositoryError(
-                nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(id),
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::StaleVersion(id),
             )
             .into());
         }
@@ -1659,7 +1660,7 @@ async fn deploy_nanostore_pipeline_locked(
     if let Some(expected_sha) = expected_parser_sha256 {
         if compute_source_parser_sha256(&source) != expected_sha {
             return Err(LogSourceServiceError::RepositoryError(
-                nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(id),
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::StaleVersion(id),
             )
             .into());
         }
@@ -2644,6 +2645,263 @@ pub(crate) async fn reconcile_pg_nanostore_pipelines_to_ingest(
     .await
 }
 
+/// Best-effort wrapper around [`reconcile_pg_nanostore_pipelines_to_ingest`] used after Etch
+/// forged parser promotion so stale `.pipelines/` entries are removed from PostgreSQL
+/// `nanostore_control_state.pipelines` too, logging warnings explicitly instead of swallowing
+/// reconciliation errors (`NAN-6222`).
+pub(crate) async fn reconcile_pg_nanostore_pipelines_best_effort(
+    pool: &sqlx::PgPool,
+    service: &LogSourceService,
+    context: &str,
+) {
+    if let Err(err) = reconcile_pg_nanostore_pipelines_to_ingest(pool, service).await {
+        tracing::warn!(
+            context = %context,
+            error = %format!("{err:#}"),
+            "failed reconciling NanoStore .pipelines/ control state after forged parser promotion (non-fatal)"
+        );
+    }
+}
+
+fn normalize_pipeline_match_slug(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.strip_suffix("_ocsf").unwrap_or(&trimmed);
+    let mut out = String::with_capacity(base.len());
+    let mut prev_us = false;
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
+/// Eliminate `.pipelines/` shadowing on `nano-spool` nodes after an `ocsf-forge` (`auto_parsers/`)
+/// parser is promoted (`NAN-6222`).
+///
+/// Because `nano-spool`'s `ParserRegistry` gives `.pipelines/` highest precedence over
+/// `auto_parsers/`, any stale `.pipelines/<tenant>/<route>.json` override (from an earlier manual
+/// deploy or generated-library VRL) would shadow the freshly promoted Etch parser forever.
+///
+/// - If the linked `LogSource` is in Manual mode (`!auto_heal_enabled`) with a non-forged active
+///   version, leaves its `.pipelines/` entry strictly untouched.
+/// - If the linked `LogSource` (evaluated from `active_version` snapshot per P1-7, NEVER
+///   unpublished working-copy edits) carries an enabled `extension_vrl` or a `# nano-pipe-v2`
+///   visual plan, re-syncs the `.pipelines/` entry using that active snapshot so PII redaction /
+///   pipe plans are never dropped.
+/// - Otherwise deletes every `.pipelines/` entry in `tenant_id` whose `log_source_id`, pipeline
+///   `name`, or any `match_values` overlaps the promoted parser / `LogSource`, NEVER deleting a
+///   pipeline owned by a different `log_source_id` (or any owned pipeline when `log_source` is
+///   `None` / uninspected).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn clear_shadowing_nanostore_pipelines_for_forged_parser(
+    ingest_base_urls: &[String],
+    tenant_id: &str,
+    internal_token: Option<&str>,
+    log_source: Option<&LogSource>,
+    active_version: Option<&LogSourceVersion>,
+    promoted_source_type: &str,
+    source_hint: Option<&str>,
+    parser_name: &str,
+) -> usize {
+    let nodes = dedupe_urls(ingest_base_urls);
+    if nodes.is_empty() {
+        return 0;
+    }
+
+    if let Some(ls) = log_source {
+        // P1-3: Manual mode with a non-forged active version (or unversioned custom VRL) must
+        // NEVER have its `.pipelines/` override deleted by an Etch promotion/repair.
+        if !ls.auto_heal_enabled
+            && active_version.is_none_or(|v| v.change_reason != FORGED_VERSION_CHANGE_REASON)
+        {
+            return 0;
+        }
+        // P1-7 invariant: evaluate extension / `# nano-pipe-v2` strictly from the active
+        // `log_source_versions` snapshot when available, NEVER the unversioned working copy!
+        let (effective_vrl, effective_ext_enabled, effective_ext_vrl) = match active_version {
+            Some(ver) => (
+                ver.parser_vrl.as_str(),
+                ver.extension_enabled,
+                ver.extension_vrl.as_deref(),
+            ),
+            None => (
+                ls.parser_vrl.as_str(),
+                ls.extension_enabled,
+                ls.extension_vrl.as_deref(),
+            ),
+        };
+        let has_extension =
+            effective_ext_enabled && effective_ext_vrl.is_some_and(|e| !e.trim().is_empty());
+        let is_pipe_plan = effective_vrl.starts_with(pipe::HEADER);
+        if ls.enabled && ls.kind == "log" && (has_extension || is_pipe_plan) {
+            let identity = resolve_pipeline_identity(ls);
+            let log_source_tid = typeid::encode(typeid::log_source::PREFIX, &ls.id);
+            let ext_vrl = has_extension.then_some(effective_ext_vrl).flatten();
+            match compile_source_to_nanostore_vrl_async(
+                effective_vrl.to_string(),
+                has_extension,
+                ext_vrl.map(str::to_owned),
+            )
+            .await
+            {
+                Ok(compiled_vrl) => {
+                    let req = PipelinePromoteRequest {
+                        tenant_id: tenant_id.to_string(),
+                        name: identity.name.clone(),
+                        match_values: identity.match_values,
+                        vrl_source: compiled_vrl,
+                        ocsf_version: Some("1.10.0".to_string()),
+                        revision: active_version.map(|v| v.version_number as i64),
+                        log_source_id: Some(log_source_tid),
+                        force: true,
+                    };
+                    let outcome =
+                        fanout_promote_pipeline_to_ingest(&nodes, &req, internal_token).await;
+                    if !outcome.failed_nodes.is_empty() {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            pipeline = %identity.name,
+                            failed_nodes = outcome.failed_nodes.len(),
+                            "Re-syncing extension-backed .pipelines/ override after forge promote had node failures"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        pipeline = %identity.name,
+                        error = %format!("{err:#}"),
+                        "Failed compiling extension-backed active_version while preserving .pipelines/ override"
+                    );
+                }
+            }
+            return 0;
+        }
+    }
+
+    let status_by_node = fanout_fetch_pipeline_status(&nodes, tenant_id, internal_token).await;
+    if status_by_node.is_empty() {
+        return 0;
+    }
+
+    let log_source_tid = log_source.map(|ls| typeid::encode(typeid::log_source::PREFIX, &ls.id));
+    let mut exact_keys: HashSet<String> = HashSet::new();
+    let mut slug_keys: HashSet<String> = HashSet::new();
+    let mut add_key = |raw: &str| {
+        let lc = raw.trim().to_ascii_lowercase();
+        if lc.is_empty() || GENERIC_TRANSPORT_NAMES.contains(&lc.as_str()) {
+            return;
+        }
+        exact_keys.insert(lc.clone());
+        if let Some(stripped) = lc.strip_suffix("_ocsf") {
+            if !stripped.is_empty() {
+                exact_keys.insert(stripped.to_string());
+            }
+        }
+        let slug = normalize_pipeline_match_slug(&lc);
+        if !slug.is_empty() && !GENERIC_TRANSPORT_NAMES.contains(&slug.as_str()) {
+            slug_keys.insert(slug);
+        }
+    };
+
+    add_key(promoted_source_type);
+    add_key(parser_name);
+    if let Some(hint) = source_hint {
+        add_key(hint);
+    }
+    if let Some(ls) = log_source {
+        add_key(&ls.name);
+        add_key(&safe_name(&ls.name));
+        add_key(&ls.source_type);
+        add_key(&source_route_key(ls));
+        let identity = resolve_pipeline_identity(ls);
+        add_key(&identity.name);
+        for mv in &identity.match_values {
+            add_key(mv);
+        }
+        if let Some(mvs) = ls.match_values.as_deref() {
+            for mv in mvs {
+                add_key(mv);
+            }
+        }
+        for rk in source_route_keys(ls) {
+            add_key(&rk);
+        }
+    }
+
+    let mut to_delete: Vec<String> = Vec::new();
+    let mut seen_delete: HashSet<String> = HashSet::new();
+    for items in status_by_node.values() {
+        for item in items {
+            if item.tenant_id != tenant_id {
+                continue;
+            }
+            // P1-3: Fail closed on ownership!
+            // - If we have a linked `LogSource`, NEVER delete a pipeline owned by a DIFFERENT
+            //   `log_source_id` even if match_values overlap.
+            // - If `log_source` is `None` (uninspected), NEVER delete a pipeline that carries ANY
+            //   `log_source_id` because it may belong to an extension-backed, `# nano-pipe-v2`,
+            //   or Manual-mode `LogSource`.
+            match (&log_source_tid, item.log_source_id.as_deref()) {
+                (Some(expected_tid), Some(owner_tid)) if owner_tid != expected_tid => {
+                    continue;
+                }
+                (None, Some(_)) => {
+                    continue;
+                }
+                _ => {}
+            }
+            let by_id = log_source_tid
+                .as_deref()
+                .is_some_and(|tid| item.log_source_id.as_deref() == Some(tid));
+            let name_lc = item.name.trim().to_ascii_lowercase();
+            let name_slug = normalize_pipeline_match_slug(&name_lc);
+            let by_name = exact_keys.contains(&name_lc)
+                || (!name_slug.is_empty() && slug_keys.contains(&name_slug));
+            let by_match_val = item.match_values.iter().any(|mv| {
+                let mv_lc = mv.trim().to_ascii_lowercase();
+                let mv_slug = normalize_pipeline_match_slug(&mv_lc);
+                exact_keys.contains(&mv_lc)
+                    || (!mv_slug.is_empty() && slug_keys.contains(&mv_slug))
+            });
+            if (by_id || by_name || by_match_val) && seen_delete.insert(item.name.clone()) {
+                to_delete.push(item.name.clone());
+            }
+        }
+    }
+
+    let mut cleared = 0usize;
+    for name in to_delete {
+        let outcome =
+            fanout_delete_pipeline_from_ingest(&nodes, tenant_id, &name, None, internal_token)
+                .await;
+        if !outcome.synced_nodes.is_empty() || outcome.failed_nodes.is_empty() {
+            cleared += 1;
+            tracing::info!(
+                tenant_id = %tenant_id,
+                pipeline = %name,
+                parser_name = %parser_name,
+                deleted_nodes = outcome.synced_nodes.len(),
+                "Cleared shadowing .pipelines/ override after ocsf-forge parser promotion (NAN-6222)"
+            );
+        } else {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                pipeline = %name,
+                parser_name = %parser_name,
+                failed_nodes = outcome.failed_nodes.len(),
+                "Failed clearing shadowing .pipelines/ override on one or more ingest nodes"
+            );
+        }
+    }
+    cleared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2654,9 +2912,9 @@ mod tests {
     use nano_spool::ingest::registry::{compile_vrl, HotSwapParserMetadata, ParserRegistry};
     use nano_spool::ingest::server::{serve_with_config, IngestServerConfig, IngestSink};
     use nano_spool::types::OcsfRecord;
-    use nanosiem_core::log_sources::deploy_jobs::NoProgress;
-    use nanosiem_core::log_sources::LogSourceRepositoryError;
-    use nanosiem_core::parsers::pipe::{Plan, Step};
+    use nanosiem_parsers::log_sources::deploy_jobs::NoProgress;
+    use nanosiem_parsers::log_sources::LogSourceRepositoryError;
+    use nanosiem_parsers::parsers::pipe::{Plan, Step};
     use serde_json::{json, Map, Value as JsonValue};
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2726,7 +2984,9 @@ parsed = parse_json!(.message)
             validation_error: None,
             deployed: false,
             deployed_at: None,
+            first_deployed_at: None,
             enabled: false,
+            auto_heal_enabled: true,
             lifecycle_status: "draft".to_string(),
             stale_alert_enabled: false,
             stale_threshold_minutes: 60,
@@ -2742,6 +3002,7 @@ parsed = parse_json!(.message)
             source_parser_linked: false,
             created_at: now,
             updated_at: now,
+            pipeline_updated_at: None,
         }
     }
 
@@ -5051,5 +5312,236 @@ parsed = parse_json!(.message)
         assert_eq!(promote_calls.load(Ordering::SeqCst), 1);
 
         h.abort();
+    }
+
+    #[tokio::test]
+    async fn nan6222_clear_shadowing_pipelines_removes_stale_override_on_forged_promote() {
+        let (node, _reg, _captured, _dir) = spawn_real_ingest_node().await;
+        let url = node.base_url();
+
+        // 1. Deploy a stale `.pipelines/` override for `gcp_logging` matching `gcp-logging` + `gcp_logging`.
+        let mut ls = make_log_source(
+            "gcp_logging",
+            "routed",
+            Some(vec!["gcp_logging".to_string(), "gcp-logging".to_string()]),
+            "# Deterministically compiled by etch from OcsfParserIr:\n. = { \"class_uid\": 0, \"time\": 1 }",
+        );
+        ls.enabled = true;
+        ls.deployed = true;
+        let ls_tid = typeid::encode(typeid::log_source::PREFIX, &ls.id);
+        let stale_req = PipelinePromoteRequest {
+            tenant_id: "default".to_string(),
+            name: "gcp_logging".to_string(),
+            match_values: vec!["gcp_logging".to_string(), "gcp-logging".to_string()],
+            vrl_source: ". = { \"class_uid\": 0, \"category_uid\": 0, \"activity_id\": 0, \"time\": 1700000000000, \"metadata\": { \"version\": \"1.10.0\" } }".to_string(),
+            ocsf_version: Some("1.10.0".to_string()),
+            revision: Some(1),
+            log_source_id: Some(ls_tid.clone()),
+            force: true,
+        };
+        let promoted = fanout_promote_pipeline_to_ingest(
+            std::slice::from_ref(&url),
+            &stale_req,
+            Some(TEST_TOKEN),
+        )
+        .await;
+        assert_eq!(promoted.synced_nodes.len(), 1);
+
+        // Also deploy an unrelated pipeline (`unrelated_custom`) that MUST remain untouched.
+        let keep_req = PipelinePromoteRequest {
+            tenant_id: "default".to_string(),
+            name: "unrelated_custom".to_string(),
+            match_values: vec!["unrelated_custom".to_string()],
+            vrl_source: ". = { \"class_uid\": 4001, \"category_uid\": 4, \"activity_id\": 1, \"time\": 1700000000000, \"metadata\": { \"version\": \"1.10.0\" } }".to_string(),
+            ocsf_version: Some("1.10.0".to_string()),
+            revision: Some(1),
+            log_source_id: None,
+            force: true,
+        };
+        let kept = fanout_promote_pipeline_to_ingest(
+            std::slice::from_ref(&url),
+            &keep_req,
+            Some(TEST_TOKEN),
+        )
+        .await;
+        assert_eq!(kept.synced_nodes.len(), 1);
+
+        // 2. Promote forged `gcp_logging_ocsf` -> clear shadowing `.pipelines/` override!
+        let cleared = clear_shadowing_nanostore_pipelines_for_forged_parser(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+            Some(&ls),
+            None,
+            "gcp_logging",
+            Some("gcp_logging"),
+            "gcp_logging_ocsf",
+        )
+        .await;
+        assert_eq!(cleared, 1, "stale gcp_logging .pipelines/ override must be cleared");
+
+        let status = fanout_fetch_pipeline_status(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+        )
+        .await;
+        let remaining: Vec<&str> = status
+            .get(&url)
+            .map(|v| v.iter().map(|i| i.name.as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            !remaining.contains(&"gcp_logging"),
+            "shadowing gcp_logging pipeline must be gone; remaining={remaining:?}"
+        );
+        assert!(
+            remaining.contains(&"unrelated_custom"),
+            "unrelated pipeline must remain live; remaining={remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan6222_fable_r1_p1_clear_shadowing_safety_guards_extension_ownership_and_manual_mode() {
+        let (node, _reg, _captured, _dir) = spawn_real_ingest_node().await;
+        let url = node.base_url();
+
+        // A. Active extension_vrl compiles strictly from `active_version` (P1-7), NEVER from
+        //    unpublished working-copy edits on `ls.parser_vrl`, and preserves the pipeline!
+        let mut ext_ls = make_log_source(
+            "pii_feed",
+            "routed",
+            Some(vec!["pii_feed".to_string()]),
+            // Unpublished broken working copy that MUST NOT be compiled!
+            "this is invalid unpublished working copy syntax {{{",
+        );
+        ext_ls.enabled = true;
+        ext_ls.deployed = true;
+        ext_ls.auto_heal_enabled = true;
+        ext_ls.extension_enabled = false;
+        let mut active_ext_ver = make_active_version(&ext_ls, 3, FORGED_VERSION_CHANGE_REASON);
+        active_ext_ver.parser_vrl =
+            ". = { \"class_uid\": 6003, \"category_uid\": 6, \"activity_id\": 1, \"time\": 1700000000000, \"metadata\": { \"version\": \"1.10.0\" } }".to_string();
+        active_ext_ver.extension_enabled = true;
+        active_ext_ver.extension_vrl = Some(".unmapped = { \"redacted\": true }".to_string());
+
+        let cleared_ext = clear_shadowing_nanostore_pipelines_for_forged_parser(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+            Some(&ext_ls),
+            Some(&active_ext_ver),
+            "pii_feed",
+            Some("pii_feed"),
+            "pii_feed_ocsf",
+        )
+        .await;
+        assert_eq!(cleared_ext, 0, "extension-backed source must re-sync, not delete");
+        let st_after_ext = fanout_fetch_pipeline_status(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+        )
+        .await;
+        let ext_item = st_after_ext
+            .get(&url)
+            .and_then(|items| items.iter().find(|i| i.name == "pii_feed"))
+            .expect("extension-backed pipeline must be re-synced from active_version");
+        assert_eq!(ext_item.revision, Some(3));
+
+        // B. Cross-source ownership protection + uninspected `log_source: None` fail-closed:
+        //    Deploy a pipeline owned by `owner_ls` with overlapping match_values `shared_alias`.
+        let owner_ls = make_log_source(
+            "owner_src",
+            "routed",
+            Some(vec!["shared_alias".to_string()]),
+            ". = { \"class_uid\": 4002, \"time\": 1700000000000 }",
+        );
+        let owner_tid = typeid::encode(typeid::log_source::PREFIX, &owner_ls.id);
+        let promote_owned = PipelinePromoteRequest {
+            tenant_id: "default".to_string(),
+            name: "owner_src".to_string(),
+            match_values: vec!["shared_alias".to_string()],
+            vrl_source: ". = { \"class_uid\": 4002, \"category_uid\": 4, \"activity_id\": 1, \"time\": 1700000000000, \"metadata\": { \"version\": \"1.10.0\" } }".to_string(),
+            ocsf_version: Some("1.10.0".to_string()),
+            revision: Some(1),
+            log_source_id: Some(owner_tid.clone()),
+            force: true,
+        };
+        assert_eq!(
+            fanout_promote_pipeline_to_ingest(std::slice::from_ref(&url), &promote_owned, Some(TEST_TOKEN))
+                .await
+                .synced_nodes
+                .len(),
+            1
+        );
+
+        // Calling with a DIFFERENT LogSource MUST NOT delete `owner_src` even with matching alias!
+        let mut other_ls = make_log_source(
+            "other_src",
+            "routed",
+            Some(vec!["shared_alias".to_string()]),
+            ". = .",
+        );
+        other_ls.enabled = true;
+        other_ls.deployed = true;
+        other_ls.auto_heal_enabled = true;
+        let cleared_other = clear_shadowing_nanostore_pipelines_for_forged_parser(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+            Some(&other_ls),
+            None,
+            "shared_alias",
+            Some("shared_alias"),
+            "shared_alias_ocsf",
+        )
+        .await;
+        assert_eq!(cleared_other, 0, "must never delete pipeline owned by a different log_source_id");
+
+        // Calling with `log_source: None` (uninspected) MUST fail closed and NOT delete owned pipeline!
+        let cleared_uninspected = clear_shadowing_nanostore_pipelines_for_forged_parser(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+            None,
+            None,
+            "shared_alias",
+            Some("shared_alias"),
+            "owner_src_ocsf",
+        )
+        .await;
+        assert_eq!(cleared_uninspected, 0, "log_source=None must never delete an owned pipeline");
+
+        // C. Manual mode (`auto_heal_enabled = false`) with custom VRL MUST NOT be deleted!
+        let mut manual_ls = owner_ls.clone();
+        manual_ls.enabled = true;
+        manual_ls.deployed = true;
+        manual_ls.auto_heal_enabled = false;
+        let manual_ver = make_active_version(&manual_ls, 2, "publish");
+        let cleared_manual = clear_shadowing_nanostore_pipelines_for_forged_parser(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+            Some(&manual_ls),
+            Some(&manual_ver),
+            "shared_alias",
+            Some("shared_alias"),
+            "owner_src_ocsf",
+        )
+        .await;
+        assert_eq!(cleared_manual, 0, "manual-mode custom VRL pipeline must never be deleted");
+
+        let st_final = fanout_fetch_pipeline_status(
+            std::slice::from_ref(&url),
+            "default",
+            Some(TEST_TOKEN),
+        )
+        .await;
+        let names: Vec<&str> = st_final
+            .get(&url)
+            .map(|v| v.iter().map(|i| i.name.as_str()).collect())
+            .unwrap_or_default();
+        assert!(names.contains(&"pii_feed"));
+        assert!(names.contains(&"owner_src"));
     }
 }

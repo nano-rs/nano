@@ -58,4 +58,85 @@ describe('copyText', () => {
     await expect(copyText('http-lan-snippet')).resolves.toBe(true);
     expect(execSpy).toHaveBeenCalledWith('copy');
   });
+
+  it.each(['dialog', 'alertdialog', 'menu'])('keeps the fallback inside an open %s, which traps focus', async (role) => {
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    const host = document.createElement('div');
+    host.setAttribute('role', role);
+    const button = document.createElement('button');
+    host.appendChild(button);
+    document.body.appendChild(host);
+    button.focus();
+    let copiedFrom: Element | null = null;
+    document.execCommand = vi.fn(() => {
+      copiedFrom = document.activeElement;
+      return host.contains(copiedFrom);
+    });
+
+    await expect(copyText('secret')).resolves.toBe(true);
+    expect((copiedFrom as HTMLTextAreaElement | null)?.value).toBe('secret');
+    expect(document.activeElement).toBe(button);
+    host.remove();
+  });
+
+  it('mounts the fallback textarea inside an open dialog when activeElement is document.body', async () => {
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('data-state', 'open');
+    document.body.appendChild(dialog);
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    expect(document.activeElement).toBe(document.body);
+
+    let copiedFrom: Element | null = null;
+    let parentDuringCopy: Element | null = null;
+    document.execCommand = vi.fn(() => {
+      copiedFrom = document.activeElement;
+      parentDuringCopy = copiedFrom?.parentElement ?? null;
+      return dialog.contains(copiedFrom);
+    });
+
+    try {
+      await expect(copyText('dialog-secret')).resolves.toBe(true);
+      expect((copiedFrom as HTMLTextAreaElement | null)?.tagName).toBe('TEXTAREA');
+      expect((copiedFrom as HTMLTextAreaElement | null)?.value).toBe('dialog-secret');
+      expect(parentDuringCopy).toBe(dialog);
+    } finally {
+      dialog.remove();
+    }
+  });
+
+  it('prefers the topmost open overlay and ignores closed overlays when activeElement is document.body', async () => {
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    const baseDialog = document.createElement('div');
+    baseDialog.setAttribute('role', 'dialog');
+    baseDialog.setAttribute('data-state', 'open');
+    const topAlert = document.createElement('div');
+    topAlert.setAttribute('role', 'alertdialog');
+    topAlert.setAttribute('data-state', 'open');
+    const closedMenu = document.createElement('div');
+    closedMenu.setAttribute('role', 'menu');
+    closedMenu.setAttribute('data-state', 'closed');
+    document.body.append(baseDialog, topAlert, closedMenu);
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    expect(document.activeElement).toBe(document.body);
+
+    let parentDuringCopy: Element | null = null;
+    document.execCommand = vi.fn(() => {
+      parentDuringCopy = document.activeElement?.parentElement ?? null;
+      return topAlert.contains(document.activeElement);
+    });
+
+    try {
+      await expect(copyText('topmost-secret')).resolves.toBe(true);
+      expect(parentDuringCopy).toBe(topAlert);
+    } finally {
+      baseDialog.remove();
+      topAlert.remove();
+      closedMenu.remove();
+    }
+  });
 });

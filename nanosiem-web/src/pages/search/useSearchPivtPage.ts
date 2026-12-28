@@ -29,6 +29,8 @@ export interface SearchPivtState {
   topFields: Array<{ field: string; distinct?: number }>;
   /** A few rows from the page, already on screen. */
   sampleRows: Array<Record<string, unknown>>;
+  /** Currently selected event row in Search results (NAN-6162). */
+  selectedEvent?: { id: string; timestamp?: string; fields?: Record<string, unknown> } | null;
   /** Run `query` here as nPL (the page's own run path). */
   runQuery: (query: string) => void;
   /** The time range to store on a saved search. */
@@ -154,8 +156,14 @@ export function useSearchPivtPage(s: SearchPivtState): void {
             { label: 'window', value: s.timeLabel },
             { label: 'results', value: s.total > 0 ? `${s.total.toLocaleString()} events` : 'no matches' },
             ...(s.executionTimeMs !== null ? [{ label: 'took', value: `${s.executionTimeMs} ms` }] : []),
+            ...(s.selectedEvent
+              ? [{ label: 'event', value: s.selectedEvent.timestamp ?? s.selectedEvent.id }]
+              : []),
           ]
         : [{ label: 'viewing', value: 'search console' }],
+      selection: s.selectedEvent
+        ? { kind: 'event', ids: [s.selectedEvent.id] }
+        : undefined,
       data: s.hasSearched
         ? {
             query: s.query,
@@ -164,6 +172,15 @@ export function useSearchPivtPage(s: SearchPivtState): void {
             total: s.total,
             top_fields: s.topFields.slice(0, 15),
             sample_rows: s.sampleRows.slice(0, 5),
+            ...(s.selectedEvent
+              ? {
+                  selected_event: {
+                    id: s.selectedEvent.id,
+                    timestamp: s.selectedEvent.timestamp,
+                    fields: s.selectedEvent.fields,
+                  },
+                }
+              : {}),
           }
         : undefined,
     }),

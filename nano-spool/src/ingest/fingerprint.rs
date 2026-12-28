@@ -13,10 +13,11 @@
 
 use crate::types::RbacScope;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 /// Maximum representative raw samples buffered per unknown fingerprint.
 pub const MAX_SAMPLES_PER_FINGERPRINT: usize = 50;
@@ -39,8 +40,15 @@ pub const ENV_QUARANTINE_MAX_SAMPLE_BYTES: &str = "NANO_QUARANTINE_MAX_SAMPLE_BY
 pub const DEFAULT_QUARANTINE_MAX_SAMPLE_BYTES: usize = 32 * 1024 * 1024;
 /// Default cap on total cloned sample bytes returned by a single status listing call (`P2-05`).
 pub const DEFAULT_QUARANTINE_LIST_MAX_CLONED_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum raw bytes kept per quarantined sample to bound memory.
-pub const MAX_QUARANTINE_SAMPLE_BYTES: usize = 16 * 1024;
+/// Maximum raw bytes kept per quarantined sample to bound memory (128 KiB,
+/// matching `MAX_FORGE_SAMPLE_BYTES` so large webhooks like GitHub `workflow_run`
+/// and GCP/CloudTrail audit payloads remain intact; total quarantine memory stays
+/// bounded by `NANO_QUARANTINE_MAX_SAMPLE_BYTES` and `MAX_QUARANTINE_BYTES_PER_FINGERPRINT`).
+pub const MAX_QUARANTINE_SAMPLE_BYTES: usize = 128 * 1024;
+/// Maximum total raw sample bytes buffered for a single quarantined fingerprint (512 KiB,
+/// strictly below `MAX_FORGE_TOTAL_BYTES = 2 MiB` so sending all buffered samples for a
+/// fingerprint into Forge never triggers HTTP 413 `Fable P2-7`).
+pub const MAX_QUARANTINE_BYTES_PER_FINGERPRINT: usize = 512 * 1024;
 /// Default tenant used by legacy non-tenant-scoped quarantine helpers.
 pub const DEFAULT_TENANT_ID: &str = "default";
 /// Number of independent lock shards in [`UnknownQuarantine`] to eliminate global write contention.
@@ -135,7 +143,10 @@ pub fn unwrap_single_message_envelope(raw: &str) -> Option<String> {
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return None;
     }
-    let scan = scan_json_top_level(trimmed.as_bytes())?;
+    single_message(&scan_json_top_level(trimmed.as_bytes())?)
+}
+
+fn single_message(scan: &JsonTopScan<'_>) -> Option<String> {
     if scan.len() == 1 && scan.inline[0].0 == "message" {
         if let JsonValKind::Str(raw_quoted) = scan.inline[0].1 {
             // Decode JSON string escapes accurately via serde_json on just the value slice.
@@ -195,8 +206,11 @@ pub fn split_json_batch_envelope(
 /// Coalesce multiline stack traces (Java/JS/Go/Python continuation lines starting with whitespace,
 /// `\tat `, `"at "`, `"Caused by:"`, `"Suppressed:"`, `"Traceback "`, `"File \""`, or `"... N more"`)
 /// into their parent log event before splitting raw text ingest into individual events.
-pub fn coalesce_multiline_text_events(text: &str) -> Vec<String> {
-    let mut events: Vec<String> = Vec::new();
+///
+/// Single-line events (including NDJSON batches) are returned as zero-copy `Cow::Borrowed` slices
+/// into `text`; heap allocation only occurs when a continuation line is actually appended (`NAN-6235`).
+pub fn coalesce_multiline_text_events<'a>(text: &'a str) -> Vec<Cow<'a, str>> {
+    let mut events: Vec<Cow<'a, str>> = Vec::new();
     let mut last_was_blank = false;
     let mut lines = text.lines().peekable();
 
@@ -208,45 +222,145 @@ pub fn coalesce_multiline_text_events(text: &str) -> Vec<String> {
             continue;
         }
 
-        let next_is_stack_frame = lines.peek().is_some_and(|next_raw| {
-            let nl = next_raw.trim_end_matches('\r');
-            let nt = nl.trim();
-            !nt.is_empty()
-                && (nl.starts_with('\t')
-                    || nl.starts_with("  ")
-                    || nt.starts_with("at ")
-                    || nt.starts_with("File \""))
-        });
-
         let can_attach = !last_was_blank
+            && !trimmed.starts_with('{')
             && events.last().is_some_and(|prev| {
                 let pt = prev.trim();
                 // Never merge lines onto a complete standalone JSON object.
                 !(pt.starts_with('{') && pt.ends_with('}'))
             })
-            && !trimmed.starts_with('{')
             && !starts_with_new_event_header(trimmed);
 
         let is_cont = can_attach
             && (is_stack_trace_continuation_line(line, trimmed)
                 || (is_exception_class_line(trimmed)
-                    && (next_is_stack_frame
-                        || events
-                            .last()
-                            .is_some_and(|prev| prev.contains("Traceback (most recent call last):")))));
+                    && (lines.peek().is_some_and(|next_raw| {
+                        let nl = next_raw.trim_end_matches('\r');
+                        let nt = nl.trim();
+                        !nt.is_empty()
+                            && (nl.starts_with('\t')
+                                || nl.starts_with("  ")
+                                || nt.starts_with("at ")
+                                || nt.starts_with("File \""))
+                    }) || events.last().is_some_and(|prev| {
+                        prev.contains("Traceback (most recent call last):")
+                    }))));
 
         if is_cont {
             if let Some(prev) = events.last_mut() {
-                prev.push('\n');
-                prev.push_str(line);
+                let owned = prev.to_mut();
+                owned.push('\n');
+                owned.push_str(line);
             }
         } else {
-            events.push(trimmed.to_string());
+            events.push(Cow::Borrowed(trimmed));
         }
         last_was_blank = false;
     }
 
     events
+}
+
+/// Zero-allocation top-level JSON pre-screen for HTTP NDJSON `ingest_line` (`NAN-6235`).
+///
+/// Determines whether a `{...}` JSON line actually requires a `serde_json::Value` DOM parse for
+/// batch splitting (`records`/`Records`), transport envelope unwrapping (`message` + allowlisted
+/// envelope keys only), or per-record `idempotency_key` extraction. Avoids building and dropping a
+/// full JSON DOM on every event that merely contains `"message"` nested inside a child object
+/// (e.g. Kubernetes audit `responseStatus.message`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct JsonLineEnvelopeFlags {
+    pub may_be_batch: bool,
+    pub may_be_transport_envelope: bool,
+    pub may_have_idempotency_key: bool,
+}
+
+impl JsonLineEnvelopeFlags {
+    #[inline]
+    pub(crate) fn needs_dom_parse(self, oversize: bool) -> bool {
+        self.may_be_batch
+            || (!oversize && (self.may_be_transport_envelope || self.may_have_idempotency_key))
+    }
+}
+
+pub(crate) fn inspect_json_line_envelope_flags(trimmed: &str) -> JsonLineEnvelopeFlags {
+    let mut flags = JsonLineEnvelopeFlags::default();
+    if !trimmed.starts_with('{') {
+        return flags;
+    }
+    let has_records_sub = trimmed.contains("\"records\"") || trimmed.contains("\"Records\"");
+    let has_message_sub = trimmed.contains("\"message\"");
+    let has_idem_sub = trimmed.contains("\"idempotency_key\"");
+    let has_unicode_escape = trimmed.contains("\\u");
+    if !has_records_sub && !has_message_sub && !has_idem_sub && !has_unicode_escape {
+        return flags;
+    }
+
+    let Some(scan) = scan_json_top_level(trimmed.as_bytes()) else {
+        // Not a syntactically valid top-level JSON object; skip DOM parse and let
+        // `line_is_malformed_with_utf8` classify it without allocating.
+        return flags;
+    };
+
+    // Conservative fallback if any top-level key uses JSON escape sequences (e.g. `\u006dessage`).
+    if scan.iter_keys().any(|k| k.contains('\\')) {
+        flags.may_be_batch = true;
+        flags.may_be_transport_envelope = true;
+        flags.may_have_idempotency_key = true;
+        return flags;
+    }
+
+    if has_records_sub
+        && scan.len() <= 4
+        && !scan.has("class_uid")
+        && !scan.has("event_id")
+        && !scan.has("eventName")
+        && !scan.has("eventSource")
+        && scan.iter_entries().any(|(k, v)| {
+            (k == "records" || k == "Records") && matches!(v, JsonValKind::Other)
+        })
+    {
+        flags.may_be_batch = true;
+    }
+
+    if has_message_sub
+        && scan.len() < MAX_TOTAL_SCAN_KEYS
+        && scan.has("message")
+        && scan.iter_keys().all(|k| {
+            matches!(
+                k,
+                "message"
+                    | "timestamp"
+                    | "time"
+                    | "source_type"
+                    | "sourcetype"
+                    | "display_label"
+                    | "host"
+                    | "unmapped"
+                    | "original_event_uid"
+                    | "idempotency_key"
+            )
+        })
+    {
+        flags.may_be_transport_envelope = true;
+    }
+
+    if (has_idem_sub
+        && (scan.has("idempotency_key")
+            || scan.iter_entries().any(|(k, v)| {
+                k == "unmapped"
+                    && matches!(v, JsonValKind::Object(raw) if raw.contains("\"idempotency_key\""))
+            })
+            || scan.len() >= MAX_TOTAL_SCAN_KEYS))
+        || (has_unicode_escape
+            && scan.iter_entries().any(|(k, v)| {
+                k == "unmapped" && matches!(v, JsonValKind::Object(raw) if raw.contains("\\u"))
+            }))
+    {
+        flags.may_have_idempotency_key = true;
+    }
+
+    flags
 }
 
 fn starts_with_new_event_header(trimmed: &str) -> bool {
@@ -451,7 +565,10 @@ fn unwrap_shipper_once(raw: &str) -> Option<UnwrappedShipper> {
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return None;
     }
-    let scan = scan_json_top_level(trimmed.as_bytes())?;
+    unwrap_json_shipper(&scan_json_top_level(trimmed.as_bytes())?)
+}
+
+fn unwrap_json_shipper(scan: &JsonTopScan<'_>) -> Option<UnwrappedShipper> {
     if scan.len() < 2 || scan.has("class_uid") {
         return None;
     }
@@ -575,7 +692,10 @@ fn unwrap_shipper_once(raw: &str) -> Option<UnwrappedShipper> {
 /// (`{log, stream, time}`), and Filebeat/Cribl (`{@timestamp, host, message}`) shipper wrappers
 /// before fingerprinting and VRL parsing.
 pub fn unwrap_shipper_envelope(raw: &str) -> Option<UnwrappedShipper> {
-    let mut cur = unwrap_shipper_once(raw)?;
+    unwrap_shipper_once(raw).map(unwrap_nested_shippers)
+}
+
+fn unwrap_nested_shippers(mut cur: UnwrappedShipper) -> UnwrappedShipper {
     for _ in 0..2 {
         let Some(next) = unwrap_shipper_once(&cur.inner) else {
             break;
@@ -588,7 +708,23 @@ pub fn unwrap_shipper_envelope(raw: &str) -> Option<UnwrappedShipper> {
             cur.envelope_time_ms = next.envelope_time_ms;
         }
     }
-    Some(cur)
+    cur
+}
+
+/// [`unwrap_shipper_envelope`], else [`unwrap_single_message_envelope`], reading a JSON line once
+/// instead of once for each (NAN-6178). Returns the inner event and the wrapper's time.
+pub(crate) fn unwrap_transport(raw: &str) -> Option<(String, Option<i64>)> {
+    let trimmed = raw.trim();
+    let unwrapped = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let scan = scan_json_top_level(trimmed.as_bytes())?;
+        if let Some(inner) = single_message(&scan) {
+            return Some((inner, None));
+        }
+        unwrap_nested_shippers(unwrap_json_shipper(&scan)?)
+    } else {
+        unwrap_shipper_envelope(raw)?
+    };
+    Some((unwrapped.inner, unwrapped.envelope_time_ms))
 }
 
 /// Classify a raw log line/payload into one of the real OCSF parsers without
@@ -623,7 +759,8 @@ pub fn classify_raw(raw: &str) -> Option<Classification> {
     }
 }
 
-fn classify_raw_inner(raw: &str) -> Option<Classification> {
+/// [`classify_raw`] for text that [`unwrap_transport`] found no wrapper around.
+pub(crate) fn classify_raw_inner(raw: &str) -> Option<Classification> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -889,6 +1026,14 @@ impl<'a> JsonTopScan<'a> {
             .chain(self.overflow.iter())
             .find(|(k, _)| *k == key)
             .map(|(_, v)| *v)
+    }
+
+    #[inline]
+    fn iter_entries(&self) -> impl Iterator<Item = (&'a str, JsonValKind<'a>)> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+            .copied()
     }
 
     #[inline]
@@ -2642,7 +2787,12 @@ pub fn structural_fingerprint(raw: &str) -> String {
     } else if let Some(inner) = unwrap_single_message_envelope(raw) {
         owned_inner = Some(inner);
     }
-    let mut trimmed = owned_inner.as_deref().unwrap_or(raw).trim();
+    structural_fingerprint_inner(owned_inner.as_deref().unwrap_or(raw))
+}
+
+/// [`structural_fingerprint`] for text that [`unwrap_transport`] found no wrapper around.
+pub(crate) fn structural_fingerprint_inner(raw: &str) -> String {
+    let mut trimmed = raw.trim();
     if trimmed.is_empty() {
         return "empty:0000000000000000".to_string();
     }
@@ -2801,6 +2951,656 @@ pub fn structural_fingerprint(raw: &str) -> String {
     format!("text:{hash:016x}:{preview}")
 }
 
+/// Maximum number of sorted top-level JSON keys hashed by [`compute_shape_key`].
+const MAX_SHAPE_TOP_KEYS: usize = 64;
+/// Maximum UTF-8 byte length of the human-readable `shape_label` returned by [`compute_shape_key`].
+pub const MAX_SHAPE_LABEL_BYTES: usize = 96;
+/// Maximum byte prefix scanned for non-JSON text/KV fallback classification in [`compute_shape_key`].
+const MAX_NON_JSON_SHAPE_SCAN_BYTES: usize = 8 * 1024;
+/// Maximum raw bytes of a single discriminator value fed into [`compute_shape_key`] hashing.
+const MAX_DISCRIMINATOR_VAL_BYTES: usize = 160;
+
+/// Well-known vendor scalar discriminator keys checked in priority order by [`compute_shape_key`].
+const SHAPE_DISCRIMINATOR_KEYS: &[&str] = &[
+    "event_simpleName",
+    "eventName",
+    "eventSource",
+    "eventType",
+    "EventID",
+    "event_id",
+    "operationName",
+    "OperationName",
+    "Action",
+    "action",
+    "type",
+    "event_type",
+    "category",
+];
+
+#[inline]
+fn sanitize_and_bound_shape_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SHAPE_LABEL_BYTES));
+    for ch in raw.trim().chars() {
+        let mapped = if ch.is_control() || ch == '\n' || ch == '\r' || ch == '\t' {
+            '_'
+        } else {
+            ch
+        };
+        if out.len() + mapped.len_utf8() > MAX_SHAPE_LABEL_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
+}
+
+#[inline]
+fn cap_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Normalize GCP `logName` values (`projects/<id>/logs/<log>`, `organizations/<id>/logs/<log>`,
+/// `folders/<id>/logs/<log>`, `billingAccounts/<id>/logs/<log>`) using the exact same
+/// after-delimiter `"/logs/"` semantics as `ocsf_forge::ir::DiscriminatorNormalize::AfterDelimiter`
+/// so events across arbitrary projects collapse into the same shape key with zero heap allocation.
+#[inline]
+fn normalize_gcp_log_name(val: &str) -> &str {
+    if let Some((_, rest)) = val.split_once("/logs/") {
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    if let Some((_, rest)) = val.split_once("\\/logs\\/") {
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    val
+}
+
+/// Format an `i64` into a caller-provided stack buffer with zero heap allocation.
+#[inline]
+fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = n < 0;
+    let mut mag: u64 = if neg {
+        n.wrapping_neg() as u64
+    } else {
+        n as u64
+    };
+    let mut pos = buf.len();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // All written bytes are ASCII digits and optional '-'.
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Extract a scalar string or integer discriminator value from a [`JsonTopScan`] without heap
+/// allocation, returning a slice borrowed either from `scan` or `int_buf`.
+#[inline]
+fn scan_scalar_val<'a>(
+    scan: &JsonTopScan<'a>,
+    key: &str,
+    int_buf: &'a mut [u8; 24],
+) -> Option<&'a str> {
+    match scan.get(key)? {
+        JsonValKind::Str(quoted) if quoted.len() >= 2 => {
+            let inner = quoted[1..quoted.len() - 1].trim();
+            if inner.is_empty() {
+                None
+            } else {
+                Some(cap_utf8_prefix(inner, MAX_DISCRIMINATOR_VAL_BYTES))
+            }
+        }
+        JsonValKind::Int(n) => Some(format_i64_stack(n, int_buf)),
+        _ => None,
+    }
+}
+
+/// Extract an optional `<EventID ...>NNNN</EventID>` scalar from an XML event via zero-DOM byte scan.
+fn extract_xml_event_id(xml: &str) -> Option<&str> {
+    let hay = cap_utf8_prefix(xml, MAX_NON_JSON_SHAPE_SCAN_BYTES);
+    let pos = hay.find("<EventID").or_else(|| hay.find("<eventid"))?;
+    let after_open = &hay[pos + 8..];
+    let gt = after_open.find('>')?;
+    let body = after_open[gt + 1..].trim_start();
+    let end = body.find('<')?;
+    let val = body[..end].trim();
+    if !val.is_empty() && val.len() <= 32 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn clean_syslog_prog(raw: &str) -> &str {
+    let no_path = raw.rsplit('/').next().unwrap_or(raw);
+    let no_colon = no_path.trim_end_matches(':');
+    let base = no_colon.split('[').next().unwrap_or(no_colon);
+    base.trim_end_matches(':')
+}
+
+/// Extract optional PRI-less syslog `(prog_opt, body)` without heap allocation.
+fn split_priless_syslog_prog(s: &str) -> Option<(Option<&str>, &str)> {
+    let after = strip_priless_syslog_ts_and_host(s)?;
+    if let Some(ws) = after.find(char::is_whitespace) {
+        let tok = &after[..ws];
+        if let Some(tag) = tok.strip_suffix(':') {
+            let prog = clean_syslog_prog(tag);
+            if !prog.is_empty()
+                && prog.len() <= 48
+                && !prog.contains('=')
+                && prog
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+            {
+                return Some((Some(prog), after[ws..].trim_start()));
+            }
+        }
+    }
+    Some((None, after))
+}
+
+fn compute_json_shape_key(scan: &JsonTopScan<'_>) -> (u64, String) {
+    let mut hasher = Xxh3::new();
+    hasher.update(b"json\0");
+
+    // Sort up to 64 top-level keys with zero heap allocation on the common `<= 64` key path.
+    let mut stack_keys: [&str; MAX_SHAPE_TOP_KEYS] = [""; MAX_SHAPE_TOP_KEYS];
+    let mut stack_len = 0usize;
+    let mut overflow_keys: Vec<&str> = Vec::new();
+    if scan.overflow.is_empty() {
+        for &(k, _) in &scan.inline[..scan.inline_len] {
+            if stack_len < MAX_SHAPE_TOP_KEYS {
+                stack_keys[stack_len] = k;
+                stack_len += 1;
+            }
+        }
+        stack_keys[..stack_len].sort_unstable();
+        let mut prev: Option<&str> = None;
+        for &k in &stack_keys[..stack_len] {
+            if prev == Some(k) {
+                continue;
+            }
+            prev = Some(k);
+            hasher.update(k.as_bytes());
+            hasher.update(b",");
+        }
+    } else {
+        overflow_keys.extend(scan.iter_keys());
+        overflow_keys.sort_unstable();
+        overflow_keys.dedup();
+        overflow_keys.truncate(MAX_SHAPE_TOP_KEYS);
+        for &k in &overflow_keys {
+            hasher.update(k.as_bytes());
+            hasher.update(b",");
+        }
+    }
+
+    // 1. Primary scalar discriminator across well-known vendor keys.
+    let mut int_buf_a = [0u8; 24];
+    let primary_disc_key = SHAPE_DISCRIMINATOR_KEYS.iter().copied().find(|&key| {
+        matches!(
+            scan.get(key),
+            Some(JsonValKind::Str(q)) if q.len() >= 2 && !q[1..q.len() - 1].trim().is_empty()
+        ) || matches!(scan.get(key), Some(JsonValKind::Int(_)))
+    });
+    let primary_disc: Option<(&str, &str)> = primary_disc_key
+        .and_then(|key| scan_scalar_val(scan, key, &mut int_buf_a).map(|val| (key, val)));
+
+    // Pair `eventSource` alongside `eventName` (e.g. AWS CloudTrail) so distinct AWS services
+    // sharing the same action name remain cleanly separated.
+    let mut int_buf_src = [0u8; 24];
+    let paired_event_source = if matches!(primary_disc, Some(("eventName", _))) {
+        scan_scalar_val(scan, "eventSource", &mut int_buf_src)
+    } else {
+        None
+    };
+
+    // 2. GCP `logName` normalized after `/logs/` (same semantics as
+    //    `DiscriminatorNormalize::AfterDelimiter { delimiter: "/logs/" }`).
+    let mut int_buf_log = [0u8; 24];
+    let normalized_log_name =
+        scan_scalar_val(scan, "logName", &mut int_buf_log).map(normalize_gcp_log_name);
+
+    // 3. Shallow zero-DOM scan of `protoPayload` (`@type`, `methodName`) and `resource` (`type`).
+    let proto_scan = scan
+        .get_obj_raw("protoPayload")
+        .and_then(|raw_obj| scan_json_top_level(raw_obj.as_bytes()));
+    let mut int_buf_pt = [0u8; 24];
+    let mut int_buf_pm = [0u8; 24];
+    let proto_type = proto_scan
+        .as_ref()
+        .and_then(|ps| scan_scalar_val(ps, "@type", &mut int_buf_pt))
+        .map(|t| t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(t));
+    let proto_method = proto_scan
+        .as_ref()
+        .and_then(|ps| scan_scalar_val(ps, "methodName", &mut int_buf_pm));
+
+    let resource_scan = scan
+        .get_obj_raw("resource")
+        .and_then(|raw_obj| scan_json_top_level(raw_obj.as_bytes()));
+    let mut int_buf_rt = [0u8; 24];
+    let resource_type = resource_scan
+        .as_ref()
+        .and_then(|rs| scan_scalar_val(rs, "type", &mut int_buf_rt));
+
+    if let Some((dk, dv)) = primary_disc {
+        hasher.update(b"\0disc:");
+        hasher.update(dk.as_bytes());
+        hasher.update(b"=");
+        hasher.update(dv.as_bytes());
+    }
+    if let Some(src) = paired_event_source {
+        hasher.update(b"\0src:");
+        hasher.update(src.as_bytes());
+    }
+    if let Some(ln) = normalized_log_name {
+        hasher.update(b"\0logName:");
+        hasher.update(ln.as_bytes());
+    }
+    if let Some(pt) = proto_type {
+        hasher.update(b"\0proto@type:");
+        hasher.update(pt.as_bytes());
+    }
+    // Only split on high-cardinality `protoPayload.methodName` / variable `resource.type`
+    // when no normalized `logName` is present; otherwise GCP audit logs (`cloudaudit/activity`)
+    // across many API methods & resource types would fracture a single log family into dozens
+    // of spurious shapes.
+    if normalized_log_name.is_none() {
+        if let Some(pm) = proto_method {
+            hasher.update(b"\0proto.methodName:");
+            hasher.update(pm.as_bytes());
+        }
+        if let Some(rt) = resource_type {
+            hasher.update(b"\0resource.type:");
+            hasher.update(rt.as_bytes());
+        }
+    }
+
+    let hash = hasher.digest();
+
+    // Build concise human-readable bounded label (`<= 96` UTF-8 bytes).
+    let label_raw = if let Some((dk, dv)) = primary_disc {
+        if let Some(src) = paired_event_source {
+            let short_src = src.split('.').next().unwrap_or(src);
+            format!("{short_src}:{dv}")
+        } else {
+            format!("{dk}={dv}")
+        }
+    } else if let Some(ln) = normalized_log_name {
+        format!("logName={ln}")
+    } else if let Some(pm) = proto_method {
+        format!("protoPayload.methodName={pm}")
+    } else if let Some(pt) = proto_type {
+        format!("protoPayload.@type={pt}")
+    } else if let Some(rt) = resource_type {
+        format!("resource.type={rt}")
+    } else {
+        let mut preview = String::from("json:");
+        let slice: &[&str] = if scan.overflow.is_empty() {
+            &stack_keys[..stack_len]
+        } else {
+            &overflow_keys
+        };
+        let mut added = 0usize;
+        let mut prev: Option<&str> = None;
+        for &k in slice {
+            if prev == Some(k) {
+                continue;
+            }
+            prev = Some(k);
+            if added > 0 {
+                preview.push(',');
+            }
+            preview.push_str(k);
+            added += 1;
+            if added >= 4 || preview.len() >= MAX_SHAPE_LABEL_BYTES {
+                break;
+            }
+        }
+        preview
+    };
+
+    (hash, sanitize_and_bound_shape_label(&label_raw))
+}
+
+/// Compute a fast, zero-DOM structural `(shape_hash, shape_label)` key for a raw log payload
+/// (`NAN-6207`).
+///
+/// Built directly on [`scan_json_top_level`] (no `serde_json::from_str` DOM allocation on the hot
+/// path):
+/// - **JSON**: hashes up to 64 sorted top-level keys plus normalized discriminators across
+///   well-known vendor keys (`event_simpleName`, `eventName`, `eventSource`, `eventType`,
+///   `EventID`, `event_id`, `operationName`, `OperationName`, `Action`, `action`, `type`,
+///   `event_type`, `category`), GCP `logName` (normalized after `"/logs/"`), and shallow-scanned
+///   `protoPayload` (`@type`, `methodName`) / `resource` (`type`).
+/// - **Non-JSON fallback**: extracts compact structural keys + labels for CEF, LEEF, XML, syslog
+///   program lines, key-value logs, and generic text (scrubbing volatile IPs/emails/numbers/hex
+///   out of the label).
+///
+/// Guaranteed bounded (`shape_label.len() <= 96`) and panic-free on empty, malformed, multi-byte
+/// UTF-8, or oversized payloads.
+pub fn compute_shape_key(raw: &str) -> (u64, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (xxh3_64(b"empty"), "empty".to_string());
+    }
+
+    // Fast path: direct JSON object without syslog prefix.
+    if trimmed.starts_with('{') {
+        if let Some(scan) = scan_json_top_level(trimmed.as_bytes()) {
+            return compute_json_shape_key(&scan);
+        }
+    }
+
+    // Strip optional syslog `<PRI>` or PRI-less RFC3164/ISO header, preserving program tag.
+    let mut syslog_prog: Option<&str> = None;
+    let mut body = trimmed;
+    if trimmed.starts_with('<') && !is_xml_event(trimmed) {
+        if let Some((app_opt, inner)) = strip_syslog_pri_and_header(trimmed) {
+            let b = inner.trim();
+            if !b.is_empty() {
+                syslog_prog = app_opt.map(clean_syslog_prog).filter(|p| !p.is_empty());
+                body = b;
+            }
+        }
+    } else if !trimmed.starts_with('<') {
+        if let Some((app_opt, inner)) = split_priless_syslog_prog(trimmed) {
+            let b = inner.trim();
+            if !b.is_empty() {
+                syslog_prog = app_opt;
+                body = b;
+            }
+        }
+    }
+
+    // Syslog-wrapped JSON payload.
+    if body.starts_with('{') {
+        if let Some(scan) = scan_json_top_level(body.as_bytes()) {
+            return compute_json_shape_key(&scan);
+        }
+    }
+
+    let scan_window = cap_utf8_prefix(body, MAX_NON_JSON_SHAPE_SCAN_BYTES);
+
+    // CEF (`CEF:ver|vendor|product|dev_ver|sig_id|...`)
+    if let Some(cef_pos) = scan_window.find("CEF:") {
+        let rest = &scan_window[cef_pos + 4..];
+        let mut parts = rest.splitn(6, '|');
+        let _ver = parts.next();
+        if let (Some(vendor), Some(product)) = (parts.next(), parts.next()) {
+            let _dev_ver = parts.next();
+            let sig_id = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let v_clean = vendor.trim();
+            let p_clean = product.trim();
+            let mut h = Xxh3::new();
+            h.update(b"cef\0");
+            h.update(v_clean.as_bytes());
+            h.update(b"\0");
+            h.update(p_clean.as_bytes());
+            if let Some(eid) = sig_id {
+                h.update(b"\0");
+                h.update(eid.as_bytes());
+            }
+            let second = sig_id.unwrap_or(p_clean);
+            let label = format!("cef:{v_clean}:{second}");
+            return (h.digest(), sanitize_and_bound_shape_label(&label));
+        }
+    }
+
+    // LEEF (`LEEF:ver|vendor|product|dev_ver|event_id|...`)
+    if let Some(leef_pos) = scan_window.find("LEEF:") {
+        let rest = &scan_window[leef_pos + 5..];
+        let mut parts = rest.splitn(6, '|');
+        let _ver = parts.next();
+        if let (Some(vendor), Some(product)) = (parts.next(), parts.next()) {
+            let _dev_ver = parts.next();
+            let event_id = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let v_clean = vendor.trim();
+            let p_clean = product.trim();
+            let mut h = Xxh3::new();
+            h.update(b"leef\0");
+            h.update(v_clean.as_bytes());
+            h.update(b"\0");
+            h.update(p_clean.as_bytes());
+            if let Some(eid) = event_id {
+                h.update(b"\0");
+                h.update(eid.as_bytes());
+            }
+            let second = event_id.unwrap_or(p_clean);
+            let label = format!("leef:{v_clean}:{second}");
+            return (h.digest(), sanitize_and_bound_shape_label(&label));
+        }
+    }
+
+    // XML event (`<Event ...>` or `<?xml ...>`)
+    if scan_window.starts_with('<') {
+        let tag_src = if scan_window.starts_with("<?xml") {
+            scan_window
+                .find("?>")
+                .map(|p| scan_window[p + 2..].trim_start())
+                .unwrap_or(scan_window)
+        } else {
+            scan_window
+        };
+        if let Some(after_lt) = tag_src.strip_prefix('<') {
+            let tag_end = after_lt
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+                .count();
+            if tag_end > 0 {
+                let tag = &after_lt[..tag_end];
+                let eid = extract_xml_event_id(tag_src);
+                let mut h = Xxh3::new();
+                h.update(b"xml\0");
+                h.update(tag.as_bytes());
+                if let Some(id) = eid {
+                    h.update(b"\0");
+                    h.update(id.as_bytes());
+                }
+                let label = match eid {
+                    Some(id) => format!("xml:{tag}:{id}"),
+                    None => format!("xml:{tag}"),
+                };
+                return (h.digest(), sanitize_and_bound_shape_label(&label));
+            }
+        }
+    }
+
+    // Key=Value pairs (stack-allocated up to 32 keys, zero heap allocation).
+    let mut kv_keys: [&str; 32] = [""; 32];
+    let mut kv_len = 0usize;
+    let mut kv_disc: Option<(&str, &str)> = None;
+    for tok in scan_window.split_ascii_whitespace().take(32) {
+        if let Some((k, raw_v)) = tok.split_once('=') {
+            if !k.is_empty()
+                && k.len() <= 32
+                && k.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            {
+                if kv_len < kv_keys.len() {
+                    kv_keys[kv_len] = k;
+                    kv_len += 1;
+                }
+                if kv_disc.is_none() && SHAPE_DISCRIMINATOR_KEYS.contains(&k) {
+                    let clean_v = raw_v
+                        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'))
+                        .trim();
+                    if !clean_v.is_empty() {
+                        kv_disc = Some((k, cap_utf8_prefix(clean_v, 64)));
+                    }
+                }
+            }
+        }
+    }
+    if kv_len >= 2 {
+        kv_keys[..kv_len].sort_unstable();
+        let mut h = Xxh3::new();
+        if let Some(prog) = syslog_prog {
+            h.update(b"syslog\0");
+            h.update(prog.as_bytes());
+            h.update(b"\0kv\0");
+        } else {
+            h.update(b"kv\0");
+        }
+        let mut prev: Option<&str> = None;
+        for &k in &kv_keys[..kv_len] {
+            if prev == Some(k) {
+                continue;
+            }
+            prev = Some(k);
+            h.update(k.as_bytes());
+            h.update(b",");
+        }
+        if let Some((dk, dv)) = kv_disc {
+            h.update(b"\0");
+            h.update(dk.as_bytes());
+            h.update(b"=");
+            h.update(dv.as_bytes());
+        }
+        let label = if let Some(prog) = syslog_prog {
+            match kv_disc {
+                Some((_, dv)) => format!("syslog:{prog}:{dv}"),
+                None => format!("syslog:{prog}"),
+            }
+        } else if let Some((dk, dv)) = kv_disc {
+            format!("kv:{dk}={dv}")
+        } else {
+            let mut s = String::from("kv:");
+            let mut added = 0usize;
+            let mut prev_l: Option<&str> = None;
+            for &k in &kv_keys[..kv_len] {
+                if prev_l == Some(k) {
+                    continue;
+                }
+                prev_l = Some(k);
+                if added > 0 {
+                    s.push(',');
+                }
+                s.push_str(k);
+                added += 1;
+                if added >= 4 {
+                    break;
+                }
+            }
+            s
+        };
+        return (h.digest(), sanitize_and_bound_shape_label(&label));
+    }
+
+    // Syslog or generic plain text structural token shape (PII-safe label: only token classes
+    // or syslog daemon name, never raw user values).
+    let mut h = Xxh3::new();
+    if let Some(prog) = syslog_prog {
+        h.update(b"syslog\0");
+        h.update(prog.as_bytes());
+        h.update(b"\0");
+    } else {
+        h.update(b"text\0");
+    }
+    let mut sig_tokens: [&'static str; 4] = [""; 4];
+    let mut sig_len = 0usize;
+    let mut lower_buf = [0u8; 24];
+    for (tok_idx, tok) in scan_window.split_ascii_whitespace().take(12).enumerate() {
+        let stripped = tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        let class: &'static str = if stripped.is_empty() {
+            h.update(b"<punct> ");
+            "<punct>"
+        } else if stripped.contains('@')
+            && stripped
+                .split_once('@')
+                .is_some_and(|(u, d)| !u.is_empty() && d.contains('.'))
+        {
+            h.update(b"<email> ");
+            "<email>"
+        } else if stripped.parse::<std::net::IpAddr>().is_ok() {
+            h.update(b"<ip> ");
+            "<ip>"
+        } else if stripped
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b':' | b'-' | b'/'))
+        {
+            h.update(b"<num> ");
+            "<num>"
+        } else if stripped.len() >= 16
+            && stripped
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() || c == b'-')
+        {
+            h.update(b"<hex> ");
+            "<hex>"
+        } else if stripped.contains('=') {
+            h.update(b"<kv> ");
+            "<kv>"
+        } else if stripped.starts_with('/') || stripped.contains("://") {
+            h.update(b"<path> ");
+            "<path>"
+        } else if tok_idx < 2
+            && stripped.len() <= lower_buf.len()
+            && stripped.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            // Hash the leading 2 alphabetic verb/template tokens literally (e.g. `Failed password`
+            // vs `Accepted publickey`) while abstracting later words (usernames, hosts) as `<word>`
+            // so volatile identities don't explode shape cardinality.
+            for (idx, b) in stripped.bytes().enumerate() {
+                lower_buf[idx] = b.to_ascii_lowercase();
+            }
+            h.update(&lower_buf[..stripped.len()]);
+            h.update(b" ");
+            "<word>"
+        } else if stripped.bytes().all(|b| b.is_ascii_alphabetic()) {
+            h.update(b"<word> ");
+            "<word>"
+        } else {
+            h.update(b"<id> ");
+            "<word>"
+        };
+        if sig_len < sig_tokens.len() {
+            sig_tokens[sig_len] = class;
+            sig_len += 1;
+        }
+    }
+
+    let label = if let Some(prog) = syslog_prog {
+        format!("syslog:{prog}")
+    } else {
+        let mut s = String::from("text:");
+        for (i, tok) in sig_tokens[..sig_len].iter().enumerate() {
+            if i > 0 {
+                s.push('_');
+            }
+            s.push_str(tok);
+        }
+        s
+    };
+    (h.digest(), sanitize_and_bound_shape_label(&label))
+}
+
 /// Composite RBAC/tenant-isolated key for [`UnknownQuarantine`] buckets.
 ///
 /// Includes BOTH numeric `source_type_id` AND normalized `source_hint` (`P1-10`) so two distinct
@@ -2862,6 +3662,9 @@ struct QuarantineSlot {
     access_seq: AtomicU64,
     sample_count: AtomicUsize,
     sample_bytes: AtomicUsize,
+    /// Sticky seal once this slot hits `max_samples_per_fp` or per-fingerprint
+    /// byte cap (`Fable R2 P1`), preventing repeated compaction on every event.
+    samples_sealed: AtomicBool,
     samples: Mutex<Vec<String>>,
 }
 
@@ -2944,6 +3747,9 @@ pub struct UnknownQuarantine {
     evicted_entries: AtomicU64,
     access_clock: AtomicU64,
     retained_sample_bytes: AtomicUsize,
+    /// Sticky hint set when a compacted oversized sample fails global budget
+    /// reservation; cleared whenever `release_retained_bytes` frees space (`Fable R2 P1`).
+    global_compaction_saturated: AtomicBool,
     last_list_cloned_bytes: AtomicUsize,
     max_total: usize,
     max_per_tenant: usize,
@@ -3096,6 +3902,7 @@ impl UnknownQuarantine {
             evicted_entries: AtomicU64::new(0),
             access_clock: AtomicU64::new(0),
             retained_sample_bytes: AtomicUsize::new(0),
+            global_compaction_saturated: AtomicBool::new(false),
             last_list_cloned_bytes: AtomicUsize::new(0),
             max_total: clamped_total,
             max_per_tenant: clamped_per_tenant,
@@ -3173,14 +3980,65 @@ impl UnknownQuarantine {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    self.global_compaction_saturated
+                        .store(false, Ordering::SeqCst);
+                    return;
+                }
                 Err(actual) => cur = actual,
             }
         }
     }
 
+    /// Lock-free pre-check BEFORE copying or compacting a raw sample (`Fable R2 P1`).
+    ///
+    /// - For samples `<= MAX_QUARANTINE_SAMPLE_BYTES`, `truncate_sample` preserves `raw.len()`
+    ///   exactly, so we check `raw.len() <= remaining` directly with zero allocation.
+    /// - For oversized samples (`> MAX_QUARANTINE_SAMPLE_BYTES`), skips JSON compaction once the
+    ///   global budget has already failed a compacted reservation (until bytes are released) or
+    ///   when remaining headroom is below the minimum useful threshold.
+    #[inline]
+    fn can_fit_global_sample_hint(&self, raw_len: usize) -> bool {
+        const MIN_COMPACT_HEADROOM: usize = 256;
+        let retained = self.retained_sample_bytes.load(Ordering::Relaxed);
+        let remaining = self.max_retained_sample_bytes.saturating_sub(retained);
+        if remaining == 0 {
+            return false;
+        }
+        if raw_len <= MAX_QUARANTINE_SAMPLE_BYTES {
+            raw_len <= remaining
+        } else {
+            !self.global_compaction_saturated.load(Ordering::Acquire)
+                && remaining >= MIN_COMPACT_HEADROOM.min(self.max_retained_sample_bytes)
+        }
+    }
+
+    #[inline]
+    fn note_compaction_saturated(&self) {
+        self.global_compaction_saturated
+            .store(true, Ordering::SeqCst);
+        // Fable R3 P3: Dekker re-check after storing `true` so a concurrent
+        // `release_retained_bytes` cannot leave the flag stuck `true` with headroom free.
+        let remaining = self
+            .max_retained_sample_bytes
+            .saturating_sub(self.retained_sample_bytes.load(Ordering::SeqCst));
+        if remaining >= MAX_QUARANTINE_SAMPLE_BYTES {
+            self.global_compaction_saturated
+                .store(false, Ordering::Release);
+        }
+    }
+
     fn release_slot_bytes(&self, slot: &QuarantineSlot) {
-        let released = slot.sample_bytes.swap(0, Ordering::AcqRel);
+        // Fable R3 P2: synchronize with `touch_existing_slot` under `slot.samples`
+        // so an in-flight touch on a concurrently evicted/removed slot can never
+        // reserve bytes into an orphaned slot after `sample_bytes` is swapped to 0.
+        // We intentionally keep `samples` intact so `remove*` callers can still
+        // take `slot.snapshot()` immediately after releasing accounting bytes.
+        let released = {
+            let _samples = slot.samples.lock().expect("quarantine sample lock poisoned");
+            slot.samples_sealed.store(true, Ordering::Release);
+            slot.sample_bytes.swap(0, Ordering::AcqRel)
+        };
         self.release_retained_bytes(released);
     }
 
@@ -3303,14 +4161,25 @@ impl UnknownQuarantine {
             fingerprint: fingerprint.to_string(),
         };
 
-        // Fast path: shared read lock only!
-        {
+        // Fast path: clone `Arc` under shared shard read lock and DROP the shard read
+        // guard BEFORE touching/compacting the slot (`Fable R2 P1`).
+        let existing_slot = {
             let map = shard.read().expect("quarantine shard lock poisoned");
-            if let Some(slot) = map.get(&key) {
-                self.touch_existing_slot(slot, raw, ingest_time_ms);
-                return;
-            }
+            map.get(&key).map(Arc::clone)
+        };
+        if let Some(slot) = existing_slot {
+            self.touch_existing_slot(&slot, raw, ingest_time_ms);
+            return;
         }
+
+        // Fable P1-4 + R2 P1: pre-truncate/compact OUTSIDE the global `tenant_counts` mutex
+        // and ONLY when the global retained sample budget still has headroom so oversized JSON
+        // never stalls cross-tenant ingest or burns CPU after the budget is exhausted.
+        let prepared_sample = if self.can_fit_global_sample_hint(raw.len()) {
+            Some(truncate_sample(raw))
+        } else {
+            None
+        };
 
         // Slow path: first occurrence of a new `(tenant_id, source_type_id, normalized_hint, fingerprint)`.
         // Acquire Level 1 (`tenant_counts`) BEFORE touching any Level 2 shard lock.
@@ -3323,7 +4192,10 @@ impl UnknownQuarantine {
         {
             let map = shard.read().expect("quarantine shard lock poisoned");
             if let Some(slot) = map.get(&key) {
-                self.touch_existing_slot(slot, raw, ingest_time_ms);
+                let slot = Arc::clone(slot);
+                drop(map);
+                drop(tenant_counts);
+                self.touch_existing_slot(&slot, raw, ingest_time_ms);
                 return;
             }
         }
@@ -3361,16 +4233,21 @@ impl UnknownQuarantine {
             }
         }
 
-        let truncated = truncate_sample(raw);
-        let sample_len = truncated.len();
         let mut samples = Vec::with_capacity(self.max_samples_per_fp.min(8));
         let mut init_sample_count = 0usize;
         let mut init_sample_bytes = 0usize;
-        if self.try_reserve_sample_bytes(sample_len) {
-            samples.push(truncated);
-            init_sample_count = 1;
-            init_sample_bytes = sample_len;
+        if let Some(truncated) = prepared_sample {
+            let sample_len = truncated.len();
+            if self.try_reserve_sample_bytes(sample_len) {
+                samples.push(truncated);
+                init_sample_count = 1;
+                init_sample_bytes = sample_len;
+            } else if raw.len() > MAX_QUARANTINE_SAMPLE_BYTES {
+                self.note_compaction_saturated();
+            }
         }
+        let init_sealed = init_sample_count >= self.max_samples_per_fp
+            || init_sample_bytes >= MAX_QUARANTINE_BYTES_PER_FINGERPRINT;
         let slot = Arc::new(QuarantineSlot {
             tenant_id: key.tenant_id.clone(),
             source_type_id,
@@ -3383,12 +4260,16 @@ impl UnknownQuarantine {
             access_seq: AtomicU64::new(self.next_access_seq()),
             sample_count: AtomicUsize::new(init_sample_count),
             sample_bytes: AtomicUsize::new(init_sample_bytes),
+            samples_sealed: AtomicBool::new(init_sealed),
             samples: Mutex::new(samples),
         });
         let mut map = shard.write().expect("quarantine shard lock poisoned");
         if let Some(existing) = map.get(&key) {
+            let existing = Arc::clone(existing);
+            drop(map);
+            drop(tenant_counts);
             self.release_slot_bytes(&slot);
-            self.touch_existing_slot(existing, raw, ingest_time_ms);
+            self.touch_existing_slot(&existing, raw, ingest_time_ms);
             return;
         }
         map.insert(key, slot);
@@ -3402,17 +4283,63 @@ impl UnknownQuarantine {
         slot.last_seen_ms.fetch_max(ingest_time_ms, Ordering::Relaxed);
         slot.access_seq
             .store(self.next_access_seq(), Ordering::Relaxed);
-        if slot.sample_count.load(Ordering::Relaxed) < self.max_samples_per_fp {
-            let mut samples = slot.samples.lock().expect("quarantine sample lock poisoned");
-            if samples.len() < self.max_samples_per_fp {
-                let truncated = truncate_sample(raw);
-                let len = truncated.len();
-                if self.try_reserve_sample_bytes(len) {
-                    samples.push(truncated);
-                    slot.sample_bytes.fetch_add(len, Ordering::AcqRel);
-                    slot.sample_count.store(samples.len(), Ordering::Release);
-                }
+        // Fable P1-4 + P2-7 + R2 P1: lock-free sticky seal, exact non-oversized length
+        // check, per-fingerprint byte cap, and global headroom check BEFORE taking
+        // `slot.samples` lock or parsing/compacting JSON!
+        if slot.samples_sealed.load(Ordering::Acquire) {
+            return;
+        }
+        let cur_count = slot.sample_count.load(Ordering::Relaxed);
+        let cur_bytes = slot.sample_bytes.load(Ordering::Relaxed);
+        if cur_count >= self.max_samples_per_fp
+            || cur_bytes >= MAX_QUARANTINE_BYTES_PER_FINGERPRINT
+        {
+            slot.samples_sealed.store(true, Ordering::Release);
+            return;
+        }
+        if raw.len() <= MAX_QUARANTINE_SAMPLE_BYTES
+            && cur_count > 0
+            && cur_bytes.saturating_add(raw.len()) > MAX_QUARANTINE_BYTES_PER_FINGERPRINT
+        {
+            slot.samples_sealed.store(true, Ordering::Release);
+            return;
+        }
+        if !self.can_fit_global_sample_hint(raw.len()) {
+            return;
+        }
+        let truncated = truncate_sample(raw);
+        let len = truncated.len();
+        let mut samples = slot.samples.lock().expect("quarantine sample lock poisoned");
+        // Fable R3 P2: re-check under `slot.samples` lock so an orphaned slot sealed by
+        // `release_slot_bytes` during eviction/removal can never reserve leaked budget bytes.
+        if slot.samples_sealed.load(Ordering::Acquire) {
+            return;
+        }
+        if samples.len() >= self.max_samples_per_fp {
+            slot.samples_sealed.store(true, Ordering::Release);
+            return;
+        }
+        let cur_bytes = slot.sample_bytes.load(Ordering::Relaxed);
+        if !samples.is_empty()
+            && cur_bytes.saturating_add(len) > MAX_QUARANTINE_BYTES_PER_FINGERPRINT
+        {
+            // Sticky seal: once a fingerprint cannot fit another representative sample
+            // within its 512 KiB budget, stop compacting subsequent events for this slot.
+            slot.samples_sealed.store(true, Ordering::Release);
+            return;
+        }
+        if self.try_reserve_sample_bytes(len) {
+            samples.push(truncated);
+            let new_bytes = slot.sample_bytes.fetch_add(len, Ordering::AcqRel) + len;
+            let new_count = samples.len();
+            slot.sample_count.store(new_count, Ordering::Release);
+            if new_count >= self.max_samples_per_fp
+                || new_bytes >= MAX_QUARANTINE_BYTES_PER_FINGERPRINT
+            {
+                slot.samples_sealed.store(true, Ordering::Release);
             }
+        } else if raw.len() > MAX_QUARANTINE_SAMPLE_BYTES {
+            self.note_compaction_saturated();
         }
     }
 
@@ -3828,20 +4755,210 @@ fn decrement_tenant_count(tenant_counts: &mut HashMap<String, usize>, tenant_id:
     }
 }
 
-fn truncate_sample(raw: &str) -> String {
+/// Upper bound on raw input size we are willing to parse with `serde_json` for structural
+/// compaction before falling back to UTF-8-safe raw slicing (512 KiB, `Fable P1-4`).
+const MAX_JSON_COMPACT_PARSE_BYTES: usize = 512 * 1024;
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Type-preserving JSON compaction (`Fable P2-5`):
+/// - Truncates oversized strings without altering their JSON type.
+/// - Caps array length (and at `max_depth` empties arrays rather than turning them into strings).
+/// - Caps object key count on wide objects (and at `max_depth` collapses to `{"_nano_truncated": true}`),
+///   preserving JSON object types so VRL synthesis & golden tests never infer wrong field types.
+/// Returns `true` when any truncation/pruning occurred.
+fn compact_json_value(
+    value: &mut serde_json::Value,
+    max_str_bytes: usize,
+    max_array_items: usize,
+    max_obj_keys: usize,
+    depth: usize,
+    max_depth: usize,
+) -> bool {
+    if depth >= max_depth {
+        match value {
+            serde_json::Value::Object(map) => {
+                if !map.is_empty() {
+                    let mut marker = serde_json::Map::with_capacity(1);
+                    marker.insert("_nano_truncated".to_string(), serde_json::Value::Bool(true));
+                    *map = marker;
+                    return true;
+                }
+                return false;
+            }
+            serde_json::Value::Array(items) => {
+                if !items.is_empty() {
+                    items.clear();
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let mut modified = false;
+    match value {
+        serde_json::Value::String(s) => {
+            if s.len() > max_str_bytes {
+                *s = truncate_utf8_prefix(s, max_str_bytes);
+                modified = true;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            if items.len() > max_array_items {
+                items.truncate(max_array_items);
+                modified = true;
+            }
+            for item in items.iter_mut() {
+                if compact_json_value(
+                    item,
+                    max_str_bytes,
+                    max_array_items,
+                    max_obj_keys,
+                    depth + 1,
+                    max_depth,
+                ) {
+                    modified = true;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let mut dropped_keys = false;
+            if map.len() > max_obj_keys {
+                let keep_keys: Vec<String> = map
+                    .keys()
+                    .filter(|k| k.as_str() != "_nano_truncated")
+                    .take(max_obj_keys)
+                    .cloned()
+                    .collect();
+                let mut trimmed = serde_json::Map::with_capacity(keep_keys.len() + 1);
+                for k in keep_keys {
+                    if let Some(v) = map.remove(&k) {
+                        trimmed.insert(k, v);
+                    }
+                }
+                *map = trimmed;
+                dropped_keys = true;
+                modified = true;
+            }
+            for (k, v) in map.iter_mut() {
+                if k == "_nano_truncated" {
+                    continue;
+                }
+                if compact_json_value(
+                    v,
+                    max_str_bytes,
+                    max_array_items,
+                    max_obj_keys,
+                    depth + 1,
+                    max_depth,
+                ) {
+                    modified = true;
+                }
+            }
+            if dropped_keys {
+                map.insert("_nano_truncated".to_string(), serde_json::Value::Bool(true));
+            }
+        }
+        _ => {}
+    }
+    modified
+}
+
+fn compact_oversized_json_sample(raw: &str, max_bytes: usize) -> Option<String> {
+    if raw.len() > MAX_JSON_COMPACT_PARSE_BYTES {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let mut parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let mut any_truncated = false;
+    for &(max_str, max_arr, max_keys, max_depth) in &[
+        (256usize, 4usize, 128usize, 10usize),
+        (64usize, 2usize, 48usize, 7usize),
+        (32usize, 1usize, 20usize, 4usize),
+        (16usize, 1usize, 10usize, 3usize),
+    ] {
+        if compact_json_value(&mut parsed, max_str, max_arr, max_keys, 0, max_depth) {
+            any_truncated = true;
+        }
+        if any_truncated {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("_nano_truncated".to_string(), serde_json::Value::Bool(true));
+            }
+        }
+        if let Ok(serialized) = serde_json::to_string(&parsed) {
+            if serialized.len() <= max_bytes {
+                return Some(serialized);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn truncate_sample(raw: &str) -> String {
     if raw.len() <= MAX_QUARANTINE_SAMPLE_BYTES {
         return raw.to_string();
     }
-    let mut end = MAX_QUARANTINE_SAMPLE_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
+    if let Some(compacted) = compact_oversized_json_sample(raw, MAX_QUARANTINE_SAMPLE_BYTES) {
+        return compacted;
     }
-    raw[..end].to_string()
+    truncate_utf8_prefix(raw, MAX_QUARANTINE_SAMPLE_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NAN-6178: one scan per line gives what the separate envelope checks gave.
+    #[test]
+    fn unwrap_transport_equals_the_separate_checks() {
+        let docker = |inner: &str| {
+            serde_json::json!({"log": inner, "stream": "stdout", "time": "2026-12-24T10:00:00Z"}).to_string()
+        };
+        let mut lines: Vec<String> = [
+            "", "  ", "{}", "{", "}", "[]", "plain text", "{\"message\":5}", "{\"message\":\"m\"} x",
+            r#" {"message":"m"} "#, r#"{"message":""}"#, r#"{"message":"m","k":1}"#, r#"{"message":"\ud800"}"#,
+            r#"{"message":"{\"message\":\"twice\"}"}"#,
+            r#"{"@timestamp":"2026-12-24T10:00:00Z","host":"h","message":"beat"}"#,
+            r#"{"_raw":"cribl","_time":1766570400,"host":"h"}"#,
+            r#"{"class_uid":1007,"message":"m"}"#,
+            r#"{"eventVersion":"1.08","eventSource":"s3.amazonaws.com","eventName":"GetObject"}"#,
+            "2026-12-24T10:00:00Z stdout F from cri",
+            "2026-12-24T10:00:00Z stdout F {\"message\":\"in cri\"}",
+            "<34>Oct 11 22:14:15 host su: failed",
+            "<Event xmlns='x'><System/></Event>",
+            "CEF:0|V|P|1|100|name|5|src=10.0.0.1",
+        ]
+        .map(String::from)
+        .into();
+        for inner in lines.clone() {
+            lines.push(docker(&inner));
+            lines.push(docker(&docker(&inner)));
+        }
+        for line in &lines {
+            let separate = unwrap_shipper_envelope(line)
+                .map(|u| (u.inner, u.envelope_time_ms))
+                .or_else(|| unwrap_single_message_envelope(line).map(|inner| (inner, None)));
+            let once = unwrap_transport(line);
+            assert_eq!(once, separate, "{line}");
+            if once.is_none() {
+                assert_eq!(classify_raw_inner(line), classify_raw(line), "{line}");
+                assert_eq!(structural_fingerprint_inner(line), structural_fingerprint(line), "{line}");
+            }
+        }
+    }
 
     /// R2 #60 follow-up: the RFC3164 header check sliced `&trimmed[..3]` and panicked when byte
     /// 3 fell inside a multi-byte char (invalid UTF-8 lines decode to U+FFFD).
@@ -4149,5 +5266,437 @@ mod tests {
             fp_pii.contains("<num>_<ip>_<email>_<path>"),
             "expected structural type-class preview, got `{fp_pii}`"
         );
+    }
+
+    #[test]
+    fn nan_6185_quarantine_preserves_35kib_github_webhook_json_intact() {
+        // Real GitHub workflow_run webhooks are ~20-35 KiB JSON; previously sliced mid-string at 16 KiB.
+        let mut jobs = Vec::new();
+        for i in 0..80 {
+            jobs.push(serde_json::json!({
+                "id": 1000 + i,
+                "name": format!("build-and-test-step-{i}"),
+                "status": "completed",
+                "conclusion": "success",
+                "releases_url": format!("https://api.github.com/repos/nanos-sh/nano/releases/{{/id}}?step={i}"),
+                "html_url": format!("https://github.com/nanos-sh/nano/actions/runs/999/job/{i}")
+            }));
+        }
+        let payload = serde_json::json!({
+            "action": "completed",
+            "workflow_run": {
+                "id": 999888777u64,
+                "name": "CI",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "jobs": jobs
+            }
+        })
+        .to_string();
+        assert!(payload.len() > 16 * 1024 && payload.len() < MAX_QUARANTINE_SAMPLE_BYTES);
+
+        let kept = truncate_sample(&payload);
+        assert_eq!(kept, payload, "35 KiB JSON webhook must remain completely intact");
+        assert!(serde_json::from_str::<serde_json::Value>(&kept).is_ok());
+    }
+
+    #[test]
+    fn nan_6185_oversized_json_sample_compacts_structurally_into_valid_json() {
+        let huge_body = "x".repeat(4000);
+        let items: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "index": i,
+                    "log_excerpt": huge_body,
+                    "releases_url": "https://api.github.com/repos/org/repo/releases{/id}"
+                })
+            })
+            .collect();
+        let raw = serde_json::json!({
+            "action": "completed",
+            "repository": { "full_name": "nanos-sh/nano" },
+            "entries": items
+        })
+        .to_string();
+        assert!(raw.len() > MAX_QUARANTINE_SAMPLE_BYTES);
+
+        let compacted = truncate_sample(&raw);
+        assert!(
+            compacted.len() <= MAX_QUARANTINE_SAMPLE_BYTES,
+            "compacted sample {} exceeds {} bytes",
+            compacted.len(),
+            MAX_QUARANTINE_SAMPLE_BYTES
+        );
+        let reparsed: serde_json::Value = serde_json::from_str(&compacted)
+            .expect("structurally compacted oversized JSON must remain valid JSON");
+        assert_eq!(reparsed["action"], "completed");
+        assert_eq!(reparsed["repository"]["full_name"], "nanos-sh/nano");
+        assert_eq!(reparsed["_nano_truncated"], true);
+        assert!(reparsed["entries"].as_array().is_some_and(|a| a.len() <= 4));
+    }
+
+    #[test]
+    fn nan_6185_type_preserving_compaction_keeps_deep_and_wide_objects_typed() {
+        // Deeply nested object + wide object (400 keys) must preserve object/array types
+        // and stamp `_nano_truncated: true` instead of turning objects into strings.
+        let mut deep = serde_json::json!({ "leaf": "v".repeat(2000), "arr": [1, 2, 3, 4, 5] });
+        for i in 0..14 {
+            deep = serde_json::json!({ format!("level_{i}"): deep });
+        }
+        let mut wide = serde_json::Map::new();
+        wide.insert("deep".to_string(), deep);
+        for i in 0..700 {
+            wide.insert(format!("field_{i:04}"), serde_json::Value::String("a".repeat(200)));
+        }
+        let raw = serde_json::Value::Object(wide).to_string();
+        assert!(raw.len() > MAX_QUARANTINE_SAMPLE_BYTES);
+
+        let compacted = truncate_sample(&raw);
+        assert!(compacted.len() <= MAX_QUARANTINE_SAMPLE_BYTES);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&compacted).expect("wide+deep JSON must stay valid JSON");
+        assert_eq!(parsed["_nano_truncated"], true);
+        // Walk down to the pruned depth: every level must still be an Object (never a String!).
+        let mut cur = &parsed["deep"];
+        assert!(cur.is_object());
+        for i in (4..14).rev() {
+            if let Some(next) = cur.get(format!("level_{i}")) {
+                assert!(next.is_object(), "nested level_{i} must remain an object");
+                cur = next;
+            }
+        }
+    }
+
+    #[test]
+    fn nan_6185_per_fingerprint_byte_cap_stays_below_1mib_forge_limit() {
+        let q = UnknownQuarantine::with_quotas(64, 32, MAX_SAMPLES_PER_FINGERPRINT);
+        let pad = "a".repeat(48 * 1024);
+        let sample = serde_json::json!({
+            "event": "github_workflow_run",
+            "payload": pad
+        })
+        .to_string();
+        assert!(sample.len() > 48 * 1024 && sample.len() < MAX_QUARANTINE_SAMPLE_BYTES);
+
+        for i in 0..25 {
+            q.record_scoped_with_hint("default", 0, Some("github"), &sample, 1000 + i);
+        }
+        let entries = q.list_entries_for_tenant(Some("default"), 10);
+        assert_eq!(entries.len(), 1);
+        let total_bytes: usize = entries[0].sample_lines.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= MAX_QUARANTINE_BYTES_PER_FINGERPRINT,
+            "per-fingerprint bytes {total_bytes} exceeded cap {MAX_QUARANTINE_BYTES_PER_FINGERPRINT}"
+        );
+        assert!(
+            total_bytes < 1024 * 1024,
+            "per-fingerprint bytes must remain strictly under 1 MiB Forge total limit"
+        );
+        assert!(entries[0].sample_lines.len() >= 8);
+        // Fable R2 P1: once per-fingerprint byte cap rejects a sample, the slot becomes
+        // sticky-sealed so subsequent events skip compaction/allocation completely.
+        let shard_idx = UnknownQuarantine::shard_idx(
+            "default",
+            0,
+            "github",
+            &entries[0].fingerprint,
+        );
+        let sealed = q.shards[shard_idx]
+            .read()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .samples_sealed
+            .load(Ordering::Acquire);
+        assert!(sealed, "slot must sticky-seal once per-fingerprint byte cap is reached");
+    }
+
+    #[test]
+    fn nan_6185_oversized_non_json_sample_truncates_safely_on_utf8_boundary() {
+        let raw = format!("prefix {}", "é".repeat(70_000));
+        assert!(raw.len() > MAX_QUARANTINE_SAMPLE_BYTES);
+        let cut = truncate_sample(&raw);
+        assert!(cut.len() <= MAX_QUARANTINE_SAMPLE_BYTES);
+        assert!(cut.starts_with("prefix "));
+    }
+
+    #[test]
+    fn nan_6185_orphaned_slot_after_release_never_leaks_retained_sample_bytes() {
+        let q = UnknownQuarantine::with_quotas(16, 16, 10);
+        let sample = r#"{"event":"orphan_race","payload":"hello_world"}"#;
+        let fp = q.record_scoped_with_hint("default", 0, Some("orphan_src"), sample, 1_000);
+        let shard_idx = UnknownQuarantine::shard_idx("default", 0, "orphan_src", &fp);
+
+        // Simulate a fast-path reader that cloned `Arc<QuarantineSlot>` before eviction/removal.
+        let orphaned_slot = {
+            let map = q.shards[shard_idx].read().unwrap();
+            Arc::clone(map.values().next().unwrap())
+        };
+        assert!(q.retained_sample_bytes() > 0);
+
+        // Removing the entry releases its bytes AND seals the slot under `slot.samples`.
+        let removed = q.remove_for_tenant("default", &fp).expect("entry removed");
+        assert_eq!(removed.samples.len(), 1, "removed snapshot must preserve buffered samples");
+        assert_eq!(q.retained_sample_bytes(), 0);
+
+        // An in-flight `touch_existing_slot` completing on the orphaned Arc must NOT
+        // reserve bytes into the global retained sample budget.
+        q.touch_existing_slot(&orphaned_slot, sample, 2_000);
+        assert_eq!(
+            q.retained_sample_bytes(),
+            0,
+            "touching an orphaned slot after release_slot_bytes must never leak retained_sample_bytes"
+        );
+    }
+
+    #[test]
+    fn nan_6205_85kib_github_workflow_run_webhook_stays_intact_under_128kib_cap() {
+        assert_eq!(MAX_QUARANTINE_SAMPLE_BYTES, 128 * 1024);
+        assert_eq!(MAX_QUARANTINE_BYTES_PER_FINGERPRINT, 512 * 1024);
+        let jobs: Vec<serde_json::Value> = (0..175)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 100_000 + i,
+                    "name": format!("build-and-verify-matrix-shard-{i:03}"),
+                    "status": "completed",
+                    "conclusion": "success",
+                    "runner_name": format!("gh-runner-linux-x64-{:02}", i % 16),
+                    "html_url": format!("https://github.com/nanos-sh/nano/actions/runs/999888777/job/{i}"),
+                    "steps": [
+                        { "name": "Checkout repository", "status": "completed", "conclusion": "success", "number": 1 },
+                        { "name": "Run cargo test --workspace", "status": "completed", "conclusion": "success", "number": 2 },
+                        { "name": "Publish coverage artifact", "status": "completed", "conclusion": "success", "number": 3 }
+                    ]
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "action": "completed",
+            "repository": {
+                "full_name": "nanos-sh/nano",
+                "visibility": "private",
+                "default_branch": "main"
+            },
+            "sender": { "login": "octocat", "id": 1 },
+            "workflow_run": {
+                "id": 999_888_777u64,
+                "name": "CI Release Pipeline",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "jobs": jobs
+            }
+        })
+        .to_string();
+        assert!(
+            payload.len() >= 75 * 1024 && payload.len() <= 105 * 1024,
+            "expected realistic ~85 KiB GitHub workflow_run payload, got {} bytes",
+            payload.len()
+        );
+
+        let kept = truncate_sample(&payload);
+        assert_eq!(
+            kept, payload,
+            "~85 KiB GitHub workflow_run webhook must remain 100% intact under 128 KiB cap"
+        );
+    }
+
+    #[test]
+    fn nan_6207_compute_shape_key_collapses_gcp_projects_and_handles_vendor_discriminators() {
+        // 1. 50 different GCP projects with identical `compute.googleapis.com%2Fnat_flows`
+        //    MUST collapse to the exact same shape_hash & label!
+        let (base_hash, base_label) = compute_shape_key(
+            r#"{"insertId":"1","logName":"projects/proj-01/logs/compute.googleapis.com%2Fnat_flows","resource":{"type":"nat_gateway"},"jsonPayload":{"bytes_sent":100}}"#,
+        );
+        assert_eq!(base_label, "logName=compute.googleapis.com%2Fnat_flows");
+        for i in 2..=50 {
+            let raw = format!(
+                r#"{{"insertId":"{i}","logName":"projects/enterprise-prod-project-{i:02}/logs/compute.googleapis.com%2Fnat_flows","resource":{{"type":"nat_gateway"}},"jsonPayload":{{"bytes_sent":{i}}}}}"#
+            );
+            let (h, lbl) = compute_shape_key(&raw);
+            assert_eq!(h, base_hash, "project {i} must collapse to same GCP shape key");
+            assert_eq!(lbl, base_label);
+        }
+
+        // Escaped `\/logs\/` variant collapses identically.
+        let (escaped_h, _) = compute_shape_key(
+            r#"{"insertId":"99","logName":"organizations\/999\/logs\/compute.googleapis.com%2Fnat_flows","resource":{"type":"nat_gateway"},"jsonPayload":{"bytes_sent":5}}"#,
+        );
+        assert_eq!(escaped_h, base_hash);
+
+        // GCP cloudaudit events across distinct methodNames & projects still collapse into 1 log family shape.
+        let (aud1, aud_lbl) = compute_shape_key(
+            r#"{"insertId":"a1","logName":"projects/proj-01/logs/cloudaudit.googleapis.com%2Factivity","resource":{"type":"gce_instance"},"protoPayload":{"@type":"type.googleapis.com/google.cloud.audit.AuditLog","methodName":"v1.compute.instances.insert"}}"#,
+        );
+        let (aud2, _) = compute_shape_key(
+            r#"{"insertId":"a2","logName":"projects/proj-09/logs/cloudaudit.googleapis.com%2Factivity","resource":{"type":"service_account"},"protoPayload":{"@type":"type.googleapis.com/google.cloud.audit.AuditLog","methodName":"google.iam.admin.v1.SetIamPolicy"}}"#,
+        );
+        assert_eq!(aud1, aud2);
+        assert_eq!(aud_lbl, "logName=cloudaudit.googleapis.com%2Factivity");
+        assert_ne!(aud1, base_hash);
+
+        // 2. Standalone protoPayload / resource JSON without logName shallow-scans @type, methodName, resource.type.
+        let (p1, pl1) = compute_shape_key(
+            r#"{"protoPayload":{"@type":"type.googleapis.com/google.cloud.audit.AuditLog","methodName":"storage.buckets.update"},"resource":{"type":"gcs_bucket"}}"#,
+        );
+        let (p2, _) = compute_shape_key(
+            r#"{"protoPayload":{"@type":"type.googleapis.com/google.cloud.audit.AuditLog","methodName":"storage.buckets.delete"},"resource":{"type":"gcs_bucket"}}"#,
+        );
+        assert_ne!(p1, p2);
+        assert_eq!(pl1, "protoPayload.methodName=storage.buckets.update");
+
+        // 3. Key-order invariance + CloudTrail `eventSource` + `eventName` pairing.
+        let (ct1, ctl1) = compute_shape_key(
+            r#"{"eventSource":"iam.amazonaws.com","eventName":"CreateUser","awsRegion":"us-east-1"}"#,
+        );
+        let (ct2, ctl2) = compute_shape_key(
+            r#"{"awsRegion":"eu-west-1","eventName":"CreateUser","eventSource":"iam.amazonaws.com"}"#,
+        );
+        let (ct3, _) = compute_shape_key(
+            r#"{"awsRegion":"us-east-1","eventName":"CreateUser","eventSource":"sts.amazonaws.com"}"#,
+        );
+        assert_eq!(ct1, ct2);
+        assert_eq!(ctl1, "iam:CreateUser");
+        assert_eq!(ctl2, "iam:CreateUser");
+        assert_ne!(ct1, ct3);
+
+        // 4. CrowdStrike `event_simpleName` + >64 keys capped deterministically.
+        let mut wide = String::from(r#"{"event_simpleName":"ProcessRollup2""#);
+        for k in 0..80 {
+            wide.push_str(&format!(r#","k_{k:03}":"v""#));
+        }
+        wide.push('}');
+        let (wh1, wlbl) = compute_shape_key(&wide);
+        assert_eq!(wlbl, "event_simpleName=ProcessRollup2");
+        assert_ne!(wh1, 0);
+    }
+
+    #[test]
+    fn nan_6207_compute_shape_key_non_json_fallbacks_and_edge_cases_never_panic() {
+        // CEF
+        let (cef1, cef_lbl1) = compute_shape_key(
+            "CEF:0|Palo Alto Networks|PAN-OS|10.1|THREAT|Threat Event|7|src=10.0.0.1 dst=1.2.3.4",
+        );
+        let (cef2, cef_lbl2) = compute_shape_key(
+            "CEF:0|Palo Alto Networks|PAN-OS|10.1|THREAT|Threat Event|7|src=192.168.1.9 dst=8.8.8.8",
+        );
+        assert_eq!(cef1, cef2);
+        assert_eq!(cef_lbl1, "cef:Palo Alto Networks:THREAT");
+        assert_eq!(cef_lbl2, cef_lbl1);
+
+        // LEEF
+        let (_leef_h, leef_lbl) = compute_shape_key(
+            "LEEF:2.0|IBM|QRadar|7.5|LoginFailed|\tsrc=10.1.1.1\tusrName=alice",
+        );
+        assert_eq!(leef_lbl, "leef:IBM:LoginFailed");
+
+        // Syslog (same template with different users/IPs/ports collapses; distinct template splits)
+        let (sys1, sys_lbl1) = compute_shape_key(
+            "<38>Dec 26 12:00:01 web01 sshd[12345]: Failed password for alice from 10.0.0.5 port 51234 ssh2",
+        );
+        let (sys2, sys_lbl2) = compute_shape_key(
+            "<38>Dec 26 12:00:09 web02 sshd[99999]: Failed password for bob from 10.0.0.9 port 44444 ssh2",
+        );
+        let (sys3, _) = compute_shape_key(
+            "<38>Dec 26 12:00:10 web01 sshd[12346]: Accepted publickey for alice from 10.0.0.5 port 51235 ssh2",
+        );
+        assert_eq!(sys1, sys2);
+        assert_ne!(sys1, sys3);
+        assert_eq!(sys_lbl1, "syslog:sshd");
+        assert_eq!(sys_lbl2, "syslog:sshd");
+
+        // KV (order-invariant for same discriminator; distinct discriminator splits shapes!)
+        let (kv1, kv_lbl) = compute_shape_key("action=allow proto=tcp src_ip=10.0.0.1 dst_port=443");
+        let (kv2, _) = compute_shape_key("dst_port=80 src_ip=192.168.1.5 proto=udp action=allow");
+        let (kv3, _) = compute_shape_key("dst_port=80 src_ip=192.168.1.5 proto=udp action=deny");
+        assert_eq!(kv1, kv2);
+        assert_ne!(kv1, kv3);
+        assert!(kv_lbl.starts_with("kv:"), "got {kv_lbl}");
+
+        // XML EventID
+        let (_xml_h, xml_lbl) = compute_shape_key(
+            r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4625</EventID></System></Event>"#,
+        );
+        assert_eq!(xml_lbl, "xml:Event:4625");
+
+        // Adversarial / empty / malformed / multi-byte UTF-8 / huge inputs: bounded <= 96 bytes, zero panics.
+        let long_utf8_disc = format!(r#"{{"eventType":"{}"}}"#, "🔥".repeat(80));
+        let huge_malformed = format!("{{not json {}", "é".repeat(50_000));
+        for input in [
+            "",
+            "   \n\t  ",
+            "{",
+            "{\"a\":",
+            "\x00\x01\x02\x03",
+            long_utf8_disc.as_str(),
+            huge_malformed.as_str(),
+        ] {
+            let (_h, lbl) = compute_shape_key(input);
+            assert!(
+                lbl.len() <= MAX_SHAPE_LABEL_BYTES,
+                "label exceeded {} bytes: len={} lbl={lbl:?}",
+                MAX_SHAPE_LABEL_BYTES,
+                lbl.len()
+            );
+            assert!(!lbl.is_empty());
+        }
+    }
+
+    #[test]
+    fn nan_6235_coalesce_multiline_borrows_ndjson_and_envelope_prescreen_skips_nested_message() {
+        // 1. Single-line NDJSON events borrow zero-copy slices (`Cow::Borrowed`).
+        let ndjson = "{\"a\":1}\n{\"b\":2,\"responseStatus\":{\"message\":\"ok\"}}\n";
+        let events = coalesce_multiline_text_events(ndjson);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], Cow::Borrowed(_)));
+        assert!(matches!(events[1], Cow::Borrowed(_)));
+
+        // 2. Multiline Java stack trace coalesces into `Cow::Owned` while standalone lines stay borrowed.
+        let mixed = "2026-08-18T12:00:00Z ERROR boom\n\tat com.example.App.main(App.java:10)\n2026-08-18T12:00:01Z INFO ok\n";
+        let coalesced = coalesce_multiline_text_events(mixed);
+        assert_eq!(coalesced.len(), 2);
+        assert!(matches!(coalesced[0], Cow::Owned(_)));
+        assert!(coalesced[0].contains("App.java:10"));
+        assert!(matches!(coalesced[1], Cow::Borrowed(_)));
+
+        // 3. `inspect_json_line_envelope_flags` skips full DOM parse when `"message"` is nested
+        //    (e.g. Kubernetes audit) or accompanied by non-envelope top-level keys (`nano_operational`).
+        let k8s_audit = r#"{"kind":"Event","apiVersion":"audit.k8s.io/v1","responseStatus":{"code":200,"message":"ok"}}"#;
+        let k8s_flags = inspect_json_line_envelope_flags(k8s_audit);
+        assert!(!k8s_flags.may_be_batch);
+        assert!(!k8s_flags.may_be_transport_envelope);
+        assert!(!k8s_flags.may_have_idempotency_key);
+        assert!(!k8s_flags.needs_dom_parse(false));
+
+        let app_log = r#"{"level":"info","target":"api","message":"started"}"#;
+        let app_flags = inspect_json_line_envelope_flags(app_log);
+        assert!(!app_flags.may_be_transport_envelope);
+        assert!(!app_flags.needs_dom_parse(false));
+
+        // 4. Genuine transport envelope, batch envelope, and idempotency_key ARE flagged accurately.
+        let transport = r#"{"message":"<38>sshd: hi","source_type":"syslog","timestamp":1750000000000}"#;
+        let tr_flags = inspect_json_line_envelope_flags(transport);
+        assert!(tr_flags.may_be_transport_envelope);
+        assert!(tr_flags.needs_dom_parse(false));
+
+        let batch_env = r#"{"records":[{"operationName":"SignIn"}]}"#;
+        let batch_flags = inspect_json_line_envelope_flags(batch_env);
+        assert!(batch_flags.may_be_batch);
+        assert!(batch_flags.needs_dom_parse(true));
+
+        let nested_idem = r#"{"class_uid":6003,"unmapped":{"idempotency_key":"req-123"}}"#;
+        let idem_flags = inspect_json_line_envelope_flags(nested_idem);
+        assert!(idem_flags.may_have_idempotency_key);
+        assert!(idem_flags.needs_dom_parse(false));
+
+        // 5. P2-1: Escaped top-level key (`\u006dessage`) conservatively triggers DOM fallback.
+        let escaped_env = r#"{"\u006dessage":"<38>sshd: hi","source_type":"syslog"}"#;
+        let esc_flags = inspect_json_line_envelope_flags(escaped_env);
+        assert!(esc_flags.may_be_batch);
+        assert!(esc_flags.may_be_transport_envelope);
+        assert!(esc_flags.may_have_idempotency_key);
+        assert!(esc_flags.needs_dom_parse(false));
     }
 }

@@ -59,7 +59,7 @@ _LAYOUT_QUIET_OPS = frozenset(
         "secrets", "open", "close", "url", "now", "layout_check", "a11y_scan",
         "events_since", "api_responses_since",
         "page_errors", "responses_containing", "requests_containing", "screenshot", "mask_secrets", "dump",
-        "session_fetch", "end_session", "clipboard", "page_contains", "storage_clear", "capture_window_open",
+        "session_fetch", "end_session", "clipboard", "insecure_context", "page_contains", "storage_clear", "capture_window_open",
         "opened",
         # NAN-5864: only updates the driver's stub table; the page is untouched.
         "stub_api",
@@ -807,6 +807,10 @@ class UiPage:
     def clipboard(self) -> str:
         """What the page put on the clipboard (copy buttons)."""
         return self.op("clipboard")
+
+    def insecure_context(self) -> None:
+        """Later page loads behave like plain http: no Clipboard API (NAN-6262)."""
+        self.op("insecure_context")
 
     def download(self, find: dict[str, Any], timeout_ms: int = 30_000) -> tuple[str, str]:
         """Click a download control; (file name, contents) of what was saved."""

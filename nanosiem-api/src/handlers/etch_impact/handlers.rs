@@ -8,10 +8,15 @@ use std::collections::BTreeSet;
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use chrono::{DateTime, Utc};
+use nanosiem_api_lib::ai_request::prefers_async;
+use nanosiem_core::async_jobs::{
+    AsyncJobGuard, AsyncJobPermissionCheck, AsyncJobStartResponse, AsyncJobStatus,
+};
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext};
 use nanosiem_core::auth::permissions;
 use nanosiem_core::db::repository::{DashboardRepository, SavedSearchRepository};
@@ -40,20 +45,21 @@ use super::types::{
 };
 use crate::error::{ApiError, ErrorResponse};
 use crate::handlers::parsers_forge::{
+    accepted_async_job_response, api_error_to_job_failure, async_job_owner,
     build_forge_audit_event, canonical_forged_parser_name, ensure_parser_name_in_scope,
-    forge_promote_inner_with_stores_and_backparse_guarded, resolve_auto_parsers_dirs,
-    resolve_builtin_parsers_dirs, resolve_existing_parser_yaml_in_dirs,
+    forge_promote_inner_with_stores_and_backparse_guarded, map_async_job_error,
+    resolve_auto_parsers_dirs, resolve_builtin_parsers_dirs, resolve_existing_parser_yaml_in_dirs,
     resolve_forge_ingest_base_urls_dynamic, resolve_internal_control_token,
     sanitize_safe_path_segment, try_derive_tenant_id, ExpectedForgeRowState,
     ForgePromoteGuardOptions, ForgeRegistryStore, ParsersForgePromoteRequest,
-    PgForgeRegistryStore, ServiceLogSourceStore, PARSER_FORGE_PROMOTED,
+    PgForgeRegistryStore, ServiceLogSourceStore, FORGE_ASYNC_JOB_NAMESPACE, PARSER_FORGE_PROMOTED,
 };
 use crate::handlers::AuditExt;
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::state::AppState;
 
-/// Maximum accepted YAML payload size for impact preview requests (256 KiB).
-const MAX_PREVIEW_YAML_BYTES: usize = 256 * 1024;
+/// Maximum accepted YAML payload size for impact preview requests (2 MiB; NAN-6205).
+const MAX_PREVIEW_YAML_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum extra samples accepted in a preview request.
 const MAX_PREVIEW_SAMPLES: usize = 64;
 /// Maximum impact items returned in a single preview response (`P1-2`).
@@ -631,15 +637,18 @@ pub async fn preview_etch_proposal_impact(
     path = "/api/parsers/forge/proposals/{id}/migrate",
     tag = "parsers_forge",
     params(
-        ("id" = Uuid, Path, description = "Parser change proposal UUID")
+        ("id" = Uuid, Path, description = "Parser change proposal UUID"),
+        ("Prefer" = Option<String>, Header, description = "respond-async returns 202 + job_id to poll at /api/parsers/forge/jobs/{job_id}; omitted preserves the synchronous response")
     ),
     request_body = MigrateProposalRequest,
     responses(
         (status = 200, description = "Updated proposal and validated impact items", body = MigrateProposalResponse),
+        (status = 202, description = "Prefer: respond-async accepted; poll GET /api/parsers/forge/jobs/{job_id}", body = AsyncJobStartResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Forbidden", body = ErrorResponse),
         (status = 404, description = "Proposal or item not found", body = ErrorResponse),
-        (status = 409, description = "Proposal is not in pending_review state", body = ErrorResponse)
+        (status = 409, description = "Proposal is not in pending_review state", body = ErrorResponse),
+        (status = 429, description = "Too many concurrent forge jobs in flight for this tenant", body = ErrorResponse)
     ),
     security(("bearer_auth" = []), ("api_key" = []))
 )]
@@ -647,12 +656,12 @@ pub async fn migrate_etch_proposal(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     body: Option<Json<MigrateProposalRequest>>,
-) -> Result<Json<MigrateProposalResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     ensure_permission(&auth, permissions::PARSERS_EDIT)?;
     let tenant_id = try_derive_tenant_id(&auth)?;
-    let scope = auth.effective_viewer_scope();
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
     let (proposal, items) = repo::get_proposal_with_items(&state.pool, &tenant_id, id)
@@ -684,7 +693,116 @@ pub async fn migrate_etch_proposal(
         }
     }
 
-    let allow_pivt = req.use_pivt.unwrap_or(true) && is_pivt_migration_ready(&state).await.0;
+    if prefers_async(&headers) {
+        let owner = async_job_owner(&auth)?;
+        let target_count = match req.item_id {
+            Some(_) => 1usize,
+            None => items
+                .iter()
+                .filter(|i| i.impact_severity == "breaking")
+                .count(),
+        };
+        let initial_progress = if target_count > 0 {
+            format!("Preparing query migration for {target_count} impacted item(s)...")
+        } else {
+            "Validating proposal impact items...".to_string()
+        };
+        let mut required_sources = vec![proposal.parser_name.clone()];
+        if !proposal.source_type.trim().is_empty()
+            && proposal.source_type != proposal.parser_name
+        {
+            required_sources.push(proposal.source_type.clone());
+        }
+        let (record, permit) = state
+            .async_jobs
+            .try_create_job(
+                FORGE_ASYNC_JOB_NAMESPACE,
+                "proposal_migrate",
+                owner,
+                AsyncJobPermissionCheck::AllOf(vec![permissions::PARSERS_EDIT.to_string()]),
+                required_sources,
+                Some(initial_progress.clone()),
+            )
+            .await
+            .map_err(map_async_job_error)?;
+        let response = accepted_async_job_response(&record);
+        let job_id = record.job_id.clone();
+        let guard = AsyncJobGuard::new(
+            std::sync::Arc::clone(&state.async_jobs),
+            FORGE_ASYNC_JOB_NAMESPACE,
+            job_id.clone(),
+            permit,
+        );
+        tokio::spawn(async move {
+            guard.set_running(Some(initial_progress)).await;
+            let progress_ctx = (std::sync::Arc::clone(&state.async_jobs), job_id);
+            match execute_etch_proposal_migration(
+                &state,
+                &auth,
+                &client,
+                &tenant_id,
+                proposal,
+                items,
+                req,
+                Some(progress_ctx),
+            )
+            .await
+            {
+                Ok(resp) => match serde_json::to_value(&resp) {
+                    Ok(val) => {
+                        guard
+                            .complete(
+                                StatusCode::OK.as_u16(),
+                                val,
+                                Some("Migration validation complete".to_string()),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        guard
+                            .fail(
+                                StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                                format!("failed serializing migration result: {err}"),
+                            )
+                            .await;
+                    }
+                },
+                Err(err) => {
+                    let (code, msg) = api_error_to_job_failure(&err);
+                    guard.fail(code, msg).await;
+                }
+            }
+        });
+        return Ok(response);
+    }
+
+    let resp = execute_etch_proposal_migration(
+        &state,
+        &auth,
+        &client,
+        &tenant_id,
+        proposal,
+        items,
+        req,
+        None,
+    )
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_etch_proposal_migration(
+    state: &AppState,
+    auth: &AuthContext,
+    client: &ClientContext,
+    tenant_id: &str,
+    proposal: EtchChangeProposal,
+    items: Vec<EtchImpactItem>,
+    req: MigrateProposalRequest,
+    async_progress: Option<(std::sync::Arc<nanosiem_core::async_jobs::AsyncJobStore>, String)>,
+) -> Result<MigrateProposalResponse, ApiError> {
+    let scope = auth.effective_viewer_scope();
+    let allow_pivt = req.use_pivt.unwrap_or(true) && is_pivt_migration_ready(state).await.0;
 
     // Extract candidate VRL outputs for sanitized schema context (keys + types only).
     let candidate_outputs = compute_parser_field_diff(
@@ -696,6 +814,14 @@ pub async fn migrate_etch_proposal(
     .map(|(_, outputs)| outputs)
     .unwrap_or_default();
 
+    let total_targets = match req.item_id {
+        Some(_) => 1usize,
+        None => items
+            .iter()
+            .filter(|i| i.impact_severity == "breaking")
+            .count(),
+    };
+    let mut migrated_index = 0usize;
     let mut refreshed_items = Vec::with_capacity(items.len());
     for item in &items {
         let should_migrate = match req.item_id {
@@ -706,12 +832,25 @@ pub async fn migrate_etch_proposal(
             refreshed_items.push(item.clone());
             continue;
         }
+        migrated_index += 1;
+        if let Some((ref store, ref job_id)) = async_progress {
+            store
+                .update_progress(
+                    FORGE_ASYNC_JOB_NAMESPACE,
+                    job_id,
+                    AsyncJobStatus::Running,
+                    Some(format!(
+                        "Migrating impacted query {migrated_index}/{total_targets}..."
+                    )),
+                )
+                .await;
+        }
 
         // R2-P1-3: When an item is currently `modified_since`, re-snapshot
         // `original_query` / `original_meta_json` from the live artifact before
         // generating a fresh migration and atomically reset `apply_status = 'pending'`.
         let (working_item, refreshed_snapshot) = if item.apply_status == "modified_since" {
-            let (live_query, live_meta) = snapshot_live_item_state(&state, item).await?;
+            let (live_query, live_meta) = snapshot_live_item_state(state, item).await?;
             let mut next = item.clone();
             next.original_query = live_query;
             next.original_meta_json = live_meta;
@@ -721,8 +860,8 @@ pub async fn migrate_etch_proposal(
         };
 
         let outcome = generate_and_validate_item_migration(
-            &state,
-            &tenant_id,
+            state,
+            tenant_id,
             &scope,
             &working_item,
             &proposal.field_diff,
@@ -741,7 +880,7 @@ pub async fn migrate_etch_proposal(
         };
         let updated_item = repo::update_impact_item_migration_with_snapshot(
             &state.pool,
-            &tenant_id,
+            tenant_id,
             proposal.id,
             item.id,
             &["pending_review"],
@@ -781,7 +920,7 @@ pub async fn migrate_etch_proposal(
     // P1-3: Never overwrite `status`; only update `pivt_summary` while row is STILL `pending_review`.
     let updated_proposal = repo::update_proposal_summary_if_pending(
         &state.pool,
-        &tenant_id,
+        tenant_id,
         proposal.id,
         &summary,
     )
@@ -791,8 +930,12 @@ pub async fn migrate_etch_proposal(
         AuditEvent::builder(AuditSource::Settings, "etch_proposal_migrated")
             .actor(Some(auth.user_id()), None)
             .api_key(auth.api_key_id, auth.api_key_name.clone())
-            .resource("etch_proposal", Some(proposal.id), Some(proposal.parser_name.clone()))
-            .client_context(&client)
+            .resource(
+                "etch_proposal",
+                Some(proposal.id),
+                Some(proposal.parser_name.clone()),
+            )
+            .client_context(client)
             .details(json!({
                 "item_id": req.item_id,
                 "use_pivt": allow_pivt,
@@ -803,12 +946,12 @@ pub async fn migrate_etch_proposal(
             .build(),
     );
 
-    let visible_items = redact_impact_items_for_viewer(&state, &auth, refreshed_items).await;
-    Ok(Json(MigrateProposalResponse {
+    let visible_items = redact_impact_items_for_viewer(state, auth, refreshed_items).await;
+    Ok(MigrateProposalResponse {
         proposal: updated_proposal,
         items: visible_items,
         all_breaking_validated,
-    }))
+    })
 }
 
 /// Manually edit and immediately re-validate an impact item's proposed query.
@@ -1272,8 +1415,7 @@ pub async fn approve_etch_proposal(
     // 1. Promote candidate YAML via the canonical forge promotion path with revision CAS.
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     let token = resolve_internal_control_token();
-    let log_source_store =
-        ServiceLogSourceStore::new_with_pool(&state.log_source_service, &state.pool);
+    let log_source_store = ServiceLogSourceStore::new(&state.log_source_service);
 
     let promote_req = ParsersForgePromoteRequest {
         yaml: claimed_proposal.candidate_yaml.clone(),
@@ -2129,6 +2271,8 @@ pub async fn rollback_etch_proposal(
         RejectProposalResponse,
         RollbackProposalRequest,
         RollbackProposalResponse,
+        nanosiem_core::async_jobs::AsyncJobStatus,
+        nanosiem_core::async_jobs::AsyncJobStartResponse,
     ))
 )]
 pub struct EtchImpactApiDoc;

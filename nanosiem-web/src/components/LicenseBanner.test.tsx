@@ -53,7 +53,7 @@ afterEach(cleanup);
 test('shows the exact trial countdown and warning boundary', async () => {
   mock.status = trialStatus('active', 14, 14);
   render(<MemoryRouter><LicenseBanner /></MemoryRouter>);
-  expect(await screen.findByText('Trial — 14 days left')).toBeTruthy();
+  expect(await screen.findByText('Trial: 14 days left')).toBeTruthy();
   expect(screen.getByText(/14-day expiry warning/)).toBeTruthy();
 });
 
@@ -61,7 +61,7 @@ test('expired trial shows Trial expired, keeps core access, and formats grace da
   mock.status = trialStatus('locked', 0, 0);
   render(<MemoryRouter><LicenseBanner /></MemoryRouter>);
   expect(await screen.findByText('Trial expired')).toBeTruthy();
-  expect(screen.queryByText('Trial — 0 days left')).toBeNull();
+  expect(screen.queryByText('Trial: 0 days left')).toBeNull();
   expect(screen.getByText(/search, ingest, and all stored data remain available/)).toBeTruthy();
   await waitFor(() => expect(screen.queryByText('Subscription Expired')).toBeNull());
 });
@@ -79,7 +79,7 @@ test.each([undefined, null] as const)('an active trial with more than 14 days le
   mock.status = trialStatus('active', 60, warningDays);
   const { container } = render(<MemoryRouter><LicenseBanner /></MemoryRouter>);
   await waitFor(() => expect(screen.queryByText(/expiry warning/)).toBeNull());
-  expect(screen.queryByText(/Trial — 60 days left/)).toBeNull();
+  expect(screen.queryByText(/Trial: 60 days left/)).toBeNull();
   expect(container.textContent ?? '').not.toContain('null-day');
 });
 

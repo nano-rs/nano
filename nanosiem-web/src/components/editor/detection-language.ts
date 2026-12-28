@@ -6,6 +6,8 @@
  */
 import { StreamLanguage, StringStream } from '@codemirror/language';
 import { tags, Tag } from '@lezer/highlight';
+import { findFrontmatterBounds } from '@/lib/detection-metadata';
+import { withSchemaHighlightFields } from '@/lib/schema-highlight-fields';
 import { UDM_COLUMNS } from '@/lib/udm-fields';
 import { CURATED_OCSF_FIELDS } from '@/lib/field-suggestion-ranking';
 import { SEMANTIC_FIELDS } from '@/lib/schema-fields';
@@ -22,7 +24,7 @@ import {
 } from '@/lib/query-tokens';
 
 // OCSF columns the detection editor highlights out of the box — before (or
-// without) `registerDetectionDynamicFields` seeding the tenant's promoted set.
+// without) `registerSchemaHighlightFields` seeding the tenant's promoted set.
 // Top-level enum / routing columns are plain identifiers (`class_uid`), the
 // rest are the curated dotted paths plus every concept column.
 const OCSF_TOP_LEVEL_FIELDS = [
@@ -39,26 +41,13 @@ const OCSF_FIELD_NAMES = new Set<string>([
 
 // Combined known field names: UDM (legacy alias layer), OCSF, enriched,
 // computed, and aliases.
-const UDM_FIELD_NAMES = new Set([
+const UDM_FIELD_NAMES = withSchemaHighlightFields(new Set([
   ...UDM_COLUMNS,
   ...OCSF_FIELD_NAMES,
   ...ENRICHED_FIELDS_SET,
   ...COMPUTED_FIELDS_SET,
   ...FIELD_ALIASES_SET,
-]);
-
-/**
- * Register additional field names for detection-editor syntax highlighting
- * (NAN-1241) — e.g. the active schema's OCSF promoted columns from
- * `getSchemaFields()`. The tokenizer reads the same Set reference, so additions
- * take effect on the next keystroke. Under UDM this is never called with new
- * names, so highlighting stays byte-identical.
- */
-export function registerDetectionDynamicFields(fields: string[]) {
-  for (const f of fields) {
-    UDM_FIELD_NAMES.add(f);
-  }
-}
+]));
 
 // YAML keywords for value highlighting (sorted by length descending so longer matches are tried first)
 const YAML_KEYWORDS = [
@@ -75,6 +64,12 @@ export interface DetectionState {
   inYaml: boolean;
   yamlStarted: boolean;
   yamlEnded: boolean;
+  /**
+   * Non-null while tokenizing a YAML block scalar (`|-`, `|`, `|+`, `>-`, `>`, `>+`).
+   * `0` means the header was just seen and the first non-empty indented line will
+   * establish the block indentation; `> 0` is the active block indentation in spaces.
+   */
+  yamlBlockIndent: number | null;
   afterRegexOp: boolean;
   inBlockComment: boolean;
   /** Previous significant token was a comparison operator (NAN-3383). */
@@ -90,6 +85,7 @@ function createInitialState(): DetectionState {
     inYaml: false,
     yamlStarted: false,
     yamlEnded: false,
+    yamlBlockIndent: null,
     afterRegexOp: false,
     inBlockComment: false,
     afterComparison: false,
@@ -111,8 +107,8 @@ export const detectionLanguageDefinition = {
   },
 
   token(stream: StringStream, state: DetectionState): string | null {
-    // Handle YAML frontmatter delimiters
-    if (stream.sol() && stream.match(/^---$/)) {
+    // Handle YAML frontmatter delimiters (column 0, allowing trailing horizontal whitespace)
+    if (stream.sol() && stream.match(/^---[ \t]*$/)) {
       if (!state.yamlStarted) {
         state.yamlStarted = true;
         state.inYaml = true;
@@ -120,6 +116,7 @@ export const detectionLanguageDefinition = {
       } else if (state.inYaml) {
         state.inYaml = false;
         state.yamlEnded = true;
+        state.yamlBlockIndent = null;
         return 'meta';
       }
     }
@@ -138,10 +135,41 @@ export const detectionLanguageDefinition = {
   },
 };
 
+const YAML_BLOCK_HEADER_PATTERN = /^[|>](?:[1-9][-+]?|[-+][1-9]?)?(?=[ \t]+#|[ \t]*$)/;
+
 /**
  * Tokenize YAML frontmatter
  */
-function tokenizeYaml(stream: StringStream, _state: DetectionState): string | null {
+function tokenizeYaml(stream: StringStream, state: DetectionState): string | null {
+  // Handle indented body lines of a YAML block scalar (`description: |-`, etc.)
+  if (stream.sol() && state.yamlBlockIndent !== null) {
+    if (stream.match(/^[ \t]+$/)) {
+      return null;
+    }
+    const leadSpaces = stream.string.match(/^ */)?.[0].length ?? 0;
+    if (state.yamlBlockIndent === 0) {
+      if (leadSpaces > 0) {
+        state.yamlBlockIndent = leadSpaces;
+        stream.skipToEnd();
+        return 'string';
+      }
+      state.yamlBlockIndent = null;
+    } else if (leadSpaces >= state.yamlBlockIndent) {
+      stream.skipToEnd();
+      return 'string';
+    } else {
+      state.yamlBlockIndent = null;
+    }
+  }
+
+  // YAML key: value pattern at column 0
+  if (stream.sol()) {
+    const match = stream.match(/^([a-z_]+):/);
+    if (match) {
+      return 'propertyName';
+    }
+  }
+
   // Skip leading whitespace
   if (stream.eatSpace()) {
     return null;
@@ -152,16 +180,19 @@ function tokenizeYaml(stream: StringStream, _state: DetectionState): string | nu
     return 'comment';
   }
 
-  // YAML key: value pattern
-  if (stream.sol()) {
-    const match = stream.match(/^([a-z_]+):/);
-    if (match) {
-      return 'propertyName';
+  // YAML block scalar indicator (`|-`, `|`, `|+`, `>-`, `>`, `>+`, `|2-`, etc.)
+  // only when immediately following a top-level `key:` on this line.
+  if (/^[a-z_]+:[ \t]*$/.test(stream.string.slice(0, stream.pos))) {
+    const blockHeader = stream.match(YAML_BLOCK_HEADER_PATTERN);
+    if (blockHeader && Array.isArray(blockHeader)) {
+      const indentDigit = blockHeader[0].match(/[1-9]/);
+      state.yamlBlockIndent = indentDigit ? parseInt(indentDigit[0], 10) : 0;
+      return 'meta';
     }
   }
 
-  // Quoted strings (check early)
-  if (stream.match(/^"[^"]*"/)) {
+  // Quoted strings (double-quoted with escapes, and single-quoted with `''` escapes)
+  if (stream.match(/^"(?:\\.|[^"\\])*"/) || stream.match(/^'(?:''|[^'])*'/)) {
     return 'string';
   }
 
@@ -446,12 +477,12 @@ export const detectionLanguage = StreamLanguage.define({
  * Helper to determine if a position is in the YAML section
  */
 export function isInYamlSection(doc: string, pos: number): boolean {
-  const textBefore = doc.substring(0, pos);
-  const firstDelim = textBefore.indexOf('---');
-  if (firstDelim === -1) return false;
-
-  const secondDelim = textBefore.indexOf('---', firstDelim + 3);
-  return secondDelim === -1 || pos <= secondDelim + 3;
+  const bounds = findFrontmatterBounds(doc);
+  if (bounds) {
+    return pos >= bounds.openStart && pos <= bounds.closeEnd;
+  }
+  // Unclosed frontmatter while the author is still typing
+  return /^---[ \t]*(?:\r?\n|$)/.test(doc) && pos >= 0;
 }
 
 /**

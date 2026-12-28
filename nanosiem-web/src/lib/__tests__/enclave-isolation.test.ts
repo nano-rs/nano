@@ -177,6 +177,7 @@ describe('enclave-isolation slug & path helpers', () => {
     // Single-tenant `/` uses unprefixed keys
     window.history.replaceState(null, '', '/search');
     expect(enclaveStorageKey('nano-pivt-notebook')).toBe('nano-pivt-notebook');
+    expect(enclaveStorageKey('nanosiem-saved-queries-pinned')).toBe('nanosiem-saved-queries-pinned');
     expect(enclaveStorageKey('nanosiem_pinned_searches')).toBe('nanosiem_pinned_searches');
     expect(enclaveStorageKey('nanosiem_recently_viewed_dashboards')).toBe(
       'nanosiem_recently_viewed_dashboards',
@@ -218,9 +219,7 @@ describe('enclave-isolation slug & path helpers', () => {
       'tenant1-raw-sample',
     );
 
-    // Verify VRL drafts are strictly tenant-scoped (enterprise playbook draft
-    // isolation is covered in src/enterprise/components/playbooks/new/draft.enclave-isolation.test.ts
-    // so open-core stripped builds do not import enterprise-only modules).
+    // Verify VRL drafts are strictly tenant-scoped.
     window.history.replaceState(null, '', '/t/tenant1/log-sources/src-1');
     expect(vrlDraftKey('src-1')).toBe('nano:t:tenant1:nano:log-source-vrl-draft:src-1');
 

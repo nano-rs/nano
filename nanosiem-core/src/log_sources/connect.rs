@@ -32,13 +32,20 @@ use sqlx::PgPool;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::types::{LogSource, NewLogSource};
-use super::{LogSourceService, LogSourceServiceError};
-use crate::auth::ScopeSet;
-use crate::ingest_tokens::{
-    is_push_capable, route_key, IngestToken, IngestTokenService, IngestTokenServiceError,
+use super::cadence::effective_stale_threshold_minutes;
+use super::health_series::{
+    active_parser_published_at, collect_hourly_series, evaluate_source_volume_health,
+    is_live_non_passthrough_parser, source_route_keys, HealthPolicy, HourlyCount,
+    SmartHealthContext, SmartSourceHealthState, SourceHistoricalSummary, SourceHourlyBucket,
 };
+use super::types::LogSource;
+use crate::auth::ScopeSet;
+use crate::ingest_tokens::{is_push_capable, route_key, IngestToken};
 use crate::search::service::{bind_source_scope, source_scope_bound_predicate};
+
+fn default_true() -> bool {
+    true
+}
 
 /// The window every connect read model covers.
 pub const ACTIVITY_WINDOW_HOURS: i64 = 24;
@@ -79,7 +86,7 @@ pub enum ConnectState {
 }
 
 /// Per-source connect state, as the list, detail and Connect step show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LogSourceConnectStatus {
     #[serde(with = "crate::typeid::log_source")]
     #[schema(value_type = String)]
@@ -88,6 +95,9 @@ pub struct LogSourceConnectStatus {
     pub route_key: String,
     pub state: ConnectState,
     pub deployed: bool,
+    /// Whether this source is enabled (only applies once deployed; NAN-6187).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub lifecycle_status: String,
     /// Whether a token can be bound to this source (push transports only).
     pub push_capable: bool,
@@ -98,6 +108,45 @@ pub struct LogSourceConnectStatus {
     pub active_tokens: u32,
     /// Most recent use of any of those tokens (sampled from Vector, approximate).
     pub token_last_used_at: Option<DateTime<Utc>>,
+    /// Total requests handled across active bound ingest tokens.
+    #[serde(default)]
+    pub token_request_count: u64,
+    /// Per-hour 24h buckets with 7-day learned normal bands (NAN-6187).
+    #[serde(default)]
+    pub hourly_24h: Vec<SourceHourlyBucket>,
+    /// Distinct same-hour lookback days observed behind the baseline (0..=7).
+    #[serde(default)]
+    pub baseline_days_observed: u8,
+    /// True once >= 3 days of same-hour history exist for the learned normal band.
+    #[serde(default)]
+    pub normal_range_ready: bool,
+    /// Expected events/hour at the current/latest judged hour from the 7-day baseline.
+    #[serde(default)]
+    pub expected_events_per_hour: Option<f64>,
+    /// Estimated current ingest rate in events/min (rolling 60-minute window).
+    #[serde(default)]
+    pub current_rate_per_min: Option<f64>,
+    /// Expected normal ingest rate in events/min from the 7-day baseline.
+    #[serde(default)]
+    pub normal_rate_per_min: Option<f64>,
+    /// Honest baseline-aware smart health state (NAN-6187).
+    #[serde(default)]
+    pub health_state: SmartSourceHealthState,
+    /// Human-readable explanation when attention is needed or quiet is normal.
+    #[serde(default)]
+    pub health_reason: Option<String>,
+    /// 24h cleanly parsed percentage (0..=100), when parse telemetry is available.
+    /// When a live non-passthrough parser was published within the last 24h and post-publish
+    /// events have arrived, reflects the post-publish window (`NAN-6222`).
+    #[serde(default)]
+    pub parsed_pct: Option<f64>,
+    /// Timestamp when the active non-passthrough parser was last published/deployed (`NAN-6222`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parser_updated_at: Option<DateTime<Utc>>,
+    /// Post-publish cleanly parsed percentage (0..=100) over events arriving since
+    /// `parser_updated_at`, when a live parser was published within the last 24h (`NAN-6222`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_parsed_pct: Option<f64>,
 }
 
 /// A route key that arrives but no log source claims.
@@ -116,6 +165,16 @@ pub struct UnassignedSource {
 /// Every route key a log source claims: its match values (the router routes
 /// on each of them), else its safe name. Lowercased, like the rollup key.
 pub fn claimed_route_keys(sources: &[LogSource]) -> BTreeSet<String> {
+    claimed_route_keys_iter(sources.iter())
+}
+
+/// Zero-clone variant of [`claimed_route_keys`] for non-enrichment log sources
+/// (avoids cloning full VRL bodies when filtering out enrichment sources; NAN-6187 P3).
+pub fn claimed_route_keys_for_log_sources(sources: &[LogSource]) -> BTreeSet<String> {
+    claimed_route_keys_iter(sources.iter().filter(|s| s.kind != "enrichment"))
+}
+
+fn claimed_route_keys_iter<'a>(sources: impl IntoIterator<Item = &'a LogSource>) -> BTreeSet<String> {
     let mut claimed = BTreeSet::new();
     for source in sources {
         match source.match_values.as_deref() {
@@ -191,42 +250,232 @@ pub fn connect_state(enabled: bool, deployed: bool, events_24h: u64) -> ConnectS
     }
 }
 
+/// Whether `scope` denies any telemetry key belonging to `source`.
+pub fn scope_denies_log_source(scope: &ScopeSet, source: &LogSource) -> bool {
+    if !scope.is_restricted() {
+        return false;
+    }
+    let deny = scope.deny_set();
+    deny.contains(&source.source_type.trim().to_lowercase())
+        || claimed_route_keys(std::slice::from_ref(source))
+            .iter()
+            .any(|k| deny.contains(k))
+}
+
 /// Per-source statuses from the sources, the activity scan and the tokens.
 /// Enrichment sources (no log route) are skipped.
+///
+/// Delegates to [`connect_statuses_enriched`] so there is ONE single source of
+/// truth for smart health classification (NAN-6187 P3).
 pub fn connect_statuses(
     sources: &[LogSource],
     activity: &[SourceActivity],
     tokens: &[IngestToken],
 ) -> Vec<LogSourceConnectStatus> {
+    let now = activity
+        .iter()
+        .filter_map(|a| a.last_seen)
+        .max()
+        .unwrap_or_else(Utc::now);
+    let data_start = super::health_series::hour_floor(now) - chrono::Duration::hours(24);
+    connect_statuses_enriched(
+        sources,
+        activity,
+        tokens,
+        &[],
+        data_start,
+        &HashMap::new(),
+        &HashMap::new(),
+        &ScopeSet::unrestricted(),
+        now,
+        &HealthPolicy::default(),
+        false,
+    )
+}
+
+/// Per-source connect statuses enriched with 24h sparklines, 7-day learned
+/// normal volume bands, smart health states, and 24h parse percentages (NAN-6187).
+///
+/// Respects `scope` (NAN-2059): sources denied by `scope` read as zeroed/idle
+/// without leaking historical timestamps, parse rates, or token traffic signals.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_statuses_enriched(
+    sources: &[LogSource],
+    activity: &[SourceActivity],
+    tokens: &[IngestToken],
+    hourly_counts: &[HourlyCount],
+    data_start: DateTime<Utc>,
+    parse_rates: &HashMap<Uuid, f64>,
+    historical_by_key: &HashMap<String, SourceHistoricalSummary>,
+    scope: &ScopeSet,
+    now: DateTime<Utc>,
+    policy: &HealthPolicy,
+    history_bounded_to_7d: bool,
+) -> Vec<LogSourceConnectStatus> {
+    connect_statuses_enriched_with_post_publish(
+        sources,
+        activity,
+        tokens,
+        hourly_counts,
+        data_start,
+        parse_rates,
+        &HashMap::new(),
+        historical_by_key,
+        scope,
+        now,
+        policy,
+        history_bounded_to_7d,
+    )
+}
+
+/// Variant of [`connect_statuses_enriched`] accepting per-source post-publish parse rates
+/// (`source_id -> (post_publish_parsed_pct, post_publish_events)`) so freshly published live
+/// parsers evaluate cleanly over `max(now - 24h, parser_published_at)` (`NAN-6222`).
+#[allow(clippy::too_many_arguments)]
+pub fn connect_statuses_enriched_with_post_publish(
+    sources: &[LogSource],
+    activity: &[SourceActivity],
+    tokens: &[IngestToken],
+    hourly_counts: &[HourlyCount],
+    data_start: DateTime<Utc>,
+    parse_rates: &HashMap<Uuid, f64>,
+    post_publish_parse_rates: &HashMap<Uuid, (f64, u64)>,
+    historical_by_key: &HashMap<String, SourceHistoricalSummary>,
+    scope: &ScopeSet,
+    now: DateTime<Utc>,
+    policy: &HealthPolicy,
+    history_bounded_to_7d: bool,
+) -> Vec<LogSourceConnectStatus> {
     let by_key: HashMap<&str, &SourceActivity> =
         activity.iter().map(|a| (a.route_key.as_str(), a)).collect();
+
     sources
         .iter()
         .filter(|source| source.kind != "enrichment")
         .map(|source| {
             let key = source_route_key(source);
-            // A source with several match values receives events under every
-            // one of them: sum across all its claimed keys, not just the first.
-            let seen: Vec<&SourceActivity> = claimed_route_keys(std::slice::from_ref(source))
-                .iter()
-                .filter_map(|k| by_key.get(k.as_str()).copied())
-                .collect();
+            let keys = source_route_keys(source);
+            let denied = scope_denies_log_source(scope, source);
+
+            let seen: Vec<&SourceActivity> = if denied {
+                Vec::new()
+            } else {
+                claimed_route_keys(std::slice::from_ref(source))
+                    .iter()
+                    .filter_map(|k| by_key.get(k.as_str()).copied())
+                    .collect()
+            };
             let bound: Vec<&IngestToken> = tokens
                 .iter()
                 .filter(|t| t.state == "active" && t.source_id == Some(source.id))
                 .collect();
-            let events_24h = seen.iter().map(|a| a.events_24h).sum();
+            let events_24h: u64 = seen.iter().map(|a| a.events_24h).sum();
+            let first_seen = seen.iter().filter_map(|a| a.first_seen).min();
+            let activity_last_seen = seen.iter().filter_map(|a| a.last_seen).max();
+            let token_last_used_at = bound.iter().filter_map(|t| t.last_used_at).max();
+            let token_request_count: u64 = bound
+                .iter()
+                .map(|t| t.request_count.max(0) as u64)
+                .fold(0u64, u64::saturating_add);
+
+            let (series, series_last_seen) = if denied {
+                (super::health_series::HourlySeries::default(), None)
+            } else {
+                collect_hourly_series(&keys, hourly_counts, data_start, now)
+            };
+
+            let (hist_last, hist_total) = if denied {
+                (None, None)
+            } else {
+                let last = keys
+                    .iter()
+                    .filter_map(|k| historical_by_key.get(k).and_then(|h| h.last_seen))
+                    .max();
+                let mut found = false;
+                let mut sum = 0u64;
+                for k in &keys {
+                    if let Some(h) = historical_by_key.get(k) {
+                        found = true;
+                        sum = sum.saturating_add(h.total_events);
+                    }
+                }
+                (last, found.then_some(sum))
+            };
+
+            let live_since = source.first_live_at();
+            let has_live_parser = is_live_non_passthrough_parser(source);
+            let parser_updated_at = active_parser_published_at(source);
+            let recently_published_within_24h = has_live_parser
+                && parser_updated_at.is_some_and(|t| {
+                    let age = now.signed_duration_since(t);
+                    age >= chrono::Duration::zero() && age <= chrono::Duration::hours(24)
+                });
+            let post_pub = (!denied)
+                .then(|| post_publish_parse_rates.get(&source.id).copied())
+                .flatten();
+            let post_publish_events_observed = post_pub.is_some_and(|(_, n)| n > 0);
+            let recent_parsed_pct = post_pub
+                .filter(|(_, n)| *n > 0)
+                .map(|(pct, _)| pct.clamp(0.0, 100.0));
+            let effective_input_parsed_pct = if recently_published_within_24h {
+                recent_parsed_pct
+            } else {
+                (!denied).then(|| parse_rates.get(&source.id).copied()).flatten()
+            };
+            let ctx = SmartHealthContext {
+                deployed: source.deployed,
+                enabled: source.enabled,
+                stale_threshold_minutes: effective_stale_threshold_minutes(
+                    source.stale_threshold_minutes,
+                    &keys,
+                ),
+                historical_last_seen: hist_last.max(activity_last_seen),
+                historical_total_events: hist_total,
+                token_last_used_at: (!denied).then_some(token_last_used_at).flatten(),
+                token_request_count: if denied { 0 } else { token_request_count },
+                parsed_pct: effective_input_parsed_pct,
+                history_bounded_to_7d,
+                source_age_days: Some(now.signed_duration_since(live_since).num_days().max(0)),
+                has_live_non_passthrough_parser: has_live_parser,
+                recently_published_within_24h,
+                post_publish_events_observed,
+            };
+
+            let volume = evaluate_source_volume_health(
+                &series,
+                events_24h,
+                series_last_seen.max(activity_last_seen),
+                now,
+                policy,
+                ctx,
+            );
+
+            let last_seen = activity_last_seen.max(volume.last_event_at);
+
             LogSourceConnectStatus {
                 source_id: source.id,
                 state: connect_state(source.enabled, source.deployed, events_24h),
                 deployed: source.deployed,
+                enabled: source.enabled,
                 lifecycle_status: source.lifecycle_status.clone(),
                 push_capable: is_push_capable(&source.source_type),
                 events_24h,
-                first_seen: seen.iter().filter_map(|a| a.first_seen).min(),
-                last_seen: seen.iter().filter_map(|a| a.last_seen).max(),
+                first_seen,
+                last_seen,
                 active_tokens: bound.len() as u32,
-                token_last_used_at: bound.iter().filter_map(|t| t.last_used_at).max(),
+                token_last_used_at: if denied { None } else { token_last_used_at },
+                token_request_count: if denied { 0 } else { token_request_count },
+                hourly_24h: volume.hourly_24h,
+                baseline_days_observed: volume.baseline_days_observed,
+                normal_range_ready: volume.normal_range_ready,
+                expected_events_per_hour: volume.expected_events_per_hour,
+                current_rate_per_min: volume.current_rate_per_min,
+                normal_rate_per_min: volume.normal_rate_per_min,
+                health_state: volume.health_state,
+                health_reason: volume.health_reason,
+                parsed_pct: volume.parsed_pct,
+                parser_updated_at,
+                recent_parsed_pct,
                 route_key: key,
             }
         })
@@ -507,145 +756,4 @@ pub struct ConvertUnassignedResponse {
     /// The token is bound but Vector's tokens file update failed; the
     /// background reconcile retries it within 30 s.
     pub publication_pending: bool,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ConvertError {
-    #[error("{0}")]
-    InvalidKey(String),
-    /// Another log source already routes on this key.
-    #[error("log source {0:?} already receives source key {1:?}")]
-    AlreadyClaimed(String, String),
-    /// The named token is not unbound (active or revoked) or does not exist.
-    #[error("{0}")]
-    Token(#[from] IngestTokenServiceError),
-    #[error("{0}")]
-    TokenNotUnbound(String),
-    #[error(transparent)]
-    Source(#[from] LogSourceServiceError),
-    #[error("conversion lock: {0}")]
-    Database(#[from] sqlx::Error),
-}
-
-/// Converts an unassigned route key into a draft log source, binding an
-/// unbound token when one is named. No token value changes, so every sender
-/// keeps working: legacy-multiplex senders keep declaring the same type, and a
-/// bound token now routes on the key it already carried.
-///
-/// The token is checked before the source is created, so the common refusals
-/// leave nothing behind; if the bind itself then fails (a race), the draft is
-/// deleted again.
-pub async fn convert_unassigned(
-    pool: &PgPool,
-    sources: &LogSourceService,
-    tokens: &IngestTokenService,
-    request: ConvertUnassignedRequest,
-    actor: Option<Uuid>,
-) -> Result<ConvertUnassignedResponse, ConvertError> {
-    let key = request.route_key.trim().to_string();
-    validate_route_key(&key).map_err(ConvertError::InvalidKey)?;
-
-    // Check-then-create across API replicas (codex P1-2): a PostgreSQL
-    // transaction-scoped advisory lock on the normalized key is held for the
-    // claim check, the draft insert and the token bind, so two concurrent
-    // conversions of one key (on any replica) cannot both pass the check. The
-    // loser waits, then sees the winner's claim and binds nothing. The lock
-    // transaction itself writes nothing; ending it releases the lock.
-    let mut lock = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
-        .bind(CONVERT_LOCK_CLASS)
-        .bind(&key)
-        .execute(&mut *lock)
-        .await?;
-    let result = convert_locked(sources, tokens, key, request, actor).await;
-    if let Err(error) = lock.rollback().await {
-        tracing::warn!(%error, "releasing the conversion lock failed; it is released when the connection closes");
-    }
-    result
-}
-
-/// Advisory-lock class for route-key conversions (first `int4` of the pair).
-const CONVERT_LOCK_CLASS: i32 = 0x4e34_9120;
-
-async fn convert_locked(
-    sources: &LogSourceService,
-    tokens: &IngestTokenService,
-    key: String,
-    request: ConvertUnassignedRequest,
-    actor: Option<Uuid>,
-) -> Result<ConvertUnassignedResponse, ConvertError> {
-    let existing = sources.list(None).await?;
-    if let Some(owner) = existing.iter().find(|s| claimed_route_keys(std::slice::from_ref(*s)).contains(&key)) {
-        return Err(ConvertError::AlreadyClaimed(owner.name.clone(), key));
-    }
-
-    if let Some(id) = request.credential_id {
-        let token = tokens.get(id).await?.ok_or(IngestTokenServiceError::NotFound)?;
-        if token.state != "unbound" {
-            return Err(ConvertError::TokenNotUnbound(format!(
-                "Ingest token {:?} is {}; only an unbound token can be assigned",
-                token.name, token.state
-            )));
-        }
-        tokens.ensure_delivery()?;
-    }
-
-    let name = request
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .unwrap_or(&key)
-        .to_string();
-    let log_source = sources
-        .create(NewLogSource {
-            name,
-            description: None,
-            namespace: "default".into(),
-            timezone: "UTC".into(),
-            source_type: "routed".into(),
-            parser_vrl: String::new(),
-            output_fields: None,
-            dispatch_source_config_id: None,
-            category: request.category.filter(|v| !v.trim().is_empty()),
-            vendor: request.vendor.filter(|v| !v.trim().is_empty()),
-            product: request.product.filter(|v| !v.trim().is_empty()),
-            icon: None,
-            color: None,
-            match_field: None,
-            match_pattern: None,
-            match_values: Some(vec![key.clone()]),
-            sampling_ratio: None,
-            sampling_exclude_condition: None,
-            lifecycle_status: Some("draft".into()),
-        })
-        .await?;
-
-    let Some(credential_id) = request.credential_id else {
-        return Ok(ConvertUnassignedResponse {
-            log_source,
-            bound_token: None,
-            publication_pending: false,
-        });
-    };
-    match tokens.bind(credential_id, log_source.id, actor).await {
-        Ok(token) => Ok(ConvertUnassignedResponse {
-            log_source,
-            bound_token: Some(token),
-            publication_pending: false,
-        }),
-        // Bound in the database; only the file write failed. The reconcile
-        // republishes it, so the conversion stands.
-        Err(IngestTokenServiceError::Publish { .. }) => Ok(ConvertUnassignedResponse {
-            bound_token: tokens.get(credential_id).await.ok().flatten(),
-            log_source,
-            publication_pending: true,
-        }),
-        Err(error) => {
-            if let Err(cleanup) = sources.delete(log_source.id).await {
-                tracing::warn!(%cleanup, source_id = %log_source.id, "could not remove the draft source of a failed conversion");
-            }
-            Err(error.into())
-        }
-    }
 }

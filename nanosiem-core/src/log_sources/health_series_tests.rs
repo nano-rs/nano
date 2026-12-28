@@ -164,7 +164,7 @@ fn sql_escapes_keys_and_applies_scope() {
 
 #[test]
 fn read_hours_cover_window_and_lookback_within_retention() {
-    assert_eq!(read_hours(24), 169);
+    assert_eq!(read_hours(24), 170);
     assert_eq!(read_hours(1), 169);
 }
 
@@ -262,6 +262,570 @@ fn future_dated_events_cannot_keep_a_source_fresh() {
 fn sql_bounds_the_scan_above_in_the_same_where() {
     let sql = hourly_sql("t", "ocsf", 24, &ScopeSet::unrestricted(), &["pan".into()]);
     assert!(sql.contains("AND bucket_start < toStartOfHour(now()) + INTERVAL 1 HOUR"), "{sql}");
+    assert!(sql.contains("SETTINGS max_execution_time = 15"), "{sql}");
     assert_eq!(sql.matches("WHERE").count(), 1, "{sql}");
     assert!(!sql.to_uppercase().contains("PREWHERE"), "{sql}");
+}
+
+#[test]
+fn sparse_webhook_is_quiet_normal_not_stale_and_active_when_events_in_24h() {
+    // 7-day history with 1 event 5 full days before judged_until and 1 event 3 days ago: median is 0.
+    let judged = newest_judged_hour(now(), &HealthPolicy::default());
+    let counts = vec![
+        count("stripe_events", judged - Duration::days(5), 1),
+        count("stripe_events", judged - Duration::days(3), 2),
+    ];
+    let (series, last) = collect_hourly_series(&["stripe_events".into()], &counts, data_start(), now());
+    let v = evaluate_source_volume_health(
+        &series,
+        0,
+        last,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert!(v.normal_range_ready, "5 days observed >= 3");
+    assert_eq!(v.baseline_days_observed, 5);
+    assert_eq!(v.expected_events_per_hour, Some(0.0));
+    assert_eq!(v.health_state, SmartSourceHealthState::QuietNormal);
+    assert_eq!(v.health_reason.as_deref(), Some("Quiet, normal here"));
+    assert!(!v.volume_anomaly_active);
+
+    // Sparse webhook that sent 4 events 5 hours ago is `receiving`, not stale or quiet.
+    let mut with_today = counts;
+    with_today.push(count("stripe_events", hour_floor(now()) - Duration::hours(5), 4));
+    let (series2, last2) =
+        collect_hourly_series(&["stripe_events".into()], &with_today, data_start(), now());
+    let v2 = evaluate_source_volume_health(
+        &series2,
+        4,
+        last2,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v2.health_state, SmartSourceHealthState::Receiving);
+    assert_eq!(v2.health_reason, None);
+}
+
+#[test]
+fn sustained_volume_drop_reports_exact_rate_and_duration() {
+    // cf_security_events: ~240 events/hr (4/min) for 7 days, collapsing 10h ago to 2/hr
+    // while still trickling a recent event 14 minutes ago.
+    let cur = hour_floor(now());
+    let judged = newest_judged_hour(now(), &HealthPolicy::default());
+    let drop_start = judged - Duration::hours(9); // 10 settled hours including `judged`
+    let counts: Vec<HourlyCount> = steady("cf_security_events", now() - Duration::days(7), 240)
+        .into_iter()
+        .map(|c| {
+            if c.hour == cur {
+                HourlyCount {
+                    events: 1,
+                    last_event_at: Some(now() - Duration::minutes(14)),
+                    ..c
+                }
+            } else if c.hour >= drop_start {
+                HourlyCount { events: 2, ..c }
+            } else {
+                c
+            }
+        })
+        .collect();
+    let (series, last) =
+        collect_hourly_series(&["cf_security_events".into()], &counts, data_start(), now());
+    let v = evaluate_source_volume_health(
+        &series,
+        3400,
+        last,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            parsed_pct: Some(100.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(v.hourly_24h.len(), 24);
+    assert!(v.normal_range_ready);
+    assert_eq!(v.expected_events_per_hour, Some(240.0));
+    assert_eq!(v.normal_rate_per_min, Some(4.0));
+    assert_eq!(v.health_state, SmartSourceHealthState::VolumeDropped);
+    assert_eq!(v.drop_duration_hours, Some(10));
+    assert_eq!(
+        v.health_reason.as_deref(),
+        Some("Volume fell from ~4/min to almost none, 10 hours ago")
+    );
+    assert!(v.volume_anomaly_active);
+    assert_eq!(v.volume_anomaly_direction, Some("drop"));
+    assert_eq!(v.parsed_pct, Some(100.0));
+}
+
+#[test]
+fn unexpected_silence_vs_one_off_token_vs_never_sent_vs_not_parsed() {
+    // 1. Steady 600/hr source silent for 3 hours -> silent_unexpected.
+    let counts: Vec<HourlyCount> = steady("pan", now() - Duration::days(7), 600)
+        .into_iter()
+        .filter(|c| c.hour <= hour_floor(now()) - Duration::hours(4))
+        .collect();
+    let (series, last) = collect_hourly_series(&["pan".into()], &counts, data_start(), now());
+    let v = evaluate_source_volume_health(
+        &series,
+        12_000,
+        last,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v.health_state, SmartSourceHealthState::SilentUnexpected);
+    assert!(
+        v.health_reason.as_deref().unwrap().contains("Silent for 3 hours"),
+        "{:?}",
+        v.health_reason
+    );
+
+    // 2. Source with >7d silence but 7 prior token requests (cf_audit) -> silent_unexpected (28 days).
+    let empty = HourlySeries::default();
+    let v_audit = evaluate_source_volume_health(
+        &empty,
+        0,
+        None,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            token_last_used_at: Some(now() - Duration::days(28)),
+            token_request_count: 7,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_audit.health_state, SmartSourceHealthState::SilentUnexpected);
+    assert_eq!(v_audit.health_reason.as_deref(), Some("Silent for 28 days"));
+
+    // 3. One-off token with 1 lifetime request (doppler_activity) -> quiet_normal, not silent_unexpected.
+    let v_doppler = evaluate_source_volume_health(
+        &empty,
+        0,
+        None,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            token_last_used_at: Some(now() - Duration::days(20)),
+            token_request_count: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_doppler.health_state, SmartSourceHealthState::QuietNormal);
+    assert_eq!(v_doppler.health_reason.as_deref(), Some("Quiet, normal here"));
+
+    // 4. Never sent (empty counts, no historical/token usage) -> never_sent, no division-by-zero / NaN.
+    let v_never = evaluate_source_volume_health(
+        &empty,
+        0,
+        None,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_never.health_state, SmartSourceHealthState::NeverSent);
+    assert_eq!(v_never.current_rate_per_min, None);
+    assert_eq!(v_never.normal_rate_per_min, None);
+    assert_eq!(v_never.hourly_24h.len(), 24);
+    assert!(v_never.hourly_24h.iter().all(|b| b.events == 0 && b.normal_median.is_none()));
+
+    // 5. Draft receiving events -> not_parsed with 0% parsed_pct.
+    let draft_counts = vec![HourlyCount {
+        route_key: "github_webhook".into(),
+        hour: hour_floor(now()),
+        events: 212,
+        last_event_at: Some(now() - Duration::minutes(6)),
+    }];
+    let (draft_series, draft_last) =
+        collect_hourly_series(&["github_webhook".into()], &draft_counts, data_start(), now());
+    let v_draft = evaluate_source_volume_health(
+        &draft_series,
+        212,
+        draft_last,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: false,
+            enabled: false,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_draft.health_state, SmartSourceHealthState::NotParsed);
+    assert_eq!(v_draft.parsed_pct, Some(0.0));
+    assert_eq!(
+        v_draft.health_reason.as_deref(),
+        Some("Events are arriving, but no parser is live")
+    );
+}
+
+#[test]
+fn learning_phase_under_three_days_never_flags_volume_anomaly() {
+    let judged = newest_judged_hour(now(), &HealthPolicy::default());
+    let counts = steady("new_src", judged - Duration::days(2), 500);
+    let (series, last) = collect_hourly_series(&["new_src".into()], &counts, data_start(), now());
+    let v = evaluate_source_volume_health(
+        &series,
+        12_000,
+        last,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v.baseline_days_observed, 2);
+    assert!(!v.normal_range_ready);
+    assert_eq!(v.expected_events_per_hour, None);
+    assert_eq!(v.normal_rate_per_min, None);
+    assert!(v.current_rate_per_min.unwrap() > 0.0);
+    assert_eq!(v.health_state, SmartSourceHealthState::Receiving);
+    assert!(!v.volume_anomaly_active);
+}
+
+#[test]
+fn parse_rates_sql_is_scoped_and_parser_computes_clean_pct() {
+    let id1 = Uuid::now_v7();
+    let id2 = Uuid::now_v7();
+    let denied = ScopeSet::from_denied(BTreeSet::from(["secret".to_string()]));
+    let sql = parse_rates_24h_sql("nanosiem.parser_health_5m", &[id1, id2], &denied);
+    assert!(sql.contains(&id1.to_string()));
+    assert!(sql.contains("{nano_source_deny:Array(String)}"));
+    assert!(!sql.contains("secret"));
+
+    let body = format!(
+        "{{\"parser_id\":\"{id1}\",\"parser_events_24h\":\"100\",\"parse_errors_24h\":\"2\",\"parse_fallbacks_24h\":\"3\"}}\n\
+         {{\"parser_id\":\"{id2}\",\"parser_events_24h\":\"0\",\"parse_errors_24h\":\"0\",\"parse_fallbacks_24h\":\"0\"}}\n"
+    );
+    let rates = parse_parse_rates_rows(&body);
+    assert!((rates[&id1] - 95.0).abs() < 1e-6);
+    assert!(!rates.contains_key(&id2), "zero-attempt parsers omit parsed_pct");
+}
+
+#[test]
+fn single_delayed_batch_hour_does_not_false_page_volume_drop() {
+    // P2-5: an hourly S3/cloud-audit batch pull whose latest settled hour is
+    // empty/low (1 hour only) must NOT trigger VolumeDropped or volume anomaly.
+    let policy = HealthPolicy::default();
+    let judged = newest_judged_hour(now(), &HealthPolicy { settle_minutes: 15, ..policy });
+    let counts: Vec<HourlyCount> = steady("aws_cloudtrail", now() - Duration::days(7), 240)
+        .into_iter()
+        .map(|c| if c.hour == judged { HourlyCount { events: 2, ..c } } else { c })
+        .collect();
+    let (series, last) =
+        collect_hourly_series(&["aws_cloudtrail".into()], &counts, data_start(), now());
+    let v = evaluate_source_volume_health(
+        &series,
+        5500,
+        last,
+        now(),
+        &policy,
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v.health_state, SmartSourceHealthState::Receiving);
+    assert!(!v.volume_anomaly_active);
+    assert_eq!(v.drop_duration_hours, None);
+}
+
+#[test]
+fn bursty_source_with_zero_low_bound_detects_two_hour_total_outage() {
+    // P2-6: bursty source with large MAD so `normal_low` clamps to 0.0,
+    // while `normal_median` >= 10.0. Two consecutive settled 0-event hours
+    // while events trickle in current hour must still trigger VolumeDropped!
+    let policy = HealthPolicy::default();
+    let cur = hour_floor(now());
+    let judged = newest_judged_hour(now(), &HealthPolicy { settle_minutes: 15, ..policy });
+    let mut counts = Vec::new();
+    let burst_by_day = [20i64, 200, 10, 300, 80, 150, 40]; // median 80, MAD large -> low = 0.0
+    for day_back in 1..=7i64 {
+        let ev = burst_by_day[(day_back - 1) as usize];
+        for h_off in 0..24i64 {
+            let h = cur - Duration::days(day_back) - Duration::hours(h_off);
+            counts.push(count("bursty_api", h, ev));
+        }
+    }
+    // Today: healthy until 2 settled hours ago, then 0 for 2 settled hours, 1 trickle in cur hour.
+    for back in 1..24i64 {
+        let h = cur - Duration::hours(back);
+        let ev = if h == judged || h == judged - Duration::hours(1) { 0 } else { 80 };
+        if ev > 0 {
+            counts.push(count("bursty_api", h, ev));
+        }
+    }
+    counts.push(HourlyCount {
+        route_key: "bursty_api".into(),
+        hour: cur,
+        events: 1,
+        last_event_at: Some(now() - Duration::minutes(5)),
+    });
+
+    let (series, last) = collect_hourly_series(
+        &["bursty_api".into()],
+        &counts,
+        cur - Duration::hours(read_hours(24)),
+        now(),
+    );
+    let bl = seasonal_baseline(&series, judged, &policy).unwrap();
+    assert_eq!(bl.low, 0.0, "fixture must exercise MAD low clamped to 0.0");
+    assert!(bl.expected >= 10.0);
+
+    let v = evaluate_source_volume_health(
+        &series,
+        1600,
+        last,
+        now(),
+        &policy,
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v.health_state, SmartSourceHealthState::VolumeDropped);
+    assert!(v.volume_anomaly_active);
+    assert_eq!(v.drop_duration_hours, Some(2));
+}
+
+#[test]
+fn clickhouse_seven_day_bounded_dark_deployed_source_is_not_never_sent() {
+    // P1-4: On ClickHouse (7-day rollup TTL), a deployed source >7d old with 0 rollup rows
+    // must NOT falsely claim NeverSent ("No events received yet").
+    let empty = HourlySeries::default();
+    let v_old = evaluate_source_volume_health(
+        &empty,
+        0,
+        None,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            history_bounded_to_7d: true,
+            source_age_days: Some(30),
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_old.health_state, SmartSourceHealthState::QuietNormal);
+    assert_eq!(
+        v_old.health_reason.as_deref(),
+        Some("No events in the last 7 days")
+    );
+
+    // By contrast, a deployed source only 2 days old IS proven NeverSent because the 7d
+    // rollup covers 100% of its lifetime.
+    let v_new = evaluate_source_volume_health(
+        &empty,
+        0,
+        None,
+        now(),
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            history_bounded_to_7d: true,
+            source_age_days: Some(2),
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_new.health_state, SmartSourceHealthState::NeverSent);
+    assert_eq!(
+        v_new.health_reason.as_deref(),
+        Some("No events received yet")
+    );
+}
+
+#[test]
+fn baseline_days_observed_stays_seven_during_start_of_hour_settle_window() {
+    // P3: at 12:05 UTC (inside the 15m settle window), judged_until is 10:00 UTC,
+    // so day -7 is `cur - 170h`. `read_hours(24) = 170` keeps baseline_days_observed = 7!
+    let at_05 = Utc.with_ymd_and_hms(2026, 11, 4, 12, 5, 0).unwrap();
+    let cur = hour_floor(at_05);
+    let read_start = cur - Duration::hours(read_hours(24));
+    let mut counts = Vec::new();
+    let mut h = read_start;
+    while h <= cur {
+        counts.push(count("steady_fw", h, 100));
+        h += Duration::hours(1);
+    }
+    let (series, last) = collect_hourly_series(&["steady_fw".into()], &counts, read_start, at_05);
+    let v = evaluate_source_volume_health(
+        &series,
+        2400,
+        last,
+        at_05,
+        &HealthPolicy::default(),
+        SmartHealthContext {
+            deployed: true,
+            enabled: true,
+            stale_threshold_minutes: 60,
+            ..Default::default()
+        },
+    );
+    assert_eq!(v.baseline_days_observed, 7);
+    assert!(v.normal_range_ready);
+}
+
+#[test]
+fn nan6222_post_publish_connect_status_turns_healthy_and_avoids_stale_not_parsed() {
+    use crate::auth::ScopeSet;
+    use crate::log_sources::connect::{
+        connect_statuses_enriched_with_post_publish, SourceActivity,
+    };
+    use std::collections::HashMap;
+
+    let current = now();
+    let published_5m_ago = current - Duration::minutes(5);
+    let mut ls = source("ops_platform_audit", Some(&["ops_platform_audit"]), true);
+    let source_id = ls.id;
+    ls.parser_vrl = "# Deterministically compiled by etch\n. = parse_json!(.message)\n.class_uid = 6003\n".to_string();
+    ls.deployed_at = Some(published_5m_ago);
+    ls.created_at = current - Duration::days(3);
+    ls.updated_at = published_5m_ago;
+
+    let activity = vec![SourceActivity {
+        route_key: "ops_platform_audit".to_string(),
+        events_24h: 112,
+        first_seen: Some(current - Duration::hours(20)),
+        last_seen: Some(current - Duration::minutes(1)),
+    }];
+    let hourly = vec![count("ops_platform_audit", hour_floor(current), 112)];
+    let stale_24h_rates = HashMap::from([(source_id, 0.0_f64)]);
+
+    // Case 1: Pre-publish 24h was 0% parsed (100 class_uid=0), post-publish has 12 events @ 100% parsed (class_uid=6003).
+    // Must immediately show Receiving + 100%, NEVER not_parsed!
+    let post_pub_healthy = HashMap::from([(source_id, (100.0_f64, 12_u64))]);
+    let statuses = connect_statuses_enriched_with_post_publish(
+        std::slice::from_ref(&ls),
+        &activity,
+        &[],
+        &hourly,
+        data_start(),
+        &stale_24h_rates,
+        &post_pub_healthy,
+        &HashMap::new(),
+        &ScopeSet::unrestricted(),
+        current,
+        &HealthPolicy::default(),
+        false,
+    );
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].health_state, SmartSourceHealthState::Receiving);
+    assert_eq!(statuses[0].parsed_pct, Some(100.0));
+    assert_eq!(statuses[0].recent_parsed_pct, Some(100.0));
+    assert_eq!(statuses[0].parser_updated_at, Some(published_5m_ago));
+
+    // Case 2: Live non-passthrough parser published 5m ago, 0 post-publish events have arrived yet,
+    // stale 24h rate was 0% -> must NOT mark `not_parsed`!
+    let statuses_waiting = connect_statuses_enriched_with_post_publish(
+        std::slice::from_ref(&ls),
+        &activity,
+        &[],
+        &hourly,
+        data_start(),
+        &stale_24h_rates,
+        &HashMap::new(),
+        &HashMap::new(),
+        &ScopeSet::unrestricted(),
+        current,
+        &HealthPolicy::default(),
+        false,
+    );
+    assert_ne!(
+        statuses_waiting[0].health_state,
+        SmartSourceHealthState::NotParsed,
+        "recently published live parser with 0 post-publish events must not be flagged not_parsed from stale pre-publish traffic"
+    );
+    assert_eq!(statuses_waiting[0].parsed_pct, None);
+
+    // Case 3: Post-publish events STILL fail (20% parsed) -> marks NotParsed with "since parser publish" reason.
+    let post_pub_failing = HashMap::from([(source_id, (20.0_f64, 10_u64))]);
+    let statuses_failing = connect_statuses_enriched_with_post_publish(
+        std::slice::from_ref(&ls),
+        &activity,
+        &[],
+        &hourly,
+        data_start(),
+        &stale_24h_rates,
+        &post_pub_failing,
+        &HashMap::new(),
+        &ScopeSet::unrestricted(),
+        current,
+        &HealthPolicy::default(),
+        false,
+    );
+    assert_eq!(statuses_failing[0].health_state, SmartSourceHealthState::NotParsed);
+    assert_eq!(statuses_failing[0].parsed_pct, Some(20.0));
+    assert!(
+        statuses_failing[0]
+            .health_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("since parser publish")),
+        "expected post-publish reason, got {:?}",
+        statuses_failing[0].health_reason
+    );
+
+    // Case 4: ClickHouse `parse_post_publish_rate_rows` strictly excludes pre-publish AND
+    // straddling 5-minute buckets (P2-6: publish at 10:04:50 must exclude [10:00:00, 10:05:00)!).
+    let publish_10_04_50 = Utc.with_ymd_and_hms(2026, 11, 4, 10, 4, 50).unwrap();
+    let pre_bucket_09_55 = Utc.with_ymd_and_hms(2026, 11, 4, 9, 55, 0).unwrap().timestamp();
+    let straddle_bucket_10_00 = Utc.with_ymd_and_hms(2026, 11, 4, 10, 0, 0).unwrap().timestamp();
+    let post_bucket_10_05 = Utc.with_ymd_and_hms(2026, 11, 4, 10, 5, 0).unwrap().timestamp();
+    let ch_body_straddle_only = format!(
+        "{{\"parser_id\":\"{source_id}\",\"bucket_s\":{pre_bucket_09_55},\"parser_events\":100,\"parse_errors\":0,\"parse_fallbacks\":100}}\n\
+         {{\"parser_id\":\"{source_id}\",\"bucket_s\":{straddle_bucket_10_00},\"parser_events\":80,\"parse_errors\":0,\"parse_fallbacks\":80}}\n"
+    );
+    let cutoffs = HashMap::from([(source_id, publish_10_04_50)]);
+    let parsed_straddle_only = parse_post_publish_rate_rows(&ch_body_straddle_only, &cutoffs);
+    assert!(
+        parsed_straddle_only.is_empty(),
+        "straddling bucket [10:00:00, 10:05:00) must be strictly excluded for publish at 10:04:50; got {parsed_straddle_only:?}"
+    );
+
+    let ch_body_with_post = format!(
+        "{ch_body_straddle_only}\
+         {{\"parser_id\":\"{source_id}\",\"bucket_s\":{post_bucket_10_05},\"parser_events\":10,\"parse_errors\":0,\"parse_fallbacks\":0}}\n"
+    );
+    let parsed_ch = parse_post_publish_rate_rows(&ch_body_with_post, &cutoffs);
+    assert_eq!(parsed_ch.get(&source_id), Some(&(100.0, 10)));
 }

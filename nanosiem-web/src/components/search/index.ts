@@ -3,6 +3,7 @@
 export { TimelineVisualization } from './TimelineVisualization';
 export { FieldsPanel, FIELD_STATS_PINNED_COLUMNS, type FieldStat } from './FieldsPanel';
 export { SearchResults } from './SearchResults';
+export { SearchEmptyState } from './SearchEmptyState';
 export { SearchQueryInput } from './SearchQueryInput';
 // Search Analyze runs in the pivt panel (NAN-4589): enterprise/components/pivt/drafts/search-analysis.ts.
 export { SavedQueriesPalette } from './SavedQueriesPalette';

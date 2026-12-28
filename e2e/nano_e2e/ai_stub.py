@@ -160,10 +160,75 @@ def page_chat_reply(prompt: str, message: str) -> str:
     return f"You are looking at the query `{query}`, which matched {total} events on this page."
 
 
+# A pivt question that carries this runs two searches, one of which fails
+# (NAN-6269): `e2e-run-steps <event marker> [hidden=<source>] [slow]`.
+RUN_STEPS_MARKER = "e2e-run-steps"
+_RUN_STEPS = re.compile(RUN_STEPS_MARKER + r" ([\w-]+)(?: hidden=([\w-]+))?( slow)?")
+RUN_STEPS_BAD_QUERY = "* | nosuchcommand"
+RUN_STEPS_ANSWER = "Two searches were tried and one worked."
+SLOW_ANSWER_SECS = 12.0
+
+
+def pivt_run_reply(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | str, float] | None:
+    """`(kind, tool calls | text, seconds to wait first)` for a run-steps question."""
+    prompt = _messages(body)
+    asks = _RUN_STEPS.findall(prompt)
+    if not asks or "intent classifier for a siem system" in prompt.lower():
+        return None
+    marker, hidden, slow = asks[-1]
+    delay = SLOW_ANSWER_SECS if slow else 0.0
+    good = f'"{marker}"'
+    if "get_findings" in _tool_names(body):  # the opt-in investigation tool loop
+        script = [_call("search", {"query": good}), _call("search", {"query": RUN_STEPS_BAD_QUERY})]
+        if hidden:
+            script.append(_call("get_schema", {"source_type": hidden}))
+        done = len(_calls_made(body))
+        if done < len(script):
+            return "pivt_run", [script[done]], 0.0
+        return "pivt_run", RUN_STEPS_ANSWER, delay
+    answered = any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages", []))
+    if answered:
+        return "pivt_run", RUN_STEPS_ANSWER, delay
+    return "pivt_run", f"Looking.\n```npl\n{good}\n```\n```npl\n{RUN_STEPS_BAD_QUERY}\n```\n", 0.0
+
+
+QUESTION_MARKER = "e2e-question"
+QUESTION_ASKED = "Should this case be closed?"
+QUESTION_ANSWERED = "Thanks. That answers it."
+_PICKED = re.compile(r"Picked: ([^\n]+)")
+
+
+def pivt_question_reply(body: dict[str, Any]) -> tuple[str, str] | None:
+    """A question with choices, then a reply that says how the answer arrived.
+
+    The reply to an answer also asks for a case change, which must wait for the
+    analyst: an answer is never approval.
+    """
+    prompt = _messages(body)
+    if QUESTION_MARKER not in prompt or "intent classifier for a siem system" in prompt.lower():
+        return None
+    message = prompt.rsplit("**Analyst message:**", 1)[-1]
+    if QUESTION_ASKED in message:
+        picked = _PICKED.search(message)
+        how = f"You picked {picked.group(1)}." if picked else "You typed it."
+        act = json.dumps({"action": "add_comment", "comment": "e2e comment after an answer"})
+        return "pivt_question", f"{QUESTION_ANSWERED} {how}\n```action\n{act}\n```"
+    if "## Asking the analyst" not in prompt:
+        return "pivt_question", "This client cannot show a question."
+    ask = {
+        "question": QUESTION_ASKED,
+        "choices": [{"label": "Yes", "detail": "The change was planned"}, {"label": "No"}],
+    }
+    return "pivt_question", f"I need one fact from you.\n```question\n{json.dumps(ask)}\n```"
+
+
 def deterministic_content(body: dict[str, Any]) -> tuple[str, str]:
     """Return ``(response kind, content)`` for an OpenAI request."""
     prompt = _messages(body)
     lower = prompt.lower()
+
+    if asked := pivt_question_reply(body):
+        return asked
 
     if "## the analyst's current page" in lower:
         return "page_chat", page_chat_reply(prompt, _last_user_message(body))
@@ -507,6 +572,10 @@ class AiStubHandler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError("JSON body must be an object")
             scripted = hunt_tool_calls(body)
+            run = pivt_run_reply(body) if scripted is None else None
+            if run is not None:
+                time.sleep(run[2])
+                scripted = run[:2]
             kind, content = scripted if scripted is not None else deterministic_content(body)
         except (ValueError, json.JSONDecodeError) as exc:
             self._json(400, {"error": {"message": f"invalid request: {exc}"}})

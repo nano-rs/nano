@@ -77,6 +77,7 @@ fn wizard_feed(name: &str, vrl: &str, lifecycle: Option<&str>) -> NewLogSource {
         sampling_ratio: None,
         sampling_exclude_condition: None,
         lifecycle_status: lifecycle.map(str::to_string),
+        auto_heal_enabled: None,
     }
 }
 

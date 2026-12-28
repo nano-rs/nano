@@ -8,7 +8,7 @@
 
 use std::io::{self, BufRead, BufWriter, Write};
 
-use nanosiem_core::parsers::{validate_ocsf_event, OcsfValidationResult};
+use nanosiem_core::schema::ocsf_validation::{validate_ocsf_event, OcsfValidationResult};
 use serde::Serialize;
 
 #[derive(Serialize)]

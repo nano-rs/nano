@@ -846,13 +846,16 @@ impl PrevalenceDiskEntry {
 }
 
 /// Immutable, checksum-verified, memory-mapped `.prev` disk index supporting 225M+ keys in
-/// bounded pod RAM (`~28 MiB` sparse fence array for 225M keys; 1 OS page fault per lookup).
+/// bounded pod RAM (`~28 MiB` sparse fence array for 225M keys; 1 OS page fault per cache miss,
+/// ~20 ns cache hit via dynamically sized sharded Clock cache).
 pub struct PrevalenceDiskIndex {
     mmap: Mmap,
     header: PrevalenceDiskHeader,
     fence_keys: Vec<u128>,
+    max_key: u128,
     file_bytes: u64,
     file_sha256: String,
+    lookup_cache: crate::types::PrevalenceHashCache,
 }
 
 impl std::fmt::Debug for PrevalenceDiskIndex {
@@ -865,6 +868,7 @@ impl std::fmt::Debug for PrevalenceDiskIndex {
             .field("file_bytes", &self.file_bytes)
             .field("file_sha256", &self.file_sha256)
             .field("kind_counts", &self.header.kind_counts)
+            .field("lookup_cache", &self.lookup_cache)
             .finish()
     }
 }
@@ -1039,7 +1043,7 @@ impl PrevalenceDiskIndex {
                 fence_keys.len()
             );
         }
-        if header.entry_count > 0 {
+        let max_key = if header.entry_count > 0 {
             let data_start = header.data_offset as usize;
             let first_entry_key =
                 u128::from_le_bytes(mmap[data_start..data_start + 16].try_into().unwrap());
@@ -1050,15 +1054,60 @@ impl PrevalenceDiskIndex {
                     fence_keys[0]
                 );
             }
-        }
+            let last_idx = (header.entry_count as usize) - 1;
+            let last_off = data_start + last_idx * PREVALENCE_DISK_ENTRY_BYTES;
+            let last_entry_key =
+                u128::from_le_bytes(mmap[last_off..last_off + 16].try_into().unwrap());
+            let last_fence = *fence_keys.last().unwrap();
+            if last_idx % PREVALENCE_DISK_PAGE_ENTRIES == 0 {
+                if last_entry_key != last_fence {
+                    bail!(
+                        "corrupt prevalence disk index {}: single-entry tail page last key {last_entry_key:#x} != last fence key {last_fence:#x}",
+                        path.display()
+                    );
+                }
+            } else if last_entry_key <= last_fence {
+                bail!(
+                    "corrupt prevalence disk index {}: multi-entry tail page last key {last_entry_key:#x} <= last fence key {last_fence:#x}",
+                    path.display()
+                );
+            }
+            last_entry_key
+        } else {
+            0
+        };
 
         Ok(Self {
             mmap,
             header,
             fence_keys,
+            max_key,
             file_bytes: file_len,
             file_sha256,
+            lookup_cache: crate::types::PrevalenceHashCache::new(),
         })
+    }
+
+    /// Override the bounded lookup cache sizing (primarily for tight-cap scale-boundary tests).
+    #[cfg(test)]
+    pub(crate) fn with_lookup_cache_sizing(mut self, shards: usize, per_shard_cap: usize) -> Self {
+        self.lookup_cache = crate::types::PrevalenceHashCache::with_sizing(shards, per_shard_cap);
+        self
+    }
+
+    /// Return `(hits, misses, evictions)` for this `.prev` index's bounded lookup cache.
+    pub fn lookup_cache_stats(&self) -> (u64, u64, u64) {
+        self.lookup_cache.stats()
+    }
+
+    /// Current entry count stored in this `.prev` index's bounded lookup cache.
+    pub fn lookup_cache_len(&self) -> usize {
+        self.lookup_cache.len()
+    }
+
+    /// Hard entry capacity of this `.prev` index's bounded lookup cache.
+    pub fn lookup_cache_capacity(&self) -> usize {
+        self.lookup_cache.capacity()
     }
 
     pub fn header(&self) -> &PrevalenceDiskHeader {
@@ -1077,12 +1126,27 @@ impl PrevalenceDiskIndex {
         self.fence_keys.len()
     }
 
-    /// Look up a pre-computed 128-bit `prevalence_disk_key_hash` via sparse fence-pointer binary
-    /// search + single-page (`<= 128` records) binary search inside the read-only `mmap`.
+    /// Look up a pre-computed 128-bit `prevalence_disk_key_hash`, short-circuiting out-of-range
+    /// keys in 1 ns, serving hot hits & negative misses from the dynamically-sized sharded Clock
+    /// cache (~20 ns, 0 page faults), and falling back to sparse fence-pointer + single-page
+    /// (`<= 128` records) binary search inside the read-only `mmap`.
     pub fn lookup_key_hash(&self, target: u128) -> Option<PrevalenceRecord> {
-        if self.header.entry_count == 0 || self.fence_keys.is_empty() {
+        if self.header.entry_count == 0
+            || self.fence_keys.is_empty()
+            || target < self.fence_keys[0]
+            || target > self.max_key
+        {
             return None;
         }
+        if let Some(cached) = self.lookup_cache.get(target) {
+            return cached;
+        }
+        let found = self.lookup_key_hash_mmap(target);
+        self.lookup_cache.insert(target, found.clone());
+        found
+    }
+
+    fn lookup_key_hash_mmap(&self, target: u128) -> Option<PrevalenceRecord> {
         let next_page = self.fence_keys.partition_point(|&k| k <= target);
         if next_page == 0 {
             return None;
@@ -1141,8 +1205,16 @@ impl PrevalenceDiskLookup for PrevalenceDiskIndex {
         self.lookup_key_hash(target)
     }
 
+    fn lookup_by_key_hash(&self, key_hash: u128) -> Option<Option<PrevalenceRecord>> {
+        Some(self.lookup_key_hash(key_hash))
+    }
+
     fn entry_count(&self) -> u64 {
         self.header.entry_count
+    }
+
+    fn kind_count(&self, kind: PrevalenceEntityKind) -> u64 {
+        self.header.kind_counts[kind.wire_tag() as usize]
     }
 
     fn kind_counts(&self) -> [u64; PrevalenceEntityKind::COUNT] {
@@ -5338,5 +5410,196 @@ mod tests {
             &once_flag,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn nan_6234_prev_disk_index_bounded_lookup_cache_hits_negative_and_tight_cap_eviction() {
+        let tmp = TempDir::new().unwrap();
+        let day = 20_200i32;
+        let wm = (day as i64) * MS_PER_DAY;
+        let built_at = wm + 5_000;
+        let t_secs = (built_at / 1_000) as u32;
+
+        let spill_dir = PrevalenceSpillDir::new(tmp.path().join("spill_cache")).unwrap();
+        let records: Vec<PrevalenceSpillRecord> = (0..120usize)
+            .map(|i| {
+                make_exact_record(
+                    "t-cache",
+                    PrevalenceEntityKind::Domain,
+                    &format!("disk-host-{i:03}.example.test"),
+                    day,
+                    &[1, 2, 3, (4 + (i % 10)) as u64],
+                    t_secs - 100,
+                    t_secs,
+                    10 + i as u32,
+                )
+            })
+            .collect();
+        spill_dir.write_spill_batch(records).unwrap();
+
+        let prev_path = tmp.path().join("cached.prev");
+        PrevalenceDiskCompactor::compact_to_disk_index(
+            &spill_dir,
+            Vec::new(),
+            &prev_path,
+            30,
+            wm,
+            built_at,
+            1,
+        )
+        .unwrap();
+
+        // Tight cap: 2 shards x 4 slots = 8 entries max across 120 disk keys!
+        let idx = PrevalenceDiskIndex::open(&prev_path)
+            .unwrap()
+            .with_lookup_cache_sizing(2, 4);
+        assert_eq!(idx.lookup_cache_capacity(), 8);
+
+        // 1. Out-of-range keys (`0` and `u128::MAX`) short-circuit without touching cache or mmap.
+        assert!(idx.lookup_key_hash(0).is_none());
+        assert!(idx.lookup_key_hash(u128::MAX).is_none());
+        assert_eq!(idx.lookup_cache_stats(), (0, 0, 0));
+
+        // 2. Positive cache hit: first lookup misses cache, second hits cache with exact record.
+        let k0 = prevalence_disk_key_hash(
+            "t-cache",
+            PrevalenceEntityKind::Domain,
+            "disk-host-000.example.test",
+        );
+        let r1 = idx.lookup_key_hash(k0).expect("k0 present");
+        let r2 = idx.lookup_key_hash(k0).expect("k0 cached hit");
+        assert_eq!(r1, r2);
+        assert_eq!(r1.host_count, 4);
+        let (hits, misses, _) = idx.lookup_cache_stats();
+        assert_eq!(hits, 1);
+        assert_eq!(misses, 1);
+
+        // 3. In-range negative miss is ALSO cached so repeated missing keys avoid mmap binary search.
+        let mut neg_key = idx.fence_keys[0].saturating_add(1);
+        while neg_key < idx.max_key && idx.lookup_key_hash_mmap(neg_key).is_some() {
+            neg_key = neg_key.saturating_add(1);
+        }
+        assert!(neg_key > idx.fence_keys[0] && neg_key < idx.max_key);
+        assert!(idx.lookup_key_hash(neg_key).is_none());
+        let (h_before, m_before, _) = idx.lookup_cache_stats();
+        assert!(idx.lookup_key_hash(neg_key).is_none());
+        let (h_after, m_after, _) = idx.lookup_cache_stats();
+        assert_eq!(h_after, h_before + 1, "negative miss must hit lookup cache");
+        assert_eq!(m_after, m_before);
+
+        // 4. Stream all 120 keys through the 8-entry cache: must stay <= 8 entries and evict cleanly.
+        for i in 0..120usize {
+            let val = format!("disk-host-{i:03}.example.test");
+            let rec = idx
+                .lookup_for_tenant("t-cache", PrevalenceEntityKind::Domain, &val)
+                .expect("every disk key must remain readable across evictions");
+            assert_eq!(rec.host_count, 4);
+            assert_eq!(rec.event_count, (10 + i) as u64);
+        }
+        assert!(
+            idx.lookup_cache_len() <= 8,
+            "lookup cache length {} exceeded tight cap 8",
+            idx.lookup_cache_len()
+        );
+        let (_, _, evictions) = idx.lookup_cache_stats();
+        assert!(
+            evictions > 0,
+            "streaming 120 keys over cap 8 must trigger Clock evictions"
+        );
+
+        // 5. Trait `lookup_by_key_hash` fast path matches `lookup_for_tenant`.
+        let dyn_idx: &dyn PrevalenceDiskLookup = &idx;
+        assert_eq!(dyn_idx.kind_count(PrevalenceEntityKind::Domain), 120);
+        assert_eq!(dyn_idx.kind_count(PrevalenceEntityKind::FileHash), 0);
+        assert_eq!(dyn_idx.lookup_by_key_hash(k0), Some(Some(r1)));
+    }
+
+    #[test]
+    fn nan_6234_prev_disk_index_rejects_corrupt_tail_page_last_key() {
+        let tmp = TempDir::new().unwrap();
+        let day = 20_200i32;
+        let wm = (day as i64) * MS_PER_DAY;
+        let built_at = wm + 5_000;
+        let t_secs = (built_at / 1_000) as u32;
+
+        let build_prev = |name: &str, count: usize| {
+            let spill_dir = PrevalenceSpillDir::new(tmp.path().join(format!("spill_{name}"))).unwrap();
+            let records: Vec<PrevalenceSpillRecord> = (0..count)
+                .map(|i| {
+                    make_exact_record(
+                        "t-tail",
+                        PrevalenceEntityKind::Domain,
+                        &format!("tail-{name}-{i:04}.example.test"),
+                        day,
+                        &[1, 2],
+                        t_secs - 50,
+                        t_secs,
+                        5,
+                    )
+                })
+                .collect();
+            spill_dir.write_spill_batch(records).unwrap();
+            let prev_path = tmp.path().join(format!("{name}.prev"));
+            PrevalenceDiskCompactor::compact_to_disk_index(
+                &spill_dir,
+                Vec::new(),
+                &prev_path,
+                30,
+                wm,
+                built_at,
+                1,
+            )
+            .unwrap();
+            prev_path
+        };
+
+        let rewrite_last_entry_key = |path: &Path, new_last_key: u128| {
+            let mut raw = fs::read(path).unwrap();
+            let header = PrevalenceDiskHeader::decode(&raw[..PREVALENCE_DISK_HEADER_LEN]).unwrap();
+            let footer_offset = header.footer_offset().unwrap() as usize;
+            let last_idx = (header.entry_count as usize) - 1;
+            let last_off =
+                (header.data_offset as usize) + last_idx * PREVALENCE_DISK_ENTRY_BYTES;
+            raw[last_off..last_off + 16].copy_from_slice(&new_last_key.to_le_bytes());
+            // Recompute valid footer xxh3_128 over [0..footer_offset] so checksum verification
+            // passes and ONLY the strict tail-page invariant rejects the tampered file.
+            let mut xxh3 = Xxh3::new();
+            xxh3.update(&raw[..footer_offset]);
+            raw[footer_offset..footer_offset + 16]
+                .copy_from_slice(&xxh3.digest128().to_le_bytes());
+            fs::write(path, &raw).unwrap();
+        };
+
+        // Case A: Single-entry tail page (`129 = PREVALENCE_DISK_PAGE_ENTRIES + 1` entries).
+        // Tampering `last_entry_key` to `last_fence + 1` (strictly greater than `last_fence`!)
+        // MUST be rejected because a 1-entry tail page requires `last_entry_key == last_fence`.
+        let one_entry_tail = build_prev("one_entry_tail", PREVALENCE_DISK_PAGE_ENTRIES + 1);
+        let valid_a = PrevalenceDiskIndex::open(&one_entry_tail).unwrap();
+        let last_fence_a = *valid_a.fence_keys.last().unwrap();
+        assert_eq!(valid_a.max_key, last_fence_a);
+        drop(valid_a);
+        rewrite_last_entry_key(&one_entry_tail, last_fence_a.wrapping_add(1));
+        let err_a = PrevalenceDiskIndex::open(&one_entry_tail)
+            .expect_err("single-entry tail page with last_entry_key > last_fence must fail closed");
+        assert!(
+            format!("{err_a:#}").contains("single-entry tail page"),
+            "unexpected error for single-entry tail corruption: {err_a:#}"
+        );
+
+        // Case B: Multi-entry tail page (`3` entries).
+        // Tampering `last_entry_key` to equal `last_fence` (`==`) MUST be rejected because
+        // deduplicated strictly ascending keys require `last_entry_key > last_fence`.
+        let multi_entry_tail = build_prev("multi_entry_tail", 3);
+        let valid_b = PrevalenceDiskIndex::open(&multi_entry_tail).unwrap();
+        let last_fence_b = *valid_b.fence_keys.last().unwrap();
+        assert!(valid_b.max_key > last_fence_b);
+        drop(valid_b);
+        rewrite_last_entry_key(&multi_entry_tail, last_fence_b);
+        let err_b = PrevalenceDiskIndex::open(&multi_entry_tail)
+            .expect_err("multi-entry tail page with last_entry_key == last_fence must fail closed");
+        assert!(
+            format!("{err_b:#}").contains("multi-entry tail page"),
+            "unexpected error for multi-entry tail corruption: {err_b:#}"
+        );
     }
 }

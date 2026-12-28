@@ -141,7 +141,7 @@ x-ingest-edge-common: &ingest-edge-common
     start_period: 10s
 
 x-nginx-common: &nginx-common
-  image: nginx:1.27.5-alpine
+  image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
   restart: unless-stopped
   read_only: true
   security_opt:
@@ -150,6 +150,21 @@ x-nginx-common: &nginx-common
     - /var/cache/nginx:size=64m
     - /var/run:size=8m
     - /tmp:size=16m
+  entrypoint: ["/bin/sh", "-c"]
+  command:
+    - |
+      set -e
+      # BEGIN nano-http2
+      # nginx.mssp-ha.conf includes this file. HTTP/2 needs nginx 1.31.9 or later
+      # (CVE-2026-123007, CVE-2026-123633), so this script turns it on only when
+      # its own nginx is that new. A container from an older release does not
+      # have these lines and never turns it on (NAN-6183).
+      : > /tmp/nano-http2.conf
+      if nginx -v 2>&1 | awk -F '[/.]' '/^nginx version/ { ok = $$2 * 1000000 + $$3 * 1000 + $$4 >= 1031009 } END { exit !ok }'; then
+        echo 'http2 on;' > /tmp/nano-http2.conf
+      fi
+      # END nano-http2
+      exec /docker-entrypoint.sh nginx -g 'daemon off;'
   volumes:
     - ../nginx/nginx.mssp-ha.conf:/etc/nginx/nginx.conf:ro
     - ${MSSP_TLS_CERT_DIR:?MSSP_TLS_CERT_DIR must contain server.crt/key, ingest.crt/key, and ingest-client-ca.crt}:/etc/nginx/certs:ro

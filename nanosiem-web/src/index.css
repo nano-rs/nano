@@ -166,90 +166,147 @@
   100% { width: 10%; margin-left: 90%; }
 }
 
-/* LoadingIcon (src/components/icons/LoadingIcon.tsx — Slide Shift):
-   three 24×24 tiles on a 52×52 grid (stride 28, gap 4) chasing clockwise with
-   0.55s cubic-bezier(0.65, 0, 0.35, 1) slides and 0.1s holds (7s full cycle).
-   Uses fill="currentColor" so it follows light/dark and semantic theme colors. */
-.nano-loading-icon rect {
-  will-change: transform, opacity;
+/* LoadingIcon (src/components/icons/LoadingIcon.tsx — NAN-6190 contextual loaders):
+   6 domain-specific animated SVG marks (nano, tail, sweep, join, parse, stripes)
+   on a 24×24 viewBox inheriting `currentColor` so light, dark, and semantic theme
+   tokens apply automatically. Reduced motion freezes motion into static glyphs. */
+
+/* 1. Nano ("Opening workspace…"): nano mark draws itself and lands on its dot */
+.nano-loading-icon.ns-nano .nn-trace {
+  animation: nn-draw 2s cubic-bezier(0.55, 0, 0.32, 1) infinite;
+  stroke-dasharray: 100 102;
 }
-.nano-loading-icon .nano-ss-b0 {
-  animation:
-    nano-ss-m0 7s linear infinite,
-    nano-ss-l0 7s linear infinite;
+.nano-loading-icon.ns-nano .nn-dot {
+  animation: nn-dot 2s ease-in-out infinite;
+  transform-origin: 11.05px 99.48px;
 }
-.nano-loading-icon .nano-ss-b1 {
-  animation:
-    nano-ss-m1 7s linear infinite,
-    nano-ss-l1 7s linear infinite;
+@keyframes nn-draw {
+  0%, 8% { stroke-dashoffset: -100; opacity: 0; }
+  12% { opacity: 1; }
+  54%, 71% { stroke-dashoffset: 0; opacity: 1; }
+  95%, 100% { stroke-dashoffset: 100; opacity: 0; }
 }
-.nano-loading-icon .nano-ss-b2 {
-  animation:
-    nano-ss-m2 7s linear infinite,
-    nano-ss-l2 7s linear infinite;
+@keyframes nn-dot {
+  0%, 36%, 100% { transform: scale(0.68); opacity: 0.46; }
+  55% { transform: scale(1.25); opacity: 1; }
+  68%, 81% { transform: scale(1); opacity: 1; }
 }
-@keyframes nano-ss-m0 {
-  0% { transform: translate(0px, 0px); animation-timing-function: step-end; }
-  15.714% { transform: translate(0px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  23.571% { transform: translate(28px, 0px); animation-timing-function: step-end; }
-  40.714% { transform: translate(28px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  48.571% { transform: translate(28px, 28px); animation-timing-function: step-end; }
-  65.714% { transform: translate(28px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  73.571% { transform: translate(0px, 28px); animation-timing-function: step-end; }
-  90.714% { transform: translate(0px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  98.571% { transform: translate(0px, 0px); animation-timing-function: step-end; }
-  100% { transform: translate(0px, 0px); }
+
+/* 2. Live tail ("Fetching events…"): fresh log line pushes older entries upward */
+.nano-loading-icon.ns-tail .nt-row {
+  animation: nt-roll 3s cubic-bezier(0.58, 0, 0.24, 1) infinite;
 }
-@keyframes nano-ss-l0 {
-  0%, 15.714%, 23.571%, 40.714%, 48.571%, 65.714%, 73.571%, 90.714%, 98.571%, 100% { opacity: 0.35; }
-  19.643%, 44.643%, 69.643%, 94.643% { opacity: 1; }
+.nano-loading-icon.ns-tail .nt-write {
+  transform-origin: 7px 0;
+  animation: nt-type 3s ease-in-out infinite;
 }
-@keyframes nano-ss-m1 {
-  0% { transform: translate(28px, 0px); animation-timing-function: step-end; }
-  7.857% { transform: translate(28px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  15.714% { transform: translate(28px, 28px); animation-timing-function: step-end; }
-  32.857% { transform: translate(28px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  40.714% { transform: translate(0px, 28px); animation-timing-function: step-end; }
-  57.857% { transform: translate(0px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  65.714% { transform: translate(0px, 0px); animation-timing-function: step-end; }
-  82.857% { transform: translate(0px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  90.714% { transform: translate(28px, 0px); animation-timing-function: step-end; }
-  100% { transform: translate(28px, 0px); }
+@keyframes nt-roll {
+  0%, 100% { transform: translateY(0); opacity: 0; }
+  6%, 17% { transform: translateY(0); opacity: 1; }
+  25%, 42% { transform: translateY(-5.4px); opacity: 0.8; }
+  50%, 67% { transform: translateY(-10.8px); opacity: 0.54; }
+  75%, 92% { transform: translateY(-16.2px); opacity: 0.26; }
+  99.99% { transform: translateY(-18.25px); opacity: 0; }
 }
-@keyframes nano-ss-l1 {
-  0%, 7.857%, 15.714%, 32.857%, 40.714%, 57.857%, 65.714%, 82.857%, 90.714%, 100% { opacity: 0.35; }
-  11.786%, 36.786%, 61.786%, 86.786% { opacity: 1; }
+@keyframes nt-type {
+  0%, 100% { transform: scaleX(0.01); }
+  16%, 18% { transform: scaleX(0.77); }
+  25%, 42% { transform: scaleX(1); }
+  50%, 67% { transform: scaleX(0.54); }
+  75%, 93% { transform: scaleX(0.84); }
+  99.99% { transform: scaleX(0.84); }
 }
-@keyframes nano-ss-m2 {
-  0% { transform: translate(28px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  7.857% { transform: translate(0px, 28px); animation-timing-function: step-end; }
-  25% { transform: translate(0px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  32.857% { transform: translate(0px, 0px); animation-timing-function: step-end; }
-  50% { transform: translate(0px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  57.857% { transform: translate(28px, 0px); animation-timing-function: step-end; }
-  75% { transform: translate(28px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
-  82.857% { transform: translate(28px, 28px); animation-timing-function: step-end; }
-  100% { transform: translate(28px, 28px); }
+
+/* 3. Sweep ("Running hunt…"): radar sweep picks up two signals on each pass */
+.nano-loading-icon.ns-sweep .ns-arm {
+  transform-origin: 12px 12px;
+  animation: ns-radar 2s linear infinite;
 }
-@keyframes nano-ss-l2 {
-  0%, 7.857%, 25%, 32.857%, 50%, 57.857%, 75%, 82.857%, 100% { opacity: 0.35; }
-  3.929%, 28.929%, 53.929%, 78.929% { opacity: 1; }
+.nano-loading-icon.ns-sweep .ns-hit {
+  animation: ns-hit 2s ease-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
+@keyframes ns-radar {
+  to { transform: rotate(360deg); }
+}
+@keyframes ns-hit {
+  0%, 12%, 90%, 100% { opacity: 0.18; transform: scale(0.64); }
+  15%, 22% { opacity: 1; transform: scale(1); }
+  60% { opacity: 0.42; transform: scale(0.87); }
+}
+
+/* 4. Correlate ("Linking alerts…"): separate event paths converge on one alert */
+.nano-loading-icon.ns-join .nj-pulse {
+  animation: nj-link 1.5s cubic-bezier(0.45, 0, 0.33, 1) infinite;
+}
+.nano-loading-icon.ns-join .nj-target {
+  transform-origin: 19.5px 12px;
+  animation: nj-target 1.5s ease-in-out infinite;
+}
+@keyframes nj-link {
+  0% { stroke-dashoffset: 5; opacity: 0; }
+  12% { opacity: 1; }
+  64% { stroke-dashoffset: -95; opacity: 1; }
+  69%, 100% { stroke-dashoffset: -100; opacity: 0; }
+}
+@keyframes nj-target {
+  0%, 38%, 100% { opacity: 0.58; transform: scale(0.85); }
+  62%, 70% { opacity: 1; transform: scale(1.14); }
+}
+
+/* 5. Parse ("Extracting fields…"): braces close around a field as its value resolves */
+.nano-loading-icon.ns-parse .np-left,
+.nano-loading-icon.ns-parse .np-right {
+  animation: np-brace 2s ease-in-out infinite;
+  --dx: 2px;
+}
+.nano-loading-icon.ns-parse .np-right {
+  --dx: -2px;
+}
+.nano-loading-icon.ns-parse .np-bit {
+  animation: np-word 2s cubic-bezier(0.58, 0, 0.24, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+@keyframes np-brace {
+  0%, 18%, 95%, 100% { transform: translateX(0); opacity: 0.65; }
+  43%, 64% { transform: translateX(var(--dx)); opacity: 1; }
+}
+@keyframes np-word {
+  0%, 100% { opacity: 0.4; transform: translateX(0); }
+  20%, 94% { opacity: 1; transform: translateX(0); }
+  52%, 69% { opacity: 1; transform: translateX(var(--dx)) scale(1.35); }
+}
+
+/* 6. Stripes ("Reading segments…"): rows of events settle into storage columns */
+.nano-loading-icon.ns-stripes .nst-tile {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nst-fold 2s cubic-bezier(0.65, 0, 0.3, 1) infinite;
+}
+@keyframes nst-fold {
+  0%, 17%, 100% { transform: translate(0, 0); opacity: 0.46; }
+  33%, 83% { opacity: 1; transform: translate(calc(var(--dx) * 0.5), calc(var(--dy) * 0.5)) rotate(45deg) scale(0.8); }
+  48%, 66% { transform: translate(var(--dx), var(--dy)) rotate(90deg); opacity: 0.73; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .nano-loading-icon rect {
-    animation: none;
+  .nano-loading-icon * {
+    animation: none !important;
   }
-  .nano-loading-icon .nano-ss-b0 {
-    transform: translate(0px, 0px);
-    opacity: 0.35;
-  }
-  .nano-loading-icon .nano-ss-b1 {
-    transform: translate(28px, 0px);
-    opacity: 0.65;
-  }
-  .nano-loading-icon .nano-ss-b2 {
-    transform: translate(28px, 28px);
+  .nano-loading-icon.ns-nano .nn-trace {
     opacity: 1;
+    stroke-dashoffset: 0;
+  }
+  .nano-loading-icon.ns-tail > g:nth-of-type(2) {
+    transform: translateY(14.6px);
+  }
+  .nano-loading-icon.ns-tail > g:nth-of-type(3) {
+    transform: translateY(9.2px);
+  }
+  .nano-loading-icon.ns-tail > g:nth-of-type(4) {
+    transform: translateY(3.8px);
   }
 }
 
@@ -293,11 +350,40 @@
   --mssp-strip-border: color-mix(in srgb, var(--foreground) 10%, transparent);
   --mssp-strip-btn-border: color-mix(in srgb, var(--foreground) 22%, transparent);
   --mssp-strip-chip-bg: color-mix(in srgb, var(--foreground) 10%, transparent);
+
+  /* MITRE ATT&CK Kill-Chain Rows & Coverage Planner semantic tokens (NAN-6152).
+     Derived from each theme's accent-blue, accent-purple, warning, border, and
+     surface variables so both light and dark themes retain crisp visual contrast. */
+  --mitre-done: var(--accent-blue);
+  --mitre-ready: color-mix(in srgb, var(--accent-blue) 42%, var(--card));
+  --mitre-none: color-mix(in srgb, var(--muted-foreground) 26%, var(--border));
+  --mitre-track: color-mix(in srgb, var(--muted-foreground) 16%, var(--background));
+  --mitre-planner-covered: var(--accent-blue);
+  --mitre-planner-visible: var(--accent-purple);
+  --mitre-planner-existing: color-mix(in srgb, var(--muted-foreground) 55%, var(--border));
+  --mitre-planner-new: var(--warning);
+  --mitre-planner-blind: color-mix(in srgb, var(--muted-foreground) 22%, var(--border));
 }
 
 :is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) {
   --mssp-strip-fg2: color-mix(in srgb, var(--foreground) 80%, var(--background));
   --mssp-strip-warn-fg: var(--warning);
+
+  --mitre-done: var(--accent-blue);
+  --mitre-ready: color-mix(in srgb, var(--accent-blue) 38%, var(--secondary));
+  --mitre-none: color-mix(in srgb, var(--muted-foreground) 28%, var(--secondary));
+  --mitre-track: color-mix(in srgb, var(--muted-foreground) 18%, var(--secondary));
+  --mitre-planner-covered: var(--accent-blue);
+  --mitre-planner-visible: var(--accent-purple);
+  --mitre-planner-existing: color-mix(in srgb, var(--muted-foreground) 48%, var(--secondary));
+  --mitre-planner-new: var(--warning);
+  --mitre-planner-blind: color-mix(in srgb, var(--muted-foreground) 24%, var(--secondary));
+}
+
+@media print {
+  [data-mitre-print-hide="true"] {
+    display: none !important;
+  }
 }
 
 /* Override vaul drawer's user-select: none so text is selectable */

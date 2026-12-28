@@ -2447,9 +2447,29 @@ struct GateState {
     waiting_tenants: HashMap<Option<String>, usize>,
     next_waiter_id: u64,
     async_waiters: VecDeque<(u64, Option<String>, Arc<tokio::sync::Notify>)>,
+    next_slot_id: u64,
+    /// Active `(slot_id, acquired_at)` pairs (size strictly `<= max_concurrent`), inserted
+    /// when a slot is acquired and removed in [`DuckDbExecutionPermit::drop`] (panic-safe).
+    active_slots: Vec<(u64, Instant)>,
 }
 
 impl GateState {
+    fn allocate_slot(&mut self) -> u64 {
+        let mut next = self.next_slot_id.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.next_slot_id = next;
+        self.active_slots.push((next, Instant::now()));
+        next
+    }
+
+    fn remove_slot(&mut self, slot_id: u64) {
+        if let Some(pos) = self.active_slots.iter().position(|(id, _)| *id == slot_id) {
+            self.active_slots.swap_remove(pos);
+        }
+    }
+
     fn tenant_held(&self, tenant: Option<&str>) -> usize {
         tenant.and_then(|t| self.per_tenant.get(t).copied()).unwrap_or(0)
     }
@@ -2487,6 +2507,7 @@ impl GateState {
 pub struct DuckDbExecutionPermit {
     gate: Arc<DuckDbConcurrencyGate>,
     tenant: Option<String>,
+    slot_id: u64,
 }
 
 impl Drop for DuckDbExecutionPermit {
@@ -2498,6 +2519,7 @@ impl Drop for DuckDbExecutionPermit {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             st.active = st.active.saturating_sub(1);
+            st.remove_slot(self.slot_id);
             if let Some(t) = self.tenant.take() {
                 if let Some(n) = st.per_tenant.get_mut(&t) {
                     *n = n.saturating_sub(1);
@@ -2656,6 +2678,64 @@ impl DuckDbConcurrencyGate {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).active
     }
 
+    /// Number of synchronous and asynchronous callers currently waiting for a slot on this gate.
+    pub fn waiting_count(&self) -> usize {
+        let st = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiting_tenants.values().sum()
+    }
+
+    /// Elapsed duration of the oldest currently active execution slot relative to `now`,
+    /// or `None` when idle.
+    fn oldest_active_age_at(&self, now: Instant) -> Option<Duration> {
+        let oldest = {
+            let st = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_slots.iter().map(|(_, acquired_at)| *acquired_at).min()
+        };
+        oldest.map(|t| now.saturating_duration_since(t))
+    }
+
+    /// Elapsed duration of the oldest currently active execution slot, or `None` when idle.
+    pub fn oldest_active_age(&self) -> Option<Duration> {
+        self.oldest_active_age_at(Instant::now())
+    }
+
+    /// Elapsed seconds of the oldest currently active execution slot (`0` when idle).
+    pub fn oldest_active_secs(&self) -> u64 {
+        self.oldest_active_age().map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    /// Atomic point-in-time `(active, waiting, oldest_active_secs)` snapshot read under one lock
+    /// relative to `now`.
+    fn headroom_snapshot_counts_at(&self, now: Instant) -> (usize, usize, u64) {
+        let (active, waiting, oldest) = {
+            let st = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let waiting = st.waiting_tenants.values().sum();
+            let oldest = st.active_slots.iter().map(|(_, acquired_at)| *acquired_at).min();
+            (st.active, waiting, oldest)
+        };
+        let oldest_secs = oldest
+            .map(|t| now.saturating_duration_since(t).as_secs())
+            .unwrap_or(0);
+        (active, waiting, oldest_secs)
+    }
+
+    /// Atomic point-in-time `(active, waiting, oldest_active_secs)` snapshot read under one lock
+    /// so headroom telemetry never observes skew between active slots, waiters, and oldest age.
+    pub fn headroom_snapshot_counts(&self) -> (usize, usize, u64) {
+        self.headroom_snapshot_counts_at(Instant::now())
+    }
+
+    #[cfg(test)]
+    fn set_slot_acquired_at_for_test(&self, slot_id: u64, acquired_at: Instant) {
+        let mut st = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, slot_ts) = st
+            .active_slots
+            .iter_mut()
+            .find(|(id, _)| *id == slot_id)
+            .expect("slot_id must exist in active_slots");
+        *slot_ts = acquired_at;
+    }
+
     /// Most slots one tenant may hold while competing with sibling tenants (R3-a5-11): all but
     /// a quarter (at least one) of the gate, so one tenant's heavy queries cannot starve peers.
     ///
@@ -2694,6 +2774,7 @@ impl DuckDbConcurrencyGate {
 
     fn take_slot(self: &Arc<Self>, st: &mut GateState, tenant: Option<&str>) -> DuckDbExecutionPermit {
         st.active += 1;
+        let slot_id = st.allocate_slot();
         if let Some(t) = tenant {
             *st.per_tenant.entry(t.to_string()).or_insert(0) += 1;
         }
@@ -2701,6 +2782,7 @@ impl DuckDbConcurrencyGate {
         DuckDbExecutionPermit {
             gate: Arc::clone(self),
             tenant: tenant.map(str::to_string),
+            slot_id,
         }
     }
 
@@ -12119,11 +12201,13 @@ fn cold_ref_to_catalog_segment(cref: &ColdSegmentRef) -> Result<CatalogSegmentRe
         raw_wire_bytes: 0,
         source_type_ids: cref.source_type_ids.clone(),
         source_type_names: cref.source_type_names.clone(),
+        source_type_counts: cref.source_type_counts.clone(),
         tenant_ids: cref.tenant_ids.clone(),
         tier: CatalogTier::Cold,
         compaction_level: 2,
         created_at_ms: cref.tiered_at_ms,
         tombstoned_at_ms: None,
+        flush_id: None,
     })
 }
 
@@ -19544,6 +19628,124 @@ mod tests {
             .acquire_timeout(Duration::MAX, None)
             .expect("Duration::MAX sync acquire must succeed without panic");
         drop(p_max_sync);
+    }
+
+    #[tokio::test]
+    async fn nan6203_duckdb_concurrency_gate_tracks_waiting_count_oldest_active_secs_and_drop_cleanup() {
+        let gate = Arc::new(DuckDbConcurrencyGate::new(2));
+
+        // 1. Idle gate reports zero active, zero waiting, zero oldest age.
+        assert_eq!(gate.active_count(), 0);
+        assert_eq!(gate.waiting_count(), 0);
+        assert!(gate.oldest_active_age().is_none());
+        assert_eq!(gate.oldest_active_secs(), 0);
+        assert_eq!(gate.headroom_snapshot_counts(), (0, 0, 0));
+
+        // 2. Multiple concurrent slots track the oldest active slot and clean up accurately on drop.
+        let p1 = gate.acquire();
+        std::thread::sleep(Duration::from_millis(35));
+        let p2 = gate.acquire_async().await;
+        assert_eq!(gate.active_count(), 2);
+        assert!(
+            gate.oldest_active_age()
+                .is_some_and(|d| d >= Duration::from_millis(25)),
+            "oldest_active_age must reflect oldest active permit p1"
+        );
+        // Deterministically stamp forward-in-time timestamps (independent of host boot uptime)
+        // so `p1` is 200s old and `p2` is 15s old at `t_probe`, verifying oldest-slot tracking
+        // and clean handoff to `p2` when `p1` drops.
+        let t0 = Instant::now();
+        let t_probe = t0 + Duration::from_secs(200);
+        gate.set_slot_acquired_at_for_test(p1.slot_id, t0);
+        gate.set_slot_acquired_at_for_test(p2.slot_id, t0 + Duration::from_secs(185));
+        assert_eq!(gate.oldest_active_age_at(t_probe), Some(Duration::from_secs(200)));
+        assert_eq!(gate.headroom_snapshot_counts_at(t_probe), (2, 0, 200));
+
+        // 3. waiting_count() reflects both async and sync waiters and drains to 0 on cancel/acquire.
+        let g_async_w = Arc::clone(&gate);
+        let async_waiter = tokio::spawn(async move {
+            g_async_w
+                .acquire_timeout_for_async(Some("tenant-a"), Duration::from_secs(2), None)
+                .await
+        });
+        let g_sync_w = Arc::clone(&gate);
+        let sync_cancel = Arc::new(AtomicBool::new(false));
+        let sync_cancel_bg = Arc::clone(&sync_cancel);
+        let sync_waiter = std::thread::spawn(move || {
+            g_sync_w.acquire_timeout_for(
+                Some("tenant-b"),
+                Duration::from_secs(2),
+                Some(sync_cancel_bg.as_ref()),
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while gate.waiting_count() < 2 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.waiting_count(), 2, "must count both async and sync waiters");
+        assert!(gate.total_waits() >= 2);
+        assert_eq!(gate.headroom_snapshot_counts_at(t_probe), (2, 2, 200));
+
+        // Cancel sync waiter -> waiting_count drops to 1 cleanly.
+        sync_cancel.store(true, Ordering::Release);
+        assert!(sync_waiter.join().unwrap().is_err());
+        assert_eq!(gate.waiting_count(), 1);
+
+        // Drop oldest permit p1 -> async waiter takes the freed slot (stamped fresh at `t_probe`),
+        // waiting_count returns to 0, and oldest active age shifts from p1 (200s) down to p2 (15s)!
+        drop(p1);
+        let p3 = tokio::time::timeout(Duration::from_secs(1), async_waiter)
+            .await
+            .expect("async waiter must acquire freed slot promptly")
+            .unwrap()
+            .expect("async waiter permit");
+        gate.set_slot_acquired_at_for_test(p3.slot_id, t_probe);
+        assert_eq!(gate.waiting_count(), 0);
+        assert_eq!(gate.active_count(), 2);
+        assert_eq!(gate.oldest_active_age_at(t_probe), Some(Duration::from_secs(15)));
+        assert_eq!(gate.headroom_snapshot_counts_at(t_probe), (2, 0, 15));
+
+        drop(p2);
+        assert_eq!(gate.oldest_active_age_at(t_probe), Some(Duration::ZERO));
+        assert_eq!(gate.headroom_snapshot_counts_at(t_probe), (1, 0, 0));
+        drop(p3);
+        assert_eq!(gate.headroom_snapshot_counts_at(t_probe), (0, 0, 0));
+        assert_eq!(gate.headroom_snapshot_counts(), (0, 0, 0));
+
+        // 4. Panic while holding a permit MUST drop cleanly, removing active_slots and active count.
+        let gate_panic = Arc::new(DuckDbConcurrencyGate::new(1));
+        let g_clone = Arc::clone(&gate_panic);
+        let t_panic = Instant::now();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let p = g_clone.acquire();
+            g_clone.set_slot_acquired_at_for_test(p.slot_id, t_panic);
+            assert_eq!(
+                g_clone.headroom_snapshot_counts_at(t_panic + Duration::from_secs(300)),
+                (1, 0, 300)
+            );
+            panic!("simulated DuckDB execution panic");
+        }));
+        let err = panicked.expect_err("must unwind");
+        assert_eq!(
+            err.downcast_ref::<&str>().copied(),
+            Some("simulated DuckDB execution panic")
+        );
+        assert_eq!(gate_panic.active_count(), 0);
+        assert_eq!(gate_panic.waiting_count(), 0);
+        assert!(gate_panic.oldest_active_age().is_none());
+        assert_eq!(gate_panic.oldest_active_secs(), 0);
+        assert_eq!(
+            gate_panic.headroom_snapshot_counts_at(t_panic + Duration::from_secs(300)),
+            (0, 0, 0)
+        );
+        assert_eq!(gate_panic.headroom_snapshot_counts(), (0, 0, 0));
+        // Slot is immediately reusable after panic unwind.
+        let p_after = gate_panic
+            .try_acquire()
+            .expect("slot must be immediately reusable after panic drop");
+        assert_eq!(gate_panic.active_count(), 1);
+        drop(p_after);
+        assert_eq!(gate_panic.headroom_snapshot_counts(), (0, 0, 0));
     }
 
     #[test]

@@ -3252,6 +3252,9 @@ impl NanoOcsfBackend {
         let visible_cold_empty = visible_cold_segments.is_empty();
         let max_lane_limit = max_limit_for_lane(lane);
         let result_byte_cap = result_json_byte_cap_for_lane(lane);
+        // Same rule as hot-only searches, so a row looks the same whichever tier it came from.
+        let slim_rows =
+            super::backend::table_view_slims_rows(req.table_view, req.skip_field_stats, compiled);
 
         let (
             mut formatted_rows,
@@ -3581,6 +3584,11 @@ impl NanoOcsfBackend {
                 });
             }
 
+            let prefix_is_table = plan
+                .stages
+                .iter()
+                .any(|s| matches!(s, PipeStage::Table(_)));
+            let prefix_id_removed = super::backend::plan_stages_drop_or_rename_id(&plan.stages);
             let post_byte_cap = post_pipeline_scan_byte_cap();
             let mut input_rows: Vec<Value> = Vec::with_capacity(qres.rows.len());
             let mut cum_post_bytes: usize = 0;
@@ -3594,7 +3602,17 @@ impl NanoOcsfBackend {
                     }
                 }
                 cum_post_bytes = cum_post_bytes.saturating_add(row_bytes);
-                input_rows.push(prepare_row_for_post_pipeline_owned(r, !prefix_is_agg));
+                let had_id_key = r.contains_key("_id") || r.contains_key("id");
+                let mut row_val =
+                    prepare_row_for_post_pipeline_owned(r, !prefix_is_agg && !prefix_is_table);
+                if prefix_is_table && !prefix_is_agg {
+                    super::pipes::normalize_post_pipeline_table_time(&mut row_val);
+                } else if prefix_id_removed && !prefix_is_agg && !had_id_key {
+                    if let Some(obj) = row_val.as_object_mut() {
+                        obj.remove("id");
+                    }
+                }
+                input_rows.push(row_val);
             }
             if post_byte_capped {
                 response_warnings.push(QueryWarningOutput {
@@ -3911,6 +3929,9 @@ impl NanoOcsfBackend {
                 });
                 ensure_identity_cols(&mut exec_plan);
                 super::backend::ensure_raw_event_identity_columns(&mut exec_plan);
+                if slim_rows {
+                    super::backend::project_table_view_columns(&mut exec_plan);
+                }
 
                 if plan_eligible_for_cold_parquet_gear1(&exec_plan) {
                     let span_ms = choose_federated_histogram_span_ms_live(
@@ -4265,6 +4286,10 @@ impl NanoOcsfBackend {
                                         .stages
                                         .iter()
                                         .any(|s| matches!(s, PipeStage::Table(_)));
+                                    let id_explicitly_removed = !is_table_projection
+                                        && super::backend::plan_stages_drop_or_rename_id(
+                                            &plan.stages,
+                                        );
                                     let has_timestamp_col =
                                         result.table.columns.iter().any(|c| c == "timestamp");
                                     let col_order = if (compiled.display_type == DisplayType::Table
@@ -4278,12 +4303,13 @@ impl NanoOcsfBackend {
                                         None
                                     };
                                     let (mut page_rows, byte_truncated) =
-                                        format_columnar_table_for_ui_bounded(
+                                        super::backend::format_columnar_table_for_ui_bounded_with_id_drop(
                                             result.table,
                                             offset,
                                             Some(requested_limit),
                                             !is_table_projection,
                                             false,
+                                            id_explicitly_removed,
                                             result_byte_cap,
                                         );
                                     if is_table_projection && !has_timestamp_col {
@@ -4583,6 +4609,9 @@ impl NanoOcsfBackend {
                     stages,
                 });
                 ensure_identity_cols(&mut exec_plan);
+                if slim_rows {
+                    super::backend::project_table_view_columns(&mut exec_plan);
+                }
 
                 let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
                 let (qres, _st, cstats) = execute_federated_plan_with_config_and_pool_cancel(
@@ -4844,6 +4873,8 @@ impl NanoOcsfBackend {
 
                     let is_table_projection =
                         plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
+                    let id_explicitly_removed = !is_table_projection
+                        && super::backend::plan_stages_drop_or_rename_id(&plan.stages);
                     let has_timestamp_col = qres.columns.iter().any(|c| c == "timestamp");
                     let page_rows: Vec<Value> = qres
                         .rows
@@ -4858,13 +4889,18 @@ impl NanoOcsfBackend {
                                 }
                                 val
                             } else {
+                                let had_id_key = row.contains_key("_id") || row.contains_key("id");
                                 let raw_id = row
                                     .get("_id")
                                     .or_else(|| row.get("id"))
                                     .and_then(Value::as_str)
                                     .map(str::to_string);
                                 let mut val = format_ocsf_row_for_ui_owned(row, true);
-                                if let Some(ref id_str) = raw_id {
+                                if id_explicitly_removed && !had_id_key {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.remove("id");
+                                    }
+                                } else if let Some(ref id_str) = raw_id {
                                     ensure_uuid_id_str_on_row(id_str, &mut val);
                                 }
                                 val
@@ -4959,8 +4995,11 @@ impl NanoOcsfBackend {
                                 });
                             }
                         }
-                        let col_order = (!result.table.columns.is_empty())
-                            .then(|| result.table.columns.clone());
+                        let col_order = (!result.table.columns.is_empty()).then(|| {
+                            super::fields::normalize_ui_id_column_order(
+                                result.table.columns.clone(),
+                            )
+                        });
                         let is_timechart = compiled.display_type == DisplayType::Timechart;
                         let (rows, byte_truncated) = format_columnar_table_for_ui_bounded(
                             result.table,
@@ -5079,7 +5118,7 @@ impl NanoOcsfBackend {
                     .collect();
 
                 let col_order = if !qres.columns.is_empty() {
-                    Some(qres.columns)
+                    Some(super::fields::normalize_ui_id_column_order(qres.columns))
                 } else {
                     None
                 };
@@ -5096,6 +5135,11 @@ impl NanoOcsfBackend {
                 )
             }
         };
+
+        // Some of the plans above read whole rows (single-pass and deep pages).
+        if slim_rows {
+            super::backend::retain_table_view_columns(&mut formatted_rows, plan);
+        }
 
         let all_scan_hot_failed = hot_open_failures.failed > 0
             && hot_open_failures.opened == 0
@@ -7195,11 +7239,13 @@ mod tests {
                 raw_wire_bytes: cold_ref.raw_wire_bytes,
                 source_type_ids: cold_ref.source_type_ids.clone(),
                 source_type_names: cold_ref.source_type_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: cold_ref.tenant_ids.clone(),
                 tier: CatalogTier::Cold,
                 compaction_level: 2,
                 created_at_ms: cold_ref.tiered_at_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -7231,11 +7277,13 @@ mod tests {
                     deterministic_source_type_id("sysmon"),
                     "sysmon".into(),
                 )]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: hot_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -7841,11 +7889,13 @@ mod tests {
                 raw_wire_bytes: cold_ref.raw_wire_bytes,
                 source_type_ids: cold_ref.source_type_ids.clone(),
                 source_type_names: cold_ref.source_type_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: cold_ref.tenant_ids.clone(),
                 tier: CatalogTier::Cold,
                 compaction_level: 2,
                 created_at_ms: cold_ref.tiered_at_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -7903,11 +7953,13 @@ mod tests {
                     .iter()
                     .map(|(&k, v)| (k, v.clone()))
                     .collect(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["tenant-a".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: hot12_meta.max_event_time_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -8167,11 +8219,13 @@ mod tests {
                     raw_wire_bytes: cref.raw_wire_bytes,
                     source_type_ids: cref.source_type_ids.clone(),
                     source_type_names: cref.source_type_names.clone(),
+                    source_type_counts: std::collections::BTreeMap::new(),
                     tenant_ids: cref.tenant_ids.clone(),
                     tier: CatalogTier::Cold,
                     compaction_level: 2,
                     created_at_ms: cref.tiered_at_ms,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 })
                 .await
                 .unwrap();
@@ -8440,11 +8494,13 @@ mod tests {
                     raw_wire_bytes: cref.raw_wire_bytes,
                     source_type_ids: cref.source_type_ids.clone(),
                     source_type_names: cref.source_type_names.clone(),
+                    source_type_counts: std::collections::BTreeMap::new(),
                     tenant_ids: cref.tenant_ids.clone(),
                     tier: CatalogTier::Cold,
                     compaction_level: 2,
                     created_at_ms: cref.tiered_at_ms,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 })
                 .await
                 .unwrap();
@@ -10223,11 +10279,13 @@ mod tests {
                 raw_wire_bytes: mvm_hot_meta.raw_wire_bytes,
                 source_type_ids: mvm_hot_meta.source_type_ids,
                 source_type_names: mvm_hot_meta.source_type_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -10248,11 +10306,13 @@ mod tests {
                 raw_wire_bytes: mvm_cold_meta.raw_wire_bytes,
                 source_type_ids: mvm_cold_meta.source_type_ids,
                 source_type_names: mvm_cold_meta.source_type_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Cold,
                 compaction_level: 2,
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -10548,10 +10608,12 @@ mod tests {
                 raw_wire_bytes: cold_ref.raw_wire_bytes,
                 source_type_ids: cold_ref.source_type_ids.clone(),
                 source_type_names: cold_ref.source_type_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: cold_ref.sha256.clone(),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -10587,10 +10649,12 @@ mod tests {
                 raw_wire_bytes: l0_meta.raw_wire_bytes,
                 source_type_ids: vec![st_id],
                 source_type_names: BTreeMap::from([(st_id, "windows_sysmon".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: l0_sha,
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -10643,10 +10707,12 @@ mod tests {
                     raw_wire_bytes: l1_meta.raw_wire_bytes,
                     source_type_ids: vec![st_id],
                     source_type_names: BTreeMap::from([(st_id, "windows_sysmon".to_string())]),
+                    source_type_counts: std::collections::BTreeMap::new(),
                     tenant_ids: vec!["default".to_string()],
                     sha256: l1_sha,
                     created_at_ms: now_ms + 1,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 },
                 now_ms + 1,
             )
@@ -10712,5 +10778,186 @@ mod tests {
             "refreshed federated retry must succeed cleanly with zero PARTIAL_RESULTS_DEGRADED warnings: {:?}",
             resp.warnings
         );
+    }
+
+    #[tokio::test]
+    async fn nan_6241_cold_parquet_stats_dedup_table_resolve_canonical_uuidv8_id() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            run_cold_tier_cycle_coordinated, write_segment_atomic_with_sidecar, ColdTierConfig,
+            ColdTierOptions, LiveOcsfStore, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig, TIER_L2,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::collections::{BTreeMap, HashSet};
+
+        let data_dir = TestTempDir::new("nan_6241_cold_data");
+        let cold_dir = TestTempDir::new("nan_6241_cold_store");
+        let coord = ManifestCoordinator::open(data_dir.path()).unwrap();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let old_ms = (now - Duration::days(12)).timestamp_millis();
+        let st_id = deterministic_source_type_id("nano-platform-api");
+
+        let mut recs = Vec::new();
+        let mut expected_v8_by_ip: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+        let mut expected_v4_by_ip: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+        let mut all_v8 = Vec::new();
+        let mut all_v4 = Vec::new();
+
+        for (seq, (ip, delta_ms)) in [
+            ("10.20.0.1", -3_000i64),
+            ("10.20.0.1", -2_000i64),
+            ("10.20.0.2", -1_000i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = old_ms + delta_ms;
+            let v8_bytes = mint_uuidv8(ts, 6003, st_id, (seq + 1) as u64);
+            let v8_str = uuid::Uuid::from_bytes(v8_bytes).to_string();
+            let v4_str = uuid::Uuid::new_v4().to_string();
+            expected_v8_by_ip.entry(ip).or_default().insert(v8_str.clone());
+            expected_v4_by_ip.entry(ip).or_default().insert(v4_str.clone());
+            all_v8.push(v8_str);
+            all_v4.push(v4_str.clone());
+
+            let payload = json!({
+                "class_uid": 6003,
+                "time": ts,
+                "metadata": {
+                    "uid": v4_str,
+                    "log_source": "nano-platform-api"
+                },
+                "src_endpoint": { "ip": ip },
+                "status": "Success"
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            recs.push(OcsfRecord {
+                id: v8_bytes,
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: "nano-platform-api".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            data_dir.path().join("l2_nan_6241_6003.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "l2_nan_6241_6003".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "l2_nan_6241_6003.seg".into(), TIER_L2),
+                None,
+            )
+            .unwrap();
+
+        let mut cold_cfg = ColdTierConfig::local(cold_dir.path(), 7, 90)
+            .with_format(nano_spool::storage::ColdTierFormat::Parquet);
+        cold_cfg.prefix = "archive".to_string();
+        let cold_store = cold_cfg.build_object_store().unwrap().unwrap();
+        let rep = run_cold_tier_cycle_coordinated(
+            &coord,
+            &cold_cfg,
+            cold_store.as_ref(),
+            &ColdTierOptions::from_config(&cold_cfg, 0),
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(rep.segments_tiered, 1);
+
+        let live = Arc::new(
+            LiveOcsfStore::open_with_cold_tier(data_dir.path(), cold_cfg).unwrap(),
+        );
+        let backend = Arc::new(NanoOcsfBackend::from_store(live));
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(old_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(old_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        let run = |q: &str| {
+            let backend = Arc::clone(&backend);
+            let tr = tr.clone();
+            let scope = scope.clone();
+            let q = q.to_string();
+            async move {
+                backend
+                    .execute_search(
+                        &SearchRequest {
+                            query: q,
+                            time_range: tr,
+                            limit: Some(50),
+                            offset: Some(0),
+                            include_sql: Some(true),
+                            skip_histogram: true,
+                            skip_field_stats: true,
+                            use_cache: false,
+                            table_view: false,
+                            request_id: None,
+                            async_mode: false,
+                            priority: None,
+                            dataset: None,
+                        },
+                        &scope,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Cold Parquet `stats first(id) as eid` AND `dedup | stats first(id) as eid`
+        //    return canonical UUIDv8 `_id` (NOT UUIDv4 `metadata.uid`) and resolve via `fetch_log_by_id`!
+        for q in [
+            "* | stats first(id) as eid by src_endpoint.ip | sort src_endpoint.ip",
+            "* | dedup src_endpoint.ip | stats first(id) as eid, first(timestamp) as t by src_endpoint.ip | sort src_endpoint.ip",
+        ] {
+            let resp = run(q).await;
+            assert_eq!(resp.results.len(), 2, "cold query `{q}`: {:?}", resp.results);
+            for row in &resp.results {
+                let ip = row["src_endpoint.ip"].as_str().unwrap();
+                let eid = row["eid"].as_str().unwrap();
+                assert_eq!(uuid::Uuid::parse_str(eid).unwrap().get_version_num(), 8);
+                assert!(expected_v8_by_ip[ip].contains(eid));
+                let fetched = backend.fetch_log_by_id(eid, &scope).await.unwrap();
+                assert!(fetched.is_some(), "cold fetch_log_by_id must resolve `{eid}`");
+            }
+        }
+
+        // 2. Explicit `metadata.uid` STILL returns UUIDv4 on cold Parquet!
+        let muid_resp = run("* | stats first(metadata.uid) as muid by src_endpoint.ip").await;
+        assert_eq!(muid_resp.results.len(), 2);
+        for row in &muid_resp.results {
+            let ip = row["src_endpoint.ip"].as_str().unwrap();
+            assert!(expected_v4_by_ip[ip].contains(row["muid"].as_str().unwrap()));
+        }
+
+        // 3. Cold `| table id, src_endpoint.ip` emits `"id"` with canonical UUIDv8!
+        let tbl_resp = run("* | table id, src_endpoint.ip").await;
+        assert_eq!(
+            tbl_resp.column_order.as_deref(),
+            Some(&["id".to_string(), "src_endpoint.ip".to_string()][..])
+        );
+        let all_v8_set: HashSet<String> = all_v8.iter().cloned().collect();
+        assert_eq!(tbl_resp.results.len(), 3);
+        for row in &tbl_resp.results {
+            assert!(row.get("_id").is_none());
+            assert!(all_v8_set.contains(row["id"].as_str().unwrap()));
+        }
+
+        // 4. Cold filter predicates `id="<uuidv8>"` AND `id="<metadata_uid>"` BOTH match!
+        assert_eq!(run(&format!(r#"id="{}""#, all_v8[0])).await.results.len(), 1);
+        assert_eq!(run(&format!(r#"id="{}""#, all_v4[0])).await.results.len(), 1);
     }
 }

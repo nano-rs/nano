@@ -622,6 +622,8 @@ pub const CONNECTOR_FEED_DELETED: &str = "connector_feed_deleted";
 pub const CONNECTOR_FEED_CHECKPOINT_RESET: &str = "connector_feed_checkpoint_reset";
 /// NAN-4931: an operator adopted a newer bundled connector spec for a pull feed
 pub const CONNECTOR_FEED_SPEC_ADOPTED: &str = "connector_feed_spec_adopted";
+/// NAN-6186: an operator ran a non-destructive live pre-save connection test on a connector pull feed
+pub const CONNECTOR_FEED_TESTED: &str = "connector_feed_tested";
 /// Routing rule was created
 pub const ROUTING_RULE_CREATED: &str = "routing_rule_created";
 /// Routing rule was updated

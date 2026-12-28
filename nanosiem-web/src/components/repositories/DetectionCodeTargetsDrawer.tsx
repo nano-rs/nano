@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-1745 — Detection-as-Code push targets.
-//
-// A push target is the customer's OWN detection-as-code GitHub repo. When
-// nano's AI tuning produces a rule change it opens a Pull Request in that repo
-// for review instead of mutating the rule in nano's DB — Git stays the source
-// of truth. This is push-only; it is NOT a rule source (pull-only rule repos
-// live on the same page but are a separate system).
-//
-// Reuses the SideDrawer shell + Field helper + dense input/button styling from
-// RepoDrawers.tsx.
+// NAN-1745 / NAN-6165: Detection-as-Code push targets drawer in calibrated v2.7.4 styling.
+// Push targets are customer-owned GitHub repos where AI-tuned rules open PRs for review.
 
 import { Term } from '@/components/ui/term';
 import { useEffect, useMemo, useState } from 'react';
@@ -42,8 +34,8 @@ const DEFAULT_BASE_BRANCH = 'main';
 const DEFAULT_PATH_TEMPLATE = 'detections/{rule_name}.yaml';
 
 const INPUT_CLS =
-  'w-full h-[30px] px-2.5 rounded-md border border-border bg-card text-[12px] focus:outline-none focus:border-primary';
-const MONO_INPUT_CLS = cn(INPUT_CLS, 'font-mono placeholder:text-muted-foreground');
+  'h-8 w-full rounded-md border border-input-border bg-background px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring';
+const MONO_INPUT_CLS = cn(INPUT_CLS, 'font-mono text-[12.5px]');
 
 interface Props {
   open: boolean;
@@ -63,7 +55,6 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
   });
   const targets = useMemo(() => data?.targets ?? [], [data]);
 
-  // Form state — `editingId === null` is add-new mode.
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [repoUrl, setRepoUrl] = useState('');
@@ -90,10 +81,8 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
     setShowToken(false);
   };
 
-  // Reset the form on the closed→open transition so a stale edit doesn't leak in.
   useEffect(() => {
     if (open) resetForm();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const loadForEdit = (t: DetectionCodeTarget) => {
@@ -188,16 +177,17 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
       <SideDrawer
         open={open}
         onClose={onClose}
+        breadcrumb={['Rule repositories', 'Push targets']}
         title="Detection-as-Code push targets"
-        subtitle="AI-tuned rules open pull requests in your repo"
-        width={540}
+        subtitle="pivt-tuned rules open pull requests in your Git repository"
+        width={580}
         footer={
           canManage ? (
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={resetForm}
-                className="h-[28px] px-3 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px]"
+                className="inline-flex h-8 items-center rounded-md border border-border bg-transparent px-3 text-[13px] font-medium text-foreground transition-colors hover:bg-muted"
               >
                 {editingId ? 'Cancel edit' : 'Clear'}
               </button>
@@ -205,14 +195,14 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
                 type="button"
                 onClick={() => saveMutation.mutate()}
                 disabled={!valid || saveMutation.isPending}
-                className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[13px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {saveMutation.isPending ? (
-                  <LoadingIcon className="w-[11px] h-[11px]" strokeWidth={1.5} />
+                  <LoadingIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
                 ) : editingId ? (
-                  <Pencil className="w-[11px] h-[11px]" strokeWidth={1.5} />
+                  <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
                 ) : (
-                  <Plus className="w-[11px] h-[11px]" strokeWidth={2} />
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 )}
                 {editingId ? 'Save changes' : 'Add target'}
               </button>
@@ -220,30 +210,32 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
           ) : undefined
         }
       >
-        <div className="p-4 space-y-4">
+        <div className="space-y-5 px-6 py-5">
           {/* Push-vs-pull explainer */}
-          <div className="rounded-md border border-border bg-card/30 px-3 py-2 flex items-start gap-2">
-            <GitPullRequest className="w-[13px] h-[13px] text-muted-foreground mt-0.5 shrink-0" strokeWidth={1.5} />
-            <div className="text-[10.5px] text-muted-foreground leading-relaxed">
-              <Term id="push-target">Push targets</Term> are not a rule source. When nano proposes a rule change, it opens a pull request here for your review. After you merge, your own pipeline deploys the rule.
+          <div className="flex items-start gap-2.5 rounded-lg border border-border bg-background/60 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-muted-foreground">
+            <GitPullRequest className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
+            <div>
+              <Term id="push-target">Push targets</Term> are separate from rule sources. When nano
+              proposes a rule change, it opens a pull request here for your review. After you merge,
+              your own pipeline deploys the rule.
             </div>
           </div>
 
           {/* Existing targets */}
           <div>
-            <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
+            <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-foreground">
               Configured targets
-            </div>
+            </h3>
             {isLoading ? (
-              <div className="flex items-center justify-center py-6 text-muted-foreground">
-                <LoadingIcon className="w-4 h-4" strokeWidth={1.5} />
+              <div className="flex items-center justify-center py-8 text-muted-foreground">
+                <LoadingIcon className="h-4 w-4" strokeWidth={1.5} />
               </div>
             ) : targets.length === 0 ? (
-              <div className="rounded-md border border-dashed border-border px-3 py-4 text-center text-[11px] text-muted-foreground">
-                No push targets yet.
+              <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-[12.5px] text-muted-foreground">
+                No push targets configured yet.
               </div>
             ) : (
-              <div className="flex flex-col gap-2">
+              <div className="flex flex-col gap-2.5">
                 {targets.map((t) => (
                   <TargetCard
                     key={t.id}
@@ -263,13 +255,13 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
 
           {/* Create / edit form */}
           {canManage ? (
-            <div className="border-t border-border pt-4 space-y-3">
-              <div className="flex items-center gap-2">
-                <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+            <div className="space-y-4 border-t border-border pt-5">
+              <div className="flex items-baseline gap-2">
+                <h3 className="m-0 text-[13px] font-semibold text-foreground">
                   {editingId ? 'Edit target' : 'Add a push target'}
-                </div>
+                </h3>
                 {editingId && (
-                  <span className="font-mono text-[10px] text-muted-foreground/70 truncate">
+                  <span className="truncate font-mono text-[12px] text-muted-foreground">
                     {editingTarget?.name}
                   </span>
                 )}
@@ -291,7 +283,7 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
                   className={MONO_INPUT_CLS}
                 />
               </Field>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label="Base branch">
                   <input
                     value={baseBranch}
@@ -310,13 +302,13 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
                 </Field>
               </div>
 
-              <Field label="Enabled">
-                <div className="flex items-center gap-2 h-[30px]">
-                  <Switch checked={enabled} onCheckedChange={setEnabled} className="h-4 w-7" />
-                  <span className="text-[11px] text-muted-foreground">
+              <Field label="Status">
+                <div className="flex h-8 items-center gap-2.5">
+                  <Switch checked={enabled} onCheckedChange={setEnabled} />
+                  <span className="text-[12.5px] text-muted-foreground">
                     {enabled
-                      ? 'nano may open pull requests here'
-                      : 'Off: no pull requests will be opened'}
+                      ? 'Enabled: nano may open pull requests here'
+                      : 'Paused: no pull requests will be opened'}
                   </span>
                 </div>
               </Field>
@@ -331,41 +323,41 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
                     placeholder={
                       editingTarget?.has_token
                         ? '••••••••••••••••'
-                        : 'ghp_… (needs write access to open PRs)'
+                        : 'ghp_... (needs write access to open PRs)'
                     }
                     className={cn(MONO_INPUT_CLS, 'pr-9')}
                   />
                   <button
                     type="button"
                     onClick={() => setShowToken((v) => !v)}
-                    className="absolute right-1 top-1/2 -translate-y-1/2 h-[24px] w-[24px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
+                    className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
                     aria-label={showToken ? 'Hide token' : 'Show token'}
                   >
                     {showToken ? (
-                      <EyeOff className="w-[13px] h-[13px]" strokeWidth={1.5} />
+                      <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
                     ) : (
-                      <Eye className="w-[13px] h-[13px]" strokeWidth={1.5} />
+                      <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
                     )}
                   </button>
                 </div>
                 {editingTarget?.has_token ? (
-                  <p className="mt-1 text-[10.5px] text-emerald-500 flex items-center gap-1">
-                    <CircleCheck className="w-3 h-3" strokeWidth={2} />
-                    Token saved. Enter a new one to replace it.
+                  <p className="m-0 flex items-center gap-1.5 text-[12px] text-success">
+                    <CircleCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    Token saved. Enter a new token to replace it.
                   </p>
                 ) : (
-                  <p className="mt-1 text-[10.5px] text-muted-foreground">
-                    Saved on the server and never shown again.
-                    {editingId && ' Add a token, then use Test connection on the card above.'}
+                  <p className="m-0 text-[12px] text-muted-foreground">
+                    Stored encrypted on the server and never shown again.
+                    {editingId && ' Add a token, then run Test connection above.'}
                   </p>
                 )}
               </Field>
             </div>
           ) : (
             <div className="border-t border-border pt-4">
-              <div className="rounded-md border border-border bg-card/30 px-3 py-2 text-[10.5px] text-muted-foreground leading-relaxed">
-                Read-only. Managing targets needs
-                <span className="font-mono text-foreground/70"> detection_code_targets:manage</span>.
+              <div className="rounded-lg border border-border bg-background/60 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                Read-only. Managing targets requires{' '}
+                <span className="font-mono text-foreground">detection_code_targets:manage</span>.
               </div>
             </div>
           )}
@@ -380,7 +372,7 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
         description={
           <>
             nano will stop opening pull requests in{' '}
-            <span className="text-foreground font-medium">{targetPendingDelete?.name}</span>. The
+            <span className="font-medium text-foreground">{targetPendingDelete?.name}</span>. The
             stored token is deleted. This does not touch any pull requests already open in the repo.
           </>
         }
@@ -393,7 +385,7 @@ export function DetectionCodeTargetsDrawer({ open, onClose, canManage }: Props) 
 }
 
 // ------------------------------------------------------------------
-// Target card — one configured push target with test/edit/delete.
+// Target card
 // ------------------------------------------------------------------
 
 function TargetCard({
@@ -418,38 +410,42 @@ function TargetCard({
   return (
     <div
       className={cn(
-        'rounded-md border bg-card',
+        'rounded-lg border bg-background/60',
         active ? 'border-primary/50' : 'border-border',
       )}
     >
-      <div className="px-3 pt-2.5 pb-2">
-        <div className="flex items-center gap-2">
-          <span className="text-[12px] font-semibold text-foreground truncate">{target.name}</span>
+      <div className="px-3.5 py-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="truncate text-[13px] font-medium text-foreground">{target.name}</span>
           <span
             className={cn(
-              'inline-flex items-center h-4 px-1.5 rounded-[3px] font-mono text-[9.5px] font-semibold uppercase tracking-wider shrink-0',
-              target.enabled
-                ? 'bg-emerald-500/15 text-emerald-500'
-                : 'bg-foreground/10 text-muted-foreground',
+              'inline-flex items-center gap-1.5 text-[12px]',
+              target.enabled ? 'text-success' : 'text-muted-foreground',
             )}
           >
-            {target.enabled ? 'Enabled' : 'Disabled'}
+            <span
+              className={cn(
+                'h-1.5 w-1.5 rounded-full',
+                target.enabled ? 'bg-success' : 'bg-muted-foreground',
+              )}
+            />
+            {target.enabled ? 'Enabled' : 'Paused'}
           </span>
           <span
             className={cn(
-              'inline-flex items-center h-4 px-1.5 rounded-[3px] font-mono text-[9.5px] font-semibold uppercase tracking-wider shrink-0',
-              target.has_token
-                ? 'bg-primary/15 text-primary'
-                : 'bg-amber-500/15 text-amber-500',
+              'text-[12px]',
+              target.has_token ? 'text-muted-foreground' : 'text-warning',
             )}
           >
             {target.has_token ? 'Token set' : 'No token'}
           </span>
         </div>
-        <div className="mt-1 font-mono text-[10.5px] text-muted-foreground truncate">
+
+        <div className="mt-1 truncate font-mono text-[12px] text-muted-foreground">
           {target.repo_url}
         </div>
-        <div className="mt-1 flex items-center gap-3 font-mono text-[10px] text-muted-foreground/80 flex-wrap">
+
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11.5px] text-muted-foreground">
           <span>branch {target.base_branch}</span>
           <span className="truncate">path {target.path_template}</span>
           {target.last_pr_url && (
@@ -457,36 +453,35 @@ function TargetCard({
               href={target.last_pr_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-primary hover:underline"
+              className="inline-flex items-center gap-1 font-sans text-[12px] text-primary hover:underline"
             >
-              <GitPullRequest className="w-[10px] h-[10px]" strokeWidth={1.5} />
-              last PR
-              <ExternalLink className="w-[9px] h-[9px]" strokeWidth={1.5} />
+              <GitPullRequest className="h-3 w-3" strokeWidth={1.5} />
+              Last PR
+              <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
             </a>
           )}
         </div>
       </div>
 
-      {/* Test-connection result strip */}
       {testResult && (
         <div
           className={cn(
-            'mx-3 mb-2 rounded-md px-2 py-1.5 flex items-start gap-1.5 text-[10.5px]',
+            'mx-3.5 mb-3 flex items-start gap-2 rounded-md border px-3 py-2 text-[12px]',
             testResult.success
-              ? 'bg-emerald-500/10 text-emerald-500'
-              : 'bg-amber-500/10 text-amber-500',
+              ? 'border-success/30 bg-success/10 text-success'
+              : 'border-warning/30 bg-warning/10 text-warning',
           )}
         >
           {testResult.success ? (
-            <CircleCheck className="w-3 h-3 mt-px shrink-0" strokeWidth={2} />
+            <CircleCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
           ) : (
-            <CircleAlert className="w-3 h-3 mt-px shrink-0" strokeWidth={2} />
+            <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
           )}
           <div className="min-w-0">
             <div className="leading-snug">{testResult.message}</div>
-            <div className="mt-0.5 font-mono text-[9.5px] opacity-80 flex items-center gap-2 flex-wrap">
-              <span>read {testResult.can_read ? '✓' : '✗'}</span>
-              <span>write {testResult.can_write ? '✓' : '✗'}</span>
+            <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] opacity-85">
+              <span>read {testResult.can_read ? 'ok' : 'no'}</span>
+              <span>write {testResult.can_write ? 'ok' : 'no'}</span>
               {testResult.default_branch && <span>default {testResult.default_branch}</span>}
             </div>
           </div>
@@ -494,18 +489,18 @@ function TargetCard({
       )}
 
       {canManage && (
-        <div className="px-3 py-2 border-t border-border flex items-center gap-1.5">
+        <div className="flex items-center gap-2 border-t border-border px-3.5 py-2">
           <button
             type="button"
             onClick={onTest}
             disabled={testing || !target.has_token}
             title={target.has_token ? undefined : 'Add a token first to test the connection'}
-            className="h-[24px] px-2 rounded-md border border-border bg-card hover:bg-muted text-[10.5px] text-foreground/80 flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[12px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
           >
             {testing ? (
-              <LoadingIcon className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              <LoadingIcon className="h-3 w-3" strokeWidth={1.5} />
             ) : (
-              <RefreshCw className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
             )}
             Test connection
           </button>
@@ -513,17 +508,17 @@ function TargetCard({
           <button
             type="button"
             onClick={onEdit}
-            className="h-[24px] px-2 rounded-md text-[10.5px] text-foreground/80 hover:text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
-            <Pencil className="w-[11px] h-[11px]" strokeWidth={1.5} />
+            <Pencil className="h-3 w-3" strokeWidth={1.5} />
             Edit
           </button>
           <button
             type="button"
             onClick={onDelete}
-            className="h-[24px] px-2 rounded-md text-[10.5px] text-muted-foreground hover:text-destructive hover:bg-destructive/10 flex items-center gap-1.5"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
           >
-            <Trash2 className="w-[11px] h-[11px]" strokeWidth={1.5} />
+            <Trash2 className="h-3 w-3" strokeWidth={1.5} />
             Remove
           </button>
         </div>

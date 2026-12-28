@@ -464,7 +464,7 @@ function BaselinesControlsSheet({
                 </SelectTrigger>
                 <SelectContent>
                   {ENTITY_KIND_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value} className="text-[11.5px]">
+                    <SelectItem key={opt.value} value={opt.value}>
                       {opt.label}
                     </SelectItem>
                   ))}
@@ -506,7 +506,7 @@ function BaselinesControlsSheet({
                 </SelectTrigger>
                 <SelectContent>
                   {ENTITY_TIER_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value} className="text-[11.5px]">
+                    <SelectItem key={opt.value} value={opt.value}>
                       {opt.label}
                     </SelectItem>
                   ))}
@@ -553,7 +553,7 @@ function BaselinesControlsSheet({
                 className="h-7 w-full gap-1 text-[11px]"
               >
                 {upsertTagMutation.isPending ? (
-                  <LoadingIcon className="h-3 w-3" />
+                  <LoadingIcon variant="sweep" className="h-3 w-3" />
                 ) : (
                   <Plus className="h-3 w-3" strokeWidth={1.5} />
                 )}
@@ -564,7 +564,7 @@ function BaselinesControlsSheet({
 
           {tagsQuery.isLoading ? (
             <div className="flex items-center gap-2 py-3 text-[11px] text-muted-foreground">
-              <LoadingIcon className="h-3.5 w-3.5" />
+              <LoadingIcon variant="sweep" className="h-3.5 w-3.5" />
               Loading entity tags...
             </div>
           ) : tags.length === 0 ? (
@@ -681,10 +681,10 @@ function BaselinesControlsSheet({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="change" className="text-[11.5px]">
+                  <SelectItem value="change">
                     Change
                   </SelectItem>
-                  <SelectItem value="deploy" className="text-[11.5px]">
+                  <SelectItem value="deploy">
                     Deploy
                   </SelectItem>
                 </SelectContent>
@@ -714,7 +714,7 @@ function BaselinesControlsSheet({
                 </SelectTrigger>
                 <SelectContent>
                   {WINDOW_SCOPE_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value} className="text-[11.5px]">
+                    <SelectItem key={opt.value} value={opt.value}>
                       {opt.label}
                     </SelectItem>
                   ))}
@@ -795,7 +795,7 @@ function BaselinesControlsSheet({
                 className="h-7 w-full gap-1 text-[11px]"
               >
                 {createWindowMutation.isPending ? (
-                  <LoadingIcon className="h-3 w-3" />
+                  <LoadingIcon variant="sweep" className="h-3 w-3" />
                 ) : (
                   <Plus className="h-3 w-3" strokeWidth={1.5} />
                 )}
@@ -810,7 +810,7 @@ function BaselinesControlsSheet({
 
           {windowsQuery.isLoading ? (
             <div className="flex items-center gap-2 py-3 text-[11px] text-muted-foreground">
-              <LoadingIcon className="h-3.5 w-3.5" />
+              <LoadingIcon variant="sweep" className="h-3.5 w-3.5" />
               Loading change windows...
             </div>
           ) : windows.length === 0 ? (

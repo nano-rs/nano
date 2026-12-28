@@ -3,7 +3,7 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const state = vi.hoisted(() => ({
@@ -249,5 +249,50 @@ describe('ParserRepositories & modals audit fixes', () => {
     expect(mocks.toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: 'Published & deployed' }),
     );
+  });
+
+  it('redirects legacy ?view=forge deep-links to /ingestion/log-sources?etch_parser=&revision= and omits the old toggle (NAN-6185)', async () => {
+    function LocationEcho() {
+      const loc = useLocation();
+      return <div data-testid="redirected-loc">{`${loc.pathname}${loc.search}`}</div>;
+    }
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/ingestion/log-sources/repositories?view=forge&parser=okta_ocsf&revision=3']}>
+          <Routes>
+            <Route path="/ingestion/log-sources/repositories" element={<ParserRepositories />} />
+            <Route path="/ingestion/log-sources" element={<LocationEcho />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const echoed = await screen.findByTestId('redirected-loc');
+    expect(echoed.textContent).toBe('/ingestion/log-sources?etch_parser=okta_ocsf&revision=3');
+    expect(screen.queryByTestId('parsers-view-toggle')).toBeNull();
+  });
+
+  it('redirects legacy ?view=forge without a parser param to the fleet Etch workbench (?workbench=1) (Fable P1-5)', async () => {
+    function LocationEcho() {
+      const loc = useLocation();
+      return <div data-testid="redirected-loc">{`${loc.pathname}${loc.search}`}</div>;
+    }
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/ingestion/log-sources/repositories?view=forge']}>
+          <Routes>
+            <Route path="/ingestion/log-sources/repositories" element={<ParserRepositories />} />
+            <Route path="/ingestion/log-sources" element={<LocationEcho />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const echoed = await screen.findByTestId('redirected-loc');
+    expect(echoed.textContent).toBe('/ingestion/log-sources?workbench=1');
   });
 });

@@ -10,7 +10,7 @@
  *   Title (20px)                                      ← SettingsPageHeader
  *   One-line description (12px), or gap-spaced meta (11px)
  *
- *   Section heading (11px sentence-case)              ← SettingsGroup
+ *   Section heading (12.5px sentence-case)             ← SettingsGroup
  *   One-line description (12px)
  *   ───────────────────────────────────────────────
  *   Label                                  [control]  ← SettingsRow
@@ -72,6 +72,7 @@ export function SettingsDividedGroups({ children }: { children: ReactNode }) {
 /** One titled group of settings: a sentence-case section label, an optional description, then rows. */
 export function SettingsGroup({
   title,
+  count,
   description,
   actions,
   children,
@@ -79,6 +80,8 @@ export function SettingsGroup({
   className,
 }: {
   title: ReactNode;
+  /** Shown beside the title, outside the heading's accessible name. */
+  count?: ReactNode;
   description?: ReactNode;
   /** Small controls aligned with the section heading, such as "+ Add". */
   actions?: ReactNode;
@@ -95,9 +98,18 @@ export function SettingsGroup({
     >
       <div className="flex flex-wrap items-start gap-x-3 gap-y-1">
         <div className="min-w-0 flex-1">
-          <SectionLabel as="h2" id={headingId} className="mb-1">
-            {title}
-          </SectionLabel>
+          <div className="mb-1 flex items-baseline gap-2">
+            <SectionLabel
+              as="h2"
+              id={headingId}
+              className="text-[12.5px] font-semibold leading-5 text-foreground"
+            >
+              {title}
+            </SectionLabel>
+            {count != null && (
+              <span className="text-[11px] tabular-nums text-muted-foreground">{count}</span>
+            )}
+          </div>
           {description && (
             <div className="mb-3 text-[12px] leading-[1.45] text-muted-foreground">
               {description}
@@ -146,14 +158,14 @@ export function SettingsRow({
         <Label
           htmlFor={htmlFor}
           className={cn(
-            'text-[12px] font-medium text-foreground',
+            'text-[12.5px] font-medium text-foreground',
             htmlFor && 'cursor-pointer',
           )}
         >
           {label}
         </Label>
         {hint && (
-          <div id={hintId} className="mt-0.5 text-[11px] text-muted-foreground">
+          <div id={hintId} className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground">
             {hint}
           </div>
         )}
@@ -178,7 +190,7 @@ export function SettingsListHeader({
   return (
     <div
       className={cn(
-        'border-y border-border bg-card/50 px-3 py-1.5 text-[11px] font-medium text-muted-foreground',
+        'border-b border-border px-3 py-1.5 text-[11.5px] font-medium text-muted-foreground',
         className,
       )}
     >

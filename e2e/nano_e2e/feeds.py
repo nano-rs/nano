@@ -15,16 +15,16 @@ point-forward window: activation - 300 s .. now - lag), and the feed body.
 from __future__ import annotations
 
 import json
-import re
 import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Protocol
 
 from nano_e2e.client import Nano, expect
 from nano_e2e.mockvendor import GwsServiceAccount, MockVendor, iso
+from nano_e2e.schema import OCSF_CONTRACTS_DIR as _CONTRACTS
+from nano_e2e.schema import ocsf_contract_version
 
 # Events are dated this far in the past: inside the first window (which starts
 # at activation - 300 s) and older than every spec's lag (Okta 30 s, GWS 60 s).
@@ -49,18 +49,9 @@ LANE_PARSER = """.e2e_connector_lane = "{lane}"
 
 
 # The OCSF contract this checkout's server embeds (newest wins, as the
-# validator falls back to it).
-_CONTRACTS = Path(__file__).resolve().parents[2] / "nanosiem-core" / "src" / "schema" / "ocsf_contracts"
-
-
-def ocsf_contract_version() -> str:
-    found = sorted(
-        (tuple(int(x) for x in m.group(1).split(".")), m.group(1))
-        for p in _CONTRACTS.glob("ocsf-*-contract.json.gz")
-        if (m := re.fullmatch(r"ocsf-(\d+\.\d+\.\d+)-contract\.json\.gz", p.name))
-    )
-    assert found, f"no embedded OCSF contract under {_CONTRACTS}"
-    return found[-1][1]
+# validator falls back to it); shared with `nano_e2e.field_invariants` via
+# `nano_e2e.schema.ocsf_contract_version`.
+__all_contracts_dir = _CONTRACTS
 
 
 # A lane parser whose output is a spec-valid OCSF Base Event, for scenarios

@@ -61,7 +61,7 @@ use std::collections::BTreeSet;
 /// * NOT a member of the `restricted_source_types` registry — adding it there
 ///   would make every non-bypass principal "restricted" and emit the scope
 ///   predicate on deployments that have no source scoping configured at all.
-pub const UNRESOLVED_SOURCE_SENTINEL: &str = "__nano:unresolved_source__";
+pub use nanosiem_query::scope::{deny_bind_values, SourceDenyScope, UNRESOLVED_SOURCE_SENTINEL};
 
 /// Is `source_type` a RESERVED internal marker that no ingested event, log
 /// source, or scope-registry row may ever claim?
@@ -151,30 +151,7 @@ pub fn is_always_restricted_origin(source_types: &[String]) -> bool {
     })
 }
 
-/// Normalize a caller's effective deny set into the values to BIND as the
-/// `text[]` parameter of a `source_types` overlap predicate.
-///
-/// Trims + lowercases (the stamping side does the same, so a differently-cased
-/// deny value must not silently fail to overlap), drops empties, and — for a
-/// RESTRICTED caller only — appends [`UNRESOLVED_SOURCE_SENTINEL`] so rows
-/// whose provenance could not be determined are hidden.
-///
-/// An empty input returns an empty vector: callers must keep emitting no
-/// predicate at all for an unrestricted caller, so the SQL stays byte-identical
-/// to the pre-scoping form and admins keep seeing unresolved-provenance rows.
-pub fn deny_bind_values(denied: &BTreeSet<String>) -> Vec<String> {
-    let mut values: Vec<String> = denied
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !values.is_empty() {
-        values.push(UNRESOLVED_SOURCE_SENTINEL.to_string());
-        values.sort();
-        values.dedup();
-    }
-    values
-}
+// `deny_bind_values` is re-exported above from `nanosiem_query::scope`.
 
 /// Set of `source_type` values denied to a caller.
 ///
@@ -212,11 +189,17 @@ pub struct ScopeSet {
     signals_denied: bool,
     /// Fable rc15 P2-1: the caller's explicit `tenant:<id>` role (see
     /// [`explicit_tenant_from_roles`]), so tenant-keyed read-time policy (the
-    /// risk watchlist weights) resolves the SAME tenant on every surface: the
+    /// risk score weights) resolves the SAME tenant on every surface: the
     /// Risk page, `dataset=risk`, and the cloud risk provider. `None` for SYSTEM
     /// callers and dedicated (non-tenant) principals. Not an access boundary:
     /// it never widens or narrows which rows a caller may read.
     watch_tenant: Option<String>,
+}
+
+impl SourceDenyScope for ScopeSet {
+    fn deny_set(&self) -> &BTreeSet<String> {
+        self.deny_set()
+    }
 }
 
 /// Fail-closed sentinel for a `tenant:` role claim that is present but
@@ -224,7 +207,7 @@ pub struct ScopeSet {
 /// back to the dedicated (no-tenant) scope.
 pub const INVALID_TENANT_SENTINEL: &str = "__invalid_tenant__";
 
-/// Internal `risk_tenant_clears.tenant_id` key for unscoped / single-tenant callers.
+/// Internal tenant partition key for unscoped / single-tenant clear-boundary callers.
 /// Contains `$`, which is outside [`is_valid_tenant_id`]'s `[A-Za-z0-9._-]` charset,
 /// so no explicit `tenant:<id>` role claim (including `tenant:default`) can ever
 /// collide with unscoped rows.
@@ -276,7 +259,7 @@ where
 }
 
 /// Normalize an optional caller explicit tenant (`AuthContext::explicit_tenant_id()`)
-/// into a `risk_tenant_clears.tenant_id` partition key.
+/// into a tenant clear-boundary partition key.
 ///
 /// - `None` (unscoped / single-tenant) → [`UNSCOPED_RISK_CLEAR_TENANT`] (`"$unscoped"`)
 /// - `Some(local_enclave_id)` (matching valid UUID `NANO_ENCLAVE_ID`) → [`UNSCOPED_RISK_CLEAR_TENANT`]
@@ -1126,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn rc3_ws3_local_enclave_mssp_operator_shares_untagged_rules_and_unscoped_risk_clears_with_local_editors() {
+    fn rc3_ws3_local_enclave_mssp_operator_shares_untagged_rules_and_unscoped_clear_key_with_local_editors() {
         let tags = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let enclave_id = "0195a1b2-c3d4-7e5f-8901-23456789abcd";
         let env_enclave = |k: &str| match k {

@@ -116,7 +116,7 @@ def test_rule_rail_folders_after_delete(nano: Nano, deleted: Deleted, de: deep.A
 
     # Filtered to this module's rules: the Archived tab's folder holds all of
     # them (the positive control), the Active tab's none.
-    filt = {"placeholder": "filter rules…", "within": rail}
+    filt = {"placeholder": "Filter rules…", "within": rail}
     page.fill(uilib.field(filt, deleted.tag))
     page.click({"role": "tab", "name": "Archived", "exact": True, "within": rail})
     archived = eventually(lambda: _folder_count(page.texts(rail)[0], FOLDER), timeout=30, interval=1,
@@ -130,7 +130,7 @@ def test_rule_rail_folders_after_delete(nano: Nano, deleted: Deleted, de: deep.A
     # The footer counts what the Active tab lists: never fewer than exist.
     page.fill(uilib.field(filt, ""))
     active_total = len([r for r in _rules(nano) if not r.get("archived")])
-    footer = eventually(lambda: re.search(r"(\d+) rules? · (\d+) folders?", page.texts(rail)[0]), timeout=30,
+    footer = eventually(lambda: re.search(r"(\d+) rules?, (\d+) folders?", page.texts(rail)[0]), timeout=30,
                         interval=1, desc="the rail footer", ok=bool)
     shown = int(footer.group(1))
     timeline.step("rail footer", footer=footer.group(0), active=active_total)

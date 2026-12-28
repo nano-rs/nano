@@ -5,6 +5,7 @@
 // both editions (NAN-4778, ported for NAN-4912 P3).
 
 import { useEffect, useState } from 'react';
+import type { RunStep } from '@/lib/api/types';
 
 /** Other wizards: a minute above their five-minute server ceiling. */
 export const DEFAULT_JOB_MAX_WAIT_MS = 6 * 60_000;
@@ -21,6 +22,8 @@ export interface StartMelodJobOptions {
 export interface PollMelodJobOptions extends StartMelodJobOptions {
   signal?: AbortSignal;
   onProgress?: (message: string | undefined, elapsedMs: number) => void;
+  /** The run's steps so far, on every poll that has some (NAN-6269). */
+  onSteps?: (steps: RunStep[]) => void;
   /** Called once the server has accepted the job. */
   onJobId?: (jobId: string) => void;
   /**

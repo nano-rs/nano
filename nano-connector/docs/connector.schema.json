@@ -624,6 +624,50 @@
         },
         {
           "additionalProperties": false,
+          "description": "Akamai EdgeGrid v1 (EG1-HMAC-SHA256) request signature",
+          "properties": {
+            "access_token": {
+              "description": "Credential field holding the Akamai EdgeGrid `access_token`.",
+              "type": "string"
+            },
+            "client_secret": {
+              "description": "Credential field holding the Akamai EdgeGrid `client_secret`.",
+              "type": "string"
+            },
+            "client_token": {
+              "description": "Credential field holding the Akamai EdgeGrid `client_token`.",
+              "type": "string"
+            },
+            "headers_to_sign": {
+              "description": "Optional ordered list of request header names to canonicalize and sign.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "max_body": {
+              "default": 131072,
+              "description": "Maximum POST request body bytes included in the SHA-256 content hash\n(default `131072` = 128 KiB).",
+              "format": "uint32",
+              "maximum": 1048576,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": {
+              "const": "akamai_edgegrid"
+            }
+          },
+          "required": [
+            "client_token",
+            "client_secret",
+            "access_token",
+            "type"
+          ],
+          "title": "AkamaiEdgeGridParams",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "AWS Signature Version 4",
           "properties": {
             "access_key_credential": {

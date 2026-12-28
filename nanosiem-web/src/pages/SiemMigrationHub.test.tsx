@@ -1448,4 +1448,101 @@ describe('SiemMigrationHub Wizard & Tracker', () => {
     });
     expect(screen.queryByTestId('delete-migration-confirm')).toBeNull();
   });
+
+  it('wires live MITRE Coverage Planner into Tracker, StepReview, and Coverage impact view', async () => {
+    mockAuth.permissions.add('log_sources:create');
+    mockApi.listSessions.mockResolvedValue(EXISTING_SESSIONS);
+    mockApi.listDetections.mockResolvedValue([
+      {
+        ...EXISTING_DETECTIONS[0],
+        mitre_tactics: ['Execution'],
+        mitre_techniques: ['T1059.001'],
+      },
+      {
+        ...EXISTING_DETECTIONS[1],
+        mitre_tactics: ['Credential Access'],
+        mitre_techniques: ['T1110'],
+      },
+      ...EXISTING_DETECTIONS.slice(2),
+    ]);
+
+    renderHub('/ingestion/migration');
+    await screen.findByTestId('migration-tracker');
+
+    // Tracker renders live coverage summary strip with real migrated rule counts.
+    const strip = screen.getByTestId('migration-coverage-strip');
+    expect(strip.textContent).toContain('Live migration coverage');
+    expect(screen.getByTestId('migration-coverage-rules').textContent).toContain('2');
+
+    // 1-click jump from strip opens interactive Coverage impact planner.
+    fireEvent.click(screen.getByTestId('open-coverage-planner-btn'));
+    const coveragePanel = await screen.findByTestId('migration-coverage-panel');
+    expect(coveragePanel).toBeTruthy();
+    expect(screen.getByTestId('coverage-planner')).toBeTruthy();
+
+    // Flowing Okta from onboarding is marked Onboarded (checked); planned Windows Sysmon is Onboarding (unchecked).
+    const oktaFeed = screen.getByTestId('planner-feed-onboarding:okta');
+    const sysmonFeed = screen.getByTestId('planner-feed-onboarding:windows_sysmon');
+    expect(oktaFeed.getAttribute('data-origin')).toBe('onboarded');
+    expect(oktaFeed.getAttribute('data-checked')).toBe('true');
+    expect(sysmonFeed.getAttribute('data-origin')).toBe('onboarding');
+    expect(sysmonFeed.getAttribute('data-checked')).toBe('false');
+
+    // No generic un-onboarded recommendations appear.
+    expect(coveragePanel.textContent).not.toContain('Start with:');
+    expect(coveragePanel.textContent).not.toContain('Next best:');
+
+    // Toggling Windows Sysmon increases visible technique count live.
+    const beforeHeadline = screen.getByTestId('planner-visible-headline').textContent;
+    fireEvent.click(within(sysmonFeed).getByRole('checkbox'));
+    expect(screen.getByTestId('planner-visible-headline').textContent).not.toBe(beforeHeadline);
+
+    // Migrated rules mark T1059.001 and T1110 as rule-covered squares.
+    const execCol = screen.getByTestId('planner-tactic-TA0002');
+    expect(execCol.querySelector('[data-technique="T1059.001"]')?.getAttribute('data-status')).toBe(
+      'covered',
+    );
+    const credCol = screen.getByTestId('planner-tactic-TA0006');
+    expect(credCol.querySelector('[data-technique="T1110"]')?.getAttribute('data-status')).toBe(
+      'covered',
+    );
+
+    // Clicking Connect on the onboarding feed jumps straight to onboarding that source.
+    fireEvent.click(screen.getByTestId('planner-connect-windows_sysmon'));
+    expect(await screen.findByTestId('add-source-page')).toBeTruthy();
+    expect(screen.getByTestId('hub-location-search').textContent).toBe('?source=windows_sysmon');
+  });
+
+  it('shows live converted rule techniques in StepReview coverage strip and Coverage impact view', async () => {
+    renderHub('/ingestion/migration');
+
+    // Step 1 -> Step 2 (Sigma paste) -> Step 3 -> Step 4 Review.
+    fireEvent.click(await screen.findByTestId('vendor-tile-sigma'));
+    fireEvent.click(await screen.findByTestId('use-sample-btn'));
+    fireEvent.click(screen.getByTestId('wizard-next-btn'));
+
+    await screen.findByTestId('wizard-step-rules');
+    fireEvent.click(screen.getByTestId('wizard-next-btn'));
+
+    // Wait for conversion to finish on Step 4 Review.
+    await screen.findByTestId('review-groups');
+    expect(screen.getByTestId('migration-coverage-strip')).toBeTruthy();
+    // CONVERT_RESPONSE includes T1059.001 and T1110 across converted rules.
+    expect(screen.getByTestId('migration-coverage-rules').textContent).toContain('2');
+
+    // Jump to Coverage impact and verify live converted rules show as covered squares,
+    // then return cleanly to Step 4 Review without losing wizard state.
+    fireEvent.click(screen.getByTestId('open-coverage-planner-btn'));
+    await screen.findByTestId('migration-coverage-panel');
+    expect(screen.getByTestId('hub-location-search').textContent).toContain('tab=coverage');
+    expect(
+      screen
+        .getByTestId('planner-tactic-TA0002')
+        .querySelector('[data-technique="T1059.001"]')
+        ?.getAttribute('data-status'),
+    ).toBe('covered');
+
+    fireEvent.click(screen.getByTestId('back-from-coverage-btn'));
+    expect(await screen.findByTestId('wizard-step-review')).toBeTruthy();
+  });
 });

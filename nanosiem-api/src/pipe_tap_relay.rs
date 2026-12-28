@@ -33,7 +33,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use nanosiem_core::parsers::pipe::tap::{
+use nanosiem_parsers::parsers::pipe::tap::{
     self, DEFAULT_RELAY_LISTEN, DEFAULT_VECTOR_API, MIN_TOKEN_BYTES, RELAY_LISTEN_ENV,
     RELAY_TOKEN_ENV, TapCapture, TapRequest, VECTOR_API_ENV,
 };

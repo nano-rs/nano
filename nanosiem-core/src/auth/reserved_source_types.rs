@@ -10,7 +10,7 @@
 //!
 //! This is the ONE list. It is enforced at:
 //! - the storage boundary of the generated Vector pipeline
-//!   ([`reserved_source_type_guard_vrl!`](crate::parsers::vector_config)),
+//!   (`reserved_source_type_guard_vrl!` in `nanosiem-parsers`),
 //!   which every UDM row passes, whatever lane it came in on;
 //! - ClickHouse itself: the `logs_ingest_mv` bridge (the only path from
 //!   Vector's credential into `logs`) rewrites the same values

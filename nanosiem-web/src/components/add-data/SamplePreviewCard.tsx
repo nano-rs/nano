@@ -249,11 +249,11 @@ export function SamplePreviewCard({
       </div>
 
       {effectiveMode === 'raw' ? (
-        <div className="divide-y divide-border/50 max-h-40 overflow-auto scrollbar-thin">
+        <div className="divide-y divide-border/50 max-h-72 overflow-auto scrollbar-thin">
           {(expanded ? rawSamples : rawSamples.slice(0, 3)).map((line, i) => (
             <div
               key={i}
-              className="px-2.5 py-1 font-mono text-[10.5px] text-foreground/85 truncate"
+              className="px-3 py-1.5 font-mono text-[11px] leading-[1.5] text-foreground/85 whitespace-pre-wrap [overflow-wrap:anywhere]"
               title={line}
             >
               {line}
@@ -261,7 +261,7 @@ export function SamplePreviewCard({
           ))}
         </div>
       ) : (
-        <div className="divide-y divide-border/50 max-h-96 overflow-auto scrollbar-thin" data-testid="sample-preview-parsed-list">
+        <div className="divide-y divide-border/50 max-h-[520px] overflow-auto scrollbar-thin" data-testid="sample-preview-parsed-list">
           {(expanded ? parsedSamples : parsedSamples.slice(0, 3)).map((evt, i) => {
             const classUid = typeof evt.class_uid === 'number' ? evt.class_uid : null;
             const className = typeof evt.class_name === 'string' ? evt.class_name : 'OCSF Event';
@@ -358,7 +358,7 @@ export function SamplePreviewCard({
                     </div>
 
                     {rowFormat === 'fields' ? (
-                      <div className="space-y-2 max-h-56 overflow-auto scrollbar-thin pr-1">
+                      <div className="space-y-2 max-h-80 overflow-auto scrollbar-thin pr-1">
                         {categories.map((category) => (
                           <div key={category.label}>
                             <div className="py-0.5">
@@ -426,7 +426,7 @@ export function SamplePreviewCard({
                         ))}
                       </div>
                     ) : (
-                      <CodeBlock language="json" value={evt} copyable maxHeightClassName="max-h-56" />
+                      <CodeBlock language="json" value={evt} copyable maxHeightClassName="max-h-80" />
                     )}
                   </div>
                 )}

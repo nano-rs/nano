@@ -19,6 +19,7 @@ pub mod egress_scrub;
 pub mod ir;
 pub mod ir_normalize;
 pub mod linter;
+pub mod native_ocsf;
 pub mod ocsf_normalize;
 pub mod profiler;
 pub mod profiles;
@@ -29,10 +30,20 @@ pub mod verifier;
 pub mod vrl_compiler;
 pub mod vrl_tz;
 
-pub use backend::{EscalatingBackend, SynthesisBackend, SynthesizerBackend};
+pub use backend::{
+    compact_sample_for_llm_prompt, compact_samples_for_llm_prompt, EscalatingBackend,
+    SynthesisBackend, SynthesizerBackend,
+};
 pub use cegis::{ForgeConfig, ForgeEngine};
 pub use contract::OcsfContract;
-pub use ir::{merge_delta_rules_into_prior_ir, merge_sharded_irs, OcsfParserIr};
+pub use native_ocsf::{
+    build_native_ocsf_passthrough_ir, detect_native_ocsf_samples, is_native_ocsf_json_object,
+};
+pub use ir::{
+    coalesce_transform_ops, merge_additive_ir, merge_additive_ir_with_summary,
+    merge_branch_bindings_coalesce, merge_delta_rules_into_prior_ir, merge_sharded_irs,
+    AdditiveMergeSummary, OcsfParserIr, MAX_FORGE_IR_BRANCHES,
+};
 pub use ocsf_normalize::{
     normalize_ocsf_event, normalize_ocsf_event_in_place, normalize_ocsf_event_in_place_with_hints,
     normalize_ocsf_event_with_hints, OcsfNormalizeHints, OcsfNormalizeOptions, OcsfNormalizeReport,

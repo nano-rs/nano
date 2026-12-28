@@ -983,15 +983,25 @@ pub(super) fn collect_cmd_input_cols(
             }
         }
         Command::Top {
-            field, by_fields, ..
+            field,
+            by_fields,
+            inject_bounds,
+            ..
         }
         | Command::Rare {
-            field, by_fields, ..
+            field,
+            by_fields,
+            inject_bounds,
+            ..
         } => {
             *has_narrowing_stage = true;
             add_ref(field, class_uid_hint, derived, cols);
             for bf in by_fields {
                 add_ref(bf, class_uid_hint, derived, cols);
+            }
+            if *inject_bounds {
+                cols.insert("event_time_ms".to_string());
+                derived.insert(super::detections::INTERNAL_MAX_TS_COL.to_string());
             }
             derived.insert("count".to_string());
             derived.insert("percent".to_string());
@@ -5121,10 +5131,15 @@ fn hydrate_winning_rows_from_segments(
                     );
                 }
 
-                obj.insert(
-                    "id".to_string(),
-                    Value::String(raw_id.or(meta_uid).unwrap_or_default()),
-                );
+                let id_dropped =
+                    dropped_orig_cols.contains("_id") || dropped_orig_cols.contains("id");
+                if let Some(id_val) =
+                    raw_id.or_else(|| (!id_dropped).then_some(meta_uid).flatten())
+                {
+                    obj.insert("id".to_string(), Value::String(id_val));
+                } else if !id_dropped {
+                    obj.insert("id".to_string(), Value::String(String::new()));
+                }
                 obj.insert(
                     "timestamp".to_string(),
                     Value::String(format_epoch_ms_rfc3339(event_ms.unwrap_or(0))),
@@ -7000,11 +7015,14 @@ fn execute_duckdb_pushdown_inner_paged(
             }
         }
         let mut cols = if columns.is_empty() {
-            restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical)
+            result_column_names(
+                restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical),
+                format_as_raw_events,
+            )
         } else {
             columns
         };
-        if is_explicit_projection && !has_explicit_timestamp_col {
+        if is_explicit_projection {
             cols = super::fields::normalize_ui_column_order(cols);
         }
         let any_byte_stop = result_bytes_capped || budget_hit;
@@ -9516,21 +9534,41 @@ where
                 limit,
                 by_fields,
                 show_percent,
+                inject_bounds,
                 ..
             } => {
                 is_aggregated = true;
                 has_prior_order = true;
-                compile_top_rare_cte(st, &prev_rel, field, *limit, by_fields, *show_percent, false)
+                compile_top_rare_cte(
+                    st,
+                    &prev_rel,
+                    field,
+                    *limit,
+                    by_fields,
+                    *show_percent,
+                    false,
+                    *inject_bounds,
+                )
             }
             Command::Rare {
                 field,
                 limit,
                 by_fields,
+                inject_bounds,
                 ..
             } => {
                 is_aggregated = true;
                 has_prior_order = true;
-                compile_top_rare_cte(st, &prev_rel, field, *limit, by_fields, true, true)
+                compile_top_rare_cte(
+                    st,
+                    &prev_rel,
+                    field,
+                    *limit,
+                    by_fields,
+                    true,
+                    true,
+                    *inject_bounds,
+                )
             }
             Command::Dedup { fields, keep_first } => {
                 let part_cols: Vec<String> = fields
@@ -11448,6 +11486,7 @@ fn compile_eventstats_cte(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_top_rare_cte(
     st: &mut SqlCompileState,
     prev_rel: &str,
@@ -11456,6 +11495,7 @@ fn compile_top_rare_cte(
     by_fields: &[String],
     show_percent: bool,
     is_rare: bool,
+    inject_bounds: bool,
 ) -> String {
     let mut raw_fields = Vec::with_capacity(1 + by_fields.len());
     raw_fields.push(st.resolve_col(field));
@@ -11512,7 +11552,9 @@ fn compile_top_rare_cte(
     next_types.insert(count_out.clone(), SqlValType::Int);
     st.derived_fields.insert(count_out);
 
-    let outer_proj = if show_percent {
+    let mut inner_agg_exprs = vec!["CAST(COUNT(*) AS BIGINT) AS \"__tr_cnt\"".to_string()];
+    let mut outer_parts = vec![f_list, format!("\"__tr_cnt\" AS {count_q}")];
+    if show_percent {
         let pct_out = alloc_duckdb_out_alias("percent", &mut used_out_lower);
         if pct_out != "percent" {
             next_l2d.insert("percent".to_string(), pct_out.clone());
@@ -11522,13 +11564,23 @@ fn compile_top_rare_cte(
         next_cols.push(pct_out.clone());
         next_types.insert(pct_out.clone(), SqlValType::Float);
         st.derived_fields.insert(pct_out);
-        format!(
-            "{f_list}, \"__tr_cnt\" AS {count_q}, \
-             (CAST(\"__tr_cnt\" AS DOUBLE) * 100.0 / NULLIF(CAST(SUM(\"__tr_cnt\") OVER () AS DOUBLE), 0.0)) AS {pct_q}"
-        )
-    } else {
-        format!("{f_list}, \"__tr_cnt\" AS {count_q}")
-    };
+        outer_parts.push(format!(
+            "(CAST(\"__tr_cnt\" AS DOUBLE) * 100.0 / NULLIF(CAST(SUM(\"__tr_cnt\") OVER () AS DOUBLE), 0.0)) AS {pct_q}"
+        ));
+    }
+    if inject_bounds
+        && st.has_col("event_time_ms")
+        && !used_out_lower.contains(&super::detections::INTERNAL_MAX_TS_COL.to_ascii_lowercase())
+    {
+        let max_ts_col = super::detections::INTERNAL_MAX_TS_COL;
+        used_out_lower.insert(max_ts_col.to_ascii_lowercase());
+        inner_agg_exprs.push("CAST(MAX(\"event_time_ms\") AS BIGINT) AS \"__tr_max_ts\"".to_string());
+        outer_parts.push(format!("\"__tr_max_ts\" AS {}", quote_ident(max_ts_col)));
+        next_cols.push(max_ts_col.to_string());
+        next_types.insert(max_ts_col.to_string(), SqlValType::Int);
+        st.derived_fields.insert(max_ts_col.to_string());
+    }
+    let outer_proj = outer_parts.join(", ");
     st.cur_cols = next_cols;
     st.cur_types = next_types;
     st.logical_to_duckdb = next_l2d;
@@ -11536,9 +11588,10 @@ fn compile_top_rare_cte(
 
     format!(
         "SELECT {outer_proj} FROM \
-         (SELECT {}, CAST(COUNT(*) AS BIGINT) AS \"__tr_cnt\" FROM {prev_rel} GROUP BY {}) AS \"_tr_agg\" \
+         (SELECT {}, {} FROM {prev_rel} GROUP BY {}) AS \"_tr_agg\" \
          ORDER BY {} LIMIT {limit}",
         inner_proj.join(", "),
+        inner_agg_exprs.join(", "),
         inner_gb.join(", "),
         order_by.join(", ")
     )
@@ -13977,6 +14030,8 @@ fn arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
         .map(String::as_str)
         .filter(|n| !is_internal_storage_column(n))
         .collect();
+    let has_explicit_id = col_names.iter().any(|c| c == "id");
+    let id_dropped = dropped_cols.contains("_id") || dropped_cols.contains("id");
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum::<usize>().min(max_rows);
     let mut out = Vec::with_capacity(total_rows);
 
@@ -14060,10 +14115,13 @@ fn arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
                         Some(&present_non_internal),
                     );
                 }
-                obj.insert(
-                    "id".to_string(),
-                    Value::String(raw_id.or(meta_uid).unwrap_or_default()),
-                );
+                if let Some(id_val) =
+                    raw_id.or_else(|| (!id_dropped).then_some(meta_uid).flatten())
+                {
+                    obj.insert("id".to_string(), Value::String(id_val));
+                } else if !id_dropped {
+                    obj.insert("id".to_string(), Value::String(String::new()));
+                }
                 obj.insert(
                     "timestamp".to_string(),
                     Value::String(format_epoch_ms_rfc3339(event_ms.unwrap_or(0))),
@@ -14096,6 +14154,10 @@ fn arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
                         bucket_ms = val_to_i64(&val);
                         continue;
                     }
+                    if !has_explicit_id && name == "_id" {
+                        obj.insert("id".to_string(), val);
+                        continue;
+                    }
                     obj.insert(name.clone(), val);
                 }
                 if let Some(ms) = bucket_ms {
@@ -14117,8 +14179,9 @@ fn arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
     (result_column_names(col_names, is_raw_events), out)
 }
 
-/// Result column list for aggregated (non-raw) rows: the internal `_time_bucket_ms` bucket key
-/// is replaced by the RFC3339 `_time` column the rows carry instead (NAN-6140).
+/// Result column list for aggregated/tabular (non-raw) rows: the internal `_time_bucket_ms`
+/// bucket key is replaced by the RFC3339 `_time` column the rows carry instead (NAN-6140),
+/// and internal `_id` is surfaced as `id` when no explicit `id` column exists (NAN-6241).
 pub(super) fn result_column_names(col_names: Vec<String>, is_raw_events: bool) -> Vec<String> {
     if is_raw_events {
         let mut out = Vec::with_capacity(col_names.len());
@@ -14134,16 +14197,21 @@ pub(super) fn result_column_names(col_names: Vec<String>, is_raw_events: bool) -
         }
         return out;
     }
-    if !col_names.iter().any(|c| c == "_time_bucket_ms") {
+    let has_time_bucket = col_names.iter().any(|c| c == "_time_bucket_ms");
+    let has_underscore_id = col_names.iter().any(|c| c == "_id");
+    if !has_time_bucket && !has_underscore_id {
         return col_names;
     }
     let has_time = col_names.iter().any(|c| c == "_time");
+    let has_id = col_names.iter().any(|c| c == "id");
     let mut out = Vec::with_capacity(col_names.len());
     for c in col_names {
         if c == "_time_bucket_ms" {
             if !has_time {
                 out.push("_time".to_string());
             }
+        } else if c == "_id" && !has_id {
+            out.push("id".to_string());
         } else {
             out.push(c);
         }

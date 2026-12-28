@@ -47,15 +47,15 @@ export function OneTimeToken({
       <div className="flex items-center gap-2 px-3 h-8 border-b border-success/25">
         <KeyRound className="w-3.5 h-3.5 text-success" strokeWidth={1.5} />
         <span className="text-[12px] font-medium text-foreground">Token issued</span>
-        <span className="font-mono text-[10.5px] text-muted-foreground truncate">{credential.label}</span>
+        <span className="font-mono text-[11px] text-muted-foreground truncate">{credential.label}</span>
         <span className="text-[11px] text-muted-foreground">{PROTOCOL_LABEL[credential.protocol] ?? credential.protocol}</span>
         {credential.sourceSlugs.map((s) => (
-          <span key={s} className="font-mono text-[10.5px] px-1.5 h-4 inline-flex items-center rounded-sm border border-border text-foreground/80">
+          <span key={s} className="font-mono text-[11px] text-foreground/80">
             {s}
           </span>
         ))}
         <span className="flex-1" />
-        <span className="font-mono text-[10.5px] text-muted-foreground/70 truncate" title="Token prefix. This is all nano shows again.">
+        <span className="font-mono text-[11px] text-muted-foreground/70 truncate" title="Token prefix. This is all nano shows again.">
           {credential.tokenPrefix}…
         </span>
       </div>
@@ -68,9 +68,9 @@ export function OneTimeToken({
             spellCheck={false}
             autoComplete="off"
             onFocus={(e) => e.currentTarget.select()}
-            className="flex-1 min-w-0 h-7 rounded border border-border bg-background px-2 font-mono text-[12px] text-foreground"
+            className="flex-1 min-w-0 h-8 rounded-md border border-border bg-background px-2 font-mono text-[12px] text-foreground"
           />
-          <CopyButton ref={copyRef} text={credential.token} label="Copy token" onCopied={onCopied} className="h-7" />
+          <CopyButton ref={copyRef} text={credential.token} label="Copy token" onCopied={onCopied} className="h-8" />
         </div>
         <div className="flex items-center gap-2">
           <AlertTriangle className="w-3 h-3 text-warning shrink-0" strokeWidth={1.5} />
@@ -81,7 +81,7 @@ export function OneTimeToken({
           <Button
             variant="outline"
             size="sm"
-            className="h-7 text-[11.5px]"
+            className="h-8 text-[12px]"
             onClick={() => (copied ? onDismiss() : setConfirmOpen(true))}
           >
             I&apos;ve saved it

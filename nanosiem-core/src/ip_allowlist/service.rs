@@ -741,7 +741,7 @@ impl IpAllowlistService {
 /// This process's identity for its system-health lifecycle: the pod name or
 /// container hostname, as the distributed scheduler identifies nodes.
 fn instance_identity() -> String {
-    let id = crate::detection::distributed_scheduler::generate_node_id();
+    let id = crate::node_identity::generate_node_id();
     id.chars().take(128).collect()
 }
 

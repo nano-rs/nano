@@ -23,13 +23,12 @@ interface FlowLensProps {
 export function FlowLens({ query, schedule, lookback }: FlowLensProps) {
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col min-h-0">
-      <div className="h-8 flex items-center px-3 gap-3 border-b border-border bg-background/60 text-[10.5px] font-mono shrink-0">
+      <div className="h-8 flex items-center px-3 gap-3 border-b border-border bg-background/60 text-[11px] shrink-0">
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <Share2 className="w-3 h-3 rotate-90" strokeWidth={1.75} />
-          FLOW
+          Flow
         </span>
-        <span className="text-muted-foreground/60">·</span>
-        <span className="text-muted-foreground">built from the query; edit it in CODE</span>
+        <span className="text-muted-foreground">Built from the query; edit it in Code</span>
         <div className="flex-1" />
         {(schedule || lookback) && (
           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
@@ -40,7 +39,6 @@ export function FlowLens({ query, schedule, lookback }: FlowLensProps) {
             )}
             {lookback && (
               <>
-                <span className="text-muted-foreground/60">·</span>
                 <Term id="rule-lookback">lookback</Term> <span className="text-foreground">{lookback}</span>
               </>
             )}

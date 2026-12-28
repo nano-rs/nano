@@ -13,12 +13,11 @@ import { useUserPreferences } from '@/contexts/UserPreferencesContext';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { SectionLabel } from '@/components/ui/section-label';
 import { StatusText } from '@/components/ui/status-text';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuShortcut, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { formatTimelineLabel, parseUTCTimestamp } from '@/lib/date-utils';
-import { injectBeforeFirstPipe, isClickHouseDefault, stripComments } from '@/lib/utils';
+import { cn, injectBeforeFirstPipe, isClickHouseDefault, stripComments } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { enclaveStorageKey, getEnclaveSlug } from '@/lib/enclave-isolation';
 import { searchTimingBreakdown, type SearchTimingBreakdown } from '@/lib/search-timing';
@@ -133,7 +132,9 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { useNotebookCapture } from '@/enterprise/contexts/NotebookContext';
+import { loadPinnedSearchIds, subscribePinnedSearchIds } from '@/components/search/pinned-searches';
 import { TimelineVisualization, FieldsPanel, FIELD_STATS_PINNED_COLUMNS, SearchResults, SearchQueryInput, SavedQueriesPalette, SearchJobsModal, DatasetSelector, type FieldStat } from '@/components/search';
+import { SaveQueryDialog, type SaveQueryValues } from '@/components/search/SaveQueryDialog';
 import { registerSearchAnalysisSource, startSearchAnalysis, MAX_ANALYZE_ROWS, NO_SEARCH_TO_ANALYZE, type SearchAnalysisContext } from '@/enterprise/components/pivt/drafts/search-analysis';
 import { openPivtPanel } from '@/enterprise/components/pivt/commands/router';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -146,6 +147,7 @@ import { registerDynamicFields } from '@/components/editor';
 import { spillFieldName, type FieldStatsGap } from '@/components/search/field-buckets';
 import { SearchDemoHint } from '@/components/DemoHints';
 import { MigrationProgressBanner } from '@/components/search/MigrationProgressBanner';
+import { SearchEmptyState } from '@/components/search/SearchEmptyState';
 import { SearchStatsBar } from '@/components/search/SearchStatsBar';
 import { AddToDashboardDialog } from '@/components/dashboard';
 import { nplExactEquals, nplExactNotEquals } from '@/lib/npl-quote';
@@ -163,7 +165,6 @@ import {
 
 export { clearSearchResultCache };
 import { vendorFieldQueryName } from '@/lib/vendor-fields';
-import { Checkbox } from '@/components/ui/checkbox';
 import { resultRowKeyFields, resultRowSource } from '@/lib/result-row-source';
 import { Term } from '@/components/ui/term';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
@@ -188,6 +189,10 @@ function mapRowToSearchResult(r: Record<string, unknown>, id: string): SearchRes
 }
 
 // Live tail interval presets
+/** Quiet text actions in the row under the search box: no fill, even on hover. */
+const FOOTER_BUTTON =
+  'shrink-0 gap-1.5 px-0 font-normal text-muted-foreground hover:bg-transparent hover:text-foreground';
+
 const TAIL_INTERVALS = [
   { label: '5s',  ms: 5000 },
   { label: '15s', ms: 15000 },
@@ -352,6 +357,7 @@ export function Search() {
   const urlQuery = searchParams.get('q') || '';
   const urlMode = searchParams.get('mode');
   const urlShortId = searchParams.get('s') || '';
+  const urlSavedId = searchParams.get('saved') || '';
   // NAN-5235: `run` only auto-runs with a live in-app grant for this exact
   // query (see lib/search-auto-run). Anything else loads the query and asks.
   const urlRunToken = searchParams.get('run');
@@ -582,9 +588,27 @@ export function Search() {
 
   // UI state
   const [expandedFields, setExpandedFields] = useState<Set<string>>(new Set());
-  const [saveSearchName, setSaveSearchName] = useState('');
-  const [saveSearchDescription, setSaveSearchDescription] = useState('');
-  const [saveSearchShared, setSaveSearchShared] = useState(false);
+  const [selectedSearchEvent, setSelectedSearchEvent] = useState<{
+    id: string;
+    timestamp?: string;
+    fields?: Record<string, unknown>;
+  } | null>(null);
+  const handleSelectedEventChange = useCallback(
+    (ev: { id: string; timestamp?: Date; fields?: Record<string, unknown> } | null) => {
+      if (!ev) {
+        setSelectedSearchEvent(null);
+        return;
+      }
+      setSelectedSearchEvent({
+        id: ev.id,
+        timestamp: ev.timestamp instanceof Date && !Number.isNaN(ev.timestamp.getTime())
+          ? ev.timestamp.toISOString()
+          : undefined,
+        fields: ev.fields,
+      });
+    },
+    [],
+  );
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [savedQueriesOpen, setSavedQueriesOpen] = useState(false);
   const [jobsModalOpen, setJobsModalOpen] = useState(false);
@@ -1109,33 +1133,27 @@ export function Search() {
   }, [fetchFieldStats]);
   const { data: savedSearches, refetch: refetchSaved } = useSavedSearches();
   const { data: sharedSearches } = useSharedSearches();
-
-  // Read pinned search IDs from localStorage (synced with SearchHub, scoped per enclave)
-  const [pinnedSearchIds, setPinnedSearchIds] = useState<string[]>(() => {
-    try {
-      const stored = localStorage.getItem(enclaveStorageKey('nanosiem_pinned_searches'));
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      return [];
-    }
-  });
-
-  // Listen for localStorage changes from SearchHub
+  const loadedSavedIdRef = useRef<string>('');
   useEffect(() => {
-    const scopedPinnedKey = enclaveStorageKey('nanosiem_pinned_searches');
-    const handleStorageChange = (e: StorageEvent) => {
-      if (e.key === scopedPinnedKey) {
-        try {
-          setPinnedSearchIds(e.newValue ? JSON.parse(e.newValue) : []);
-        } catch {
-          setPinnedSearchIds([]);
-        }
-      }
-    };
-    window.addEventListener('storage', handleStorageChange);
-    return () => window.removeEventListener('storage', handleStorageChange);
-  }, []);
-  const { mutate: createSavedSearch, loading: saving } = useCreateSavedSearch();
+    if (!urlSavedId || loadedSavedIdRef.current === urlSavedId) return;
+    const allSaved = [...(savedSearches ?? []), ...(sharedSearches ?? [])];
+    const match = allSaved.find((s) => String(s.id) === urlSavedId);
+    if (!match) return;
+    loadedSavedIdRef.current = urlSavedId;
+    const nextMode = parseQueryMode(match.query_mode);
+    setQuery(match.query);
+    setQueryMode(nextMode);
+    const reopenRange = savedSearchTimeRangeValue(match.time_range);
+    if (reopenRange) {
+      setTimeRange(reopenRange);
+    }
+  }, [urlSavedId, savedSearches, sharedSearches]);
+
+  // Read pinned search IDs from localStorage (shared with SavedQueriesPalette, scoped per enclave)
+  const [pinnedSearchIds, setPinnedSearchIds] = useState<string[]>(loadPinnedSearchIds);
+
+  useEffect(() => subscribePinnedSearchIds(setPinnedSearchIds), []);
+  const { mutate: createSavedSearch } = useCreateSavedSearch();
   const { mutate: deleteSavedSearch } = useDeleteSavedSearch();
   const { mutate: updateSavedSearch } = useUpdateSavedSearch();
   const { mutate: createSharedSearch } = useCreateSharedSearch();
@@ -3081,28 +3099,23 @@ export function Search() {
   }, [naturalLanguageQuery, timeRange, buildQueryJob, handleSearch, storeQueryExplanation, userQueryMode, aiConversationHistory]);
 
   // Save search
-  const handleSaveSearch = useCallback(async () => {
-    if (!saveSearchName.trim()) return;
+  const handleSaveSearch = useCallback(async ({ name, description, shared }: SaveQueryValues) => {
     try {
       await createSavedSearch({
-        name: saveSearchName,
+        name,
         query,
         query_mode: queryMode,
         // NAN-5696: the description typed in the dialog was never sent.
-        ...(saveSearchDescription.trim() ? { description: saveSearchDescription.trim() } : {}),
+        ...(description.trim() ? { description: description.trim() } : {}),
         // NAN-5311: a preset is stored with the window so it reopens relative.
         time_range: savedSearchTimeRange(timeRange),
-        visibility: saveSearchShared ? 'public' : 'private',
+        visibility: shared ? 'public' : 'private',
       });
-      setSaveDialogOpen(false);
-      setSaveSearchName('');
-      setSaveSearchDescription('');
-      setSaveSearchShared(false);
-      refetchSaved();
     } catch (err) {
-      setSearchError(handleError(err, 'Failed to save search'));
+      throw new Error(handleError(err, 'Failed to save search').message, { cause: err });
     }
-  }, [saveSearchName, saveSearchDescription, saveSearchShared, query, queryMode, timeRange, createSavedSearch, refetchSaved]);
+    refetchSaved();
+  }, [query, queryMode, timeRange, createSavedSearch, refetchSaved]);
 
   // NAN-2209: one-click group-by from the field index. Keeps the analyst's
   // base filters, drops whatever pipeline followed them, and runs immediately —
@@ -3771,12 +3784,13 @@ export function Search() {
       query: executedQuery || query,
       queryMode,
       queryIsCurrent: !!executedQuery && executedQuery.trim() === query.trim() && executedModeRef.current === queryMode,
-      timeLabel: formatTimeWindowLabel(timeRange, toApiTimeRange(timeRange)),
+      timeLabel: formatTimeWindowLabel(timeRange, toApiTimeRange(timeRange), 'UTC'),
       hasSearched,
       total: displayTotalCount,
       executionTimeMs,
       topFields: fieldStats.slice(0, 15).map((f) => ({ field: f.field, distinct: f.uniqueCount })),
       sampleRows: displayResults.slice(0, 5).map((r) => r.fields),
+      selectedEvent: selectedSearchEvent,
       runQuery: (q: string) => {
         setQueryMode('piped');
         setQuery(q);
@@ -3784,7 +3798,7 @@ export function Search() {
       },
       savedTimeRange: () => savedSearchTimeRange(timeRange),
     }),
-    [executedQuery, query, queryMode, timeRange, hasSearched, displayTotalCount, executionTimeMs, fieldStats, displayResults, handleSearch],
+    [executedQuery, query, queryMode, timeRange, hasSearched, displayTotalCount, executionTimeMs, fieldStats, displayResults, selectedSearchEvent, handleSearch],
   );
   useSearchPivtPage(pivtState);
 
@@ -3807,7 +3821,10 @@ export function Search() {
     // NAN-5265: the API returns BARE spill keys; register the namespaced form
     // the fields panel shows (`ext.x` / `unmapped.x`) plus the bare key, which
     // both profiles also resolve into the spill.
-    Promise.all([api.getExtFieldNames(), api.getSchemaFields().catch(() => null)])
+    Promise.all([
+      api.getExtFieldNames(),
+      queryClient.ensureQueryData({ queryKey: ['schema-fields'], queryFn: () => api.getSchemaFields() }).catch(() => null),
+    ])
       .then(([names, schema]) => {
         if (names.length > 0) {
           const isOcsf = schema?.schema === 'ocsf';
@@ -3832,7 +3849,7 @@ export function Search() {
 
       // Enable AI mode if coming from notebook AI suggestion
       if (urlAiMode) {
-        setAiResponse('Query from AI suggestion. Use the refinement input below to modify this query.');
+        setAiResponse('Query from pivt suggestion. Use the refinement input below to modify this query.');
         setShowAiThinking(true);
       }
 
@@ -4249,10 +4266,11 @@ export function Search() {
   const footerTotalCount = footerGated ? (phase2?.totalCount ?? 0) : displayTotalCount;
 
   // NAN-3884: the picker keeps a relative pick relative; the meta row says
-  // which absolute window this run actually covered (viewer's timezone).
+  // which absolute window this run actually covered in UTC (matching the
+  // picker, timeline axis, tooltips, and event timestamps).
   // The live tail rolls the window, and the picker already says so.
   const runTimeWindowLabel = runScope && !tailActive
-    ? formatTimeWindowLabel(runScope.timeRange, runScope.range)
+    ? formatTimeWindowLabel(runScope.timeRange, runScope.range, 'UTC')
     : undefined;
 
   // Hide the Event Stream histogram for views that render their own chart or
@@ -4277,11 +4295,18 @@ export function Search() {
     displayType !== 'baseline' &&
     !(isAggregateQuery && hasSearched && timelineData.length === 0);
 
+  // NAN-6153: before any search runs (and when not showing a fatal search error,
+  // AI translation panel, or live tail), replace the empty Event Stream / Fields /
+  // Results panels under the search bar with the frameless animated lens state.
+  const hasFatalSearchError = Boolean(searchError && searchError.code !== 'EMPTY_QUERY');
+  const hasSearchSurface = hasSearched || isSearching || Boolean(asyncJobId) || tailActive;
+  const showInitialEmptyState = !hasSearchSurface && !hasFatalSearchError && !aiLoading && !aiError;
+
   return (
     // overflow-x CLIP (never hidden) at every breakpoint: `overflow-x: hidden`
     // turns this into a scroll container and the sticky search bar below
     // would stick to it instead of the app's scroller.
-    <div ref={searchPageRef} className={`search-console-page flex flex-col gap-2.5 w-full min-w-0 [overflow-x:clip] ${hlWipe ? 'hl-wipe' : ''}`}>
+    <div ref={searchPageRef} className={`search-console-page flex flex-col gap-2.5 w-full min-w-0 [overflow-x:clip] ${showInitialEmptyState ? 'min-h-full' : ''} ${hlWipe ? 'hl-wipe' : ''}`}>
       {/* Demo onboarding: sample queries */}
       {!hasSearched && (
         <SearchDemoHint onRunQuery={(q) => { setQuery(q); handleSearch(1, false, q); }} />
@@ -4318,7 +4343,7 @@ export function Search() {
           ? 'rounded-t-md rounded-b-none'
           : 'rounded-md'
       }`}>
-        <CardContent className="p-3 px-3.5 flex flex-col gap-2">
+        <CardContent className="p-2 px-3 flex flex-col gap-1.5">
           {/* NAN-1555: the dataset selector lives in the footer row as a compact
               dropdown (DatasetSelector). */}
 
@@ -4387,7 +4412,7 @@ export function Search() {
                 disabled={isSearching || aiLoading}
               >
                 {isSearching || aiLoading ? (
-                  <LoadingIcon className="w-[15px] h-[15px]" />
+                  <LoadingIcon variant="tail" className="w-[15px] h-[15px]" />
                 ) : showAiSuggestion ? (
                   <PivtIcon className="w-[15px] h-[15px]" />
                 ) : (
@@ -4405,16 +4430,18 @@ export function Search() {
           {/* Tree view breadcrumb - shows when viewing a tree with a previous query to return to */}
           {isTreeView && previousQuery && (
             <div className="flex items-center gap-2 mt-2 animate-in fade-in slide-in-from-top-1 duration-200">
-              <button
+              <Button
                 onClick={() => {
                   setQuery(previousQuery);
                   handleSearch(1, false, previousQuery, queryMode, timeRange);
                 }}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground bg-muted/50 hover:bg-muted rounded-lg border border-border/50 transition-colors"
+                variant="secondary"
+                size="compact"
+                className="text-muted-foreground hover:text-foreground"
               >
                 <ArrowLeft className="w-3 h-3" />
                 <span>Return to query</span>
-              </button>
+              </Button>
               <span className="text-xs text-muted-foreground font-mono truncate max-w-md">
                 {previousQuery}
               </span>
@@ -4434,14 +4461,16 @@ export function Search() {
             )}
 
             {/* Saved queries — opens the SavedQueriesPalette */}
-            <button
+            <Button
               type="button"
               onClick={() => setSavedQueriesOpen(true)}
-              className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+              variant="ghost"
+              size="xs"
+              className={FOOTER_BUTTON}
             >
               <LayoutGrid className="w-3 h-3" strokeWidth={1.5} />
               Saved queries
-            </button>
+            </Button>
 
             {/* Tail -f with interval dropdown */}
             {hasSearched && query?.trim() && (
@@ -4452,11 +4481,13 @@ export function Search() {
                     : 'gap-0.5 text-muted-foreground'
                 }`}
               >
-                <button
+                <Button
                   type="button"
                   aria-pressed={tailActive}
                   onClick={() => setTailActive(prev => !prev)}
-                  className={`inline-flex items-center gap-1.5 py-0.5 transition-colors ${!tailActive ? 'hover:text-foreground' : ''}`}
+                  variant="ghost"
+                  size="xs"
+                  className={cn(FOOTER_BUTTON, 'h-5', tailActive && 'text-success hover:text-success')}
                 >
                   {tailActive ? (
                     <span
@@ -4474,24 +4505,25 @@ export function Search() {
                   >
                     {TAIL_INTERVALS.find(t => t.ms === tailInterval)?.label ?? '15s'}
                   </span>
-                </button>
+                </Button>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <button
+                    <Button
                       type="button"
                       aria-label="Tail interval"
-                      className={`p-0.5 rounded-sm inline-flex items-center transition-colors ${!tailActive ? 'hover:text-foreground' : 'hover:opacity-80'}`}
+                      variant="ghost"
+                      size="icon-xs"
+                      className={cn('h-5 w-5 hover:bg-transparent', tailActive ? 'text-success hover:text-success/80' : 'text-muted-foreground hover:text-foreground')}
                     >
                       <ChevronDown className="w-3 h-3" strokeWidth={1.5} />
-                    </button>
+                    </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent side="bottom" sideOffset={6} align="end" className="min-w-[140px] p-1">
                     <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal">Refresh every</DropdownMenuLabel>
                     {TAIL_INTERVALS.map(({ label, ms }) => (
                       <DropdownMenuItem
                         key={ms}
-                        onClick={() => { setTailInterval(ms); if (!tailActive) setTailActive(true); }}
-                        className="gap-1.5 px-2 py-1 text-[12px]"
+                        onClick={() => { setTailInterval(ms); if (!tailActive) setTailActive(true); }} className="gap-1.5 px-2"
                       >
                         <span className="font-mono tabular-nums flex-1">{label}</span>
                         {tailInterval === ms && <DropdownMenuShortcut>✓</DropdownMenuShortcut>}
@@ -4508,16 +4540,18 @@ export function Search() {
                 className="inline-flex items-center gap-2 text-[11px] text-warning whitespace-nowrap shrink-0"
               >
                 <span>Linked query — review, then</span>
-                <button
+                <Button
                   type="button"
                   onClick={() => {
                     setLinkedRunPending(false);
                     handleSearch(1, false, query, queryMode, timeRange);
                   }}
-                  className="px-1.5 py-0.5 rounded-sm border border-warning/40 bg-warning/10 text-warning font-medium hover:bg-warning/15 transition-colors"
+                  variant="outline"
+                  size="xs"
+                  className="border-warning/40 bg-warning/10 px-1.5 text-warning hover:bg-warning/15"
                 >
                   Run
-                </button>
+                </Button>
               </span>
             )}
             {!tailActive && tailStoppedForRange && hasSearched && query?.trim() && (
@@ -4534,43 +4568,46 @@ export function Search() {
 
             {/* Save */}
             {canSave && (
-              <button
+              <Button
                 type="button"
                 onClick={() => setSaveDialogOpen(true)}
-                className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+                variant="ghost"
+                size="xs"
+                className={FOOTER_BUTTON}
               >
                 <Save className="w-3 h-3" strokeWidth={1.5} />
                 Save
-              </button>
+              </Button>
             )}
 
             {/* Share dropdown */}
             {canShare && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button
+                  <Button
                     type="button"
-                    className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+                    variant="ghost"
+                    size="xs"
+                    className={FOOTER_BUTTON}
                   >
                     <Share2 className="w-3 h-3" strokeWidth={1.5} />
                     Share
-                  </button>
+                  </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent side="bottom" sideOffset={6} className="min-w-[220px] p-1">
                   <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal">
                     Share this query
                   </DropdownMenuLabel>
-                  <DropdownMenuItem onSelect={() => copyShareableUrl()} className="gap-1.5 px-2 py-1 text-[12px]">
+                  <DropdownMenuItem onSelect={() => copyShareableUrl()} className="gap-1.5 px-2">
                     {copiedUrl ? <Check className="w-[13px] h-[13px] text-success" /> : <Copy className="w-[13px] h-[13px]" />}
                     <span>{copiedUrl ? 'Copied!' : 'Copy link'}</span>
                     <DropdownMenuShortcut>⌘L</DropdownMenuShortcut>
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => createAndCopyShortUrl()}
-                    disabled={isCreatingShortUrl || !query?.trim()}
-                    className="gap-1.5 px-2 py-1 text-[12px]"
+                    disabled={isCreatingShortUrl || !query?.trim()} className="gap-1.5 px-2"
                   >
-                    {isCreatingShortUrl ? <LoadingIcon className="w-[13px] h-[13px]" /> : <Link2 className="w-[13px] h-[13px]" />}
+                    {isCreatingShortUrl ? <LoadingIcon variant="tail" className="w-[13px] h-[13px]" /> : <Link2 className="w-[13px] h-[13px]" />}
                     <span>Copy short URL</span>
                     <DropdownMenuShortcut>⌘⇧L</DropdownMenuShortcut>
                   </DropdownMenuItem>
@@ -4580,10 +4617,12 @@ export function Search() {
 
             {/* Event Stream restore — only when chart is collapsed */}
             {timelineCollapsed && hasSearched && showEventStream && (
-              <button
+              <Button
                 type="button"
                 onClick={() => setTimelineCollapsed(false)}
-                className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors shrink-0 whitespace-nowrap"
+                variant="ghost"
+                size="xs"
+                className={FOOTER_BUTTON}
               >
                 <Activity className="w-3 h-3 text-primary/70" strokeWidth={1.5} />
                 <span>Event stream</span>
@@ -4593,7 +4632,7 @@ export function Search() {
                   </span>
                 )}
                 <ChevronDown className="w-3 h-3 rotate-180" strokeWidth={1.5} />
-              </button>
+              </Button>
             )}
 
             {/* Dataset selector — compact dropdown (NAN-1555). */}
@@ -4601,20 +4640,22 @@ export function Search() {
 
             {/* Dismissible limit indicator if a shared/saved URL carried a legacy prevalence filter */}
             {queryMode === 'piped' && prevalenceMax < 100 && (
-              <button
+              <Button
                 type="button"
                 onClick={() => setPrevalenceMax(100)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border border-warning/35 bg-warning/10 text-warning hover:bg-warning/15 transition-colors shrink-0 whitespace-nowrap text-[10.5px] font-medium"
+                variant="outline"
+                size="xs"
+                className="shrink-0 border-warning/35 bg-warning/10 px-1.5 text-[10.5px] text-warning hover:bg-warning/15"
                 title="Active rarity filter from URL — click to clear"
               >
                 <span>Rarity ≤ <span className="font-mono tabular-nums">{prevalenceMax}%</span></span>
                 <X className="w-3 h-3" strokeWidth={1.5} />
-              </button>
+              </Button>
             )}
 
             {/* Short URL link (when one exists for this query) */}
             {shortUrlId && (
-              <button
+              <Button
                 type="button"
                 onClick={async () => {
                   const shortUrl = `${window.location.origin}${window.location.pathname}#s=${shortUrlId}`;
@@ -4623,62 +4664,72 @@ export function Search() {
                     setTimeout(() => setCopiedShortUrl(false), 2000);
                   }
                 }}
-                className="inline-flex items-center gap-1 py-0.5 text-primary hover:underline transition-colors shrink-0 whitespace-nowrap"
+                variant="link"
+                size="inline"
+                className="shrink-0 items-center whitespace-nowrap"
                 title="Click to copy short URL"
               >
                 {copiedShortUrl ? <Check className="w-3 h-3 text-success" strokeWidth={1.5} /> : <Link2 className="w-3 h-3" strokeWidth={1.5} />}
                 <span className="font-mono tabular-nums">{shortUrlId}</span>
-              </button>
+              </Button>
             )}
 
             <div className="flex-1" />
 
             {/* Contextual post-search actions (compact, unobtrusive) */}
             {canPromoteToRule && queryMode === 'piped' && query?.trim() && (
-              <button
+              <Button
                 type="button"
                 onClick={() => navigate(`/rules/editor/new?query=${encodeURIComponent(query)}`)}
                 title="Promote to Rule"
                 aria-label="Promote to Rule"
-                className="inline-flex items-center justify-center w-6 h-6 rounded-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors shrink-0"
+                variant="ghost"
+                size="icon-xs"
+                className="shrink-0 text-muted-foreground hover:text-foreground"
               >
                 <Shield className="w-3.5 h-3.5" strokeWidth={1.5} />
-              </button>
+              </Button>
             )}
             {hasSearched && query?.trim() && (
               <>
                 {canPinToDashboard && (
-                  <button
+                  <Button
                     type="button"
                     onClick={() => setShowAddToDashboardDialog(true)}
                     title="Pin to Dashboard"
                     aria-label="Pin to Dashboard"
-                    className="inline-flex items-center justify-center w-6 h-6 rounded-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors shrink-0"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
                   >
                     <LayoutDashboard className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  </button>
+                  </Button>
                 )}
                 {canScheduleReport && (
-                  <button
+                  <Button
                     type="button"
                     onClick={() =>
                       setSchedulePreset({ source_type: 'search', source_query: query, defaultName: '' })
                     }
                     title="Schedule report"
                     aria-label="Schedule report"
-                    className="inline-flex items-center justify-center w-6 h-6 rounded-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors shrink-0"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
                   >
                     <CalendarClock className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  </button>
+                  </Button>
                 )}
               </>
             )}
 
             {/* Running jobs — surfaced directly in the toolbar */}
-            <button
+            <Button
               type="button"
               onClick={() => setJobsModalOpen(true)}
-              className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+              variant="ghost"
+              size="xs"
+              className={FOOTER_BUTTON}
               title="Search jobs"
             >
               <Activity className="w-3 h-3" strokeWidth={1.5} />
@@ -4691,7 +4742,7 @@ export function Search() {
                   {activeJobCount}
                 </span>
               )}
-            </button>
+            </Button>
           </div>
 
         </CardContent>
@@ -4768,14 +4819,16 @@ export function Search() {
                   if (aiSuggestion) {
                     return (
                       <div className="flex items-center gap-2 flex-wrap">
-                        <PivtIcon className="w-3.5 h-3.5 text-violet-700 dark:text-violet-400 flex-shrink-0" />
+                        <PivtIcon className="w-3.5 h-3.5 text-ai flex-shrink-0" />
                         <span className="text-sm text-muted-foreground">Did you mean</span>
-                        <button
+                        <Button
                           onClick={() => { applySuggestion(aiSuggestion.replacement); setSearchError(null); }}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 text-violet-700 dark:text-violet-300 rounded-md transition-colors"
+                          variant="outline"
+                          size="compact"
+                          className="h-auto min-h-7 whitespace-normal py-1 text-left font-mono font-normal bg-ai-bg hover:bg-ai-bg/70 border-ai-border text-ai hover:text-ai"
                         >
                           {aiSuggestion.replacement}
-                        </button>
+                        </Button>
                         {aiSuggestion.unverified && (
                           <span
                             className="inline-flex items-center rounded-sm border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warning"
@@ -4805,14 +4858,16 @@ export function Search() {
                         <div className="flex flex-wrap items-center gap-2 mt-2">
                           {searchError.details.suggestions.map((suggestion, index) => (
                             suggestion.replacement ? (
-                              <button
+                              <Button
                                 key={index}
                                 onClick={() => { applySuggestion(suggestion.replacement); setSearchError(null); }}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-muted/50 hover:bg-muted border border-border rounded-md transition-colors"
+                                variant="outline"
+                                size="compact"
+                                className="h-auto min-h-7 whitespace-normal bg-muted/50 py-1 text-left font-mono font-normal hover:bg-muted"
                               >
-                                <Zap className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                                <Zap className="w-3 h-3 text-warning" />
                                 {suggestion.replacement}
-                              </button>
+                              </Button>
                             ) : suggestion.description ? (
                               <span key={index} className="text-xs text-muted-foreground">{suggestion.description}</span>
                             ) : null
@@ -4821,13 +4876,13 @@ export function Search() {
                       )}
                       {isCorrectingQuery && (
                         <div className="flex items-center gap-1.5 mt-2 text-xs text-muted-foreground">
-                          <LoadingIcon className="w-3 h-3 text-violet-700 dark:text-violet-400" />
-                          AI analyzing query...
+                          <LoadingIcon variant="tail" className="w-3 h-3 text-ai" />
+                          pivt analyzing query...
                         </div>
                       )}
                       {aiNotConfigured && !isCorrectingQuery && (
                         <div className="mt-2 text-xs text-muted-foreground" data-testid="search-ai-not-configured">
-                          AI fix suggestions are off because AI isn't set up. An admin can turn it on in Settings → AI.
+                          pivt fix suggestions are off because pivt isn't set up. An admin can turn it on in Settings → AI &amp; pivt.
                         </div>
                       )}
                     </>
@@ -4841,26 +4896,28 @@ export function Search() {
               null
             ) : isAggregateQuery ? (
               <span className="text-sm text-muted-foreground">
-                <span className="text-amber-700 dark:text-amber-400 font-medium">{peakRowsScanned.toLocaleString()}+ rows scanned</span>
+                <span className="text-warning font-medium">{peakRowsScanned.toLocaleString()}+ rows scanned</span>
                 {'. '}Narrow the time range or filter before the aggregate.
               </span>
             ) : (
               <span className="text-sm text-muted-foreground">
-                <span className="text-amber-700 dark:text-amber-400 font-medium">{displayTotalCount.toLocaleString()}+ hits</span>
+                <span className="text-warning font-medium">{displayTotalCount.toLocaleString()}+ hits</span>
                 {'. '}Narrow the time range, filter, or use{' '}
-                <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 bg-muted/50 px-1 py-0.5 rounded">| stats count by field</code>
+                <code className="text-xs font-mono text-foreground bg-muted/50 px-1 py-0.5 rounded">| stats count by field</code>
                 {' '}to aggregate.
               </span>
             )}
           </div>
-          <button
+          <Button
             data-testid="search-error-dismiss"
             aria-label="Dismiss"
             onClick={() => { if (searchError) { setSearchError(null); } else { setLimitWarningDismissed(true); } }}
-            className="text-muted-foreground hover:text-foreground flex-shrink-0 p-0.5 rounded hover:bg-muted/50 transition-colors"
+            variant="ghost"
+            size="icon-xs"
+            className="shrink-0 text-muted-foreground hover:text-foreground"
           >
             <X className="w-3.5 h-3.5" />
-          </button>
+          </Button>
         </div>
         </div>
       </div>
@@ -4868,21 +4925,30 @@ export function Search() {
       {/* AI Thinking Panel - shows when AI is processing or has response. Out
           of the sticky bar so a long answer never pins half the viewport. */}
       {(aiLoading || aiResponse || aiError) && (
-        <div className={`rounded-md border ${aiError ? 'border-red-500/20 bg-red-500/5' : 'border-ai-border/60 bg-ai-bg-subtle'}`}>
+        <div className={`rounded-md border ${aiError ? 'border-destructive/20 bg-destructive/5' : 'border-ai-border/60 bg-ai-bg-subtle'}`}>
           {/* Collapsed header */}
-          <button
+          <Button
             onClick={() => setShowAiThinking(!showAiThinking)}
-            className={`w-full px-3 py-2 flex items-center justify-between text-xs ${aiError ? 'text-red-700 dark:text-red-400 hover:bg-red-500/10' : 'text-ai hover:bg-ai-bg/60'} ${showAiThinking ? 'rounded-t-md' : 'rounded-md'} transition-colors`}
+            type="button"
+            variant="ghost"
+            aria-expanded={showAiThinking}
+            className={cn(
+              'h-auto w-full justify-between px-3 py-2 text-xs font-normal',
+              aiError
+                ? 'text-destructive hover:bg-destructive/10 hover:text-destructive'
+                : 'text-ai hover:bg-ai-bg/60 hover:text-ai',
+              showAiThinking && 'rounded-b-none',
+            )}
           >
             <div className="flex items-center gap-2">
               <PivtIcon className="w-3.5 h-3.5" />
               <span className="font-medium">
                 {aiLoading ? 'Analyzing your question...' : aiError ? 'Error' : 'Query Generated'}
               </span>
-              {aiLoading && <LoadingIcon className="w-3 h-3" />}
+              {aiLoading && <LoadingIcon variant="tail" className="w-3 h-3" />}
             </div>
             {showAiThinking ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-          </button>
+          </Button>
 
           {/* Expanded content */}
           {showAiThinking && (
@@ -4949,13 +5015,15 @@ export function Search() {
 
                   {/* Expandable details */}
                   {(aiGeneratedSql || aiFieldsUsed.length > 0) && (
-                    <button
+                    <Button
                       onClick={(e) => { e.stopPropagation(); setShowAiDetails(!showAiDetails); }}
-                      className="flex items-center gap-1 text-xs text-ai hover:text-ai-muted transition-colors"
+                      variant="link"
+                      size="inline"
+                      className="items-center text-xs text-ai"
                     >
                       {showAiDetails ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                       {showAiDetails ? 'Hide' : 'Show'} technical details
-                    </button>
+                    </Button>
                   )}
 
                   {/* Technical details */}
@@ -4985,13 +5053,15 @@ export function Search() {
                                 <Term id="generated-sql">Generated SQL</Term>
                               </span>
                             </div>
-                            <button
+                            <Button
                               onClick={(e) => { e.stopPropagation(); void copyText(aiGeneratedSql); }}
-                              className="text-xs text-ai hover:text-ai-muted flex items-center gap-1"
+                              variant="link"
+                              size="inline"
+                              className="items-center text-xs text-ai"
                             >
                               <Copy className="w-3 h-3" />
                               Copy
-                            </button>
+                            </Button>
                           </div>
                           <pre className="p-3 bg-ai-bg rounded-lg text-xs text-foreground/80 font-mono overflow-x-auto whitespace-pre-wrap">
                             {aiGeneratedSql}
@@ -5025,18 +5095,15 @@ export function Search() {
                         placeholder="e.g., &quot;now show stats by hour&quot; or &quot;filter to just errors&quot;..."
                         className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
                       />
-                      <button
+                      <Button
                         onClick={() => refinementQuery.trim() && handleAskMelod(refinementQuery, true)}
                         disabled={!refinementQuery.trim()}
-                        className={`px-3 py-1.5 text-xs rounded-md transition-all flex items-center gap-1.5 ${
-                          refinementQuery.trim()
-                            ? 'bg-ai text-ai-foreground hover:bg-ai/90 shadow-sm'
-                            : 'bg-muted text-muted-foreground cursor-not-allowed'
-                        }`}
+                        size="compact"
+                        className="bg-ai text-ai-foreground hover:bg-ai/90 disabled:bg-muted disabled:text-muted-foreground"
                       >
                         <CornerDownLeft className="w-3 h-3" />
                         Refine
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 </div>
@@ -5048,43 +5115,51 @@ export function Search() {
 
       {/* AI Query Best Practices Suggestions */}
       {(queryReviewSuggestions.length > 0 || isReviewingQuery) && (
-        <div className="flex items-start gap-3 px-4 py-3 bg-violet-500/5 border border-violet-500/20 rounded-md text-sm">
-          <PivtIcon className="w-4 h-4 text-violet-700 dark:text-violet-400 mt-0.5 flex-shrink-0" />
+        <div className="flex items-start gap-3 px-4 py-3 bg-ai-bg-subtle border border-ai-border rounded-md text-sm">
+          <PivtIcon className="w-4 h-4 text-ai mt-0.5 flex-shrink-0" />
           <div className="flex-1 min-w-0">
             {isReviewingQuery ? (
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <LoadingIcon className="w-3 h-3 text-violet-700 dark:text-violet-400" />
+                <LoadingIcon variant="tail" className="w-3 h-3 text-ai" />
                 Reviewing query for optimizations...
               </div>
             ) : (
               <>
-                <span className="text-xs font-medium text-violet-700 dark:text-violet-400">Query tuning</span>
+                <span className="text-xs font-medium text-ai">Query tuning</span>
                 <div className="flex flex-col gap-2 mt-1.5">
                   {queryReviewSuggestions.map((suggestion, index) => (
                     <div key={index} className="flex items-start gap-2">
                       <span className="text-xs text-muted-foreground mt-0.5">{suggestion.description}</span>
-                      <button
+                      <Button
                         onClick={() => { setQuery(suggestion.optimized_query); setQueryReviewSuggestions([]); }}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-mono bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 rounded transition-colors flex-shrink-0"
+                        variant="outline"
+                        size="xs"
+                        className="shrink-0 font-mono bg-ai-bg hover:bg-ai-bg/70 border-ai-border text-ai hover:text-ai"
                       >
-                        <Zap className="w-3 h-3 text-violet-700 dark:text-violet-400" />
+                        <Zap className="w-3 h-3 text-ai" />
                         Apply
-                      </button>
+                      </Button>
                     </div>
                   ))}
                 </div>
               </>
             )}
           </div>
-          <button
+          <Button
+            aria-label="Dismiss query tuning"
             onClick={() => setQueryReviewSuggestions([])}
-            className="text-muted-foreground hover:text-foreground flex-shrink-0 p-0.5 rounded hover:bg-muted/50 transition-colors"
+            variant="ghost"
+            size="icon-xs"
+            className="shrink-0 text-muted-foreground hover:text-foreground"
           >
             <X className="w-3.5 h-3.5" />
-          </button>
+          </Button>
         </div>
       )}
 
+      {showInitialEmptyState ? (
+        <SearchEmptyState />
+      ) : hasSearchSurface ? (
       <div className="search-workspace-shell">
         {/* Hide timeline for visualization types that render their own charts
             or don't benefit from a histogram (lateral DAG has no per-bucket
@@ -5129,9 +5204,12 @@ export function Search() {
         {/* Mobile Fields button - always visible on mobile when field data available */}
         {isMobile && fieldsPanelVisible && !isTreeView && displayType !== 'timechart' && displayType !== 'ranked_bar' && displayType !== 'flow' && displayType !== 'cloud' && displayType !== 'lateral' && displayType !== 'services' && displayType !== 'service' && displayType !== 'trace' && displayType !== 'metric' && displayType !== 'retro' && displayType !== 'baseline' && (
           <div className="animate-in fade-in slide-in-from-top-1 duration-300 px-4 py-3">
-            <button
+            <Button
               onClick={() => setMobileFieldsOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-muted/50 hover:bg-muted text-muted-foreground hover:text-foreground transition-all border border-transparent hover:border-border"
+              type="button"
+              variant="secondary"
+              size="compact"
+              className="text-muted-foreground hover:text-foreground"
               title="Show field index"
             >
               <span className="search-console-section-header"><List />Field Index</span>
@@ -5140,7 +5218,7 @@ export function Search() {
                   {fieldStats.length}
                 </span>
               )}
-            </button>
+            </Button>
           </div>
         )}
 
@@ -5200,17 +5278,19 @@ export function Search() {
                     further down. NAN-3254: the tail never pauses on volume
                     (it is a rolling window), so this is only ever "N new". */}
                 {tailActive && tailState.buffered.length > 0 && (
-                  <button
+                  <Button
                     type="button"
                     onClick={showBufferedTailRows}
-                    className="mb-1.5 inline-flex items-center gap-2 px-2.5 py-1 text-[11px] rounded-md border border-success/40 bg-success/10 text-success hover:bg-success/15 transition-colors"
+                    variant="outline"
+                    size="xs"
+                    className="mb-1.5 gap-2 border-success/40 bg-success/10 px-2.5 font-normal text-success hover:bg-success/15"
                   >
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-success" />
                     <span>
                       <span className="font-mono tabular-nums">{tailState.buffered.length.toLocaleString()}</span> new events
                     </span>
                     <span className="underline">Show</span>
-                  </button>
+                  </Button>
                 )}
                 <div className="w-full min-w-0 [overflow-x:clip]">
                   <SearchFooterProvider value={reportPhase2}>
@@ -5242,6 +5322,7 @@ export function Search() {
                     }}
                     onLoadMore={loadMore}
                     onDrilldown={handleDrilldown}
+                    onSelectedEventChange={handleSelectedEventChange}
                     currentPage={tablePage}
                     pageSize={tablePageSize}
                     resultsOffset={tableResultsOffset}
@@ -5279,6 +5360,7 @@ export function Search() {
           );
         })()}
       </div>
+      ) : null}
 
       {/* Mobile Fields drawer */}
       <Sheet open={mobileFieldsOpen} onOpenChange={setMobileFieldsOpen}>
@@ -5391,106 +5473,16 @@ export function Search() {
         }}
       />
 
-      {/* Save Query Dialog — shadcn redesign (NAN-374), ported from
-          design-ref/shadcn/query-block.jsx SaveQueryDialog. */}
-      {saveDialogOpen && (
-        <div
-          className="fixed inset-0 z-[100] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-[2px]"
-          onClick={() => setSaveDialogOpen(false)}
-          onKeyDown={(e) => { if (e.key === 'Escape') setSaveDialogOpen(false); }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-[480px] max-w-[92%] bg-card border border-border rounded-md shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden"
-          >
-            <div className="px-4 py-3 border-b border-border flex items-center gap-2">
-              <Save className="w-[14px] h-[14px] text-primary" />
-              <span className="text-[13px] font-semibold text-foreground">Save query</span>
-              <button
-                type="button"
-                className="ml-auto text-muted-foreground cursor-pointer text-[16px] leading-none hover:text-foreground"
-                onClick={() => setSaveDialogOpen(false)}
-                aria-label="Close"
-              >
-                ×
-              </button>
-            </div>
-            <div className="px-4 py-4 space-y-3.5">
-              <div>
-                <SectionLabel as="label" htmlFor="save-query-name" className="block mb-1.5">Name</SectionLabel>
-                <input
-                  id="save-query-name"
-                  autoFocus
-                  value={saveSearchName}
-                  onChange={(e) => setSaveSearchName(e.target.value)}
-                  placeholder="e.g. Failed console logins"
-                  className="w-full h-9 px-3 bg-background border border-border-2 rounded-md text-[13px] outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/25"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && saveSearchName.trim() && !saving) {
-                      e.preventDefault();
-                      handleSaveSearch();
-                    }
-                  }}
-                />
-              </div>
-              <div>
-                <SectionLabel as="label" htmlFor="save-query-description" className="block mb-1.5">
-                  Description <span className="text-muted-foreground/60 font-normal">(optional)</span>
-                </SectionLabel>
-                <textarea
-                  id="save-query-description"
-                  value={saveSearchDescription}
-                  onChange={(e) => setSaveSearchDescription(e.target.value)}
-                  rows={2}
-                  placeholder="Short explanation for your team"
-                  className="w-full px-3 py-2 bg-background border border-border-2 rounded-md text-[13px] outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/25 resize-none"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                {/* NAN-5311: the window this query reopens on — a preset stays relative to now. */}
-                <span className="min-w-0 truncate text-[11px] text-muted-foreground">
-                  Time range{' '}
-                  <span className="font-mono text-[10.5px] text-foreground/80" data-testid="save-query-time-range">
-                    {timeRange.type === 'preset' && isTimeRangePreset(timeRange.preset)
-                      ? timeRange.preset
-                      : formatTimeWindow(toApiTimeRange(timeRange))}
-                  </span>
-                </span>
-                <label className="inline-flex shrink-0 items-center gap-2 cursor-pointer">
-                  <Checkbox
-                    checked={saveSearchShared}
-                    onCheckedChange={(checked) => setSaveSearchShared(checked === true)}
-                    className="h-3.5 w-3.5"
-                  />
-                  <span className="text-[12px] text-foreground/80">Share with team</span>
-                </label>
-              </div>
-            </div>
-            <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSaveDialogOpen(false)}
-                className="h-8 px-3 rounded-md text-[12px] text-foreground/80 hover:bg-foreground/5"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={!saveSearchName.trim() || saving}
-                onClick={handleSaveSearch}
-                className={`h-8 px-3 rounded-md text-[12px] font-semibold inline-flex items-center gap-1.5 ${
-                  saveSearchName.trim() && !saving
-                    ? 'bg-primary text-primary-foreground hover:bg-primary/90'
-                    : 'bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                }`}
-              >
-                {saving && <LoadingIcon className="w-3.5 h-3.5" />}
-                Save query
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <SaveQueryDialog
+        open={saveDialogOpen}
+        onOpenChange={setSaveDialogOpen}
+        timeRangeLabel={
+          timeRange.type === 'preset' && isTimeRangePreset(timeRange.preset)
+            ? timeRange.preset
+            : formatTimeWindow(toApiTimeRange(timeRange), 'UTC')
+        }
+        onSave={handleSaveSearch}
+      />
 
       {/* Add to Dashboard Dialog */}
       <AddToDashboardDialog

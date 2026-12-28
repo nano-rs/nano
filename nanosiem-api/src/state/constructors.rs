@@ -9,7 +9,7 @@ use nanosiem_core::auth::source_scope_resolver::SourceScopeResolver;
 use nanosiem_core::auth::{OidcRepository, OidcService};
 use nanosiem_core::db::repository::SourceScopeRepository;
 use nanosiem_core::db::{ClickHouseMigrator, DualPool, DualPoolConfig, DualPoolError};
-use nanosiem_core::detection::{MaterializedViewGenerator, SignalProcessor, SignalProcessorConfig};
+use nanosiem_rules::detection::{MaterializedViewGenerator, SignalProcessor, SignalProcessorConfig};
 use nanosiem_core::enrichment::{EnrichmentRepository, EnrichmentService};
 use nanosiem_core::identity::{IdentityRepository, IdentitySyncService};
 use nanosiem_core::inputlookup::{InputLookupConfig, InputLookupService};
@@ -17,12 +17,13 @@ use nanosiem_core::lookup::LookupService;
 use nanosiem_core::onboarding::OnboardingRepository;
 use nanosiem_core::prevalence::PrevalenceService;
 #[cfg(feature = "enterprise")]
-use nanosiem_core::tuning::{NotificationService, TuningRepository};
+use nanosiem_rules::tuning::{NotificationService, TuningRepository};
 use nanosiem_core::{
-    generate_node_id, DetectionService, DiskPressureConfig, DiskPressureService,
-    IpAllowlistService, LogSourceService, LogTelemetryService, ParserService,
-    QueryLibraryRepository, SearchService, SourceConfigService,
+    generate_node_id, DiskPressureConfig, DiskPressureService, IpAllowlistService,
+    LogTelemetryService, QueryLibraryRepository, SearchService,
 };
+use nanosiem_parsers::{LogSourceService, ParserService, SourceConfigService};
+use nanosiem_rules::DetectionService;
 #[cfg(feature = "enterprise")]
 use nanosiem_enterprise::cases::ShadowInvestigationService;
 #[cfg(feature = "enterprise")]
@@ -264,6 +265,7 @@ fn build_shadow_investigation_service_with_sql_executor(
     nano_ocsf: Option<&Arc<nanosiem_search::NanoOcsfBackend>>,
     shared_sql_executor: Option<&Arc<nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor>>,
     ai_client: Arc<dyn nanosiem_core::extensions::AiClient>,
+    tool_bridge: Option<Arc<nanosiem_enterprise::melod::MelodAiClientBridge>>,
     max_concurrent: usize,
 ) -> Arc<ShadowInvestigationService> {
     let shadow_search = build_user_search_service_for_nanostore_with_sql_executor(
@@ -278,10 +280,12 @@ fn build_shadow_investigation_service_with_sql_executor(
             "ShadowInvestigationService wired with NanoOcsfCoreSearchExecutor (zero ClickHouse)"
         );
     }
-    Arc::new(
-        ShadowInvestigationService::new(pg_pool, shadow_search, ai_client, max_concurrent)
-            .with_audit_emitter(AuditEmitter::new(dual_pool.clone())),
-    )
+    let mut svc = ShadowInvestigationService::new(pg_pool, shadow_search, ai_client, max_concurrent)
+        .with_audit_emitter(AuditEmitter::new(dual_pool.clone()));
+    if let Some(bridge) = tool_bridge {
+        svc = svc.with_tool_bridge(bridge);
+    }
+    Arc::new(svc)
 }
 
 #[cfg(all(feature = "enterprise", test))]
@@ -300,6 +304,7 @@ fn build_shadow_investigation_service(
         nano_ocsf,
         None,
         ai_client,
+        None,
         max_concurrent,
     )
 }
@@ -472,6 +477,7 @@ impl AppState {
         let identity_service = Arc::new(IdentitySyncService::new(
             identity_repo,
             nanosiem_core::enrichment::EnrichmentLaneClient::from_env(),
+            Arc::new(nanosiem_parsers::VrlIdentityNormalizerCompiler),
         ));
 
         // Create lookup service for search enrichment. NAN-1581: lookup row data
@@ -895,11 +901,12 @@ impl AppState {
         // detection_service.
         #[cfg(feature = "enterprise")]
         let shadow_investigation = {
+            let shadow_bridge = Arc::new(nanosiem_enterprise::melod::MelodAiClientBridge::live(
+                melod_service.clone(),
+                agent_config_registry.clone(),
+            ));
             let shadow_ai_client: Arc<dyn nanosiem_core::extensions::AiClient> =
-                Arc::new(nanosiem_enterprise::melod::MelodAiClientBridge::live(
-                    melod_service.clone(),
-                    agent_config_registry.clone(),
-                ));
+                shadow_bridge.clone();
             let shadow_bg_cap = nano_ocsf
                 .as_ref()
                 .map(|b| b.lane_controller().config().background_max_concurrent);
@@ -914,6 +921,7 @@ impl AppState {
                 nano_ocsf.as_ref(),
                 shared_nano_sql_executor.as_ref(),
                 shadow_ai_client,
+                Some(shadow_bridge),
                 shadow_max_concurrent,
             )
         };
@@ -925,28 +933,17 @@ impl AppState {
         // (case_id stayed NULL). NAN-872 restores the wiring. Open-core
         // builds keep `NoopCaseGroupingHook` on all three services.
         #[cfg(feature = "enterprise")]
-        let case_grouping_hook: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> = {
-            let inner: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> =
-                Arc::new(super::schedulers::PlaybookThreadingCaseGroupingHook::new(
-                    Arc::new(crate::license_admission::LicensedCaseGroupingHook::new(
-                        nanosiem_enterprise::cases::case_grouping_hook(
-                            pg_pool.clone(),
-                            dual_pool.clone(),
-                            shadow_investigation.clone(),
-                        ),
-                        license_status.clone(),
-                    )),
-                    pg_pool.clone(),
-                ));
-            Arc::new(
-                nanosiem_core::detection::StormBreakerCaseGroupingHook::with_pg_pool(
-                    inner,
-                    detection_service.case_storm_breaker().clone(),
-                    pg_pool.clone(),
-                )
-                .with_source("case_grouping_hook"),
-            )
-        };
+        let case_grouping_hook = super::schedulers::licensed_case_grouping_hook(
+            nanosiem_enterprise::cases::case_grouping_hook(
+                pg_pool.clone(),
+                dual_pool.clone(),
+                shadow_investigation.clone(),
+            ),
+            license_status.clone(),
+            detection_service.case_storm_breaker().clone(),
+            pg_pool.clone(),
+            "case_grouping_hook",
+        );
 
         #[cfg(feature = "enterprise")]
         let licensed_shadow_investigation: Arc<
@@ -1031,7 +1028,7 @@ impl AppState {
         let parser_service = ParserService::with_vector_config_dirs(
             pg_pool.clone(),
             &vector_config_dir,
-            std::env::var(nanosiem_core::parsers::VECTOR_CONFIG_WORK_DIR_ENV).ok().as_deref(),
+            std::env::var(nanosiem_parsers::parsers::VECTOR_CONFIG_WORK_DIR_ENV).ok().as_deref(),
         );
         let source_config_service =
             SourceConfigService::with_vector_config_dir(pg_pool.clone(), &vector_config_dir)
@@ -1040,11 +1037,11 @@ impl AppState {
         // NAN-2297: taken before the struct literal below moves `parser_service`.
         let shared_vector_config = parser_service.vector_config();
         // NAN-5611: generations outside the watched tree where Compose says so.
-        let vector_config_publisher = Arc::new(nanosiem_core::VectorConfigPublisher::new(
+        let vector_config_publisher = Arc::new(nanosiem_parsers::VectorConfigPublisher::new(
             pg_pool.clone(),
-            nanosiem_core::parsers::vector_config_publication_root(
+            nanosiem_parsers::parsers::vector_config_publication_root(
                 std::path::Path::new(&vector_config_dir),
-                std::env::var(nanosiem_core::parsers::VECTOR_CONFIG_PUBLICATION_DIR_ENV)
+                std::env::var(nanosiem_parsers::parsers::VECTOR_CONFIG_PUBLICATION_DIR_ENV)
                     .ok()
                     .as_deref(),
             ),
@@ -1158,7 +1155,7 @@ impl AppState {
                 shared_vector_config,
             ),
             log_source_deploy_jobs: Arc::new(
-                nanosiem_core::log_sources::deploy_jobs::DeployJobRunner::with_pool(
+                nanosiem_parsers::log_sources::deploy_jobs::DeployJobRunner::with_pool(
                     dual_pool.postgres().clone(),
                 ),
             ),
@@ -1255,13 +1252,14 @@ impl AppState {
                 nanosiem_core::marketplace::MarketplaceCoverageCache::new(),
             ),
             search_result_cache: None,
-            rule_test_admission: Arc::new(nanosiem_core::RuleTestAdmission::local()),
+            rule_test_admission: Arc::new(nanosiem_rules::RuleTestAdmission::local()),
             shadow_investigation_hook,
             // P1 audit: shared prevalence handle for in-process config hot-reload
             // (settings PUT handler → live search/detection consumers).
             prevalence_service: prevalence_service_for_state,
             nano_ocsf,
             backparse_jobs: Arc::new(crate::handlers::backparse_jobs::BackparseJobRegistry::new()),
+            async_jobs: Arc::new(nanosiem_core::async_jobs::AsyncJobStore::new()),
             nano_signal_processor: Arc::new(std::sync::OnceLock::new()),
             tier0_rules_sync: Arc::new(super::schedulers::Tier0RulesSyncCoordinator::default()),
             baseline_definitions_sync: Arc::new(
@@ -1271,12 +1269,24 @@ impl AppState {
                 nanostore_obs_eval_permits,
             )),
             #[cfg(feature = "enterprise")]
-            tuning_cache: nanosiem_core::tuning::TuningCache::new(),
+            tuning_cache: nanosiem_rules::tuning::TuningCache::new(),
             #[cfg(feature = "enterprise")]
             mssp_enclave,
             #[cfg(feature = "enterprise")]
             embedded_search_state,
             system_initialized_cached: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            connect_status_cache: Arc::new(
+                crate::handlers::log_source_health_series::ScopedTtlSingleflightCache::new(
+                    crate::handlers::log_source_health_series::SOURCE_HEALTH_CACHE_TTL,
+                    crate::handlers::log_source_health_series::SOURCE_HEALTH_CACHE_CAPACITY,
+                ),
+            ),
+            health_series_cache: Arc::new(
+                crate::handlers::log_source_health_series::ScopedTtlSingleflightCache::new(
+                    crate::handlers::log_source_health_series::SOURCE_HEALTH_CACHE_TTL,
+                    crate::handlers::log_source_health_series::SOURCE_HEALTH_CACHE_CAPACITY,
+                ),
+            ),
         }
     }
 
@@ -1569,7 +1579,10 @@ impl AppState {
                 state.search_result_cache =
                     nanosiem_search::cache::SearchResultCache::connect(&redis_url).await;
                 state.rule_test_admission = std::sync::Arc::new(
-                    nanosiem_core::RuleTestAdmission::try_with_redis_url(&redis_url).await,
+                    nanosiem_rules::RuleTestAdmission::try_with_redis_url(&redis_url).await,
+                );
+                state.async_jobs = std::sync::Arc::new(
+                    nanosiem_core::async_jobs::AsyncJobStore::try_with_redis_url(&redis_url).await,
                 );
                 tracing::info!(
                     "Cross-replica caches and rule-test admission initialized with Redis"

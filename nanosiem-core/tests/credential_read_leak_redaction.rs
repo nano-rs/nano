@@ -362,7 +362,7 @@ fn historical_deployment_snapshots_are_scrubbed_at_the_read_boundary() {
          session_token = \"{AWS_SESSION}\"\n"
     );
 
-    let scrubbed = nanosiem_core::parsers::redact_config_snapshot(&historical_raw);
+    let scrubbed = nanosiem_core::config_secrets::redact_config_snapshot(&historical_raw);
 
     for marker in [KAFKA_PW, AWS_SECRET, AWS_SESSION] {
         assert!(
@@ -377,7 +377,7 @@ fn historical_deployment_snapshots_are_scrubbed_at_the_read_boundary() {
 
     // Idempotent: re-scrubbing a row written by the new code is a no-op.
     assert_eq!(
-        nanosiem_core::parsers::redact_config_snapshot(&scrubbed),
+        nanosiem_core::config_secrets::redact_config_snapshot(&scrubbed),
         scrubbed
     );
 }

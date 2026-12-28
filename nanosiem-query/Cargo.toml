@@ -1,0 +1,52 @@
+[package]
+name = "nanosiem-query"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Open-core nPL query parser, AST, pretty-printer, schema profiles, SQL hygiene, and ClickHouse SQL generator for NanoSIEM"
+
+[dependencies]
+# Parser & SQL tooling
+nom.workspace = true
+sqlparser.workspace = true
+stacker = "0.1.23"
+regex = "1.12"
+regex-syntax = "0.8"
+once_cell = "1.20"
+
+# Data, time, serialization & OpenAPI schemas
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+utoipa.workspace = true
+
+# Compression, hashing & URL helpers
+flate2 = "1.0"
+sha2 = "0.11"
+hex = "0.4"
+url = "2.5"
+urlencoding = "2.1"
+
+# Optional ClickHouse client adapter for RiskChQuery::to_clickhouse_query and
+# RiskOriginRow's clickhouse::Row derive. Enabled by nanosiem-core; standalone
+# nanosiem-query builds/tests remain completely free of DB/network drivers.
+clickhouse = { workspace = true, optional = true }
+
+[features]
+default = []
+# Enables ClickHouse client bind/row adapters on risk_sql types.
+clickhouse = ["dep:clickhouse"]
+# NAN-5793: test-only unscoped ClickHouseSqlGenerator constructors (`new`,
+# `with_table`, `Default`). Enabled ONLY by dev-dependencies (and forwarded by
+# `nanosiem-core/test-support`), never in any production build.
+test-support = []
+
+[dev-dependencies]
+nanosiem-query = { path = ".", features = ["test-support"] }
+proptest.workspace = true

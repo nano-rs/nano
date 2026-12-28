@@ -80,6 +80,32 @@ describe('inventory and history', () => {
     const vrl = summaryFromSource(source('.x = 1'));
     expect(vrl).toMatchObject({ stepPlan: false, stepCount: 1, hasDraft: true });
   });
+  it('prefers pipeline_updated_at over updated_at when deriving hasDraft (NAN-6239)', () => {
+    // Metadata/attestation bumped updated_at past deployed_at while pipeline_updated_at stayed at deployed_at.
+    const cleanAfterMeta = {
+      ...source('.x = 1'),
+      deployed_at: '2026-10-09T09:00:00Z',
+      updated_at: '2026-10-09T10:00:00Z',
+      pipeline_updated_at: '2026-10-09T09:00:00Z',
+    };
+    expect(summaryFromSource(cleanAfterMeta).hasDraft).toBe(false);
+
+    // Real pipeline edit bumped pipeline_updated_at past deployed_at.
+    const dirtyPipeline = {
+      ...cleanAfterMeta,
+      pipeline_updated_at: '2026-10-09T09:30:00Z',
+    };
+    expect(summaryFromSource(dirtyPipeline).hasDraft).toBe(true);
+
+    // Older API responses without pipeline_updated_at fall back cleanly to updated_at.
+    const legacyPayload = {
+      ...source('.x = 1'),
+      deployed_at: '2026-10-09T09:00:00Z',
+      updated_at: '2026-10-09T10:00:00Z',
+      pipeline_updated_at: undefined,
+    };
+    expect(summaryFromSource(legacyPayload).hasDraft).toBe(true);
+  });
   it('lists versions newest first', () => {
     const versions = [1, 3, 2].map((n) => ({ id: n * 10, log_source_id: 'lsrc_1', version_number: n, parser_vrl: '.', is_active: n === 3, created_at: `2026-10-0${n}T00:00:00Z`, change_reason: n === 3 ? 'publish' : '' })) as LogSourceVersion[];
     expect(releasesFromVersions(versions).map((release) => [release.revision, release.versionId, release.active])).toEqual([[3, 30, true], [2, 20, false], [1, 10, false]]);

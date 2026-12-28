@@ -409,11 +409,13 @@ async fn astra_p0_03_corrupt_middle_wal_preserves_wal_replays_intact_spill_and_h
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: meta.source_type_ids,
                 source_type_names: meta.source_type_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 tier: nano_spool::storage::catalog::CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: base_ts + 20,
                 tombstoned_at_ms: None,
+                flush_id: None,
             };
             let sidecar_json = json!({
                 "record": cat_rec,
@@ -1072,11 +1074,13 @@ async fn astra_r2_p0_01_inflight_journal_recovers_after_crash_between_register_a
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: meta.source_type_ids,
             source_type_names: meta.source_type_names,
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".to_string()],
             tier: CatalogTier::Hot,
             compaction_level: 0,
             created_at_ms: now,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         catalog.register_segment(record.clone()).await.unwrap();
 
@@ -1347,11 +1351,13 @@ async fn astra_r2_p0_03_legacy_spill_not_discarded_on_clean_frame_boundary_wal_t
         raw_wire_bytes: meta.raw_wire_bytes,
         source_type_ids: meta.source_type_ids,
         source_type_names: meta.source_type_names,
+        source_type_counts: std::collections::BTreeMap::new(),
         tenant_ids: vec!["default".to_string()],
         tier: CatalogTier::Hot,
         compaction_level: 0,
         created_at_ms: base_ts,
         tombstoned_at_ms: None,
+        flush_id: None,
     };
     let meta_json = json!({
         "record": spill_record,
@@ -1482,11 +1488,13 @@ async fn astra_r2_new_p1_01_damaged_b_and_intact_ab_spill_zero_duplicates_across
         raw_wire_bytes: meta.raw_wire_bytes,
         source_type_ids: meta.source_type_ids,
         source_type_names: meta.source_type_names,
+        source_type_counts: std::collections::BTreeMap::new(),
         tenant_ids: vec!["default".to_string()],
         tier: CatalogTier::Hot,
         compaction_level: 0,
         created_at_ms: base_ts,
         tombstoned_at_ms: None,
+        flush_id: None,
     };
     let meta_json = json!({
         "record": spill_record,

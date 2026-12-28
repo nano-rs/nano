@@ -28,7 +28,7 @@ import {
   serializeDetectionMetadata,
   type DetectionMetadata,
 } from '@/lib/detection-metadata';
-import { cronHuman } from './helpers';
+import { SEV_COLOR, cronHuman } from './helpers';
 
 interface FormLensProps {
   value: string;
@@ -79,30 +79,15 @@ function FormField({
 
 function SectionHead({ icon, title, note }: { icon: React.ReactNode; title: string; note?: string }) {
   return (
-    <div className="flex items-center gap-2 py-2 border-b border-border bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] px-4 sticky top-0 z-10 -mx-6">
+    <div className="flex items-center gap-2 py-2 border-b border-border bg-background px-6 sticky top-0 z-10 -mx-6">
       <span className="text-muted-foreground">{icon}</span>
-      <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] font-semibold text-foreground/80">
+      <div className="text-[12.5px] font-semibold text-foreground">
         {title}
       </div>
-      {note && <div className="ml-auto text-[10.5px] font-mono text-muted-foreground">{note}</div>}
+      {note && <div className="text-[11px] text-muted-foreground">{note}</div>}
     </div>
   );
 }
-
-const SEV_CHIP_BG: Record<SevKey, string> = {
-  critical: 'color-mix(in srgb, oklch(62% 0.22 18) 20%, transparent)',
-  high: 'color-mix(in srgb, oklch(72% 0.18 28) 20%, transparent)',
-  medium: 'color-mix(in srgb, oklch(80% 0.15 78) 20%, transparent)',
-  low: 'color-mix(in srgb, oklch(68% 0.11 215) 20%, transparent)',
-  informational: 'color-mix(in srgb, var(--muted-foreground) 20%, transparent)',
-};
-const SEV_CHIP_FG: Record<SevKey, string> = {
-  critical: 'oklch(62% 0.22 18)',
-  high: 'oklch(72% 0.18 28)',
-  medium: 'oklch(80% 0.15 78)',
-  low: 'oklch(68% 0.11 215)',
-  informational: 'var(--muted-foreground)',
-};
 
 export function FormLens({ value, onChange, readOnly }: FormLensProps) {
   const modeGroupId = useId();
@@ -155,16 +140,15 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col min-h-0">
-      <div className="h-8 flex items-center px-3 gap-3 border-b border-border bg-background/60 text-[10.5px] font-mono shrink-0">
+      <div className="h-8 flex items-center px-3 gap-3 border-b border-border bg-background/60 text-[11px] shrink-0">
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <ListIcon className="w-3 h-3" strokeWidth={1.75} />
-          FORM
+          Form
         </span>
-        <span className="text-muted-foreground/60">·</span>
-        <span className="text-muted-foreground">fields write to YAML</span>
+        <span className="text-muted-foreground">Fields write to YAML</span>
       </div>
       <ScrollArea className="flex-1 min-h-0">
-        <div className="max-w-[880px] mx-auto px-6 pb-24">
+        <div className="w-full px-6 pb-24">
           <section>
             <SectionHead icon={<Signature className="w-3.5 h-3.5" strokeWidth={1.75} />} title="Identity" />
             <div className="pt-1">
@@ -220,12 +204,12 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                         onClick={() => setField('severity', s)}
                         disabled={readOnly}
                         className={cn(
-                          'h-7 px-3 rounded text-[11px] font-mono font-semibold uppercase tracking-[0.08em] transition-colors',
+                          'h-7 px-3 rounded text-[11px] font-medium capitalize transition-colors',
                           active ? '' : 'text-muted-foreground hover:text-foreground',
                         )}
                         style={
                           active
-                            ? { background: SEV_CHIP_BG[s], color: SEV_CHIP_FG[s] }
+                            ? { background: `color-mix(in srgb, ${SEV_COLOR[s]} 16%, transparent)`, color: SEV_COLOR[s] }
                             : undefined
                         }
                       >
@@ -364,7 +348,7 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                         <span className="font-mono">deviation.observed</span>,{' '}
                         <span className="font-mono">deviation.expected</span>,{' '}
                         <span className="font-mono">deviation.surprise_bits</span>,{' '}
-                        <span className="font-mono">deviation.coverage</span>) — never{' '}
+                        <span className="font-mono">deviation.coverage</span>), never{' '}
                         <span className="font-mono">deviation.rank</span> or{' '}
                         <span className="font-mono">deviation.priority_score</span>.
                       </span>
@@ -381,7 +365,7 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                       <div
                         role="alert"
                         data-testid="form-deviations-rank-warning"
-                        className="flex items-start gap-2 rounded-sm border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+                        className="flex items-start gap-2 rounded-md bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning"
                       >
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                         <span>
@@ -516,15 +500,15 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                 {query || (
                   <span className="text-muted-foreground">
                     {(meta.dataset || 'logs') === 'risk'
-                      ? '// empty query — e.g. * | where score_24h > 100 | where distinct_tactics_24h >= 3 — switch to CODE to author it'
+                      ? '// empty query, e.g. * | where score_24h > 100 | where distinct_tactics_24h >= 3 (switch to Code to author it)'
                       : (meta.dataset || 'logs') === 'deviations'
-                        ? '// empty query — e.g. deviation.relation="principal_api_operation" deviation.surprise_bits>=8 deviation.active_days>=7 — switch to CODE to author it'
-                        : '// empty query — switch to CODE to author it'}
+                        ? '// empty query, e.g. deviation.relation="principal_api_operation" deviation.surprise_bits>=8 deviation.active_days>=7 (switch to Code to author it)'
+                        : '// empty query, switch to Code to author it'}
                   </span>
                 )}
               </pre>
-              <div className="mt-1.5 text-[11px] font-mono text-muted-foreground">
-                Edit in CODE view for syntax highlighting, autocomplete, and validation.
+              <div className="mt-1.5 text-[11px] text-muted-foreground">
+                Edit in Code view for syntax highlighting, autocomplete, and validation.
               </div>
             </div>
           </section>

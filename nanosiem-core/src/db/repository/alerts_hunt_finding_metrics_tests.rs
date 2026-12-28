@@ -44,7 +44,7 @@ fn api_and_briefing_alert_tallies_exclude_hunt_findings() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
     for (rel, required) in [
         ("nanosiem-api/src/handlers/system.rs", true),
-        ("nanosiem-enterprise/src/melod/data_access/briefing.rs", false),
+        ("nanosiem-melod/src/melod/data_access/briefing.rs", false),
     ] {
         let path = format!("{root}/{rel}");
         match std::fs::read_to_string(&path) {
@@ -60,8 +60,8 @@ fn api_and_briefing_alert_tallies_exclude_hunt_findings() {
 
 #[test]
 fn repository_counts_lists_and_stream_default_to_excluding_hunt_findings() {
-    assert_eq!(REPOSITORY.matches("kinds_filter_sql(\"kind\", 1)").count(), 3, "count_by_status* + count_by_severity");
-    assert!(REPOSITORY.contains("kinds_filter_sql(\"a.kind\", 6)"), "list_filtered");
+    assert_eq!(REPOSITORY.matches("kinds_filter_sql(\"kind\", 1)").count(), 1, "count_totals");
+    assert!(REPOSITORY.contains("None => active.and(\"a.kind <> 'hunt_finding'\")"), "list_with");
     assert!(REPOSITORY.contains("AND a.kind <> 'hunt_finding'"), "list_after");
 }
 

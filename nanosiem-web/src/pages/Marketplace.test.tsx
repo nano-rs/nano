@@ -125,11 +125,11 @@ describe('Marketplace inventory', () => {
     // UI-031: page title is consistently "Marketplace" (not "Integrations").
     expect(screen.getByRole('heading', { name: 'Marketplace' })).toBeTruthy();
     expect(screen.getByText('Popular integrations')).toBeTruthy();
-    expect(within(card('collector:okta_system_log')!).getByText('Installed · On')).toBeTruthy();
-    expect(within(card('collector:okta_system_log')!).getByText('update available')).toBeTruthy();
-    expect(within(card('collector:slack')!).queryByText('update available')).toBeNull();
+    expect(within(card('collector:okta_system_log')!).getByText('Installed, on')).toBeTruthy();
+    expect(within(card('collector:okta_system_log')!).getByText('Update available')).toBeTruthy();
+    expect(within(card('collector:slack')!).queryByText('Update available')).toBeNull();
     expect(screen.getByText('Identity')).toBeTruthy();
-    expect(within(card('cloud-pull')!).getByText('1 source · Manage')).toBeTruthy();
+    expect(within(card('cloud-pull')!).getByText('Manage 1 source')).toBeTruthy();
     // UI-024: CloudPullCard footer uses nano/spool instead of nanostore.
     expect(card('cloud-pull')!.textContent).toContain('nano/spool');
     expect(card('cloud-pull')!.textContent).not.toMatch(/\bnanostore\b/i);
@@ -199,9 +199,8 @@ describe('Marketplace inventory', () => {
     // Non-overlapping catalog cards stay.
     expect(card('tor-exit-nodes')).toBeTruthy();
     expect(card('acme-intel')).toBeTruthy();
-    // Header count and All chip use the same de-duplicated total:
+    // The All chip shows the de-duplicated total:
     // 2 remaining catalog items + 1 custom + 2 connectors + 1 cloud pull + 2 TI providers = 8.
-    expect(screen.getByText((_, el) => el?.tagName === 'P' && /\b8 integrations\b/.test(el.textContent ?? ''))).toBeTruthy();
     expect(screen.getByRole('button', { name: /All\s*8/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: /Agent\s*2/ })).toBeTruthy();
     // Pull feeds hero tile clearly labels enabled feeds.

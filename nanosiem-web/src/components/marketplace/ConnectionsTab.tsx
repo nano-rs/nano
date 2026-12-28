@@ -24,8 +24,11 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle, CheckCircle2, Clock, Play, Plus,
-  RefreshCw, Trash2, XCircle,
+  AlertTriangle,
+  Play,
+  Plus,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useAuth } from '@/contexts/AuthContext';
@@ -43,6 +46,7 @@ import type {
 import { useToast } from '@/hooks/use-toast';
 import { formatUTCCompact } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
+import { StatusText } from '@/components/ui/status-text';
 
 // =============================================================================
 // Presentation helpers
@@ -66,7 +70,7 @@ function staleTone(secs: number | undefined): 'ok' | 'warn' | 'error' | 'none' {
 }
 
 function formatDuration(secs: number | undefined): string {
-  if (secs === undefined) return '—';
+  if (secs === undefined) return '-';
   if (secs < 60) return `${Math.max(0, Math.round(secs))}s`;
   if (secs < 3600) return `${Math.round(secs / 60)}m`;
   if (secs < 86_400) return `${Math.round(secs / 3600)}h`;
@@ -76,76 +80,58 @@ function formatDuration(secs: number | undefined): string {
 function RunStatusBadge({ instance }: { instance: IntegrationInstance }) {
   if (instance.running) {
     return (
-      <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-blue-600 dark:text-blue-400">
-        <LoadingIcon className="h-3 w-3" /> running
+      <span className="inline-flex items-center gap-1 text-[11px] text-primary">
+        <LoadingIcon className="h-3 w-3" /> Running
       </span>
     );
   }
-  if (!instance.enabled) {
-    return <span className="font-mono text-[10.5px] text-muted-foreground">disabled</span>;
-  }
+  if (!instance.enabled) return <StatusText dot={false} className="text-[11px]">Disabled</StatusText>;
   switch (instance.last_run_status) {
     case 'success':
-      return (
-        <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-emerald-600 dark:text-emerald-400">
-          <CheckCircle2 className="h-3 w-3" /> ok
-        </span>
-      );
+      return <StatusText tone="success" className="text-[11px]">OK</StatusText>;
     case 'partial':
-      return (
-        <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-amber-600 dark:text-amber-400">
-          <AlertTriangle className="h-3 w-3" /> partial
-        </span>
-      );
+      return <StatusText tone="warning" className="text-[11px]">Partial</StatusText>;
     case 'failed':
-      return (
-        <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-red-600 dark:text-red-400">
-          <XCircle className="h-3 w-3" /> failed
-        </span>
-      );
+      return <StatusText tone="danger" className="text-[11px]">Failed</StatusText>;
     default:
-      return (
-        <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground">
-          <Clock className="h-3 w-3" /> never run
-        </span>
-      );
+      return <StatusText className="text-[11px]">Never run</StatusText>;
   }
 }
 
 function StreamRow({ stream }: { stream: StreamStatus }) {
   const tone = staleTone(stream.staleness_secs);
   return (
-    <div className="flex items-center gap-3 border-b border-border/60 px-3 py-1 last:border-b-0">
+    <div className="flex items-center gap-3 border-b border-border/60 py-1 pl-3 last:border-b-0">
       <span
         className={cn(
           'h-1.5 w-1.5 shrink-0 rounded-full',
           !stream.enabled && 'bg-muted-foreground/30',
-          stream.enabled && tone === 'ok' && 'bg-emerald-500',
-          stream.enabled && tone === 'warn' && 'bg-amber-500',
-          stream.enabled && tone === 'error' && 'bg-red-500',
+          stream.enabled && tone === 'ok' && 'bg-success',
+          stream.enabled && tone === 'warn' && 'bg-warning',
+          stream.enabled && tone === 'error' && 'bg-destructive',
           stream.enabled && tone === 'none' && 'bg-muted-foreground/50',
         )}
       />
       <span className="w-40 shrink-0 truncate text-[12px]">{stream.label ?? stream.stream_id}</span>
-      <span className="w-52 shrink-0 truncate font-mono text-[10.5px] text-muted-foreground">
+      <span className="w-52 shrink-0 truncate font-mono text-[11px] text-muted-foreground">
         {stream.source_type}
       </span>
-      <span className="w-24 shrink-0 text-right font-mono text-[10.5px] tabular-nums text-muted-foreground">
+      <span className="w-24 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
         {stream.events_fetched.toLocaleString()}
       </span>
       <span
         className={cn(
-          'w-20 shrink-0 text-right font-mono text-[10.5px] tabular-nums',
-          tone === 'error' ? 'text-red-600 dark:text-red-400'
-            : tone === 'warn' ? 'text-amber-600 dark:text-amber-400'
+          'w-20 shrink-0 text-right font-mono text-[11px] tabular-nums',
+          tone === 'error' ? 'text-destructive'
+            : tone === 'warn' ? 'text-warning'
             : 'text-muted-foreground',
         )}
         title={stream.last_success_at ? `Last delivered ${formatUTCCompact(stream.last_success_at)}` : 'Never delivered'}
       >
-        {stream.enabled ? formatDuration(stream.staleness_secs) : '—'}
+        {stream.enabled ? formatDuration(stream.staleness_secs) : '-'}
       </span>
       {stream.last_error && (
-        <span className="min-w-0 flex-1 truncate text-[11px] text-red-600 dark:text-red-400" title={stream.last_error}>
+        <span className="min-w-0 flex-1 truncate text-[11px] text-destructive" title={stream.last_error}>
           {stream.last_error}
         </span>
       )}
@@ -291,7 +277,7 @@ function InstanceDialog({
             <div key={field.name} className="space-y-1.5">
               <Label className="text-[11px]">
                 {field.label}
-                {field.required && <span className="ml-1 text-red-500">*</span>}
+                {field.required && <span className="ml-1 text-destructive">*</span>}
               </Label>
               {field.field_type === 'boolean' ? (
                 <div className="flex h-8 items-center gap-2">
@@ -326,17 +312,17 @@ function InstanceDialog({
           ))}
 
           {integration.credential_fields.length > 0 && (
-            <div className="space-y-3 rounded border border-border p-3">
-              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+            <div className="space-y-3 border-t border-border pt-4">
+              <div className="text-[11px] font-medium text-muted-foreground">
                 Credentials
                 {isEdit && instance?.has_credentials && (
-                  <span className="ml-2 normal-case tracking-normal text-muted-foreground/80">
-                    · stored; leave blank to keep
+                  <span className="ml-2 font-normal">
+                    (stored; leave blank to keep)
                   </span>
                 )}
               </div>
               {!canWriteCredentials && (
-                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                <p className="text-[11px] text-warning">
                   You do not have the <span className="font-mono">credentials:use</span> permission,
                   so credential fields are read-only.
                 </p>
@@ -345,7 +331,7 @@ function InstanceDialog({
                 <div key={field.name} className="space-y-1.5">
                   <Label className="text-[11px]">
                     {field.label}
-                    {field.required && !isEdit && <span className="ml-1 text-red-500">*</span>}
+                    {field.required && !isEdit && <span className="ml-1 text-destructive">*</span>}
                   </Label>
                   <Input
                     type="password"
@@ -364,7 +350,7 @@ function InstanceDialog({
           )}
 
           <div className="space-y-2">
-            <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+            <div className="text-[11px] font-medium text-muted-foreground">
               Streams
             </div>
             {manifest.streams.map((stream) => (
@@ -380,7 +366,7 @@ function InstanceDialog({
                 />
                 <span className="min-w-0">
                   <span className="font-medium">{stream.label}</span>
-                  <span className="ml-2 font-mono text-[10.5px] text-muted-foreground">
+                  <span className="ml-2 font-mono text-[11px] text-muted-foreground">
                     {stream.source_type}
                   </span>
                   {stream.description && (
@@ -410,7 +396,7 @@ function InstanceDialog({
             </p>
           </div>
 
-          <div className="flex items-center justify-between rounded border border-border px-3 py-2">
+          <div className="flex items-center gap-4 border-t border-border pt-4">
             <div>
               <div className="text-[12px] font-medium">Enabled</div>
               <p className="text-[11px] text-muted-foreground">
@@ -440,8 +426,8 @@ function ProvisioningNotice({ reports }: { reports: StreamProvisionReport[] }) {
   if (problems.length === 0) return null;
 
   return (
-    <div className="mx-3 mb-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2">
-      <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-amber-600 dark:text-amber-400">
+    <div className="mb-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2">
+      <div className="flex items-center gap-1.5 text-[11px] font-medium text-warning">
         <AlertTriangle className="h-[11px] w-[11px]" />
         {/* NAN-2202: not "no log source" any more. A linked-but-undeployed
             stream HAS one — it just isn't routing — and a no_parser stream
@@ -579,10 +565,10 @@ export function ConnectionsTab({ entry }: ConnectionsTabProps) {
   const instances = instancesQuery.data?.instances ?? [];
 
   return (
-    <div className="py-3">
-      <div className="flex items-center justify-between px-3 pb-2">
+    <div>
+      <div className="flex items-start justify-between gap-3 pb-3">
         <div>
-          <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+          <div className="text-[11px] font-medium text-muted-foreground">
             Connections
           </div>
           <p className="mt-0.5 text-[11.5px] text-muted-foreground">
@@ -598,14 +584,14 @@ export function ConnectionsTab({ entry }: ConnectionsTabProps) {
               setDialogOpen(true);
             }}
           >
-            <Plus className=" h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" />
             Connect tenant
           </Button>
         )}
       </div>
 
       {entry.source_type === 'custom' && (
-        <div className="mx-3 mb-2 rounded border border-primary/20 bg-primary/5 px-3 py-2 text-[11px] text-muted-foreground">
+        <div className="mb-3 text-[11.5px] text-muted-foreground">
           Scheduled API lane: up to {(manifest.maxEventsPerRun ?? 25_000).toLocaleString()} events
           and {Math.round((manifest.maxBytesPerRun ?? 64 * 1024 * 1024) / 1024 / 1024)} MiB per run,
           at most every 15 minutes. Send bulk data through a dedicated ingestion source.
@@ -615,17 +601,17 @@ export function ConnectionsTab({ entry }: ConnectionsTabProps) {
       <ProvisioningNotice reports={provisioning} />
 
       {!entry.installed && instances.length > 0 && (
-        <div className="mx-3 mb-2 rounded border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">
+        <div className="mb-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[11px] text-muted-foreground">
           Uninstalled: these connections are disabled. Delete them before permanently deleting the integration.
         </div>
       )}
 
       {instancesQuery.isLoading ? (
-        <div className="flex items-center gap-2 px-3 py-4 text-[12px] text-muted-foreground">
+        <div className="flex items-center gap-2 py-4 text-[12px] text-muted-foreground">
           <LoadingIcon className="h-3.5 w-3.5" /> Loading…
         </div>
       ) : instances.length === 0 ? (
-        <p className="px-3 py-4 text-[12px] text-muted-foreground">
+        <p className="py-4 text-[12px] text-muted-foreground">
           {entry.installed
             ? 'Not connected to a tenant yet.'
             : 'This integration is uninstalled and has no retained connections.'}
@@ -634,20 +620,20 @@ export function ConnectionsTab({ entry }: ConnectionsTabProps) {
         <div className="border-t border-border">
           {instances.map((instance) => (
             <div key={instance.id} className="border-b border-border last:border-b-0">
-              <div className="flex items-center gap-3 px-3 py-2">
+              <div className="flex items-center gap-3 py-2">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-[12.5px] font-medium">{instance.name}</span>
                     <RunStatusBadge instance={instance} />
                   </div>
-                  <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
-                    {instance.events_fetched.toLocaleString()} events
-                    {instance.last_run_at && <> · last run {formatUTCCompact(instance.last_run_at)}</>}
-                    {instance.schedule && <> · {instance.schedule}</>}
+                  <div className="mt-0.5 flex flex-wrap gap-x-3 text-[11px] tabular-nums text-muted-foreground">
+                    <span>{instance.events_fetched.toLocaleString()} events</span>
+                    {instance.last_run_at && <span>Last run <span className="font-mono">{formatUTCCompact(instance.last_run_at)}</span></span>}
+                    {instance.schedule && <span className="font-mono">{instance.schedule}</span>}
                   </div>
                   {instance.last_error && (
                     <div
-                      className="mt-0.5 truncate text-[11px] text-red-600 dark:text-red-400"
+                      className="mt-0.5 truncate text-[11px] text-destructive"
                       title={instance.last_error}
                     >
                       {instance.last_error}
@@ -697,7 +683,7 @@ export function ConnectionsTab({ entry }: ConnectionsTabProps) {
               </div>
 
               {instance.streams.length > 0 && (
-                <div className="bg-muted/30">
+                <div className="pb-2">
                   {instance.streams
                     .filter((s) => s.enabled)
                     .map((stream) => (

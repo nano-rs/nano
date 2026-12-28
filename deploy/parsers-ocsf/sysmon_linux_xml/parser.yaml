@@ -98,7 +98,7 @@ parser_vrl: |
           severity_id = 3; severity = "Medium"
       }
 
-      # ---- EventData/Data[@Name] -> flat key/value map ------------------
+      # ---- EventData/Data[@Name] -> flat scalar extraction (O(N), zero BTreeMap cloning) ----
       data_items = ev.EventData.Data
       items = []
       if is_array(data_items) {
@@ -106,43 +106,113 @@ parser_vrl: |
       } else if is_object(data_items) {
           items = [data_items]
       }
-      kv = {}
+      kv_user = ""
+      kv_image = ""
+      kv_parent_image = ""
+      kv_parent_command_line = ""
+      kv_parent_process_guid = ""
+      kv_hashes = ""
+      kv_command_line = ""
+      kv_process_id = ""
+      kv_process_guid = ""
+      kv_parent_process_id = ""
+      kv_target_filename = ""
+      kv_rule_name = ""
+      kv_integrity_level = ""
+      kv_current_directory = ""
+      kv_logon_id = ""
+      kv_terminal_session_id = ""
+      kv_parent_user = ""
+      kv_source_hostname = ""
+      kv_destination_hostname = ""
+      kv_source_ip = ""
+      kv_source_port = ""
+      kv_destination_ip = ""
+      kv_destination_port = ""
+      kv_initiated = ""
+      kv_protocol = ""
+      kv_source_is_ipv6 = ""
+      kv_destination_is_ipv6 = ""
+      kv_source_port_name = ""
+      kv_destination_port_name = ""
+      kv_state = ""
+      kv_version = ""
+      kv_schema_version = ""
+      kv_configuration = ""
+      kv_configuration_file_hash = ""
+      kv_creation_utc_time = ""
+      kv_previous_creation_utc_time = ""
+      kv_is_executable = ""
       for_each(items) -> |_i, item| {
           iname = to_string(item."@Name") ?? ""
-          ivalue = to_string(item.text) ?? ""
-          if iname != "" { kv = set!(kv, [iname], ivalue) }
+          if iname == "Image" { kv_image = to_string(item.text) ?? "" }
+          else if iname == "CommandLine" { kv_command_line = to_string(item.text) ?? "" }
+          else if iname == "ProcessId" { kv_process_id = to_string(item.text) ?? "" }
+          else if iname == "ProcessGuid" { kv_process_guid = to_string(item.text) ?? "" }
+          else if iname == "User" { kv_user = to_string(item.text) ?? "" }
+          else if iname == "ParentImage" { kv_parent_image = to_string(item.text) ?? "" }
+          else if iname == "ParentCommandLine" { kv_parent_command_line = to_string(item.text) ?? "" }
+          else if iname == "ParentProcessId" { kv_parent_process_id = to_string(item.text) ?? "" }
+          else if iname == "ParentProcessGuid" { kv_parent_process_guid = to_string(item.text) ?? "" }
+          else if iname == "Hashes" { kv_hashes = to_string(item.text) ?? "" }
+          else if iname == "RuleName" { kv_rule_name = to_string(item.text) ?? "" }
+          else if iname == "CurrentDirectory" { kv_current_directory = to_string(item.text) ?? "" }
+          else if iname == "IntegrityLevel" { kv_integrity_level = to_string(item.text) ?? "" }
+          else if iname == "LogonId" { kv_logon_id = to_string(item.text) ?? "" }
+          else if iname == "TerminalSessionId" { kv_terminal_session_id = to_string(item.text) ?? "" }
+          else if iname == "ParentUser" { kv_parent_user = to_string(item.text) ?? "" }
+          else if iname == "TargetFilename" { kv_target_filename = to_string(item.text) ?? "" }
+          else if iname == "SourceIp" { kv_source_ip = to_string(item.text) ?? "" }
+          else if iname == "SourcePort" { kv_source_port = to_string(item.text) ?? "" }
+          else if iname == "DestinationIp" { kv_destination_ip = to_string(item.text) ?? "" }
+          else if iname == "DestinationPort" { kv_destination_port = to_string(item.text) ?? "" }
+          else if iname == "Protocol" { kv_protocol = to_string(item.text) ?? "" }
+          else if iname == "Initiated" { kv_initiated = to_string(item.text) ?? "" }
+          else if iname == "SourceHostname" { kv_source_hostname = to_string(item.text) ?? "" }
+          else if iname == "DestinationHostname" { kv_destination_hostname = to_string(item.text) ?? "" }
+          else if iname == "SourceIsIpv6" { kv_source_is_ipv6 = to_string(item.text) ?? "" }
+          else if iname == "DestinationIsIpv6" { kv_destination_is_ipv6 = to_string(item.text) ?? "" }
+          else if iname == "SourcePortName" { kv_source_port_name = to_string(item.text) ?? "" }
+          else if iname == "DestinationPortName" { kv_destination_port_name = to_string(item.text) ?? "" }
+          else if iname == "CreationUtcTime" { kv_creation_utc_time = to_string(item.text) ?? "" }
+          else if iname == "PreviousCreationUtcTime" { kv_previous_creation_utc_time = to_string(item.text) ?? "" }
+          else if iname == "IsExecutable" { kv_is_executable = to_string(item.text) ?? "" }
+          else if iname == "State" { kv_state = to_string(item.text) ?? "" }
+          else if iname == "Version" { kv_version = to_string(item.text) ?? "" }
+          else if iname == "SchemaVersion" { kv_schema_version = to_string(item.text) ?? "" }
+          else if iname == "Configuration" { kv_configuration = to_string(item.text) ?? "" }
+          else if iname == "ConfigurationFileHash" { kv_configuration_file_hash = to_string(item.text) ?? "" }
       }
 
-      # NOTE on get(): the compiler statically types `kv` as the empty object
-      # literal, so `kv.X` would be `null` and every to_int on it would look
-      # infallible — stripping the runtime guard and letting a bad ProcessId
-      # ABORT the program. get() returns `any`, so the coalescing stays real.
-
       # ---- shared extraction. Linux Sysmon writes "-" for "unknown". ----
-      actor_user = downcase(to_string(get(kv, ["User"]) ?? null) ?? "")
+      actor_user = downcase(kv_user)
       if actor_user == "-" { actor_user = "" }
 
-      img = to_string(get(kv, ["Image"]) ?? null) ?? ""
+      img = kv_image
       if img == "-" { img = "" }
       proc_name = ""
-      anm, anmerr = parse_regex(img, r'(?P<b>[^\\/]+)$')
-      if anmerr == null { proc_name = string(anm.b) ?? "" }
+      if img != "" {
+          anm, anmerr = parse_regex(img, r'(?P<b>[^\\/]+)$')
+          if anmerr == null { proc_name = string(anm.b) ?? "" }
+      }
 
-      pimg = to_string(get(kv, ["ParentImage"]) ?? null) ?? ""
+      pimg = kv_parent_image
       if pimg == "-" { pimg = "" }
       parent_name = ""
-      pnm, pnmerr = parse_regex(pimg, r'(?P<b>[^\\/]+)$')
-      if pnmerr == null { parent_name = string(pnm.b) ?? "" }
+      if pimg != "" {
+          pnm, pnmerr = parse_regex(pimg, r'(?P<b>[^\\/]+)$')
+          if pnmerr == null { parent_name = string(pnm.b) ?? "" }
+      }
 
-      parent_cmd = to_string(get(kv, ["ParentCommandLine"]) ?? null) ?? ""
+      parent_cmd = kv_parent_command_line
       if parent_cmd == "-" { parent_cmd = "" }
-      parent_guid = to_string(get(kv, ["ParentProcessGuid"]) ?? null) ?? ""
+      parent_guid = kv_parent_process_guid
       if parent_guid == "{00000000-0000-0000-0000-000000000000}" { parent_guid = "" }
 
       # All hash algorithms out of the "MD5=..,SHA1=..,SHA256=..,SHA512=..,IMPHASH=.." Hashes string
       hashes = []
-      hs = to_string(get(kv, ["Hashes"]) ?? null) ?? ""
-      if hs != "-" && hs != "" {
+      hs = kv_hashes
+      if hs != "-" && hs != "" && (eid == 1 || eid == 2 || eid == 11 || eid == 23 || eid == 26) {
           for_each(split(hs, ",")) -> |_hi, htok| {
               htrim = strip_whitespace(htok)
               if contains(htrim, "=") {
@@ -171,38 +241,30 @@ parser_vrl: |
       if eid == 1 && length(hashes) > 0 { subject_file.hashes = hashes }
       subject_process = {
           "name": proc_name,
-          "cmd_line": to_string(get(kv, ["CommandLine"]) ?? null) ?? "",
-          "pid": to_int(get(kv, ["ProcessId"]) ?? null) ?? 0,
-          "uid": to_string(get(kv, ["ProcessGuid"]) ?? null) ?? "",
+          "cmd_line": kv_command_line,
+          "pid": to_int(kv_process_id) ?? 0,
+          "uid": kv_process_guid,
           "file": subject_file
       }
 
-      parent_process = {
-          "name": parent_name,
-          "cmd_line": parent_cmd,
-          "pid": to_int(get(kv, ["ParentProcessId"]) ?? null) ?? 0,
-          "uid": parent_guid,
-          "file": { "name": parent_name, "path": pimg, "type_id": 1 }
-      }
       # A process that predates the sensor has no tracked parent at all.
       has_parent = pimg != "" || parent_cmd != ""
-
-      actor_process = subject_process
-      if has_parent { actor_process.parent_process = parent_process }
+      parent_process = {}
+      if has_parent {
+          parent_process = {
+              "name": parent_name,
+              "cmd_line": parent_cmd,
+              "pid": to_int(kv_parent_process_id) ?? 0,
+              "uid": parent_guid,
+              "file": { "name": parent_name, "path": pimg, "type_id": 1 }
+          }
+      }
 
       device = { "hostname": computer, "type_id": 0 }
 
-      tf = to_string(get(kv, ["TargetFilename"]) ?? null) ?? ""
-      if tf == "-" { tf = "" }
-      file_name = ""
-      fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
-      if fnmerr == null { file_name = string(fnm.b) ?? "" }
-      target_file = { "name": file_name, "path": tf, "type_id": 1 }
-      if length(hashes) > 0 { target_file.hashes = hashes }
-
       # RuleName carries the config's MITRE annotation. Linux Sysmon emits the
       # PascalCase TechniqueID= form, Windows the snake_case technique_id=.
-      rule_name = to_string(get(kv, ["RuleName"]) ?? null) ?? ""
+      rule_name = kv_rule_name
       if rule_name == "-" { rule_name = "" }
       technique_id = ""
       if rule_name != "" {
@@ -239,14 +301,14 @@ parser_vrl: |
               ocsf.actor = { "process": subject_process, "user": { "name": actor_user } }
           }
           ocsf.device = device
-          integrity = to_string(get(kv, ["IntegrityLevel"]) ?? null) ?? ""
+          integrity = kv_integrity_level
           if integrity == "no level" { integrity = "" }
           ocsf.unmapped = {
-              "current_directory": to_string(get(kv, ["CurrentDirectory"]) ?? null) ?? "",
+              "current_directory": kv_current_directory,
               "integrity_level": integrity,
-              "logon_id": to_string(get(kv, ["LogonId"]) ?? null) ?? "",
-              "terminal_session_id": to_string(get(kv, ["TerminalSessionId"]) ?? null) ?? "",
-              "parent_user": to_string(get(kv, ["ParentUser"]) ?? null) ?? "",
+              "logon_id": kv_logon_id,
+              "terminal_session_id": kv_terminal_session_id,
+              "parent_user": kv_parent_user,
               "hashes_raw": hs
           }
       } else if eid == 3 {
@@ -254,45 +316,47 @@ parser_vrl: |
           class_uid = 4001; class_name = "Network Activity"
           category_uid = 4; category_name = "Network Activity"
           activity_id = 1; activity_name = "Open"
-          src_host = downcase(to_string(get(kv, ["SourceHostname"]) ?? null) ?? "")
+          src_host = downcase(kv_source_hostname)
           if src_host == "-" { src_host = "" }
-          dst_host = downcase(to_string(get(kv, ["DestinationHostname"]) ?? null) ?? "")
+          dst_host = downcase(kv_destination_hostname)
           if dst_host == "-" { dst_host = "" }
           ocsf.src_endpoint = {
-              "ip": downcase(to_string(get(kv, ["SourceIp"]) ?? null) ?? ""),
-              "port": to_int(get(kv, ["SourcePort"]) ?? null) ?? 0,
+              "ip": downcase(kv_source_ip),
+              "port": to_int(kv_source_port) ?? 0,
               "hostname": src_host
           }
           ocsf.dst_endpoint = {
-              "ip": downcase(to_string(get(kv, ["DestinationIp"]) ?? null) ?? ""),
-              "port": to_int(get(kv, ["DestinationPort"]) ?? null) ?? 0,
+              "ip": downcase(kv_destination_ip),
+              "port": to_int(kv_destination_port) ?? 0,
               "hostname": dst_host
           }
           # Initiated=true means this host opened the connection -> Outbound.
-          initiated = downcase(to_string(get(kv, ["Initiated"]) ?? null) ?? "")
+          initiated = downcase(kv_initiated)
           direction_id = 0
           if initiated == "true" { direction_id = 2 }
-          if initiated == "false" { direction_id = 1 }
+          else if initiated == "false" { direction_id = 1 }
           conn = { "direction_id": direction_id }
-          proto = downcase(to_string(get(kv, ["Protocol"]) ?? null) ?? "")
+          proto = downcase(kv_protocol)
           # protocol_num is an IANA number; only emit it when known.
           if proto == "tcp" { conn.protocol_num = 6 }
-          if proto == "udp" { conn.protocol_num = 17 }
+          else if proto == "udp" { conn.protocol_num = 17 }
           ocsf.connection_info = conn
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = device
           ocsf.unmapped = {
-              "source_is_ipv6": to_string(get(kv, ["SourceIsIpv6"]) ?? null) ?? "",
-              "destination_is_ipv6": to_string(get(kv, ["DestinationIsIpv6"]) ?? null) ?? "",
-              "source_port_name": to_string(get(kv, ["SourcePortName"]) ?? null) ?? "",
-              "destination_port_name": to_string(get(kv, ["DestinationPortName"]) ?? null) ?? ""
+              "source_is_ipv6": kv_source_is_ipv6,
+              "destination_is_ipv6": kv_destination_is_ipv6,
+              "source_port_name": kv_source_port_name,
+              "destination_port_name": kv_destination_port_name
           }
       } else if eid == 4 || eid == 16 {
           # Sysmon service state / config change -> Application Lifecycle 6002.
           # This is the sensor itself starting, stopping or reconfiguring.
           class_uid = 6002; class_name = "Application Lifecycle"
           category_uid = 6; category_name = "Application Activity"
-          state = downcase(to_string(get(kv, ["State"]) ?? null) ?? "")
+          state = downcase(kv_state)
           if eid == 16 {
               activity_id = 8; activity_name = "Update"
           } else if state == "started" {
@@ -305,15 +369,15 @@ parser_vrl: |
           # 6002 constrains on one of [app, application]; the application whose
           # lifecycle this is, is the Sysmon sensor itself.
           app = { "name": "Sysmon for Linux", "vendor_name": "Microsoft" }
-          app_version = to_string(get(kv, ["Version"]) ?? null) ?? ""
+          app_version = kv_version
           if app_version != "" { app.version = app_version }
           ocsf.app = app
           ocsf.device = device
           ocsf.unmapped = {
-              "sysmon_state": to_string(get(kv, ["State"]) ?? null) ?? "",
-              "sysmon_schema_version": to_string(get(kv, ["SchemaVersion"]) ?? null) ?? "",
-              "configuration": to_string(get(kv, ["Configuration"]) ?? null) ?? "",
-              "configuration_file_hash": to_string(get(kv, ["ConfigurationFileHash"]) ?? null) ?? ""
+              "sysmon_state": kv_state,
+              "sysmon_schema_version": kv_schema_version,
+              "configuration": kv_configuration,
+              "configuration_file_hash": kv_configuration_file_hash
           }
       } else if eid == 2 || eid == 11 || eid == 23 || eid == 26 {
           # File System Activity 1001 family.
@@ -325,18 +389,31 @@ parser_vrl: |
           } else {
               activity_id = 4; activity_name = "Delete"
           }
+          tf = kv_target_filename
+          if tf == "-" { tf = "" }
+          file_name = ""
+          if tf != "" {
+              fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
+              if fnmerr == null { file_name = string(fnm.b) ?? "" }
+          }
+          target_file = { "name": file_name, "path": tf, "type_id": 1 }
+          if length(hashes) > 0 { target_file.hashes = hashes }
           ocsf.file = target_file
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = device
           ocsf.unmapped = {
-              "creation_utc_time": to_string(get(kv, ["CreationUtcTime"]) ?? null) ?? "",
-              "previous_creation_utc_time": to_string(get(kv, ["PreviousCreationUtcTime"]) ?? null) ?? "",
+              "creation_utc_time": kv_creation_utc_time,
+              "previous_creation_utc_time": kv_previous_creation_utc_time,
               "hashes_raw": hs,
-              "is_executable": to_string(get(kv, ["IsExecutable"]) ?? null) ?? ""
+              "is_executable": kv_is_executable
           }
       } else {
           # EventID Linux Sysmon does not (yet) emit -> Process Activity / Other.
           ocsf.process = subject_process
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = device
       }

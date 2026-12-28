@@ -17,9 +17,9 @@
 //! shipped worker, so a debug run measures nothing useful.
 //!   cargo test --release -p nanosiem-api --test deploy_gate_largest_parsers -- --nocapture
 
-use nanosiem_core::log_sources::run_ocsf_samples;
-use nanosiem_core::parser_repository::parse_parser_yaml;
-use nanosiem_core::parsers::{
+use nanosiem_parsers::log_sources::run_ocsf_samples;
+use nanosiem_parsers::parser_repository::parse_parser_yaml;
+use nanosiem_parsers::parsers::{
     test_sandbox::{
         register_worker_executable, Budget, DEPLOY_GATE_COMPILE_CPU_SECONDS,
         DEPLOY_GATE_WALL_SECONDS,

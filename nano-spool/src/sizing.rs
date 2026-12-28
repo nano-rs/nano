@@ -11,8 +11,12 @@
 //!   hierarchical cgroup v2 (`cpu.max`), cgroup v1 (`cpu.cfs_quota_us` / `cpu.cfs_period_us`),
 //!   and `cpuset.cpus.effective` / `cpuset.cpus`.
 //! - Budgets ALL THREE independent DuckDB concurrency gates (`Interactive` + `Priority0` +
-//!   `HeavyLongHaul`) jointly inside `<= 60%` of container RAM so simultaneous peak load across
-//!   every gate still leaves `>= 40%` for Rust/Arrow/jemalloc/range cache/segment readers.
+//!   `HeavyLongHaul`) jointly inside `<= 60%` of container RAM AND enforces a unified whole-process
+//!   budget across DuckDB arenas + Gear-2 result buffers + reader/filter caches + Continuous
+//!   Behavior Ledger + process-wide Gear-1 aggregation pool (`<= 72%` of container RAM for
+//!   `>= 1 GiB` containers, leaving `>= 28%` headroom for binary RSS, allocator fragmentation,
+//!   Tokio runtime, PG/Valkey pools, RAM range cache, and Tier-0 signal drain buffers; `<= 60%`
+//!   for sub-1 GiB containers; NAN-6194).
 //! - Any environment variable that is unset, empty, or set to `"auto"` (case-insensitive)
 //!   resolves automatically; explicit operator overrides are always respected verbatim.
 
@@ -23,6 +27,15 @@ const MIB: u64 = nano_budget::MIB;
 const MIN_EFFECTIVE_MEMORY_MIB: u64 = nano_budget::MIN_EFFECTIVE_MEMORY_MIB;
 /// Priority 0 DuckDB gate caps at `min(max_concurrent_duckdb, 4)` by default (`lanes.rs`).
 const DEFAULT_PRIORITY0_DUCKDB_CAP: usize = 4;
+/// Whole-process auto-sizing budget ceiling for `>= 1 GiB` containers (`72%` of container RAM,
+/// leaving `>= 28%` headroom for binary RSS, allocator fragmentation, Tokio runtime, PG/Valkey
+/// pools, RAM range cache, and Tier-0 signal drain buffers; NAN-6194).
+const WHOLE_PROCESS_BUDGET_PCT: u64 = 72;
+/// Tighter whole-process auto-sizing budget ceiling for sub-1 GiB (`256..1023 MiB`) containers
+/// (`60%` of container RAM; P2-10).
+const SUB_GIB_WHOLE_PROCESS_BUDGET_PCT: u64 = 60;
+/// Joint DuckDB buffer-pool ceiling across Interactive + Priority-0 + HeavyLongHaul (`60%` RAM).
+const JOINT_DUCKDB_BUDGET_PCT: u64 = 60;
 
 /// Detected effective hardware envelope for the current process / container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,14 +95,59 @@ pub struct AutoSizedOcsfConfig {
     /// Cgroup-scaled: `32 MiB` on `<= 2 GiB`, `64 MiB` on `4 GiB`, `128 MiB` on `8 GiB`, `256 MiB` on `>= 16 GiB`.
     pub gear2_max_result_bytes: usize,
     /// Per-query Gear-1 pure-Rust grouped aggregation heap-byte cap (`NANO_GEAR1_AGG_MAX_HEAP_BYTES`,
-    /// default `clamp(ram / 64, 64 MiB, 512 MiB)`).
+    /// default `min(clamp(ram / 64, 64 MiB, 512 MiB), gear1_agg_global_max_heap_bytes)`).
     pub gear1_agg_max_heap_bytes: usize,
     /// Process-wide Gear-1 pure-Rust aggregation heap-byte pool cap across all concurrent queries
-    /// (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, default `clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11).
+    /// (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, default `clamp(ram / 8, 32 MiB, 4 GiB)`, R3-11 / NAN-6194).
     pub gear1_agg_global_max_heap_bytes: usize,
     /// Cgroup-scaled memory, route-HLL, reducer, and disk budget for the Continuous Behavior Ledger
     /// (`NANO_BEHAVIOR_LEDGER_MAX_RAM_BYTES`, `NANO_BEHAVIOR_LEDGER_MAX_DISK_BYTES`).
     pub behavior_ledger_budget: nano_budget::BehaviorLedgerBudget,
+    /// Cgroup-scaled byte & concurrency budget for Phase 1e / local `.bhd` (`OCSFBHD1`) micro-batch
+    /// downloading, decoding, and folding (`NANO_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES`,
+    /// `NANO_BEHAVIOR_DELTA_FOLD_DECODED_BYTES`; `NAN-6246`), accounted inside
+    /// [`Self::worst_case_total_budgeted_mib()`].
+    pub behavior_delta_fold_budget: nano_budget::BehaviorDeltaFoldBudget,
+    /// Global byte ceiling for the live ingest `SourceShapeCatalog` (`NANO_SHAPE_CATALOG_MAX_BYTES`;
+    /// `NAN-6207`), accounted inside [`Self::worst_case_total_budgeted_mib()`].
+    pub shape_catalog_max_bytes: usize,
+    /// Search-side mirrored in-memory hot-tail cap (`NANO_HOT_TAIL_SEARCH_MAX_BYTES`; `0` when
+    /// `NANO_HOT_TAIL_ENABLED=false`), accounted inside [`Self::worst_case_total_budgeted_mib()`]
+    /// (`NAN-6224`, Fable P2-2).
+    pub hot_tail_search_max_bytes: usize,
+    /// Ingest-side bounded in-memory hot-tail ring cap (`NANO_HOT_TAIL_MAX_BYTES`; `0` when
+    /// `NANO_HOT_TAIL_ENABLED=false`), accounted jointly with `hot_tail_search_max_bytes` inside
+    /// [`Self::worst_case_total_budgeted_mib()`] (`NAN-6247`).
+    pub hot_tail_ingest_max_bytes: usize,
+    /// Process-wide ceiling for thread-local reusable `ZSTD_CCtx` / `ZSTD_DCtx` contexts in
+    /// `storage::zstd_pool` (`clamp(ram / 128, 4 MiB, 256 MiB)`), accounted inside
+    /// [`Self::worst_case_total_budgeted_mib()`] (`NAN-6232`, Fable P2-1).
+    pub zstd_pool_max_bytes: usize,
+    /// Worst-case RAM ceiling for the cross-batch sharded IPinfo lookup cache (`~304 B/entry`),
+    /// accounted inside [`Self::worst_case_total_budgeted_mib()`] (`NAN-6234`, Fable P1-1).
+    pub ipinfo_cache_max_bytes: usize,
+    /// Worst-case combined RAM ceiling across BOTH sharded prevalence lookup caches (hot RAM
+    /// accelerator + `.prev` disk lookup cache, `~88 B/entry` each) plus the `BinaryFuse8` RAM
+    /// negative pre-filter, accounted inside [`Self::worst_case_total_budgeted_mib()`] (`NAN-6234`).
+    pub prevalence_lookup_cache_max_bytes: usize,
+    /// Upper per-bucket row ceiling for adaptive live ingest flushing (`65_536` / `131_072` / `262_144`).
+    pub ingest_max_adaptive_flush_rows: usize,
+    /// Effective upper periodic flush interval ceiling (seconds) for adaptive live ingest flushing:
+    /// `15s` when Hot Tail is disabled; cgroup-RAM-scaled `15..=60s` bounded by Hot Tail
+    /// `grace_secs` when `NANO_HOT_TAIL_ENABLED=true` (`NAN-6247`).
+    pub ingest_hot_tail_max_adaptive_flush_secs: u64,
+    /// Cgroup-scaled Multi-VM compactor uncompressed raw-wire byte cap per merge batch
+    /// (`32 MiB..=768 MiB`, `NAN-6247`).
+    pub compactor_max_batch_raw_bytes: u64,
+    /// Cgroup-scaled Multi-VM compactor compressed wire-byte cap per merge batch (`16 MiB..=192 MiB`).
+    pub compactor_max_batch_wire_bytes: u64,
+    /// Cgroup-scaled Multi-VM compactor row cap per merge batch (`131_072` / `262_144` / `524_288`).
+    pub compactor_max_batch_rows: usize,
+    /// Cgroup-scaled L1->L2 compaction segment threshold (`4` on `<= 8 GiB`, `8` on `> 8 GiB`).
+    pub compactor_l2_compact_threshold: usize,
+    /// Cgroup-scaled per-active-worker decoded wire-byte ceiling for Multi-VM compaction
+    /// (`NAN-6247`).
+    pub compactor_max_decoded_wire_bytes: u64,
 }
 
 impl AutoSizedOcsfConfig {
@@ -146,17 +204,27 @@ impl AutoSizedOcsfConfig {
 
     /// Worst-case total explicitly budgeted memory MiB: DuckDB arenas + Gear-2 result buffers +
     /// bounded `SegmentReader` cache + sharded `StripeFilters` cache + global `RawTokenFilterCache`
-    /// + Continuous Behavior Ledger RAM budget.
+    /// + Continuous Behavior Ledger RAM budget + process-wide Gear-1 aggregation heap pool
+    /// (NAN-6194).
     pub fn worst_case_total_budgeted_mib(&self) -> u64 {
-        let reader_mib = (self.reader_cache_max_bytes as u64).div_ceil(MIB);
-        let filter_mib = (self.stripe_filter_cache_bytes as u64).div_ceil(MIB);
-        let raw_token_filter_mib = (self.raw_token_filter_cache_bytes as u64).div_ceil(MIB);
-        let behavior_ledger_mib = (self.behavior_ledger_budget.total_ram_bytes as u64).div_ceil(MIB);
+        let hot_tail_effective_bytes = self
+            .hot_tail_search_max_bytes
+            .max(self.hot_tail_ingest_max_bytes);
+        let fixed_mib = fixed_subsystem_budget_mib(
+            self.reader_cache_max_bytes,
+            self.stripe_filter_cache_bytes,
+            self.raw_token_filter_cache_bytes,
+            self.behavior_ledger_budget.total_ram_bytes,
+            self.behavior_delta_fold_budget.total_working_ram_bytes(),
+            self.gear1_agg_global_max_heap_bytes,
+            self.shape_catalog_max_bytes,
+            hot_tail_effective_bytes,
+            self.zstd_pool_max_bytes,
+            self.ipinfo_cache_max_bytes,
+            self.prevalence_lookup_cache_max_bytes,
+        );
         self.worst_case_combined_duckdb_and_result_mib()
-            .saturating_add(reader_mib)
-            .saturating_add(filter_mib)
-            .saturating_add(raw_token_filter_mib)
-            .saturating_add(behavior_ledger_mib)
+            .saturating_add(fixed_mib)
     }
 }
 
@@ -301,11 +369,65 @@ pub fn effective_container_memory_mib() -> u64 {
     detected_container_resources().memory_mib()
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fixed_subsystem_budget_mib(
+    reader_cache_max_bytes: usize,
+    stripe_filter_cache_bytes: usize,
+    raw_token_filter_cache_bytes: usize,
+    behavior_ledger_ram_bytes: usize,
+    behavior_delta_fold_ram_bytes: usize,
+    gear1_agg_global_max_heap_bytes: usize,
+    shape_catalog_max_bytes: usize,
+    hot_tail_search_max_bytes: usize,
+    zstd_pool_max_bytes: usize,
+    ipinfo_cache_max_bytes: usize,
+    prevalence_lookup_cache_max_bytes: usize,
+) -> u64 {
+    (reader_cache_max_bytes as u64)
+        .div_ceil(MIB)
+        .saturating_add((stripe_filter_cache_bytes as u64).div_ceil(MIB))
+        .saturating_add((raw_token_filter_cache_bytes as u64).div_ceil(MIB))
+        .saturating_add((behavior_ledger_ram_bytes as u64).div_ceil(MIB))
+        .saturating_add((behavior_delta_fold_ram_bytes as u64).div_ceil(MIB))
+        .saturating_add((gear1_agg_global_max_heap_bytes as u64).div_ceil(MIB))
+        .saturating_add((shape_catalog_max_bytes as u64).div_ceil(MIB))
+        .saturating_add((hot_tail_search_max_bytes as u64).div_ceil(MIB))
+        .saturating_add((zstd_pool_max_bytes as u64).div_ceil(MIB))
+        .saturating_add((ipinfo_cache_max_bytes as u64).div_ceil(MIB))
+        .saturating_add((prevalence_lookup_cache_max_bytes as u64).div_ceil(MIB))
+}
+
+#[inline]
+fn auto_shape_catalog_max_bytes(mem_mib: u64) -> usize {
+    let mib = if mem_mib < 1_024 {
+        2
+    } else if mem_mib <= 2_560 {
+        8
+    } else if mem_mib <= 5_120 {
+        16
+    } else {
+        32
+    };
+    (mib as usize).saturating_mul(MIB as usize)
+}
+
+#[inline]
+fn whole_process_budget_cap_mib(mem_mib: u64) -> u64 {
+    let pct = if mem_mib < 1_024 {
+        SUB_GIB_WHOLE_PROCESS_BUDGET_PCT
+    } else {
+        WHOLE_PROCESS_BUDGET_PCT
+    };
+    mem_mib.saturating_mul(pct) / 100
+}
+
 fn auto_duckdb_memory_limit_mib(mem_mib: u64) -> u64 {
     if mem_mib < 1_024 {
-        // P2-10: Scale proportionally on sub-1 GiB containers (256..1023 MiB) so joint
-        // DuckDB + result + cache ceilings remain strictly inside the 60% container budget.
-        ((mem_mib.saturating_mul(12) / 100) / 8 * 8).clamp(16, 128)
+        // P2-10 + NAN-6194: Scale proportionally on sub-1 GiB containers (256..1023 MiB, 8% RAM
+        // in 8 MiB steps) so DuckDB + result + caches + behavior ledger + Gear-1 global pool stay
+        // strictly inside the 60% sub-GiB container budget.
+        ((mem_mib.saturating_mul(8) / 100) / 8 * 8).clamp(16, 128)
     } else if mem_mib <= 1_536 {
         128
     } else if mem_mib <= 2_560 {
@@ -341,44 +463,153 @@ fn auto_max_heavy_duckdb(mem_mib: u64, cpus: usize) -> usize {
 
 fn auto_bg_duckdb_memory_limit_mib(mem_mib: u64, max_heavy: usize) -> u64 {
     if mem_mib < 1_024 {
-        // P2-10 + L1-P1-5: Scale heavy slot proportionally on sub-1 GiB budgets (15% of RAM,
-        // 8 MiB steps) so DuckDB + result + caches + behavior ledger stay strictly <= 60% RAM.
-        return ((mem_mib.saturating_mul(15) / 100) / 8 * 8).clamp(16, 256);
+        // P2-10 + L1-P1-5 + NAN-6194: Scale heavy slot proportionally on sub-1 GiB budgets
+        // (11% of RAM, 8 MiB steps) so whole-process budgeted memory stays strictly <= 60% RAM.
+        return ((mem_mib.saturating_mul(11) / 100) / 8 * 8).clamp(16, 128);
     }
-    // Allocate 20% of container RAM TOTAL across all heavy slots (not per connection!),
-    // snapped to clean 64 MiB steps and bounded 256 MB ..= 6 GB per connection.
-    let heavy_total_mib = (mem_mib.saturating_mul(20) / 100).max(256);
-    let per_slot = (heavy_total_mib / (max_heavy.max(1) as u64)).clamp(256, 6_144);
+    // Allocate 16% of container RAM TOTAL across all heavy slots (not per connection!),
+    // snapped to clean 64 MiB steps and bounded 128 MB ..= 6 GB per connection so heavy slots
+    // leave room for Interactive + P0 + Gear-2 results + caches + Gear-1 global pool inside 72%.
+    let heavy_total_mib = (mem_mib.saturating_mul(16) / 100).max(128);
+    let per_slot = (heavy_total_mib / (max_heavy.max(1) as u64)).clamp(128, 6_144);
     let snapped = (per_slot / 64) * 64;
-    snapped.max(256)
+    snapped.max(128)
 }
 
-/// Choose the largest Interactive DuckDB concurrency `n` in `1..=cpu_cap` such that the
-/// **joint** simultaneous ceiling across Interactive (`n`), Priority 0 (`min(n, 4)`), AND
-/// HeavyLongHaul (`max_heavy * bg_mem_mib`) fits strictly inside `60%` of container RAM.
+/// Fit auto-sized `(max_heavy, per_conn_mib, bg_mib)` so that even the minimum concurrency
+/// configuration (`1` Interactive + `1` Priority-0 + `max_heavy` HeavyLongHaul) plus Gear-2
+/// result buffers and all non-DuckDB fixed auto-sized budgets (`reader_cache`, `stripe_filter`,
+/// `raw_token_filter`, `behavior_ledger`, `gear1_agg_global`) strictly fits inside both
+/// [`whole_process_budget_cap_mib`] and `60%` DuckDB-only RAM (NAN-6194).
+fn fit_auto_duckdb_slots_to_budget(
+    mem_mib: u64,
+    cpus: usize,
+    auto_fixed_mib: u64,
+    auto_result_per_slot_mib: u64,
+) -> (usize, u64, u64) {
+    let whole_cap_mib = whole_process_budget_cap_mib(mem_mib);
+    let duckdb_only_cap_mib = mem_mib.saturating_mul(JOINT_DUCKDB_BUDGET_PCT) / 100;
+    let rem_dr_mib = whole_cap_mib.saturating_sub(auto_fixed_mib);
+
+    let mut max_heavy = auto_max_heavy_duckdb(mem_mib, cpus);
+    let mut per_conn_mib = auto_duckdb_memory_limit_mib(mem_mib);
+    let mut bg_mib = auto_bg_duckdb_memory_limit_mib(mem_mib, max_heavy);
+
+    let min_duck_cap = |mh: usize| -> u64 {
+        let min_slots = 2u64.saturating_add(mh as u64);
+        let min_results = min_slots.saturating_mul(auto_result_per_slot_mib);
+        duckdb_only_cap_mib.min(rem_dr_mib.saturating_sub(min_results))
+    };
+
+    // At tier transition cliffs (e.g. 1,024 / 1,537 / 2,561 MiB), first shed excess auto heavy
+    // slots, then proportionally trim auto slot memory in clean even steps (`>= 16 MiB` so split
+    // federated executors always preserve `outer_mib + cold_mib == slot_mib`).
+    while max_heavy > 1
+        && 2u64
+            .saturating_mul(per_conn_mib)
+            .saturating_add((max_heavy as u64).saturating_mul(bg_mib))
+            > min_duck_cap(max_heavy)
+    {
+        max_heavy -= 1;
+        bg_mib = auto_bg_duckdb_memory_limit_mib(mem_mib, max_heavy);
+    }
+
+    let cap_mib = min_duck_cap(max_heavy);
+    let min_floor = MIN_SPLIT_DUCKDB_EXECUTOR_MIB * 2;
+    let cur = 2u64
+        .saturating_mul(per_conn_mib)
+        .saturating_add((max_heavy as u64).saturating_mul(bg_mib));
+    if cur > cap_mib && cur > 0 {
+        let step: u64 = if mem_mib < 1_024 { 8 } else { 16 };
+        let scaled_per = (per_conn_mib.saturating_mul(cap_mib) / cur / step) * step;
+        let mut new_per = scaled_per.clamp(min_floor, per_conn_mib.max(min_floor));
+        let rem_for_bg = cap_mib.saturating_sub(2u64.saturating_mul(new_per));
+        let scaled_bg = (rem_for_bg / (max_heavy as u64) / step) * step;
+        let mut new_bg = scaled_bg.clamp(min_floor, bg_mib.max(min_floor));
+        while 2u64
+            .saturating_mul(new_per)
+            .saturating_add((max_heavy as u64).saturating_mul(new_bg))
+            > cap_mib
+            && (new_bg > min_floor || new_per > min_floor)
+        {
+            if new_bg >= new_per && new_bg > min_floor {
+                new_bg = new_bg.saturating_sub(step).max(min_floor);
+            } else if new_per > min_floor {
+                new_per = new_per.saturating_sub(step).max(min_floor);
+            } else {
+                break;
+            }
+        }
+        per_conn_mib = new_per;
+        bg_mib = new_bg;
+    }
+
+    (max_heavy, per_conn_mib, bg_mib)
+}
+
+/// Fit auto-sized background DuckDB slot memory when `NANO_OCSF_MAX_HEAVY_DUCKDB` is explicitly
+/// pinned to a count different from `fitted_max_heavy`, capping `auto_bg_duckdb_memory_limit_mib`
+/// into the remaining whole-process budget without collapsing `fitted_per_conn_mib` (NAN-6194).
+fn fit_auto_bg_for_explicit_heavy(
+    mem_mib: u64,
+    max_heavy: usize,
+    fitted_per_conn_mib: u64,
+    auto_fixed_mib: u64,
+    auto_result_per_slot_mib: u64,
+) -> u64 {
+    let raw_bg = auto_bg_duckdb_memory_limit_mib(mem_mib, max_heavy);
+    let whole_cap_mib = whole_process_budget_cap_mib(mem_mib);
+    let duckdb_only_cap_mib = mem_mib.saturating_mul(JOINT_DUCKDB_BUDGET_PCT) / 100;
+    let rem_dr_mib = whole_cap_mib.saturating_sub(auto_fixed_mib);
+    let min_slots = 2u64.saturating_add(max_heavy as u64);
+    let min_results = min_slots.saturating_mul(auto_result_per_slot_mib);
+    let min_duck_cap = duckdb_only_cap_mib.min(rem_dr_mib.saturating_sub(min_results));
+    let rem_for_heavy = min_duck_cap.saturating_sub(2u64.saturating_mul(fitted_per_conn_mib));
+    let min_floor = MIN_SPLIT_DUCKDB_EXECUTOR_MIB * 2;
+    let step: u64 = if mem_mib < 1_024 { 8 } else { 16 };
+    let capped_per_heavy = (rem_for_heavy / (max_heavy.max(1) as u64) / step) * step;
+    raw_bg.min(capped_per_heavy).max(min_floor)
+}
+
+/// Choose the largest Interactive DuckDB concurrency `n` in `1..=cpu_cap` such that:
+/// 1. The joint DuckDB buffer-pool ceiling across Interactive (`n`), Priority 0 (`min(n, 4)`),
+///    AND HeavyLongHaul (`max_heavy * bg_mem_mib`) fits strictly inside `60%` of container RAM.
+/// 2. The whole-process budgeted total — DuckDB arenas + Gear-2 result buffers across all active
+///    slots + `fixed_overhead_mib` (`reader_cache`, `stripe_filter`, `raw_token_filter`,
+///    `behavior_ledger`, `gear1_agg_global`) — fits strictly inside [`whole_process_budget_cap_mib`]
+///    (`<= 72%` for `>= 1 GiB`, `<= 60%` for `< 1 GiB`; NAN-6194).
 fn auto_max_concurrent_duckdb(
     mem_mib: u64,
     cpus: usize,
     per_conn_mem_mib: u64,
     max_heavy: usize,
     bg_mem_mib: u64,
+    result_per_slot_mib: u64,
+    fixed_overhead_mib: u64,
 ) -> usize {
     if mem_mib < 1_024 {
-        // P2-10: Sub-1 GiB containers keep 1 interactive + 1 P0 + 1 heavy slot so combined
-        // DuckDB + result + cache ceilings stay strictly <= 60% regardless of host CPU count.
+        // P2-10: Sub-1 GiB containers keep 1 interactive + 1 P0 + 1 heavy slot so whole-process
+        // budgeted memory stays strictly <= 60% regardless of host CPU count.
         return 1;
     }
-    let joint_budget_mib = mem_mib.saturating_mul(60) / 100;
-    let heavy_reserved_mib = (max_heavy as u64).saturating_mul(bg_mem_mib);
-    let int_p0_budget_mib = joint_budget_mib.saturating_sub(heavy_reserved_mib);
-    let per_slot = per_conn_mem_mib.max(16);
+    let duckdb_budget_mib = mem_mib.saturating_mul(JOINT_DUCKDB_BUDGET_PCT) / 100;
+    let whole_budget_mib = whole_process_budget_cap_mib(mem_mib);
+    let heavy_duckdb_mib = (max_heavy as u64).saturating_mul(bg_mem_mib);
+    let per_slot = per_conn_mem_mib.max(MIN_SPLIT_DUCKDB_EXECUTOR_MIB * 2);
     let cpu_cap = cpus.clamp(1, 16);
 
     let mut best = 1usize;
     for n in 1..=cpu_cap {
         let p0 = n.min(DEFAULT_PRIORITY0_DUCKDB_CAP);
-        let total_int_p0 = ((n + p0) as u64).saturating_mul(per_slot);
-        if total_int_p0 <= int_p0_budget_mib {
+        let int_p0_slots = (n + p0) as u64;
+        let total_duckdb_mib = int_p0_slots
+            .saturating_mul(per_slot)
+            .saturating_add(heavy_duckdb_mib);
+        let total_slots = int_p0_slots.saturating_add(max_heavy as u64);
+        let total_budgeted_mib = total_duckdb_mib
+            .saturating_add(total_slots.saturating_mul(result_per_slot_mib))
+            .saturating_add(fixed_overhead_mib);
+        if total_duckdb_mib <= duckdb_budget_mib && total_budgeted_mib <= whole_budget_mib {
             best = n;
         } else {
             break;
@@ -651,11 +882,11 @@ pub fn resolved_parquet_export_memory_limit() -> String {
 }
 
 /// Environment variable overriding the per-query Gear-1 aggregation heap-byte cap
-/// (`NANO_GEAR1_AGG_MAX_HEAP_BYTES`, default `clamp(ram / 64, 64 MiB, 512 MiB)`).
+/// (`NANO_GEAR1_AGG_MAX_HEAP_BYTES`, default `min(clamp(ram / 64, 64 MiB, 512 MiB), global)`).
 pub const GEAR1_AGG_MAX_HEAP_BYTES_ENV: &str = "NANO_GEAR1_AGG_MAX_HEAP_BYTES";
 /// Environment variable overriding the process-wide Gear-1 aggregation heap-byte pool cap across
 /// all concurrent queries (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, default
-/// `clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11).
+/// `clamp(ram / 8, 32 MiB, 4 GiB)`, R3-11 / NAN-6194).
 pub const GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV: &str = "NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES";
 /// Minimum accepted explicit Gear-1 aggregation heap cap (`1 MiB`).
 pub const MIN_GEAR1_AGG_HEAP_BYTES: usize = 1024 * 1024;
@@ -669,7 +900,7 @@ pub const MAX_GEAR1_AGG_GLOBAL_HEAP_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// - Explicit `NANO_GEAR1_AGG_MAX_HEAP_BYTES` (human size like `"128MB"` or raw bytes, clamped
 ///   `1 MiB..=4 GiB`), ignoring empty / `"auto"`.
 /// - Otherwise [`nano_budget::RuntimeResourceBudget::gear1_agg_heap_budget_bytes`]
-///   (`clamp(ram / 64, 64 MiB, 512 MiB)`).
+///   (`min(clamp(ram / 64, 64 MiB, 512 MiB), gear1_agg_global_heap_budget_bytes())`).
 fn resolve_gear1_agg_max_heap_bytes_raw<F>(
     budget: &nano_budget::RuntimeResourceBudget,
     lookup: &F,
@@ -687,7 +918,7 @@ where
 /// - Explicit `NANO_GEAR1_AGG_MAX_HEAP_BYTES` (human size like `"128MB"` or raw bytes, clamped
 ///   `1 MiB..=4 GiB`), ignoring empty / `"auto"`.
 /// - Otherwise [`nano_budget::RuntimeResourceBudget::gear1_agg_heap_budget_bytes`]
-///   (`clamp(ram / 64, 64 MiB, 512 MiB)`).
+///   (`min(clamp(ram / 64, 64 MiB, 512 MiB), gear1_agg_global_heap_budget_bytes())`).
 /// - Clamped to `<= resolve_gear1_agg_global_max_heap_bytes(budget, &lookup)` with a warning if an
 ///   operator configured the per-query cap above the global pool (`P3-7`).
 pub fn resolve_gear1_agg_max_heap_bytes<F>(
@@ -711,11 +942,11 @@ where
 }
 
 /// Resolve the process-wide Gear-1 aggregation heap-byte pool cap across all concurrent queries
-/// from `budget` and environment (R3-11):
+/// from `budget` and environment (R3-11 / NAN-6194):
 /// - Explicit `NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES` (human size like `"4GB"` or raw bytes,
 ///   clamped `1 MiB..=64 GiB`), ignoring empty / `"auto"`.
 /// - Otherwise [`nano_budget::RuntimeResourceBudget::gear1_agg_global_heap_budget_bytes`]
-///   (`clamp(ram / 4, 256 MiB, 8 GiB)`).
+///   (`clamp(ram / 8, 32 MiB, 4 GiB)`).
 pub fn resolve_gear1_agg_global_max_heap_bytes<F>(
     budget: &nano_budget::RuntimeResourceBudget,
     lookup: F,
@@ -819,6 +1050,73 @@ pub fn resolved_behavior_ledger_budget() -> nano_budget::BehaviorLedgerBudget {
     })
 }
 
+/// Optional explicit compressed micro-batch byte cap override for Phase 1e / local `.bhd` folding
+/// (`NANO_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES`, clamped safely inside container RAM; `NAN-6246`).
+pub const BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES_ENV: &str =
+    "NANO_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES";
+/// Optional explicit decoded heap-byte cap override for Phase 1e / local `.bhd` folding
+/// (`NANO_BEHAVIOR_DELTA_FOLD_DECODED_BYTES`, clamped safely inside container RAM; `NAN-6246`).
+pub const BEHAVIOR_DELTA_FOLD_DECODED_BYTES_ENV: &str = "NANO_BEHAVIOR_DELTA_FOLD_DECODED_BYTES";
+
+const MIN_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES: usize = 256 * 1024;
+const MAX_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+const MIN_BEHAVIOR_DELTA_FOLD_DECODED_BYTES: usize = 1024 * 1024;
+const MAX_BEHAVIOR_DELTA_FOLD_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Resolve the [`nano_budget::BehaviorDeltaFoldBudget`] from `budget` and environment overrides,
+/// clamping overrides safely inside container RAM bounds so explicit env vars can never OOM
+/// (`< 1 GiB`: `<= 2× auto`; `>= 1 GiB`: `compressed <= clamp(ram / 64, 1 MiB, 128 MiB)`,
+/// `decoded <= clamp(ram / 16, 16 MiB, 1 GiB)`).
+pub fn resolve_behavior_delta_fold_budget<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup: F,
+) -> nano_budget::BehaviorDeltaFoldBudget
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let base = budget.behavior_delta_fold_budget();
+    let (compressed_ceiling, decoded_ceiling) = if budget.effective_memory_bytes < nano_budget::GIB {
+        (
+            base.max_compressed_bytes
+                .saturating_mul(2)
+                .clamp(MIB as usize, MAX_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES),
+            base.max_decoded_bytes
+                .saturating_mul(2)
+                .clamp(4 * MIB as usize, MAX_BEHAVIOR_DELTA_FOLD_DECODED_BYTES),
+        )
+    } else {
+        (
+            usize::try_from(budget.effective_memory_bytes / 64)
+                .unwrap_or(MAX_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES)
+                .clamp(MIB as usize, MAX_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES),
+            usize::try_from(budget.effective_memory_bytes / 16)
+                .unwrap_or(MAX_BEHAVIOR_DELTA_FOLD_DECODED_BYTES)
+                .clamp(16 * MIB as usize, MAX_BEHAVIOR_DELTA_FOLD_DECODED_BYTES),
+        )
+    };
+    let max_compressed_bytes = lookup_non_auto(&lookup, BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES_ENV)
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.clamp(MIN_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES, compressed_ceiling))
+        .unwrap_or(base.max_compressed_bytes);
+    let max_decoded_bytes = lookup_non_auto(&lookup, BEHAVIOR_DELTA_FOLD_DECODED_BYTES_ENV)
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.clamp(MIN_BEHAVIOR_DELTA_FOLD_DECODED_BYTES, decoded_ceiling))
+        .unwrap_or(base.max_decoded_bytes);
+    nano_budget::BehaviorDeltaFoldBudget {
+        max_compressed_bytes,
+        max_decoded_bytes,
+        max_files_per_batch: base.max_files_per_batch,
+        io_concurrency: base.io_concurrency,
+    }
+}
+
+/// Resolve the current process's cgroup-scaled [`nano_budget::BehaviorDeltaFoldBudget`].
+pub fn resolved_behavior_delta_fold_budget() -> nano_budget::BehaviorDeltaFoldBudget {
+    resolve_behavior_delta_fold_budget(nano_budget::RuntimeResourceBudget::detect(), |k| {
+        std::env::var(k).ok()
+    })
+}
+
 fn lookup_non_auto<F>(lookup: &F, key: &str) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
@@ -840,7 +1138,10 @@ where
 /// Resolve every `nano/spool` + DuckDB sizing parameter from `profile` and environment lookup `lookup`.
 ///
 /// Any variable that is unset, empty, or `"auto"` computes automatically from `profile` within
-/// the joint `<= 60%` multi-gate DuckDB memory budget; explicit values are honored verbatim.
+/// BOTH the joint `<= 60%` multi-gate DuckDB memory budget AND the unified whole-process budget
+/// (`<= 72%` of container RAM for `>= 1 GiB`, `<= 60%` for `< 1 GiB`, jointly accounting for
+/// DuckDB arenas + Gear-2 result buffers + reader/filter caches + Continuous Behavior Ledger +
+/// process-wide Gear-1 aggregation pool; NAN-6194). Explicit operator values are honored verbatim.
 pub fn resolve_auto_sized_config<F>(
     profile: ContainerResourceProfile,
     lookup: F,
@@ -850,35 +1151,192 @@ where
 {
     let mem_mib = profile.memory_mib();
     let cpus = profile.effective_cpus.max(1);
+    let budget = nano_budget::RuntimeResourceBudget::for_testing(profile.memory_bytes, cpus);
 
-    let max_heavy_duckdb = lookup_positive_usize(&lookup, "NANO_OCSF_MAX_HEAVY_DUCKDB")
-        .map(|n| n.clamp(1, 32))
-        .unwrap_or_else(|| auto_max_heavy_duckdb(mem_mib, cpus));
+    // 1. Resolve non-DuckDB fixed subsystem budgets and per-slot Gear-2 result cap FIRST so
+    //    DuckDB slot memory and concurrency are jointly budgeted against the whole process.
+    let auto_reader_bytes = auto_reader_cache_max_bytes(mem_mib);
+    let reader_cache_max_bytes = lookup_non_auto(&lookup, "NANO_OCSF_READER_CACHE_MAX_BYTES")
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.max(64 * 1024))
+        .unwrap_or(auto_reader_bytes);
+
+    let auto_stripe_bytes = auto_stripe_filter_cache_bytes(mem_mib);
+    let stripe_filter_cache_bytes = lookup_non_auto(&lookup, "NANO_OCSF_STRIPE_FILTER_CACHE_BYTES")
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.max(64 * 1024))
+        .unwrap_or(auto_stripe_bytes);
+
+    let auto_raw_token_bytes = auto_raw_token_filter_cache_bytes(auto_stripe_bytes);
+    let raw_token_filter_cache_bytes = auto_raw_token_filter_cache_bytes(stripe_filter_cache_bytes);
+
+    let default_result_bytes = auto_gear2_max_result_bytes(mem_mib);
+    let gear2_max_result_bytes = match parse_gear2_max_result_bytes_setting(
+        lookup("NANO_OCSF_GEAR2_MAX_RESULT_BYTES").as_deref(),
+        default_result_bytes,
+    ) {
+        Ok(bytes) => bytes,
+        Err(msg) => {
+            tracing::warn!("{msg}");
+            default_result_bytes
+        }
+    };
+
+    let auto_gear1_global_bytes = budget.gear1_agg_global_heap_budget_bytes();
+    let auto_behavior_ledger_bytes = budget.behavior_ledger_budget().total_ram_bytes;
+    let auto_behavior_delta_fold_bytes = budget
+        .behavior_delta_fold_budget()
+        .total_working_ram_bytes();
+    let auto_shape_catalog_bytes = auto_shape_catalog_max_bytes(mem_mib);
+    let shape_catalog_max_bytes = lookup_non_auto(
+        &lookup,
+        crate::ingest::shape_catalog::ENV_SHAPE_CATALOG_MAX_BYTES,
+    )
+    .and_then(|s| parse_human_memory_bytes(&s))
+    .map(|b| {
+        b.clamp(
+            crate::ingest::shape_catalog::MIN_SHAPE_CATALOG_MAX_BYTES,
+            crate::ingest::shape_catalog::MAX_SHAPE_CATALOG_MAX_BYTES,
+        )
+    })
+    .unwrap_or(auto_shape_catalog_bytes);
+    let gear1_agg_max_heap_bytes = resolve_gear1_agg_max_heap_bytes(&budget, &lookup);
+    let gear1_agg_global_max_heap_bytes = resolve_gear1_agg_global_max_heap_bytes(&budget, &lookup);
+    let behavior_ledger_budget = resolve_behavior_ledger_budget(&budget, &lookup);
+    let behavior_delta_fold_budget = resolve_behavior_delta_fold_budget(&budget, &lookup);
+    // Fable P2-2: Account search-side mirrored hot-tail RAM inside the whole-process budget
+    // whenever `NANO_HOT_TAIL_ENABLED=true` (zero RAM penalty when disabled, fail-closed default).
+    let hot_tail_cfg = crate::storage::hot_tail::HotTailConfig::from_budget_and_lookup(&budget, &lookup);
+    let auto_hot_tail_search_bytes = if hot_tail_cfg.enabled {
+        budget
+            .hot_tail_search_max_bytes()
+            .max(budget.hot_tail_ingest_max_bytes())
+    } else {
+        0
+    };
+    let hot_tail_search_max_bytes = if hot_tail_cfg.enabled {
+        hot_tail_cfg.search_max_bytes
+    } else {
+        0
+    };
+    let hot_tail_ingest_max_bytes = if hot_tail_cfg.enabled {
+        hot_tail_cfg.max_ring_bytes
+    } else {
+        0
+    };
+    let hot_tail_effective_bytes = hot_tail_search_max_bytes.max(hot_tail_ingest_max_bytes);
+    let ingest_hot_tail_max_adaptive_flush_secs = if hot_tail_cfg.enabled {
+        crate::storage::adaptive_flush::resolve_hot_tail_max_flush_secs(
+            budget.ingest_hot_tail_max_adaptive_flush_secs(),
+            hot_tail_cfg.grace_secs,
+        )
+    } else {
+        crate::storage::adaptive_flush::ADAPTIVE_HIGH_FLUSH_SECS
+    };
+    let compactor_max_batch_raw_bytes = budget.compactor_max_batch_raw_bytes();
+    let compactor_active_mem = crate::storage::catalog::compaction_active_mem_permits(
+        budget.distributed_compactor_workers(),
+    );
+    let compactor_max_decoded_wire_bytes =
+        crate::storage::catalog::resolve_compaction_max_decoded_wire_bytes(
+            compactor_max_batch_raw_bytes,
+            compactor_active_mem,
+            profile.memory_bytes,
+        );
+    let zstd_pool_max_bytes =
+        crate::storage::zstd_pool::process_retained_budget_bytes_for_mem_mib(mem_mib);
+    let ipinfo_cache_max_bytes = crate::ingest::enrich::ipinfo_cache_budget_bytes(
+        &budget,
+        lookup(crate::ingest::enrich::IPINFO_CACHE_MAX_ENTRIES_ENV).as_deref(),
+    );
+    let prevalence_lookup_cache_max_bytes = crate::types::prevalence_lookup_cache_budget_bytes(
+        &budget,
+        lookup(crate::types::PREVALENCE_LOOKUP_CACHE_MAX_ENTRIES_ENV).as_deref(),
+    );
+
+    // Pure auto fixed overhead (used to fit auto DuckDB slot defaults without letting an
+    // unrelated explicit cache override collapse auto DuckDB slots to the 16 MiB floor).
+    // Small container-RAM-clamped enrichment caches (<= 1% RAM each) use their clamped resolved
+    // sizes so adversarial cache overrides stay strictly inside the 72% OOM cap on 2 GiB boxes,
+    // while `behavior_delta_fold_budget` uses its auto baseline here (consistent with
+    // `behavior_ledger_budget` and `gear1_agg_global`) and its resolved size in `resolved_fixed_mib`.
+    let auto_fixed_mib = fixed_subsystem_budget_mib(
+        auto_reader_bytes,
+        auto_stripe_bytes,
+        auto_raw_token_bytes,
+        auto_behavior_ledger_bytes,
+        auto_behavior_delta_fold_bytes,
+        auto_gear1_global_bytes,
+        auto_shape_catalog_bytes,
+        auto_hot_tail_search_bytes,
+        zstd_pool_max_bytes,
+        ipinfo_cache_max_bytes,
+        prevalence_lookup_cache_max_bytes,
+    );
+    let auto_result_per_slot_mib = (default_result_bytes as u64).div_ceil(MIB);
+
+    // Actual resolved fixed overhead (used by auto_max_concurrent_duckdb so concurrency always
+    // adapts cleanly to both auto and explicit subsystem budgets).
+    let resolved_fixed_mib = fixed_subsystem_budget_mib(
+        reader_cache_max_bytes,
+        stripe_filter_cache_bytes,
+        raw_token_filter_cache_bytes,
+        behavior_ledger_budget.total_ram_bytes,
+        behavior_delta_fold_budget.total_working_ram_bytes(),
+        gear1_agg_global_max_heap_bytes,
+        shape_catalog_max_bytes,
+        hot_tail_effective_bytes,
+        zstd_pool_max_bytes,
+        ipinfo_cache_max_bytes,
+        prevalence_lookup_cache_max_bytes,
+    );
+    // `gear2_max_result_bytes == 0` disables the result cap (unlimited, NOT zero memory);
+    // keep budgeting `auto_result_per_slot_mib` per slot so disabling the cap never inflates
+    // auto DuckDB concurrency above the safe whole-process ceiling.
+    let resolved_result_per_slot_mib = if gear2_max_result_bytes == 0 {
+        auto_result_per_slot_mib
+    } else {
+        (gear2_max_result_bytes as u64).div_ceil(MIB)
+    };
+
+    // 2. Fit auto DuckDB slot targets into the remaining whole-process budget, honoring every
+    //    explicit operator override verbatim.
+    let (fitted_max_heavy, fitted_per_conn_mib, fitted_bg_mib) =
+        fit_auto_duckdb_slots_to_budget(mem_mib, cpus, auto_fixed_mib, auto_result_per_slot_mib);
+
+    let explicit_max_heavy =
+        lookup_positive_usize(&lookup, "NANO_OCSF_MAX_HEAVY_DUCKDB").map(|n| n.clamp(1, 32));
+    let max_heavy_duckdb = explicit_max_heavy.unwrap_or(fitted_max_heavy);
 
     let (duckdb_memory_limit, duckdb_memory_limit_mib) =
         match lookup_non_auto(&lookup, "NANO_OCSF_DUCKDB_MEMORY_LIMIT") {
             Some(explicit) => {
-                let parsed = parse_human_memory_mib(&explicit)
-                    .unwrap_or_else(|| auto_duckdb_memory_limit_mib(mem_mib));
+                let parsed = parse_human_memory_mib(&explicit).unwrap_or(fitted_per_conn_mib);
                 (explicit, parsed)
             }
-            None => {
-                let auto_mib = auto_duckdb_memory_limit_mib(mem_mib);
-                (format_duckdb_memory_limit(auto_mib), auto_mib)
-            }
+            None => (
+                format_duckdb_memory_limit(fitted_per_conn_mib),
+                fitted_per_conn_mib,
+            ),
         };
 
+    let auto_bg_mib = match explicit_max_heavy {
+        Some(mh) if mh != fitted_max_heavy => fit_auto_bg_for_explicit_heavy(
+            mem_mib,
+            mh,
+            fitted_per_conn_mib,
+            auto_fixed_mib,
+            auto_result_per_slot_mib,
+        ),
+        _ => fitted_bg_mib,
+    };
     let (bg_duckdb_memory_limit, bg_duckdb_memory_limit_mib) =
         match lookup_non_auto(&lookup, "NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT") {
             Some(explicit) => {
-                let parsed = parse_human_memory_mib(&explicit)
-                    .unwrap_or_else(|| auto_bg_duckdb_memory_limit_mib(mem_mib, max_heavy_duckdb));
+                let parsed = parse_human_memory_mib(&explicit).unwrap_or(auto_bg_mib);
                 (explicit, parsed)
             }
-            None => {
-                let auto_mib = auto_bg_duckdb_memory_limit_mib(mem_mib, max_heavy_duckdb);
-                (format_duckdb_memory_limit(auto_mib), auto_mib)
-            }
+            None => (format_duckdb_memory_limit(auto_bg_mib), auto_bg_mib),
         };
 
     let max_concurrent_duckdb = lookup_positive_usize(&lookup, "NANO_OCSF_MAX_CONCURRENT_DUCKDB")
@@ -890,6 +1348,8 @@ where
                 duckdb_memory_limit_mib,
                 max_heavy_duckdb,
                 bg_duckdb_memory_limit_mib,
+                resolved_result_per_slot_mib,
+                resolved_fixed_mib,
             )
         });
 
@@ -920,35 +1380,6 @@ where
             .map(|n| n.clamp(1, 1_000_000))
             .unwrap_or_else(|| auto_max_cached_segment_readers(mem_mib));
 
-    let reader_cache_max_bytes = lookup_non_auto(&lookup, "NANO_OCSF_READER_CACHE_MAX_BYTES")
-        .and_then(|s| parse_human_memory_bytes(&s))
-        .map(|b| b.max(64 * 1024))
-        .unwrap_or_else(|| auto_reader_cache_max_bytes(mem_mib));
-
-    let stripe_filter_cache_bytes = lookup_non_auto(&lookup, "NANO_OCSF_STRIPE_FILTER_CACHE_BYTES")
-        .and_then(|s| parse_human_memory_bytes(&s))
-        .map(|b| b.max(64 * 1024))
-        .unwrap_or_else(|| auto_stripe_filter_cache_bytes(mem_mib));
-
-    let raw_token_filter_cache_bytes = auto_raw_token_filter_cache_bytes(stripe_filter_cache_bytes);
-
-    let default_result_bytes = auto_gear2_max_result_bytes(mem_mib);
-    let gear2_max_result_bytes = match parse_gear2_max_result_bytes_setting(
-        lookup("NANO_OCSF_GEAR2_MAX_RESULT_BYTES").as_deref(),
-        default_result_bytes,
-    ) {
-        Ok(bytes) => bytes,
-        Err(msg) => {
-            tracing::warn!("{msg}");
-            default_result_bytes
-        }
-    };
-
-    let budget = nano_budget::RuntimeResourceBudget::for_testing(profile.memory_bytes, cpus);
-    let gear1_agg_max_heap_bytes = resolve_gear1_agg_max_heap_bytes(&budget, &lookup);
-    let gear1_agg_global_max_heap_bytes = resolve_gear1_agg_global_max_heap_bytes(&budget, &lookup);
-    let behavior_ledger_budget = resolve_behavior_ledger_budget(&budget, &lookup);
-
     AutoSizedOcsfConfig {
         profile,
         duckdb_memory_limit,
@@ -970,6 +1401,20 @@ where
         gear1_agg_max_heap_bytes,
         gear1_agg_global_max_heap_bytes,
         behavior_ledger_budget,
+        behavior_delta_fold_budget,
+        shape_catalog_max_bytes,
+        hot_tail_search_max_bytes,
+        hot_tail_ingest_max_bytes,
+        zstd_pool_max_bytes,
+        ipinfo_cache_max_bytes,
+        prevalence_lookup_cache_max_bytes,
+        ingest_max_adaptive_flush_rows: budget.ingest_max_adaptive_flush_rows(),
+        ingest_hot_tail_max_adaptive_flush_secs,
+        compactor_max_batch_raw_bytes,
+        compactor_max_batch_wire_bytes: budget.compactor_max_batch_wire_bytes(),
+        compactor_max_batch_rows: budget.compactor_max_batch_rows(),
+        compactor_l2_compact_threshold: budget.compactor_l2_compact_threshold(),
+        compactor_max_decoded_wire_bytes,
     }
 }
 
@@ -1079,6 +1524,13 @@ pub fn resolved_raw_token_filter_cache_bytes() -> usize {
 /// or `256 MiB` (`>= 16 GiB`).
 pub fn resolved_gear2_max_result_bytes() -> usize {
     resolve_current_auto_sized_config().gear2_max_result_bytes
+}
+
+/// Global `SourceShapeCatalog` memory cap (`NANO_SHAPE_CATALOG_MAX_BYTES`; `NAN-6207`),
+/// auto-scaled from container RAM (`2 MiB` sub-GiB, `8 MiB` `<= 2.5 GiB`, `16 MiB` `<= 5 GiB`,
+/// `32 MiB` `>= 6 GiB`) unless explicitly overridden (clamped `1 MiB..=256 MiB`).
+pub fn resolved_shape_catalog_max_bytes() -> usize {
+    resolve_current_auto_sized_config().shape_catalog_max_bytes
 }
 
 /// Convenience alias for [`resolved_gear2_max_result_bytes`] used when configuring/resetting
@@ -1223,8 +1675,10 @@ static AUTO_SIZING_LOGGED: OnceLock<()> = OnceLock::new();
 pub fn log_resolved_auto_sizing_once() {
     AUTO_SIZING_LOGGED.get_or_init(|| {
         let cfg = resolve_current_auto_sized_config();
+        let effective_memory_mib = cfg.profile.memory_mib();
+        let worst_case_total_budgeted_mib = cfg.worst_case_total_budgeted_mib();
         tracing::info!(
-            effective_memory_mib = cfg.profile.memory_mib(),
+            effective_memory_mib,
             memory_from_cgroup = cfg.profile.memory_from_cgroup,
             effective_cpus = cfg.profile.effective_cpus,
             cpus_from_cgroup = cfg.profile.cpus_from_cgroup,
@@ -1234,6 +1688,10 @@ pub fn log_resolved_auto_sizing_once() {
             max_heavy_duckdb = cfg.max_heavy_duckdb,
             worst_case_combined_duckdb_mib = cfg.worst_case_combined_duckdb_mib(),
             worst_case_combined_duckdb_and_result_mib = cfg.worst_case_combined_duckdb_and_result_mib(),
+            worst_case_total_budgeted_mib,
+            worst_case_total_budgeted_pct = worst_case_total_budgeted_mib
+                .saturating_mul(100)
+                / effective_memory_mib.max(1),
             duckdb_pool_max = cfg.duckdb_pool_max,
             duckdb_threads = cfg.duckdb_threads,
             bg_duckdb_threads = cfg.bg_duckdb_threads,
@@ -1247,6 +1705,22 @@ pub fn log_resolved_auto_sizing_once() {
             gear1_agg_max_heap_bytes = cfg.gear1_agg_max_heap_bytes,
             gear1_agg_global_max_heap_bytes = cfg.gear1_agg_global_max_heap_bytes,
             behavior_ledger_ram_bytes = cfg.behavior_ledger_budget.total_ram_bytes,
+            behavior_delta_fold_compressed_bytes = cfg.behavior_delta_fold_budget.max_compressed_bytes,
+            behavior_delta_fold_decoded_bytes = cfg.behavior_delta_fold_budget.max_decoded_bytes,
+            behavior_delta_fold_io_concurrency = cfg.behavior_delta_fold_budget.io_concurrency,
+            shape_catalog_max_bytes = cfg.shape_catalog_max_bytes,
+            zstd_pool_max_bytes = cfg.zstd_pool_max_bytes,
+            ipinfo_cache_max_bytes = cfg.ipinfo_cache_max_bytes,
+            prevalence_lookup_cache_max_bytes = cfg.prevalence_lookup_cache_max_bytes,
+            ingest_max_adaptive_flush_rows = cfg.ingest_max_adaptive_flush_rows,
+            ingest_hot_tail_max_adaptive_flush_secs = cfg.ingest_hot_tail_max_adaptive_flush_secs,
+            hot_tail_ingest_max_bytes = cfg.hot_tail_ingest_max_bytes,
+            hot_tail_search_max_bytes = cfg.hot_tail_search_max_bytes,
+            compactor_max_batch_raw_bytes = cfg.compactor_max_batch_raw_bytes,
+            compactor_max_batch_wire_bytes = cfg.compactor_max_batch_wire_bytes,
+            compactor_max_batch_rows = cfg.compactor_max_batch_rows,
+            compactor_l2_compact_threshold = cfg.compactor_l2_compact_threshold,
+            compactor_max_decoded_wire_bytes = cfg.compactor_max_decoded_wire_bytes,
             "nano/spool runtime hardware auto-sizing resolved"
         );
     });
@@ -1332,9 +1806,10 @@ mod tests {
                     "({gib} GiB, {cpus} vCPU): combined Interactive+P0+Heavy DuckDB = {combined} MiB > 60% budget ({max_allowed} MiB); cfg={cfg:?}"
                 );
                 assert!(
-                    cfg.worst_case_total_budgeted_mib() <= mem_mib,
-                    "({gib} GiB, {cpus} vCPU): total budgeted memory {} MiB > container RAM {mem_mib} MiB; cfg={cfg:?}",
-                    cfg.worst_case_total_budgeted_mib()
+                    cfg.worst_case_total_budgeted_mib() <= mem_mib * 72 / 100,
+                    "({gib} GiB, {cpus} vCPU): total budgeted memory {} MiB > 72% whole-process cap ({} MiB); cfg={cfg:?}",
+                    cfg.worst_case_total_budgeted_mib(),
+                    mem_mib * 72 / 100
                 );
             }
         }
@@ -1352,10 +1827,16 @@ mod tests {
                 };
                 let cfg = resolve_auto_sized_config(prof, empty);
                 let max_allowed = mem_mib * 60 / 100;
+                let max_total = mem_mib * 72 / 100;
                 let combined = cfg.worst_case_combined_duckdb_mib();
                 assert!(
                     combined <= max_allowed,
                     "installer container ({mem_mib} MiB, {cpus} vCPU): combined DuckDB = {combined} MiB > 60% ({max_allowed} MiB); cfg={cfg:?}"
+                );
+                assert!(
+                    cfg.worst_case_total_budgeted_mib() <= max_total,
+                    "installer container ({mem_mib} MiB, {cpus} vCPU): total budgeted = {} MiB > 72% ({max_total} MiB); cfg={cfg:?}",
+                    cfg.worst_case_total_budgeted_mib()
                 );
             }
         }
@@ -1365,105 +1846,154 @@ mod tests {
     fn hardware_tier_matrix_prevents_small_box_oom_and_unlocks_60_vcpu_boxes() {
         let empty = |_: &str| None;
 
-        // 1 GiB / 1 vCPU tiny pod: 1*128 + 1*128 + 1*256 = 512 MiB (50%)
+        // 1 GiB / 1 vCPU tiny pod: 1*96 + 1*96 + 1*128 = 320 MiB DuckDB + 96 res + 309 fixed (incl. 19 MiB .bhd fold + 8 MiB shape catalog + 8 MiB zstd pool + 1 MiB ipinfo + 1 MiB prevalence) = 725 MiB (70.8% <= 72%)
         let p1 = resolve_auto_sized_config(profile(1, 1), empty);
-        assert_eq!(p1.duckdb_memory_limit, "128MB");
+        assert_eq!(p1.duckdb_memory_limit, "96MB");
         assert_eq!(p1.max_concurrent_duckdb, 1);
         assert_eq!(p1.max_heavy_duckdb, 1);
-        assert_eq!(p1.bg_duckdb_memory_limit, "256MB");
+        assert_eq!(p1.bg_duckdb_memory_limit, "128MB");
         assert_eq!(p1.duckdb_threads, 1);
         assert_eq!(p1.io_pool_threads, 2);
         assert_eq!(p1.max_cached_segment_readers, 128);
         assert_eq!(p1.reader_cache_max_bytes, 48 * MIB as usize);
         assert_eq!(p1.stripe_filter_cache_bytes, 32 * MIB as usize);
+        assert_eq!(p1.shape_catalog_max_bytes, 8 * MIB as usize);
+        assert_eq!(p1.zstd_pool_max_bytes, 8 * MIB as usize);
+        assert_eq!(p1.ipinfo_cache_max_bytes, 2_048 * 304);
+        assert_eq!(p1.prevalence_lookup_cache_max_bytes, 2 * 2_048 * 88 + 150_000 * 5 / 4);
+        assert_eq!(p1.behavior_delta_fold_budget.max_compressed_bytes, 2 * MIB as usize);
+        assert_eq!(p1.behavior_delta_fold_budget.max_decoded_bytes, 16 * MIB as usize);
+        assert_eq!(p1.worst_case_total_budgeted_mib(), 725);
 
-        // 2 GiB / 2 vCPU (`nano-api`): 1*256 + 1*256 + 1*384 = 896 MiB (43.8%)
+        // 2 GiB / 2 vCPU (`nano-api`): 1*256 + 1*256 + 1*320 = 832 MiB DuckDB + 96 res + 537 fixed (incl. 38 MiB .bhd fold + 8 MiB shape catalog + 16 MiB zstd pool + 2 MiB ipinfo + 1 MiB prevalence) = 1,465 MiB (71.5% <= 72%)
         let p2 = resolve_auto_sized_config(profile(2, 2), empty);
         assert_eq!(p2.duckdb_memory_limit, "256MB");
         assert_eq!(p2.max_concurrent_duckdb, 1);
         assert_eq!(p2.max_heavy_duckdb, 1);
-        assert_eq!(p2.bg_duckdb_memory_limit, "384MB");
+        assert_eq!(p2.bg_duckdb_memory_limit, "320MB");
         assert_eq!(p2.duckdb_threads, 2);
         assert_eq!(p2.io_pool_threads, 2);
         assert_eq!(p2.max_cached_segment_readers, 256);
         assert_eq!(p2.reader_cache_max_bytes, 96 * MIB as usize);
         assert_eq!(p2.stripe_filter_cache_bytes, 48 * MIB as usize);
+        assert_eq!(p2.shape_catalog_max_bytes, 8 * MIB as usize);
+        assert_eq!(p2.zstd_pool_max_bytes, 16 * MIB as usize);
+        assert_eq!(p2.ipinfo_cache_max_bytes, 4_096 * 304);
+        assert_eq!(p2.prevalence_lookup_cache_max_bytes, 2 * 4_096 * 88 + 150_000 * 5 / 4);
+        assert_eq!(p2.behavior_delta_fold_budget.max_compressed_bytes, 4 * MIB as usize);
+        assert_eq!(p2.behavior_delta_fold_budget.max_decoded_bytes, 32 * MIB as usize);
+        assert_eq!(p2.worst_case_total_budgeted_mib(), 1_465);
 
-        // 4 GiB / 4 vCPU (`nano-jobs`): 2*384 + 2*384 + 1*768 = 2304 MiB (56.3%)
+        // 4 GiB / 4 vCPU (`nano-jobs`): 1*384 + 1*384 + 1*640 = 1,408 MiB DuckDB + 192 res + 1,029 fixed (incl. 76 MiB .bhd fold + 16 MiB shape catalog + 32 MiB zstd pool + 5 MiB ipinfo + 4 MiB prevalence) = 2,629 MiB (64.2% <= 72%)
         let p4 = resolve_auto_sized_config(profile(4, 4), empty);
         assert_eq!(p4.duckdb_memory_limit, "384MB");
-        assert_eq!(p4.max_concurrent_duckdb, 2);
+        assert_eq!(p4.max_concurrent_duckdb, 1);
         assert_eq!(p4.max_heavy_duckdb, 1);
-        assert_eq!(p4.bg_duckdb_memory_limit, "768MB");
+        assert_eq!(p4.bg_duckdb_memory_limit, "640MB");
         assert_eq!(p4.duckdb_threads, 2);
         assert_eq!(p4.query_cpu_threads, 4);
         assert_eq!(p4.io_pool_threads, 4);
         assert_eq!(p4.max_cached_segment_readers, 512);
         assert_eq!(p4.reader_cache_max_bytes, 192 * MIB as usize);
         assert_eq!(p4.stripe_filter_cache_bytes, 96 * MIB as usize);
+        assert_eq!(p4.shape_catalog_max_bytes, 16 * MIB as usize);
+        assert_eq!(p4.zstd_pool_max_bytes, 32 * MIB as usize);
+        assert_eq!(p4.ipinfo_cache_max_bytes, 16_384 * 304);
+        assert_eq!(p4.prevalence_lookup_cache_max_bytes, 2 * 16_384 * 88 + 262_144 * 5 / 4);
+        assert_eq!(p4.behavior_delta_fold_budget.max_compressed_bytes, 8 * MIB as usize);
+        assert_eq!(p4.behavior_delta_fold_budget.max_decoded_bytes, 64 * MIB as usize);
+        assert_eq!(p4.worst_case_total_budgeted_mib(), 2_629);
 
         // 4 GiB container on a 60-vCPU host without CPU limit: RAM caps concurrency & scan/IO threads!
         let p4_60 = resolve_auto_sized_config(profile(4, 60), empty);
-        assert_eq!(p4_60.max_concurrent_duckdb, 2);
+        assert_eq!(p4_60.max_concurrent_duckdb, 1);
         assert_eq!(p4_60.max_heavy_duckdb, 1);
         assert_eq!(p4_60.duckdb_threads, 2);
         assert_eq!(p4_60.bg_duckdb_threads, 2);
         assert_eq!(p4_60.query_cpu_threads, 4);
         assert_eq!(p4_60.io_pool_threads, 4);
 
-        // 8 GiB container on a 60-vCPU host: scan threads stay <= 12 (never 32!)
+        // 8 GiB container on a 60-vCPU host: 1*512 + 1*512 + 1*1280 = 2,304 MiB DuckDB + 384 res + 2,071 fixed (incl. 152 MiB .bhd fold + 32 MiB shape catalog + 64 MiB zstd pool + 19 MiB ipinfo + 12 MiB prevalence) = 4,759 MiB (58.1% <= 72%)
         let p8_60 = resolve_auto_sized_config(profile(8, 60), empty);
         assert_eq!(p8_60.duckdb_memory_limit, "512MB");
-        assert_eq!(p8_60.max_concurrent_duckdb, 3);
+        assert_eq!(p8_60.max_concurrent_duckdb, 1);
         assert_eq!(p8_60.max_heavy_duckdb, 1);
-        assert_eq!(p8_60.bg_duckdb_memory_limit, "1600MB");
+        assert_eq!(p8_60.bg_duckdb_memory_limit, "1280MB");
         assert_eq!(p8_60.query_cpu_threads, 12);
         assert_eq!(p8_60.io_pool_threads, 8);
         assert_eq!(p8_60.max_cached_segment_readers, 1_024);
+        assert_eq!(p8_60.shape_catalog_max_bytes, 32 * MIB as usize);
+        assert_eq!(p8_60.zstd_pool_max_bytes, 64 * MIB as usize);
+        assert_eq!(p8_60.ipinfo_cache_max_bytes, 65_536 * 304);
+        assert_eq!(p8_60.prevalence_lookup_cache_max_bytes, 2 * 65_536 * 88 + 524_288 * 5 / 4);
+        assert_eq!(p8_60.behavior_delta_fold_budget.max_compressed_bytes, 16 * MIB as usize);
+        assert_eq!(p8_60.behavior_delta_fold_budget.max_decoded_bytes, 128 * MIB as usize);
+        assert_eq!(p8_60.worst_case_total_budgeted_mib(), 4_759);
 
-        // 32 GiB / 32 vCPU (`nano-search`): 8*1GB + 4*1GB + 2*3264MB = 18.4 GiB (57.4%)
+        // 32 GiB / 32 vCPU (`nano-search`): 4*1GB + 4*1GB + 2*2560MB = 13,312 MiB DuckDB + 2,560 res + 7,343 fixed (incl. 592 MiB .bhd fold + 32 MiB shape catalog + 256 MiB zstd pool + 38 MiB ipinfo + 25 MiB prevalence) = 23,215 MiB (70.8% <= 72%)
         let p32 = resolve_auto_sized_config(profile(32, 32), empty);
         assert_eq!(p32.duckdb_memory_limit, "1GB");
-        assert_eq!(p32.max_concurrent_duckdb, 8);
+        assert_eq!(p32.max_concurrent_duckdb, 4);
         assert_eq!(p32.max_heavy_duckdb, 2);
-        assert_eq!(p32.bg_duckdb_memory_limit, "3264MB");
+        assert_eq!(p32.bg_duckdb_memory_limit, "2560MB");
         assert_eq!(p32.duckdb_threads, 6);
         assert_eq!(p32.query_cpu_threads, 32);
         assert_eq!(p32.io_pool_threads, 16);
         assert_eq!(p32.max_cached_segment_readers, 4_096);
         assert_eq!(p32.stripe_filter_cache_bytes, 384 * MIB as usize);
+        assert_eq!(p32.shape_catalog_max_bytes, 32 * MIB as usize);
+        assert_eq!(p32.zstd_pool_max_bytes, 256 * MIB as usize);
+        assert_eq!(p32.ipinfo_cache_max_bytes, 131_072 * 304);
+        assert_eq!(p32.prevalence_lookup_cache_max_bytes, 2 * 131_072 * 88 + 2_097_152 * 5 / 4);
+        assert_eq!(p32.behavior_delta_fold_budget.max_compressed_bytes, 64 * MIB as usize);
+        assert_eq!(p32.behavior_delta_fold_budget.max_decoded_bytes, 512 * MIB as usize);
+        assert_eq!(p32.worst_case_total_budgeted_mib(), 23_215);
 
-        // 64 GiB / 60 vCPU: 4*3GB + 4*3GB + 4*3264MB = 37,632 MiB (57.4% <= 60%)
+        // 64 GiB / 60 vCPU: 3*3GB + 3*3GB + 4*2560MB = 28,672 MiB DuckDB + 5,120 res + 10,667 fixed (incl. 592 MiB .bhd fold + 32 MiB shape catalog + 256 MiB zstd pool + 38 MiB ipinfo + 27 MiB prevalence) = 44,459 MiB (67.8% <= 72%)
         let p64 = resolve_auto_sized_config(profile(64, 60), empty);
         assert_eq!(p64.duckdb_memory_limit, "3GB");
-        assert_eq!(p64.max_concurrent_duckdb, 4);
+        assert_eq!(p64.max_concurrent_duckdb, 3);
         assert_eq!(p64.max_heavy_duckdb, 4);
-        assert_eq!(p64.bg_duckdb_memory_limit, "3264MB");
+        assert_eq!(p64.bg_duckdb_memory_limit, "2560MB");
         assert_eq!(p64.duckdb_threads, 8);
         assert_eq!(p64.bg_duckdb_threads, 8);
-        assert_eq!(p64.duckdb_pool_max, 4);
+        assert_eq!(p64.duckdb_pool_max, 3);
         assert_eq!(p64.query_cpu_threads, 60);
         assert_eq!(p64.io_pool_threads, 32);
         assert_eq!(p64.max_cached_segment_readers, 32_768);
         assert_eq!(p64.reader_cache_max_bytes, 3_276 * MIB as usize);
         assert_eq!(p64.stripe_filter_cache_bytes, 1_966 * MIB as usize);
         assert_eq!(p64.gear2_max_result_bytes, 512 * MIB as usize);
+        assert_eq!(p64.shape_catalog_max_bytes, 32 * MIB as usize);
+        assert_eq!(p64.zstd_pool_max_bytes, 256 * MIB as usize);
+        assert_eq!(p64.ipinfo_cache_max_bytes, 131_072 * 304);
+        assert_eq!(p64.prevalence_lookup_cache_max_bytes, 2 * 131_072 * 88 + 4_194_304 * 5 / 4);
+        assert_eq!(p64.behavior_delta_fold_budget.max_compressed_bytes, 64 * MIB as usize);
+        assert_eq!(p64.behavior_delta_fold_budget.max_decoded_bytes, 512 * MIB as usize);
+        assert_eq!(p64.worst_case_total_budgeted_mib(), 44_459);
 
-        // 256 GiB / 64 vCPU bare-metal: 9*8GB + 4*8GB + 8*6GB = 152 GiB (59.4% <= 60%)
+        // 256 GiB / 64 vCPU bare-metal: 6*8GB + 4*8GB + 8*5184MB = 123,392 MiB DuckDB + 36,864 res + 26,397 fixed (incl. 592 MiB .bhd fold + 32 MiB shape catalog + 256 MiB zstd pool + 38 MiB ipinfo + 28 MiB prevalence) = 186,653 MiB (71.2% <= 72%)
         let p256 = resolve_auto_sized_config(profile(256, 64), empty);
         assert_eq!(p256.duckdb_memory_limit, "8GB");
-        assert_eq!(p256.max_concurrent_duckdb, 9);
+        assert_eq!(p256.max_concurrent_duckdb, 6);
         assert_eq!(p256.max_heavy_duckdb, 8);
-        assert_eq!(p256.bg_duckdb_memory_limit, "6GB");
+        assert_eq!(p256.bg_duckdb_memory_limit, "5184MB");
         assert_eq!(p256.duckdb_threads, 8);
         assert_eq!(p256.bg_duckdb_threads, 8);
-        assert_eq!(p256.duckdb_pool_max, 9);
+        assert_eq!(p256.duckdb_pool_max, 6);
         assert_eq!(p256.query_cpu_threads, 64);
         assert_eq!(p256.io_pool_threads, 32);
         assert_eq!(p256.max_cached_segment_readers, 32_768);
         assert_eq!(p256.reader_cache_max_bytes, 13_107 * MIB as usize);
         assert_eq!(p256.stripe_filter_cache_bytes, 7_864 * MIB as usize);
         assert_eq!(p256.gear2_max_result_bytes, 2_048 * MIB as usize);
+        assert_eq!(p256.shape_catalog_max_bytes, 32 * MIB as usize);
+        assert_eq!(p256.zstd_pool_max_bytes, 256 * MIB as usize);
+        assert_eq!(p256.ipinfo_cache_max_bytes, 131_072 * 304);
+        assert_eq!(p256.prevalence_lookup_cache_max_bytes, 2 * 131_072 * 88 + 5_000_000 * 5 / 4);
+        assert_eq!(p256.behavior_delta_fold_budget.max_compressed_bytes, 64 * MIB as usize);
+        assert_eq!(p256.behavior_delta_fold_budget.max_decoded_bytes, 512 * MIB as usize);
+        assert_eq!(p256.worst_case_total_budgeted_mib(), 186_653);
         assert_eq!(
             resolve_parquet_export_memory_limit_mib(profile(64, 32), empty),
             4_096
@@ -1702,9 +2232,10 @@ mod tests {
                     cfg.worst_case_combined_duckdb_mib()
                 );
                 assert!(
-                    cfg.worst_case_total_budgeted_mib() <= mem_mib,
-                    "({mem_mib} MiB, {cpus} vCPU): total budgeted {} MiB > container RAM {mem_mib} MiB",
-                    cfg.worst_case_total_budgeted_mib()
+                    cfg.worst_case_total_budgeted_mib() <= mem_mib * 72 / 100,
+                    "({mem_mib} MiB, {cpus} vCPU): total budgeted {} MiB > 72% whole-process cap ({} MiB)",
+                    cfg.worst_case_total_budgeted_mib(),
+                    mem_mib * 72 / 100
                 );
             }
         }
@@ -1743,12 +2274,14 @@ mod tests {
         const GIB_U: usize = GIB as usize;
 
         for (gib, exp_per_query, exp_global) in [
-            (2u64, 64 * MIB_U, 512 * MIB_U),
-            (4, 64 * MIB_U, GIB_U),
-            (16, 256 * MIB_U, 4 * GIB_U),
-            (32, 512 * MIB_U, 8 * GIB_U),
-            (64, 512 * MIB_U, 8 * GIB_U),
-            (128, 512 * MIB_U, 8 * GIB_U),
+            (1u64, 64 * MIB_U, 128 * MIB_U),
+            (2, 64 * MIB_U, 256 * MIB_U),
+            (4, 64 * MIB_U, 512 * MIB_U),
+            (8, 128 * MIB_U, GIB_U),
+            (16, 256 * MIB_U, 2 * GIB_U),
+            (32, 512 * MIB_U, 4 * GIB_U),
+            (64, 512 * MIB_U, 4 * GIB_U),
+            (128, 512 * MIB_U, 4 * GIB_U),
         ] {
             let cfg = resolve_auto_sized_config(profile(gib, 16), empty);
             assert_eq!(
@@ -1783,7 +2316,7 @@ mod tests {
         );
         assert_eq!(
             resolve_gear1_agg_global_max_heap_bytes(&b64, |k| env.get(k).cloned()),
-            8 * GIB_U
+            4 * GIB_U
         );
 
         // Floor and ceiling clamps on explicit overrides.
@@ -1802,7 +2335,6 @@ mod tests {
     #[test]
     fn p3_7_gear1_agg_per_query_clamped_to_global_pool_on_misconfiguration() {
         const MIB_U: usize = MIB as usize;
-        const GIB_U: usize = GIB as usize;
 
         // 1. Explicit per-query (2 GiB) > explicit global (512 MiB): per-query clamped to 512 MiB.
         let b64 = nano_budget::RuntimeResourceBudget::for_testing(64 * GIB, 32);
@@ -1819,17 +2351,17 @@ mod tests {
         assert_eq!(cfg.gear1_agg_max_heap_bytes, 512 * MIB_U);
         assert_eq!(cfg.gear1_agg_global_max_heap_bytes, 512 * MIB_U);
 
-        // 2. Explicit per-query (2 GiB) > auto global (1 GiB on 4 GiB container): clamped to 1 GiB.
+        // 2. Explicit per-query (2 GiB) > auto global (512 MiB on 4 GiB container): clamped to 512 MiB.
         let b4 = nano_budget::RuntimeResourceBudget::for_testing(4 * GIB, 4);
         env.clear();
         env.insert(GEAR1_AGG_MAX_HEAP_BYTES_ENV, "2GB".to_string());
         assert_eq!(
             resolve_gear1_agg_global_max_heap_bytes(&b4, |k| env.get(k).cloned()),
-            GIB_U
+            512 * MIB_U
         );
         assert_eq!(
             resolve_gear1_agg_max_heap_bytes(&b4, |k| env.get(k).cloned()),
-            GIB_U
+            512 * MIB_U
         );
 
         // 3. Auto per-query (512 MiB on 32 GiB host) > explicit global (256 MiB): clamped to 256 MiB.
@@ -1866,13 +2398,223 @@ mod tests {
         let p64 = resolve_auto_sized_config(profile(64, 32), empty);
         assert_eq!(p64.raw_token_filter_cache_bytes, 128 * MIB_U);
 
-        // Verify worst_case_total_budgeted_mib includes raw_token_filter_cache_bytes and behavior_ledger_budget.
+        // Verify worst_case_total_budgeted_mib includes raw_token_filter_cache_bytes,
+        // behavior_ledger_budget, behavior_delta_fold_budget (NAN-6246),
+        // gear1_agg_global_max_heap_bytes (NAN-6194), shape_catalog_max_bytes (NAN-6207),
+        // zstd_pool_max_bytes (NAN-6232), AND ipinfo_cache_max_bytes +
+        // prevalence_lookup_cache_max_bytes (NAN-6234).
         let expected_p4 = p4.worst_case_combined_duckdb_and_result_mib()
             + (p4.reader_cache_max_bytes as u64).div_ceil(MIB)
             + (p4.stripe_filter_cache_bytes as u64).div_ceil(MIB)
             + (p4.raw_token_filter_cache_bytes as u64).div_ceil(MIB)
-            + (p4.behavior_ledger_budget.total_ram_bytes as u64).div_ceil(MIB);
+            + (p4.behavior_ledger_budget.total_ram_bytes as u64).div_ceil(MIB)
+            + (p4.behavior_delta_fold_budget.total_working_ram_bytes() as u64).div_ceil(MIB)
+            + (p4.gear1_agg_global_max_heap_bytes as u64).div_ceil(MIB)
+            + (p4.shape_catalog_max_bytes as u64).div_ceil(MIB)
+            + (p4.zstd_pool_max_bytes as u64).div_ceil(MIB)
+            + (p4.ipinfo_cache_max_bytes as u64).div_ceil(MIB)
+            + (p4.prevalence_lookup_cache_max_bytes as u64).div_ceil(MIB);
         assert_eq!(p4.worst_case_total_budgeted_mib(), expected_p4);
+    }
+
+    #[test]
+    fn nan_6194_whole_process_auto_sizing_budget_never_exceeds_72_pct() {
+        let empty = |_: &str| None;
+        let mem_mibs = [
+            256u64, 512, 1_024, 1_536, 2_048, 4_096, 6_144, 8_192, 16_384, 20_480, 32_768, 65_536,
+            131_072, 262_144,
+        ];
+        let cpu_counts = [1usize, 2, 4, 8, 16, 32, 64];
+
+        for mem_mib in mem_mibs {
+            for cpus in cpu_counts {
+                let prof = ContainerResourceProfile {
+                    memory_bytes: mem_mib * MIB,
+                    memory_from_cgroup: true,
+                    effective_cpus: cpus,
+                    cpus_from_cgroup: true,
+                };
+                let cfg = resolve_auto_sized_config(prof, empty);
+
+                let expected_total = cfg.worst_case_combined_duckdb_and_result_mib()
+                    + (cfg.reader_cache_max_bytes as u64).div_ceil(MIB)
+                    + (cfg.stripe_filter_cache_bytes as u64).div_ceil(MIB)
+                    + (cfg.raw_token_filter_cache_bytes as u64).div_ceil(MIB)
+                    + (cfg.behavior_ledger_budget.total_ram_bytes as u64).div_ceil(MIB)
+                    + (cfg.behavior_delta_fold_budget.total_working_ram_bytes() as u64).div_ceil(MIB)
+                    + (cfg.gear1_agg_global_max_heap_bytes as u64).div_ceil(MIB)
+                    + (cfg.shape_catalog_max_bytes as u64).div_ceil(MIB)
+                    + (cfg.zstd_pool_max_bytes as u64).div_ceil(MIB)
+                    + (cfg.ipinfo_cache_max_bytes as u64).div_ceil(MIB)
+                    + (cfg.prevalence_lookup_cache_max_bytes as u64).div_ceil(MIB);
+                assert_eq!(
+                    cfg.worst_case_total_budgeted_mib(),
+                    expected_total,
+                    "({mem_mib} MiB, {cpus} vCPU): worst_case_total_budgeted_mib must include all fixed pools including behavior_delta_fold_budget, gear1_agg_global_max_heap_bytes, shape_catalog_max_bytes, zstd_pool_max_bytes, ipinfo_cache_max_bytes, and prevalence_lookup_cache_max_bytes"
+                );
+
+                let max_total = mem_mib * 72 / 100;
+                assert!(
+                    cfg.worst_case_total_budgeted_mib() <= max_total,
+                    "({mem_mib} MiB, {cpus} vCPU): whole-process budgeted {} MiB > 72% ({max_total} MiB); cfg={cfg:?}",
+                    cfg.worst_case_total_budgeted_mib()
+                );
+                if mem_mib < 1_024 {
+                    let sub_gib_cap = mem_mib * 60 / 100;
+                    assert!(
+                        cfg.worst_case_total_budgeted_mib() <= sub_gib_cap,
+                        "sub-GiB ({mem_mib} MiB, {cpus} vCPU): whole-process budgeted {} MiB > 60% ({sub_gib_cap} MiB); cfg={cfg:?}",
+                        cfg.worst_case_total_budgeted_mib()
+                    );
+                }
+
+                let max_duckdb = mem_mib * 60 / 100;
+                assert!(
+                    cfg.worst_case_combined_duckdb_mib() <= max_duckdb,
+                    "({mem_mib} MiB, {cpus} vCPU): combined DuckDB {} MiB > 60% ({max_duckdb} MiB); cfg={cfg:?}",
+                    cfg.worst_case_combined_duckdb_mib()
+                );
+                assert_eq!(
+                    cfg.worst_case_combined_federated_duckdb_mib(),
+                    cfg.worst_case_combined_duckdb_mib(),
+                    "({mem_mib} MiB, {cpus} vCPU): split federated DuckDB slots must match single-slot budget"
+                );
+                assert!(
+                    cfg.gear1_agg_max_heap_bytes <= cfg.gear1_agg_global_max_heap_bytes,
+                    "({mem_mib} MiB, {cpus} vCPU): per-query Gear-1 heap ({}) must never exceed global pool ({})",
+                    cfg.gear1_agg_max_heap_bytes,
+                    cfg.gear1_agg_global_max_heap_bytes
+                );
+            }
+        }
+
+        // Verify non-MiB-aligned cgroup byte boundaries (e.g. just below 1 GiB / 8 GiB)
+        // also honor the exact whole-process cap without rounding overshoot.
+        for raw_bytes in [
+            256 * MIB + 1,
+            512 * MIB + 524_288,
+            1_024 * MIB - 1,
+            4_096 * MIB - 1,
+            8_192 * MIB - 1,
+        ] {
+            let prof = ContainerResourceProfile {
+                memory_bytes: raw_bytes,
+                memory_from_cgroup: true,
+                effective_cpus: 16,
+                cpus_from_cgroup: true,
+            };
+            let cfg = resolve_auto_sized_config(prof, empty);
+            let mem_mib = prof.memory_mib();
+            let cap = whole_process_budget_cap_mib(mem_mib);
+            assert!(
+                cfg.worst_case_total_budgeted_mib() <= cap,
+                "raw_bytes={raw_bytes} (mem_mib={mem_mib}): total {} MiB > cap {cap} MiB; cfg={cfg:?}",
+                cfg.worst_case_total_budgeted_mib()
+            );
+        }
+
+        // Explicit operator env overrides are honored verbatim, and an explicit large Gear-1 or
+        // cache override clamps auto concurrency down to 1 without collapsing auto DuckDB slot
+        // memory to the 16 MiB floor.
+        let mut env = HashMap::new();
+        env.insert(GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV, "3GB".to_string());
+        let cfg_ov = resolve_auto_sized_config(profile(8, 8), |k| env.get(k).cloned());
+        assert_eq!(cfg_ov.gear1_agg_global_max_heap_bytes, 3 * GIB as usize);
+        assert_eq!(cfg_ov.duckdb_memory_limit, "512MB");
+        assert_eq!(cfg_ov.bg_duckdb_memory_limit, "1280MB");
+        assert_eq!(cfg_ov.max_concurrent_duckdb, 1);
+
+        // P2-1: `NANO_OCSF_GEAR2_MAX_RESULT_BYTES=0` disables the result byte cap verbatim
+        // (unlimited), so auto DuckDB concurrency MUST NOT inflate above auto (`3` on 64 GiB/60c).
+        let auto_64 = resolve_auto_sized_config(profile(64, 60), empty);
+        assert_eq!(auto_64.max_concurrent_duckdb, 3);
+        env.clear();
+        env.insert("NANO_OCSF_GEAR2_MAX_RESULT_BYTES", "0".to_string());
+        let unlim_64 = resolve_auto_sized_config(profile(64, 60), |k| env.get(k).cloned());
+        assert_eq!(unlim_64.gear2_max_result_bytes, 0);
+        assert_eq!(
+            unlim_64.max_concurrent_duckdb, auto_64.max_concurrent_duckdb,
+            "disabling result cap (`0`) must not inflate auto DuckDB concurrency"
+        );
+
+        // P2-2: Explicit `NANO_OCSF_MAX_HEAVY_DUCKDB=1` at a tight tier cliff (`2637 MiB / 4c`)
+        // must reuse `fitted_bg_mib` and keep whole-process budgeted memory <= 72% (`1898 MiB`);
+        // pinning a different count (`2`) must also cap auto `bg_mib` inside 72% without
+        // collapsing `duckdb_memory_limit_mib`.
+        let prof_2637 = ContainerResourceProfile {
+            memory_bytes: 2_637 * MIB,
+            memory_from_cgroup: true,
+            effective_cpus: 4,
+            cpus_from_cgroup: true,
+        };
+        let auto_2637 = resolve_auto_sized_config(prof_2637, empty);
+        env.clear();
+        env.insert("NANO_OCSF_MAX_HEAVY_DUCKDB", "1".to_string());
+        let heavy1_2637 = resolve_auto_sized_config(prof_2637, |k| env.get(k).cloned());
+        assert_eq!(heavy1_2637.max_heavy_duckdb, 1);
+        assert_eq!(
+            heavy1_2637.bg_duckdb_memory_limit_mib,
+            auto_2637.bg_duckdb_memory_limit_mib
+        );
+        assert!(
+            heavy1_2637.worst_case_total_budgeted_mib() <= 2_637 * 72 / 100,
+            "2637 MiB with explicit MAX_HEAVY=1 exceeded 72%: {} > {}",
+            heavy1_2637.worst_case_total_budgeted_mib(),
+            2_637 * 72 / 100
+        );
+
+        env.insert("NANO_OCSF_MAX_HEAVY_DUCKDB", "2".to_string());
+        let heavy2_2637 = resolve_auto_sized_config(prof_2637, |k| env.get(k).cloned());
+        assert_eq!(heavy2_2637.max_heavy_duckdb, 2);
+        assert_eq!(
+            heavy2_2637.duckdb_memory_limit_mib,
+            auto_2637.duckdb_memory_limit_mib,
+            "explicit MAX_HEAVY must not collapse auto interactive slot memory"
+        );
+        assert!(
+            heavy2_2637.worst_case_total_budgeted_mib() <= 2_637 * 72 / 100,
+            "2637 MiB with explicit MAX_HEAVY=2 exceeded 72%: {} > {}",
+            heavy2_2637.worst_case_total_budgeted_mib(),
+            2_637 * 72 / 100
+        );
+    }
+
+    #[test]
+    fn fit_auto_duckdb_slots_sheds_heavy_slots_and_handles_min_floor_exhaustion() {
+        let min_floor = MIN_SPLIT_DUCKDB_EXECUTOR_MIB * 2;
+
+        // 1. Heavy-slot shedding branch: on 64 GiB / 16 vCPU (`auto_max_heavy_duckdb = 4`),
+        //    tight fixed overhead forces shedding auto heavy slots down to 1 and fitting cleanly.
+        let mem_64g = 65_536u64;
+        let tight_fixed = 33_500u64; // whole_cap = 47_185 -> rem_dr = 13_685
+        let res_per_slot = 512u64;
+        let (mh, per, bg) = fit_auto_duckdb_slots_to_budget(mem_64g, 16, tight_fixed, res_per_slot);
+        assert!(
+            mh < auto_max_heavy_duckdb(mem_64g, 16),
+            "expected heavy-slot shedding below 4, got mh={mh}"
+        );
+        let min_slots = 2 + mh as u64;
+        let total = 2 * per + (mh as u64) * bg + min_slots * res_per_slot + tight_fixed;
+        assert!(
+            total <= whole_process_budget_cap_mib(mem_64g),
+            "shed heavy configuration ({mh}, {per}, {bg}) exceeded whole-process cap: {total}"
+        );
+        assert!(per >= min_floor && bg >= min_floor);
+        assert_eq!(per % 2, 0);
+        assert_eq!(bg % 2, 0);
+
+        // 2. `min_floor` exhaustion branch: when fixed overhead leaves less than `3 * min_floor`,
+        //    the fitter terminates cleanly at `(1, min_floor, min_floor)` with zero underflow/panic.
+        let (mh_ex, per_ex, bg_ex) = fit_auto_duckdb_slots_to_budget(2_048, 8, 1_460, 32);
+        assert_eq!(mh_ex, 1);
+        assert_eq!(per_ex, min_floor);
+        assert_eq!(bg_ex, min_floor);
+
+        // 3. Sub-GiB step-down exhaustion branch (`step = 8`).
+        let (mh_sub, per_sub, bg_sub) = fit_auto_duckdb_slots_to_budget(512, 4, 300, 15);
+        assert_eq!(mh_sub, 1);
+        assert_eq!(per_sub, min_floor);
+        assert_eq!(bg_sub, min_floor);
     }
 
     #[test]
@@ -1907,5 +2649,383 @@ mod tests {
         assert_eq!(clamped_4g.behavior_ledger_budget.total_ram_bytes, 1024 * MIB_U);
         assert_eq!(clamped_4g.behavior_ledger_budget.disk_cap_bytes, 512 * MIB);
         assert_eq!(clamped_4g.behavior_ledger_budget.route_hll_capacity, 2_048);
+    }
+
+    #[test]
+    fn nan_6211_auto_sized_config_exposes_monotonic_ingest_and_compactor_caps_inside_72_pct() {
+        let empty = |_: &str| None;
+        let tiers = [
+            // (gib, cpus, exp_ingest_rows, exp_wire, exp_rows, exp_l2)
+            (1u64, 2usize, 65_536usize, 16 * MIB, 131_072usize, 4usize),
+            (4, 4, 65_536, 16 * MIB, 131_072, 4),
+            (8, 8, 131_072, 32 * MIB, 262_144, 4),
+            (16, 8, 131_072, 64 * MIB, 262_144, 8),
+            (24, 10, 262_144, 96 * MIB, 524_288, 8),
+            (32, 16, 262_144, 128 * MIB, 524_288, 8),
+            (64, 32, 262_144, 192 * MIB, 524_288, 8),
+            (256, 64, 262_144, 192 * MIB, 524_288, 8),
+        ];
+        for (gib, cpus, exp_ingest, exp_wire, exp_rows, exp_l2) in tiers {
+            let cfg = resolve_auto_sized_config(profile(gib, cpus), empty);
+            assert_eq!(cfg.ingest_max_adaptive_flush_rows, exp_ingest, "{gib} GiB");
+            assert_eq!(cfg.compactor_max_batch_wire_bytes, exp_wire, "{gib} GiB");
+            assert_eq!(cfg.compactor_max_batch_rows, exp_rows, "{gib} GiB");
+            assert_eq!(cfg.compactor_l2_compact_threshold, exp_l2, "{gib} GiB");
+            let max_total = cfg.profile.memory_mib() * 72 / 100;
+            assert!(
+                cfg.worst_case_total_budgeted_mib() <= max_total,
+                "{gib} GiB whole-process budget {} MiB > 72% ({max_total} MiB)",
+                cfg.worst_case_total_budgeted_mib()
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6207_shape_catalog_budget_auto_scales_and_honors_override() {
+        let empty = |_: &str| None;
+        let sub_gib = ContainerResourceProfile {
+            memory_bytes: 512 * MIB,
+            memory_from_cgroup: true,
+            effective_cpus: 1,
+            cpus_from_cgroup: true,
+        };
+        assert_eq!(
+            resolve_auto_sized_config(sub_gib, empty).shape_catalog_max_bytes,
+            2 * MIB as usize
+        );
+        assert_eq!(
+            resolve_auto_sized_config(profile(2, 2), empty).shape_catalog_max_bytes,
+            8 * MIB as usize
+        );
+        assert_eq!(
+            resolve_auto_sized_config(profile(4, 4), empty).shape_catalog_max_bytes,
+            16 * MIB as usize
+        );
+        assert_eq!(
+            resolve_auto_sized_config(profile(8, 8), empty).shape_catalog_max_bytes,
+            32 * MIB as usize
+        );
+
+        let mut env = HashMap::new();
+        env.insert(
+            crate::ingest::shape_catalog::ENV_SHAPE_CATALOG_MAX_BYTES,
+            "64MiB".to_string(),
+        );
+        let overridden = resolve_auto_sized_config(profile(8, 8), |k| env.get(k).cloned());
+        assert_eq!(overridden.shape_catalog_max_bytes, 64 * MIB as usize);
+
+        env.insert(
+            crate::ingest::shape_catalog::ENV_SHAPE_CATALOG_MAX_BYTES,
+            "64KB".to_string(),
+        );
+        let floored = resolve_auto_sized_config(profile(8, 8), |k| env.get(k).cloned());
+        assert_eq!(
+            floored.shape_catalog_max_bytes,
+            crate::ingest::shape_catalog::MIN_SHAPE_CATALOG_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn fable_p2_2_hot_tail_search_budget_accounted_in_whole_process_cap() {
+        let empty = |_: &str| None;
+        for (gib, cpus) in [
+            (2u64, 2usize),
+            (4, 4),
+            (8, 8),
+            (16, 8),
+            (24, 12),
+            (32, 16),
+            (64, 32),
+            (128, 32),
+            (256, 64),
+        ] {
+            let p = profile(gib, cpus);
+            let cfg_off = resolve_auto_sized_config(p, empty);
+            assert_eq!(
+                cfg_off.hot_tail_search_max_bytes, 0,
+                "disabled hot tail must reserve 0 MiB on {gib} GiB"
+            );
+            assert_eq!(cfg_off.hot_tail_ingest_max_bytes, 0);
+            assert_eq!(
+                cfg_off.ingest_hot_tail_max_adaptive_flush_secs,
+                crate::storage::adaptive_flush::ADAPTIVE_HIGH_FLUSH_SECS
+            );
+
+            let cfg_on = resolve_auto_sized_config(p, |k| {
+                (k == crate::storage::hot_tail::HOT_TAIL_ENABLED_ENV).then(|| "true".to_string())
+            });
+            let b = nano_budget::RuntimeResourceBudget::for_testing(p.memory_bytes, cpus);
+            assert_eq!(cfg_on.hot_tail_search_max_bytes, b.hot_tail_search_max_bytes());
+            assert_eq!(cfg_on.hot_tail_ingest_max_bytes, b.hot_tail_ingest_max_bytes());
+            assert_eq!(
+                cfg_on.ingest_hot_tail_max_adaptive_flush_secs,
+                b.ingest_hot_tail_max_adaptive_flush_secs()
+            );
+            assert!(cfg_on.hot_tail_search_max_bytes > 0);
+            let max_total = cfg_on.profile.memory_mib() * 72 / 100;
+            assert!(
+                cfg_on.worst_case_total_budgeted_mib() <= max_total,
+                "{gib} GiB with hot-tail enabled exceeded 72% cap: {} MiB > {max_total} MiB",
+                cfg_on.worst_case_total_budgeted_mib()
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6247_sizing_exposes_hot_tail_flush_and_compactor_l1_caps_within_budget() {
+        let ht_on = |k: &str| {
+            (k == crate::storage::hot_tail::HOT_TAIL_ENABLED_ENV).then(|| "true".to_string())
+        };
+        let p2 = resolve_auto_sized_config(profile(2, 2), ht_on);
+        let p4 = resolve_auto_sized_config(profile(4, 4), ht_on);
+        let p8 = resolve_auto_sized_config(profile(8, 8), ht_on);
+        let p28 = resolve_auto_sized_config(profile(28, 14), ht_on);
+        let p32 = resolve_auto_sized_config(profile(32, 16), ht_on);
+
+        assert_eq!(p2.ingest_hot_tail_max_adaptive_flush_secs, 15);
+        assert_eq!(p4.ingest_hot_tail_max_adaptive_flush_secs, 20);
+        assert_eq!(p8.ingest_hot_tail_max_adaptive_flush_secs, 25);
+        assert_eq!(p28.ingest_hot_tail_max_adaptive_flush_secs, 30);
+        assert_eq!(p32.ingest_hot_tail_max_adaptive_flush_secs, 30);
+
+        // Compactor L1 batch caps stay lean on 4 GiB and open up smoothly on 28-32 GiB pods.
+        assert_eq!(p4.compactor_max_batch_raw_bytes, 64 * MIB);
+        assert_eq!(p28.compactor_max_batch_raw_bytes, 448 * MIB);
+        assert!(p28.compactor_max_decoded_wire_bytes >= 600 * MIB);
+        assert!(p32.compactor_max_decoded_wire_bytes >= 650 * MIB);
+
+        // 128 GiB search pod gets 4 GiB auto Hot Tail mirror while staying <= 72% whole-process budget.
+        let p128 = resolve_auto_sized_config(profile(128, 32), ht_on);
+        assert_eq!(p128.hot_tail_search_max_bytes, 4 * 1024 * MIB as usize);
+        assert!(p128.worst_case_total_budgeted_mib() <= 128 * 1024 * 72 / 100);
+
+        // Explicit large ingest hot-tail ring override still stays accounted in worst_case_total_budgeted_mib().
+        let mut custom = HashMap::new();
+        custom.insert(crate::storage::hot_tail::HOT_TAIL_ENABLED_ENV, "true".to_string());
+        custom.insert(crate::storage::hot_tail::HOT_TAIL_MAX_BYTES_ENV, "512MiB".to_string());
+        custom.insert(crate::storage::hot_tail::HOT_TAIL_SEARCH_MAX_BYTES_ENV, "64MiB".to_string());
+        let p16_custom = resolve_auto_sized_config(profile(16, 8), |k| custom.get(k).cloned());
+        assert_eq!(p16_custom.hot_tail_ingest_max_bytes, 512 * MIB as usize);
+        assert_eq!(p16_custom.hot_tail_search_max_bytes, 64 * MIB as usize);
+        assert!(p16_custom.worst_case_total_budgeted_mib() <= 16 * 1024 * 72 / 100);
+    }
+
+    #[test]
+    fn nan_6234_enrichment_cache_overrides_clamp_to_container_ram_budget() {
+        let mut env = HashMap::new();
+        env.insert(
+            crate::ingest::enrich::IPINFO_CACHE_MAX_ENTRIES_ENV,
+            "99999999".to_string(),
+        );
+        env.insert(
+            crate::types::PREVALENCE_LOOKUP_CACHE_MAX_ENTRIES_ENV,
+            "99999999".to_string(),
+        );
+
+        for (mem_mib, cpus) in [(256u64, 1usize), (512, 1), (1_024, 1), (2_048, 2), (8_192, 8)] {
+            let prof = ContainerResourceProfile {
+                memory_bytes: mem_mib * MIB,
+                memory_from_cgroup: true,
+                effective_cpus: cpus,
+                cpus_from_cgroup: true,
+            };
+            let cfg = resolve_auto_sized_config(prof, |k| env.get(k).cloned());
+            let one_pct = (prof.memory_bytes / 100) as usize;
+            assert!(
+                cfg.ipinfo_cache_max_bytes <= one_pct,
+                "({mem_mib} MiB): ipinfo_cache_max_bytes {} exceeded 1% container RAM ({one_pct})",
+                cfg.ipinfo_cache_max_bytes
+            );
+            let fuse_bytes =
+                nano_budget::RuntimeResourceBudget::for_testing(prof.memory_bytes, cpus)
+                    .prevalence_max_entities()
+                    * 5
+                    / 4;
+            assert!(
+                cfg.prevalence_lookup_cache_max_bytes <= one_pct + fuse_bytes,
+                "({mem_mib} MiB): prevalence_lookup_cache_max_bytes {} exceeded 1% RAM + fuse ({})",
+                cfg.prevalence_lookup_cache_max_bytes,
+                one_pct + fuse_bytes
+            );
+            // Whole-process budget stays strictly OOM-safe even when BOTH cache overrides are set
+            // adversarially to `99999999` (<= 65% on sub-GiB, <= 75% at 1 GiB floor, <= 72% on >= 2 GiB).
+            let safe_override_cap = if mem_mib < 1_024 {
+                mem_mib * 65 / 100
+            } else if mem_mib < 2_048 {
+                mem_mib * 75 / 100
+            } else {
+                mem_mib * 72 / 100
+            };
+            assert!(
+                cfg.worst_case_total_budgeted_mib() <= safe_override_cap,
+                "({mem_mib} MiB) with huge cache overrides exceeded OOM-safe cap: {} MiB > {safe_override_cap} MiB",
+                cfg.worst_case_total_budgeted_mib()
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6246_behavior_delta_fold_budget_scales_and_clamps_overrides_in_whole_process_cap() {
+        let empty = |_: &str| None;
+        const MIB_U: usize = MIB as usize;
+
+        // Verify combined NAN-6246 + NAN-6247 whole-process budget invariants across 256 MiB..256 GiB
+        // with BOTH Hot Tail OFF and Hot Tail ON (`NANO_HOT_TAIL_ENABLED=true`).
+        for hot_tail_on in [false, true] {
+            let lookup = |k: &str| {
+                if hot_tail_on && k == "NANO_HOT_TAIL_ENABLED" {
+                    Some("true".to_string())
+                } else {
+                    None
+                }
+            };
+            for (mem_mib, cpus, exp_comp, exp_dec, exp_io) in [
+                (256u64, 1usize, MIB_U, 4 * MIB_U, 2usize),
+                (512, 1, MIB_U, 8 * MIB_U, 2),
+                (1_024, 2, 2 * MIB_U, 16 * MIB_U, 2),
+                (2_048, 2, 4 * MIB_U, 32 * MIB_U, 4),
+                (4_096, 4, 8 * MIB_U, 64 * MIB_U, 4),
+                (8_192, 8, 16 * MIB_U, 128 * MIB_U, 8),
+                (16_384, 8, 32 * MIB_U, 256 * MIB_U, 16),
+                (24_576, 8, 48 * MIB_U, 384 * MIB_U, 16),
+                (32_768, 16, 64 * MIB_U, 512 * MIB_U, 16),
+                (65_536, 16, 64 * MIB_U, 512 * MIB_U, 16),
+                (262_144, 60, 64 * MIB_U, 512 * MIB_U, 16),
+            ] {
+                if hot_tail_on && mem_mib < 2_048 {
+                    // Hot Tail (`NANO_HOT_TAIL_ENABLED=true`) carries a 32 MiB minimum ring floor
+                    // targeting >= 2 GiB search/ingest pods (matching `fable_p2_2`).
+                    continue;
+                }
+                let prof = ContainerResourceProfile {
+                    memory_bytes: mem_mib * MIB,
+                    memory_from_cgroup: true,
+                    effective_cpus: cpus,
+                    cpus_from_cgroup: true,
+                };
+                let cfg = resolve_auto_sized_config(prof, lookup);
+                assert_eq!(
+                    cfg.behavior_delta_fold_budget.max_compressed_bytes, exp_comp,
+                    "{mem_mib} MiB (hot_tail={hot_tail_on}) compressed cap"
+                );
+                assert_eq!(
+                    cfg.behavior_delta_fold_budget.max_decoded_bytes, exp_dec,
+                    "{mem_mib} MiB (hot_tail={hot_tail_on}) decoded cap"
+                );
+                assert_eq!(
+                    cfg.behavior_delta_fold_budget.io_concurrency, exp_io,
+                    "{mem_mib} MiB (hot_tail={hot_tail_on}) io_concurrency"
+                );
+                let max_total = if mem_mib < 1_024 {
+                    mem_mib * 60 / 100
+                } else {
+                    mem_mib * 72 / 100
+                };
+                assert!(
+                    cfg.worst_case_total_budgeted_mib() <= max_total,
+                    "{mem_mib} MiB (hot_tail={hot_tail_on}) whole-process budget {} MiB > cap ({max_total} MiB)",
+                    cfg.worst_case_total_budgeted_mib()
+                );
+            }
+        }
+
+        // Explicit oversized env overrides clamp cleanly inside container RAM bounds
+        // (`>= 1 GiB`: `compressed <= ram / 64`, `decoded <= ram / 16`; `< 1 GiB`: `<= 2x auto`)
+        // WITHOUT collapsing auto DuckDB slot sizing!
+        let mut env = HashMap::new();
+        env.insert(BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES_ENV, "10GB".to_string());
+        env.insert(BEHAVIOR_DELTA_FOLD_DECODED_BYTES_ENV, "10GB".to_string());
+        let base_2g = resolve_auto_sized_config(profile(2, 2), empty);
+        let clamped_2g = resolve_auto_sized_config(profile(2, 2), |k| env.get(k).cloned());
+        assert_eq!(
+            clamped_2g.behavior_delta_fold_budget.max_compressed_bytes,
+            32 * MIB_U
+        );
+        assert_eq!(
+            clamped_2g.behavior_delta_fold_budget.max_decoded_bytes,
+            128 * MIB_U
+        );
+        assert_eq!(
+            clamped_2g.duckdb_memory_limit_mib,
+            base_2g.duckdb_memory_limit_mib,
+            "explicit behavior fold override must NOT collapse auto DuckDB slot sizing"
+        );
+        let prof_256m = ContainerResourceProfile {
+            memory_bytes: 256 * MIB,
+            memory_from_cgroup: true,
+            effective_cpus: 1,
+            cpus_from_cgroup: true,
+        };
+        let clamped_256m = resolve_auto_sized_config(prof_256m, |k| env.get(k).cloned());
+        assert_eq!(
+            clamped_256m.behavior_delta_fold_budget.max_compressed_bytes,
+            2 * MIB_U
+        );
+        assert_eq!(
+            clamped_256m.behavior_delta_fold_budget.max_decoded_bytes,
+            8 * MIB_U
+        );
+
+        // Floor clamp protects tiny overrides against zero/sub-floor stalls.
+        env.insert(BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES_ENV, "1024".to_string());
+        env.insert(BEHAVIOR_DELTA_FOLD_DECODED_BYTES_ENV, "1024".to_string());
+        let floored = resolve_auto_sized_config(profile(4, 4), |k| env.get(k).cloned());
+        assert_eq!(
+            floored.behavior_delta_fold_budget.max_compressed_bytes,
+            MIN_BEHAVIOR_DELTA_FOLD_COMPRESSED_BYTES
+        );
+        assert_eq!(
+            floored.behavior_delta_fold_budget.max_decoded_bytes,
+            MIN_BEHAVIOR_DELTA_FOLD_DECODED_BYTES
+        );
+    }
+
+    #[test]
+    fn nan_6266_multivm_ingest_buffer_and_compactor_l1_throughput_stay_inside_72_pct_across_tiers() {
+        let ht_on = |k: &str| {
+            (k == crate::storage::hot_tail::HOT_TAIL_ENABLED_ENV).then(|| "true".to_string())
+        };
+        let mut prev_decoded = 0u64;
+        for (gib, cpus) in [
+            (2u64, 2usize),
+            (4, 4),
+            (8, 4),
+            (16, 8),
+            (24, 8),
+            (28, 14),
+            (32, 16),
+            (64, 32),
+            (128, 64),
+        ] {
+            let prof = profile(gib, cpus);
+            let cfg = resolve_auto_sized_config(prof, ht_on);
+            let max_total = prof.memory_mib() * 72 / 100;
+            assert!(
+                cfg.worst_case_total_budgeted_mib() <= max_total,
+                "{gib} GiB whole-process budget {} MiB > 72% ({max_total} MiB)",
+                cfg.worst_case_total_budgeted_mib()
+            );
+            assert!(
+                cfg.compactor_max_decoded_wire_bytes >= prev_decoded,
+                "{gib} GiB compactor_max_decoded_wire_bytes {} dipped below {prev_decoded}",
+                cfg.compactor_max_decoded_wire_bytes
+            );
+            prev_decoded = cfg.compactor_max_decoded_wire_bytes;
+
+            let budget = nano_budget::RuntimeResourceBudget::for_testing(prof.memory_bytes, cpus);
+            let active = crate::storage::catalog::compaction_active_mem_permits(
+                budget.distributed_compactor_workers(),
+            );
+            let ast_seg = crate::storage::catalog::resolve_compaction_max_ast_heap_bytes(
+                active,
+                prof.memory_bytes,
+                crate::storage::catalog::SegmentFormat::Seg,
+            );
+            let max_seg_pct = if gib <= 16 { 35 } else { 42 };
+            assert!(
+                (active as u64).saturating_mul(ast_seg) <= prof.memory_bytes * max_seg_pct / 100,
+                "{gib} GiB active={active} * ast_seg={ast_seg} > {max_seg_pct}% RAM"
+            );
+        }
     }
 }

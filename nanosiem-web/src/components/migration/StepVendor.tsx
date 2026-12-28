@@ -53,7 +53,7 @@ export function StepVendor({
               data-testid={`vendor-tile-${entry.vendor}`}
               onClick={() => onPickVendor(entry)}
               className={cn(
-                'group min-h-[92px] rounded-lg border bg-card px-4 py-4 flex items-center justify-between gap-3.5 text-left transition-colors hover:bg-muted/40 hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                'group min-h-[92px] rounded-md border bg-card px-4 py-4 flex items-center justify-between gap-3.5 text-left transition-colors hover:bg-muted/40 hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 isSelected ? 'border-primary bg-primary/[0.04]' : 'border-border',
               )}
             >

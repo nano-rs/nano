@@ -51,6 +51,7 @@ use crate::handlers;
         (name = "custom_enrichment", description = "User-defined TypeScript enrichments"),
         (name = "prevalence", description = "Artifact prevalence tracking and analysis"),
         (name = "baselines", description = "Continuous OCSF baselining, correlated anomaly episodes, and entity/route baselines (nano/spool only)"),
+        (name = "calibration", description = "Per-stratum shadow quantile calibration for live bake-in detection rules and custom baselines"),
         (name = "risk", description = "Entity risk scoring and analytics"),
         (name = "mitre", description = "MITRE ATT&CK framework data and coverage"),
         (name = "log_sources", description = "Log source configuration, VRL validation, and deployment"),
@@ -165,6 +166,8 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::baselines::BaselinesApiDoc::openapi(),
         // 2.7.3 GA: Dynamic baseline definitions & `baselines.main` pack sync (open + enterprise, nano/spool only).
         handlers::baseline_definitions::BaselineDefinitionsApiDoc::openapi(),
+        // v2.7.4 NAN-6167: Per-stratum shadow quantile calibration for live rules & custom baselines (open + enterprise).
+        handlers::calibration::CalibrationApiDoc::openapi(),
         handlers::mitre::MitreApiDoc::openapi(),
         handlers::log_sources::LogSourcesApiDoc::openapi(),
         // NAN-5132: background deploy jobs
@@ -177,6 +180,8 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::credentials::CredentialsApiDoc::openapi(),
         // Connector pull feeds (NAN-4914) — open + enterprise.
         handlers::connector_feeds::ConnectorFeedsApiDoc::openapi(),
+        // NAN-6186: Non-destructive pre-save live test for 3rd-party pull feeds (open + enterprise).
+        handlers::connector_feeds_test_pull::ConnectorFeedsTestApiDoc::openapi(),
         handlers::dashboards::DashboardsApiDoc::openapi(),
         // Shared artifact-analysis store (NAN-1977) — core (open + enterprise);
         // the desktop Artifacts pane must work against open tenants.
@@ -207,9 +212,13 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::ingest_tokens::IngestTokensApiDoc::openapi(),
         handlers::vector_mtls::VectorMtlsApiDoc::openapi(),
         handlers::log_source_connect::LogSourceConnectApiDoc::openapi(),
+        // NAN-6186: log source dependents discovery (open + enterprise).
+        handlers::log_source_dependents::LogSourceDependentsApiDoc::openapi(),
         // NAN-6112: saved Add Feed progress (open core).
         handlers::add_feed_sessions::AddFeedSessionsApiDoc::openapi(),
         handlers::log_source_health_series::LogSourceHealthSeriesApiDoc::openapi(),
+        // NAN-6187: per-source health alert rules ("Tell me when", open core).
+        handlers::log_source_alerts::LogSourceAlertsApiDoc::openapi(),
         handlers::onboarding::OnboardingApiDoc::openapi(),
         handlers::siem_health::SiemHealthApiDoc::openapi(),
         handlers::siem_health_suppressions::SiemHealthSuppressionsApiDoc::openapi(),
@@ -1049,8 +1058,25 @@ mod tests {
         // /api/baselines/health (GET), /api/baselines/entity-tags (GET/POST),
         // /api/baselines/entity-tags/{id} (DELETE), /api/baselines/change-windows (GET/POST),
         // /api/baselines/change-windows/{id} (DELETE) -> enterprise 879 / open 488.
+        // 2.7.4 Wave C (NAN-6155 / NAN-6158, enterprise only, +2 path templates):
+        // GET /api/cases/{id}/entity-graph and POST /api/cases/{id}/closure-summary/draft
+        // -> enterprise 881 / open 488.
+        // v2.7.4 NAN-6167 Per-Stratum Shadow Quantile Calibration (+3 path templates in both editions):
+        // /api/baselines/{id}/calibration (GET), /api/rules/{id}/calibration (GET),
+        // /api/calibration/summary (GET) -> enterprise 884 / open 491.
+        // NAN-6185 Cloudflare-safe async job polling (+1 open-core /api/parsers/forge/jobs/{job_id},
+        // +1 enterprise /api/hunts/profile/run/jobs/{job_id}) -> enterprise 886 / open 492.
+        // NAN-6186 Pre-save pull test + log source dependents (+3 path templates in both editions):
+        // POST /api/connector-feeds/test, GET /api/log-sources/{id}/dependents,
+        // GET /api/log-sources/dependents-preview -> enterprise 889 / open 495.
+        // v2.7.5 NAN-6215 Shadow Investigator 2.0 calibration & explicit human rulings (+2 enterprise paths):
+        // GET /api/cases/shadow-calibration and POST /api/cases/{id}/ai-ruling -> enterprise 891.
+        // v2.7.5 NAN-6217 Shadow Investigator 2.0 Devil's-Advocate Judge gauntlet (+1 enterprise path):
+        // GET /api/cases/{id}/shadow-gauntlet -> enterprise 892.
+        // v2.7.5 NAN-6242 Hunts Actors AI-managed auto-file (+1 enterprise path):
+        // POST /api/hunts/campaign-candidates/auto-file -> enterprise 893.
         #[cfg(feature = "enterprise")]
-        let min_paths = 879;
+        let min_paths = 893;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1084,7 +1110,12 @@ mod tests {
         // BaselinesApiDoc (+7) in both editions: 480.
         // BaselineDefinitionsApiDoc (+3) in both editions: 483.
         // 2.7.3-rc.5 Enterprise Baselining Maturity (+5) in both editions: 488.
-        let min_paths = 488;
+        // v2.7.4 NAN-6167 Per-Stratum Shadow Quantile Calibration (+3) in both editions: 491.
+        // NAN-6185 Cloudflare-safe async forge job poll (/api/parsers/forge/jobs/{job_id}): 492.
+        // NAN-6186 Pre-save pull test + log source dependents (+3) in both editions: 495.
+        // v2.7.4 NAN-6187 Per-Source Health Alert Rules (+1) in both editions: 496.
+        // NAN-6207 Stratified live-shape samples endpoint (GET /api/parsers/forge/samples) (+1): 497.
+        let min_paths = 497;
 
         assert!(
             path_count >= min_paths,
@@ -1143,6 +1174,8 @@ mod tests {
             "/api/parsers/forge/promote",
             "/api/parsers/forge/repair",
             "/api/parsers/forge/status",
+            "/api/parsers/forge/samples",
+            "/api/parsers/forge/jobs/{job_id}",
             "/api/parsers/forge/profiles",
             "/api/parsers/forge/profiles/sync",
             "/api/parsers/forge/{name}/revisions",
@@ -1718,6 +1751,187 @@ mod tests {
             assert!(
                 components.schemas.contains_key(schema),
                 "OpenAPI spec missing BaselinesApiDoc schema {schema}"
+            );
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn verify_wave_c_case_entity_graph_and_closure_draft_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/cases/{id}/entity-graph",
+            "/api/cases/{id}/closure-summary/draft",
+        ] {
+            assert!(
+                spec.paths.paths.contains_key(expected),
+                "{expected} must be registered via CasesApiDoc in build_openapi()"
+            );
+        }
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "CaseEntityGraphResponse",
+            "CaseEntityGraphNode",
+            "CaseEntityGraphEdge",
+            "CaseEntityGraphBaselineEpisode",
+            "CaseStatusChangeResponse",
+            "DraftClosureSummaryRequest",
+            "DraftClosureSummaryResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing CasesApiDoc Wave C schema {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_calibration_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/baselines/{id}/calibration",
+            "/api/rules/{id}/calibration",
+            "/api/calibration/summary",
+        ] {
+            assert!(
+                spec.paths.paths.contains_key(expected),
+                "{expected} must be registered via CalibrationApiDoc in build_openapi()"
+            );
+        }
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "CalibrationTargetKind",
+            "CalibrationUnit",
+            "CadenceBand",
+            "EntityTier",
+            "StratumFallbackLevel",
+            "StratumKey",
+            "CalibrationQuantiles",
+            "CalibrationReadiness",
+            "BaselineCalibrationResponse",
+            "RuleCalibrationResponse",
+            "CalibrationSummaryItem",
+            "CalibrationSummaryResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing CalibrationApiDoc schema {schema}"
+            );
+        }
+        // P2-25: Verify `StratumKey` exposes OCSF `logSource` (never UDM `sourceType`).
+        let stratum_json = serde_json::to_string(
+            components
+                .schemas
+                .get("StratumKey")
+                .expect("StratumKey schema present"),
+        )
+        .expect("serialize StratumKey schema");
+        assert!(
+            stratum_json.contains("\"logSource\""),
+            "StratumKey schema must expose OCSF logSource: {stratum_json}"
+        );
+        assert!(
+            !stratum_json.contains("\"sourceType\""),
+            "StratumKey schema must not expose legacy sourceType: {stratum_json}"
+        );
+    }
+
+    #[test]
+    fn verify_log_source_volume_bands_and_alerts_paths_are_documented() {
+        let spec = build_openapi();
+        let path = "/api/log-sources/{id}/health-alerts";
+        assert!(
+            spec.paths.paths.contains_key(path),
+            "{path} must be registered via LogSourceAlertsApiDoc in build_openapi()"
+        );
+        let item = &spec.paths.paths[path];
+        assert!(item.get.is_some(), "GET {path} must be documented");
+        assert!(item.put.is_some(), "PUT {path} must be documented");
+
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "SourceHourlyBucket",
+            "SmartSourceHealthState",
+            "LogSourceHealthAlertConfig",
+            "UpdateLogSourceHealthAlertRequest",
+            "LogSourceHealthAlertKind",
+            "LogSourceConnectStatus",
+            "LogSourceHealthSeries",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing NAN-6187 schema {schema}"
+            );
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn verify_nan_6215_shadow_calibration_paths_are_documented() {
+        let spec = build_openapi();
+        let cal = spec
+            .paths
+            .paths
+            .get("/api/cases/shadow-calibration")
+            .expect("GET /api/cases/shadow-calibration must be registered in CasesApiDoc");
+        assert!(cal.get.is_some(), "GET /api/cases/shadow-calibration must be documented");
+
+        let ruling = spec
+            .paths
+            .paths
+            .get("/api/cases/{id}/ai-ruling")
+            .expect("POST /api/cases/{id}/ai-ruling must be registered in CasesApiDoc");
+        assert!(ruling.post.is_some(), "POST /api/cases/{{id}}/ai-ruling must be documented");
+
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "ReliabilityBucket",
+            "AutonomyGateDirection",
+            "HumanRuling",
+            "RulingSource",
+            "ShadowCalibrationThresholds",
+            "WilsonGateEvaluation",
+            "ShadowDispositionCalibration",
+            "ShadowModelCalibration",
+            "ShadowCalibrationReport",
+            "ShadowVerdictRulingRecord",
+            "RecordShadowAiRulingRequest",
+            "RecordShadowAiRulingResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing NAN-6215 schema {schema}"
+            );
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn verify_nan_6217_shadow_gauntlet_paths_are_documented() {
+        let spec = build_openapi();
+        let gauntlet = spec
+            .paths
+            .paths
+            .get("/api/cases/{id}/shadow-gauntlet")
+            .expect("GET /api/cases/{id}/shadow-gauntlet must be registered in CasesApiDoc");
+        assert!(
+            gauntlet.get.is_some(),
+            "GET /api/cases/{{id}}/shadow-gauntlet must be documented"
+        );
+
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "SecOpsProbeId",
+            "ProbeStatus",
+            "ProbeResult",
+            "RequestedPivotKind",
+            "RequestedPivot",
+            "ShadowJudgeVerdictRecord",
+            "ShadowGauntletReport",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing NAN-6217 schema {schema}"
             );
         }
     }

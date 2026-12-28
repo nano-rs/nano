@@ -76,6 +76,7 @@ export class AuditApi {
     if (endTime) params.append('end_time', endTime);
     if (query.success !== undefined) params.append('success', String(query.success));
     if (query.q) params.append('q', query.q);
+    if (query.exclude_routine) params.append('exclude_routine', 'true');
     if (query.limit !== undefined) params.append('limit', String(query.limit));
     if (query.offset !== undefined) params.append('offset', String(query.offset));
 

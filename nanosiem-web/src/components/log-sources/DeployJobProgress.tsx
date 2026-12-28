@@ -3,7 +3,7 @@
 /**
  * NAN-5132: the phase and final state of a log source's deploy job.
  *
- * Running: a spinner, "Deploying · Reloading Vector", a 4-step indicator and
+ * Running: a spinner, "Deploying" and the phase, a 4-step indicator and
  * the elapsed time. Finished: the final state (Deployed / Failed / Rolled back
  * / Interrupted / Deploying: not yet confirmed) and the job's message.
  */
@@ -31,12 +31,12 @@ const VERB: Record<DeployJob['kind'], string> = {
 function tone(job: DeployJob): string {
   switch (job.state) {
     case 'succeeded':
-      return job.result?.delivery?.state === 'pending' ? 'text-sky-500' : 'text-emerald-500';
+      return job.result?.delivery?.state === 'pending' ? 'text-primary' : 'text-success';
     case 'rolled_back':
-      return 'text-orange-500';
+      return 'text-warning';
     case 'failed':
     case 'interrupted':
-      return 'text-red-500';
+      return 'text-destructive';
     default:
       return 'text-muted-foreground';
   }
@@ -62,7 +62,7 @@ export function DeployJobProgress({ job, className }: { job: DeployJob | undefin
       role="status"
       aria-live="polite"
       className={cn(
-        'flex items-center gap-2 min-w-0 h-6 px-2 border border-border rounded-[4px] text-[12px]',
+        'flex items-center gap-2 min-w-0 h-6 text-[12px]',
         className,
       )}
     >
@@ -78,7 +78,6 @@ export function DeployJobProgress({ job, className }: { job: DeployJob | undefin
       {running ? (
         <>
           <span className="shrink-0">{VERB[job.kind]}</span>
-          <span className="text-muted-foreground shrink-0">·</span>
           <span className="text-muted-foreground truncate" data-testid="deploy-job-phase">
             {phaseLabel(job.phase)}
           </span>
@@ -99,7 +98,7 @@ export function DeployJobProgress({ job, className }: { job: DeployJob | undefin
                 key={phase}
                 className={cn(
                   'w-1.5 h-1.5 rounded-full',
-                  index < step ? 'bg-foreground/60' : index === step ? 'bg-sky-500' : 'bg-foreground/15',
+                  index < step ? 'bg-foreground/60' : index === step ? 'bg-primary' : 'bg-foreground/15',
                 )}
               />
             ))}
@@ -117,7 +116,7 @@ export function DeployJobProgress({ job, className }: { job: DeployJob | undefin
           )}
         </>
       )}
-      <span className="ml-auto pl-1 font-mono text-[10.5px] text-muted-foreground shrink-0">{seconds}s</span>
+      <span className="font-mono text-[11px] tabular-nums text-muted-foreground shrink-0">{seconds}s</span>
     </div>
   );
 }

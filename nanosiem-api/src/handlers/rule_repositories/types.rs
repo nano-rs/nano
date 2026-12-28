@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use nanosiem_core::{FolderInfo, RepositoryRule, RuleRepository};
+use nanosiem_rules::{FolderInfo, RepositoryRule, RuleRepository};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -67,8 +67,22 @@ pub struct ListRulesQuery {
     pub coverage_status: Option<String>,
     pub search: Option<String>,
     pub has_npl: Option<bool>,
+    /// `full` (the default) or `summary`. A summary leaves the rule bodies out:
+    /// `raw_content` is empty, `converted_npl` and `conversion_field_mappings`
+    /// are null. Read one rule by path to get its body.
+    #[param(inline)]
+    pub view: Option<RepositoryRulesView>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+/// How much of each rule `GET /api/rule-repositories/{id}/rules` returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryRulesView {
+    #[default]
+    Full,
+    Summary,
 }
 
 /// Repository rule with import status for API response
@@ -163,7 +177,7 @@ pub struct SyncStatusResponse {
 /// Response for upstream updates
 #[derive(Debug, Serialize, ToSchema)]
 pub struct UpstreamUpdatesResponse {
-    pub updates: Vec<nanosiem_core::rule_repository::UpdatedRule>,
+    pub updates: Vec<nanosiem_rules::rule_repository::UpdatedRule>,
     pub total_count: i64,
 }
 

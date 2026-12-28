@@ -2,7 +2,7 @@
 //! NAN-4947: a refused third-party rule repository is a 403, not a 500.
 use axum::response::IntoResponse;
 use nanosiem_api_lib::ApiError;
-use nanosiem_core::RuleRepositoryError;
+use nanosiem_rules::RuleRepositoryError;
 
 #[test]
 fn repository_not_allowed_maps_to_forbidden() {

@@ -11,7 +11,8 @@
  * Requirements: 3.1, 3.4, 3.5, 3.6, 3.7, 3.8
  */
 
-import { useState, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
+import { formatInTimeZone } from 'date-fns-tz';
 import {
   BarChart,
   Bar,
@@ -37,11 +38,20 @@ import { TreeVisualization, type TreeNode } from '@/components/search/TreeVisual
 import { RankedBarChart } from '@/components/search/RankedBarChart';
 import { TransactionCards } from '@/components/search/TransactionCards';
 import { FlowVisualization } from '@/components/search/FlowVisualization';
+import {
+  formatResultCell,
+  formatTimeValue,
+  formatUtcDateTime,
+  isHiddenResultColumn,
+  isTimeColumn,
+} from '@/components/search/result-cell-format';
 import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
+import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 import { formatVendorField, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 import {
   CHART_AXIS_LINE,
   CHART_AXIS_TEXT,
+  CHART_OTHER,
   CHART_SERIES,
   CHART_VALUE_TEXT,
 } from '@/lib/chart-colors';
@@ -65,7 +75,7 @@ const AXIS_STYLE = {
 const TOOLTIP_STYLE: React.CSSProperties = {
   backgroundColor: 'var(--popover)',
   border: '1px solid var(--border)',
-  borderRadius: '0.75rem', // rounded-xl
+  borderRadius: 'var(--radius-md)',
   color: 'var(--popover-foreground)',
   fontFamily: 'var(--font-mono)',
   fontSize: '11px',
@@ -75,20 +85,121 @@ const TOOLTIP_STYLE: React.CSSProperties = {
 const TOOLTIP_LABEL_STYLE: React.CSSProperties = {
   color: 'var(--muted-foreground)',
   fontFamily: 'var(--font-mono)',
-  fontSize: '10px',
-  textTransform: 'uppercase',
-  letterSpacing: '0.08em',
+  fontSize: '11px',
 };
 
-// Compact format for fixed-size containers (donut center, single-value KPI).
+// Compact format for fixed-size containers (donut center, single-value KPI, Y axes).
 // Below 10k stays comma-separated for legibility; above uses 5.5M / 12.3K so the
-// digits fit inside the donut hole instead of being clipped by the ring.
-function formatCompactNumber(n: number): string {
-  if (Math.abs(n) < 10_000) return n.toLocaleString();
+// digits fit inside axes and KPI cards cleanly.
+// eslint-disable-next-line react-refresh/only-export-components -- pure number formatter exported for tests
+export function formatCompactNumber(n: number): string {
+  if (!Number.isFinite(n)) return String(n);
+  if (Math.abs(n) < 10_000) {
+    return Number.isInteger(n)
+      ? n.toLocaleString()
+      : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
   return new Intl.NumberFormat('en-US', {
     notation: 'compact',
     maximumFractionDigits: 1,
   }).format(n);
+}
+
+/** Format a chart tooltip numeric value cleanly without raw floating-point noise. */
+function formatTooltipValue(value: unknown): string {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return String(value);
+    return Number.isInteger(value)
+      ? value.toLocaleString()
+      : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+  if (value === null || value === undefined) return '-';
+  return String(value);
+}
+
+const TOP_N_SERIES = 10;
+const MAX_PIE_SLICES = 10;
+const MIN_PLAUSIBLE_EPOCH_MS = 946_684_800_000;
+const MIN_PLAUSIBLE_EPOCH_S = 946_684_800;
+
+function seriesFillColor(key: string, index: number, syntheticOtherKey?: string): string {
+  return syntheticOtherKey !== undefined && key === syntheticOtherKey
+    ? CHART_OTHER
+    : CHART_COLORS[index % CHART_COLORS.length];
+}
+
+function isJsonArrayString(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return false;
+  try {
+    return Array.isArray(JSON.parse(trimmed));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Format an axis tick value for Bar, Line, Area, and Timeline charts.
+ * Epoch-ms / ISO / naive UTC timestamps render cleanly in UTC; categorical
+ * labels are formatted via `formatResultCell` and truncated cleanly when `maxLength` is set.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure axis tick formatter exported for tests
+export function formatAxisTick(
+  value: unknown,
+  opts: {
+    isTimeSeries?: boolean;
+    spanMs?: number;
+    labelKey?: string;
+    maxLength?: number;
+  } = {},
+): string {
+  const treatAsTime =
+    opts.isTimeSeries === true ||
+    (opts.labelKey ? isTimeColumn(opts.labelKey) || isTimeLikeKey(opts.labelKey) : false);
+  if (treatAsTime) {
+    const ms = parseTimeMs(value);
+    if (ms !== null) {
+      const pattern =
+        opts.spanMs !== undefined && opts.spanMs >= 86_400_000
+          ? 'yyyy-MM-dd'
+          : opts.spanMs !== undefined && opts.spanMs < 60_000
+            ? 'HH:mm:ss'
+            : 'MM/dd HH:mm';
+      try {
+        return formatInTimeZone(new Date(ms), 'UTC', pattern);
+      } catch {
+        // fall through
+      }
+    }
+  }
+  const formatted = formatResultCell(value, opts.labelKey) || String(value ?? '');
+  if (opts.maxLength && formatted.length > opts.maxLength) {
+    return `${formatted.slice(0, Math.max(1, opts.maxLength - 1))}…`;
+  }
+  return formatted;
+}
+
+/**
+ * Format a tooltip heading label (full UTC timestamp for time axes; full
+ * untruncated value for categorical axes).
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure tooltip label formatter exported for tests
+export function formatTooltipLabel(
+  label: unknown,
+  opts: { isTimeSeries?: boolean; labelKey?: string } = {},
+): string {
+  const treatAsTime =
+    opts.isTimeSeries === true ||
+    (opts.labelKey ? isTimeColumn(opts.labelKey) || isTimeLikeKey(opts.labelKey) : false);
+  if (treatAsTime) {
+    const ms = parseTimeMs(label);
+    if (ms !== null) {
+      const utc = formatUtcDateTime(new Date(ms));
+      if (utc) return utc;
+    }
+  }
+  return formatResultCell(label, opts.labelKey) || String(label ?? '');
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +243,7 @@ function isMeasureKey(key: string): boolean {
  * window). Without it a single split series reads as an unlabeled total
  * (NAN-5612). A single plain aggregate (`count`) stays legend-free.
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure legend predicate exported for tests
 export function seriesNeedLegend(valueKeys: string[], splitSeries: boolean): boolean {
   return valueKeys.length > 1 || (splitSeries && valueKeys.length === 1);
 }
@@ -141,6 +253,7 @@ export function seriesNeedLegend(valueKeys: string[], splitSeries: boolean): boo
  * data values from the split-by column (e.g. `ext.partner.io`) rather than
  * field names, so they must never be rewritten by `formatVendorField`.
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure series label helper exported for tests
 export function seriesDisplayName(
   key: string,
   splitSeries: boolean,
@@ -154,6 +267,124 @@ function isTimeLikeKey(key: string): boolean {
   return k.includes('time') || k.includes('bucket') || k === 'ts' || k === '_time';
 }
 
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const MIN_AXIS_EPOCH_MS = 1_000_000_000_000; // 2001-09-09 UTC
+const MAX_AXIS_EPOCH_MS = 4_102_444_800_000; // 2100-01-01 UTC
+const MIN_AXIS_EPOCH_SEC = 1_000_000_000; // 2001-09-09 UTC (seconds)
+const MAX_AXIS_EPOCH_SEC = 4_102_444_800; // 2100-01-01 UTC (seconds)
+const ISO_OR_SPACE_UTC_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/;
+const OBVIOUS_NON_TIME_KEY_RE = /(?:^|[._])(id|uid|port|count|bytes|size|code)$/;
+
+function isObviousNonTimeKey(key: string): boolean {
+  return OBVIOUS_NON_TIME_KEY_RE.test(key.trim().toLowerCase());
+}
+
+function parseEpochMsTick(value: unknown): number | null {
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && /^\d{13}$/.test(value.trim())
+        ? Number(value.trim())
+        : null;
+  if (n === null || !Number.isFinite(n)) return null;
+  return n >= MIN_AXIS_EPOCH_MS && n <= MAX_AXIS_EPOCH_MS ? n : null;
+}
+
+function parseEpochSecTick(value: unknown): number | null {
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && /^\d{10}$/.test(value.trim())
+        ? Number(value.trim())
+        : null;
+  if (n === null || !Number.isFinite(n)) return null;
+  return n >= MIN_AXIS_EPOCH_SEC && n <= MAX_AXIS_EPOCH_SEC ? n * 1000 : null;
+}
+
+function parseAxisTimestamp(value: unknown, allowEpochSeconds: boolean): Date | null {
+  const ms = parseEpochMsTick(value);
+  if (ms !== null) return new Date(ms);
+  if (allowEpochSeconds) {
+    const secMs = parseEpochSecTick(value);
+    if (secMs !== null) return new Date(secMs);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (ISO_OR_SPACE_UTC_RE.test(trimmed)) {
+      const d = parseTimestampAsUTC(trimmed);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+  return null;
+}
+
+function formatUtcAxisDate(d: Date, spanMultiDay?: boolean): string {
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  if (spanMultiDay) {
+    const mon = MONTHS_SHORT[d.getUTCMonth()];
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return `${mon} ${day} ${hh}:${mm}`;
+  }
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Format an X-axis tick when it carries an epoch-ms/epoch-s timestamp or an
+ * ISO / space-separated UTC timestamp on a time series. Formats cleanly in UTC
+ * as `HH:mm` within a day or `MMM DD HH:mm` when spanning multiple days.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure axis time formatter exported for tests
+export function formatAxisTimeValue(
+  value: unknown,
+  opts: { isTimeAxis?: boolean; spanMultiDay?: boolean } = {},
+): string {
+  const isTimeAxis = opts.isTimeAxis ?? true;
+  if (!isTimeAxis) return String(value ?? '');
+  const d = parseAxisTimestamp(value, true);
+  if (d) return formatUtcAxisDate(d, opts.spanMultiDay);
+  return String(value ?? '');
+}
+
+/** Format a chart tooltip header label cleanly in UTC for time axes. */
+// eslint-disable-next-line react-refresh/only-export-components -- pure tooltip time formatter exported for tests
+export function formatTooltipTimeLabel(value: unknown, isTimeAxis: boolean): string {
+  if (!isTimeAxis) return String(value ?? '');
+  const d = parseAxisTimestamp(value, true);
+  if (d) return formatUtcDateTime(d) ?? String(value ?? '');
+  return String(value ?? '');
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- pure time-axis metadata helper exported for tests
+export function getTimeAxisMeta(
+  rows: Record<string, unknown>[],
+  labelKey: string,
+  isTimeSeries: boolean,
+): { isTimeAxis: boolean; spanMultiDay: boolean } {
+  const values = rows
+    .map((r) => r[labelKey])
+    .filter((v) => v !== null && v !== undefined && v !== '');
+  const explicitTimeAxis = isTimeSeries || isTimeColumn(labelKey);
+  const allEpochMs =
+    !isObviousNonTimeKey(labelKey) &&
+    values.length > 0 &&
+    values.every((v) => parseEpochMsTick(v) !== null);
+  const isTimeAxis = explicitTimeAxis || allEpochMs;
+  if (!isTimeAxis) return { isTimeAxis: false, spanMultiDay: false };
+  const times = values
+    .map((v) => parseAxisTimestamp(v, explicitTimeAxis)?.getTime() ?? null)
+    .filter((t): t is number => t !== null && Number.isFinite(t));
+  if (times.length < 2) return { isTimeAxis: true, spanMultiDay: false };
+  const min = Math.min(...times);
+  const max = Math.max(...times);
+  const spanMultiDay =
+    max - min > 24 * 60 * 60 * 1000 ||
+    new Date(min).getUTCDate() !== new Date(max).getUTCDate() ||
+    new Date(min).getUTCMonth() !== new Date(max).getUTCMonth() ||
+    new Date(min).getUTCFullYear() !== new Date(max).getUTCFullYear();
+  return { isTimeAxis: true, spanMultiDay };
+}
+
 // Aggregates whose "no rows" value is genuinely 0 (count/sum/distinct-count).
 // avg/min/max/median/percentile of zero rows is undefined -> gap (null), so an
 // empty bucket must NOT plunge the line to 0 (DSH30).
@@ -163,14 +394,35 @@ function isZeroFillAgg(key: string): boolean {
     || k === 'dc' || k === 'estdc' || k.startsWith('distinct');
 }
 
-// Ordered column keys: honor `column_order` for the columns it names, then
-// append any present-but-unlisted keys (e.g. eval outputs) in their natural order.
-function orderedColumns(sample: Record<string, unknown>, columnOrder?: string[]): string[] {
-  const present = Object.keys(sample ?? {}).filter(k => k !== '_timechart');
+// Collect the union of visible columns across all rows (not just data[0]),
+// stripping internal helper columns (`_timechart`, `_time_bucket_ms`). Honors
+// `column_order` first, then appends any additional keys in discovery order.
+function orderedColumnsFromRows(
+  rows: Record<string, unknown>[],
+  columnOrder?: string[],
+): string[] {
+  const presentSet = new Set<string>();
+  for (const row of rows) {
+    if (!row) continue;
+    for (const k of Object.keys(row)) {
+      if (k === '_timechart' || isHiddenResultColumn(k)) continue;
+      presentSet.add(k);
+    }
+  }
+  const present = Array.from(presentSet);
   if (!columnOrder || columnOrder.length === 0) return present;
-  const inOrder = columnOrder.filter(k => k in sample);
+  const inOrder = columnOrder.filter(k => presentSet.has(k));
   const rest = present.filter(k => !inOrder.includes(k));
   return [...inOrder, ...rest];
+}
+
+// Find the first non-null/non-undefined value for `key` across `rows`.
+function sampleValueForKey(rows: Record<string, unknown>[], key: string): unknown {
+  for (const row of rows) {
+    const v = row?.[key];
+    if (v !== null && v !== undefined) return v;
+  }
+  return undefined;
 }
 
 // Pick the label / category column: a time bucket always wins; else with
@@ -178,29 +430,46 @@ function orderedColumns(sample: Record<string, unknown>, columnOrder?: string[])
 // numeric); else the first non-numeric, then the first non-aggregate-named
 // column, then the first column.
 function pickLabelKey(
-  sample: Record<string, unknown>,
+  rows: Record<string, unknown>[],
   keys: string[],
   columnOrder?: string[]
 ): string {
-  const isNum = (k: string) => typeof sample[k] === 'number';
+  const isNum = (k: string) => typeof sampleValueForKey(rows, k) === 'number';
   const timeKey = keys.find(isTimeLikeKey);
   if (timeKey) return timeKey;
   if (columnOrder && columnOrder.length) return keys[0];
   return keys.find(k => !isNum(k)) ?? keys.find(k => !isAggregateName(k)) ?? keys[0];
 }
 
-function parseTimeMs(v: unknown): number | null {
-  if (v instanceof Date) return v.getTime();
-  if (typeof v === 'number' && Number.isFinite(v)) {
-    // Handle Unix epoch milliseconds (1e12..1e15) and seconds (1e9..1e12) without
-    // misinterpreting small numeric dimensions (ports, status codes, indices).
-    if (v >= 1e12 && v < 1e15) return v;
-    if (v >= 1e9 && v < 1e12) return v * 1000;
+/**
+ * Parse a timestamp (Date, epoch ms/s number or numeric string, ISO string, or
+ * naive UTC database string) into UTC epoch milliseconds (NAN-5699).
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure timestamp parser exported for tests
+export function parseTimeMs(v: unknown): number | null {
+  if (v instanceof Date) {
+    const t = v.getTime();
+    return Number.isNaN(t) ? null : t;
+  }
+  const asNum =
+    typeof v === 'number'
+      ? v
+      : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim())
+        ? Number(v.trim())
+        : null;
+  if (asNum !== null) {
+    if (!Number.isFinite(asNum)) return null;
+    // Handle Unix epoch milliseconds (2000-01-01..1e15) and seconds (2000-01-01..1e11)
+    // without misinterpreting small numeric dimensions (ports, status codes, indices).
+    if (asNum >= MIN_PLAUSIBLE_EPOCH_MS && asNum < 1e15) return asNum;
+    if (asNum >= MIN_PLAUSIBLE_EPOCH_S && asNum < 1e11) return asNum * 1000;
     return null;
   }
   if (typeof v === 'string') {
-    const t = Date.parse(v);
-    return Number.isNaN(t) ? null : t;
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    const t = parseTimestampAsUTC(trimmed).getTime();
+    return Number.isFinite(t) && !Number.isNaN(t) ? t : null;
   }
   return null;
 }
@@ -233,15 +502,28 @@ interface ColumnRoles {
   spanMs?: number;
 }
 
+function inferSingleBucketSpanMs(ms: number): number {
+  const d = new Date(ms);
+  if (d.getUTCHours() === 0 && d.getUTCMinutes() === 0 && d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0) {
+    return 86_400_000;
+  }
+  if (d.getUTCMinutes() === 0 && d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0) {
+    return 3_600_000;
+  }
+  if (d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0) {
+    return 60_000;
+  }
+  return 60_000;
+}
+
 function classifyColumns(
   data: Record<string, unknown>[],
   columnOrder?: string[]
 ): ColumnRoles {
-  const sample = data[0] ?? {};
-  const keys = orderedColumns(sample, columnOrder);
-  const isNum = (k: string) => typeof sample[k] === 'number';
+  const keys = orderedColumnsFromRows(data, columnOrder);
+  const isNum = (k: string) => typeof sampleValueForKey(data, k) === 'number';
   const timeKey = keys.find(isTimeLikeKey);
-  const labelKey = pickLabelKey(sample, keys, columnOrder);
+  const labelKey = pickLabelKey(data, keys, columnOrder);
   // Values = numeric MEASURE columns only, so a numeric secondary group-by
   // (dest_port) stays a dimension rather than being plotted/summed as a metric
   // (DSH6). Fall back to all numeric non-label columns when nothing looks like an
@@ -250,16 +532,35 @@ function classifyColumns(
   const valueKeys =
     measureKeys.length > 0 ? measureKeys : keys.filter(k => k !== labelKey && isNum(k));
   const isTimeSeries = !!timeKey && labelKey === timeKey;
-  const spanMs = isTimeSeries ? inferSpanMs(data.map(r => r[labelKey])) : undefined;
+  const serverSpanSecs = (
+    data.find(r => r._timechart)?._timechart as { span_seconds?: number } | undefined
+  )?.span_seconds;
+  let spanMs: number | undefined;
+  if (isTimeSeries) {
+    if (typeof serverSpanSecs === 'number' && serverSpanSecs > 0) {
+      spanMs = serverSpanSecs * 1000;
+    } else {
+      spanMs = inferSpanMs(data.map(r => r[labelKey]));
+      if (spanMs === undefined) {
+        const uniqueTimes = new Set(
+          data
+            .map(r => parseTimeMs(r[labelKey]))
+            .filter((t): t is number => t != null),
+        );
+        if (uniqueTimes.size === 1) {
+          const [singleMs] = uniqueTimes;
+          spanMs = inferSingleBucketSpanMs(singleMs);
+        }
+      }
+    }
+  }
   return { keys, labelKey, valueKeys, timeKey, isTimeSeries, spanMs };
 }
 
 // Densify a time series so missing WHOLE buckets show as gaps instead of the
 // categorical X axis silently collapsing an outage into a continuous line
-// (DSH30). Only runs when every label is an absolute timestamp and a uniform
-// step is inferable; otherwise the input is returned unchanged. Inserted gap
-// rows fill each value column per its aggregate type (0 for count/sum, null for
-// avg/percentile — a Recharts gap).
+// (DSH30). Preserves the input label type (epoch ms number, epoch s number, or
+// ISO string) so a single axis never mixes numeric and string keys.
 function densifyTimeBuckets(
   rows: Record<string, unknown>[],
   labelKey: string,
@@ -277,6 +578,10 @@ function densifyTimeBuckets(
   if (!Number.isFinite(steps) || steps <= 0 || steps > 2000 || steps < sorted.length - 1) {
     return rows;
   }
+  const firstRaw = sorted[0].r[labelKey];
+  const isNumericKey = typeof firstRaw === 'number';
+  const isSecondsKey = isNumericKey && firstRaw < 1e11;
+
   const slots: Array<Record<string, unknown> | null> = new Array(steps + 1).fill(null);
   for (const { r, ms } of sorted) {
     const idx = Math.round((ms! - first) / spanMs);
@@ -284,10 +589,20 @@ function densifyTimeBuckets(
   }
   return slots.map((slot, i) => {
     if (slot) return slot;
-    const gap: Record<string, unknown> = { [labelKey]: new Date(first + i * spanMs).toISOString() };
+    const bucketMs = first + i * spanMs;
+    const gapLabel: number | string = isNumericKey
+      ? (isSecondsKey ? Math.round(bucketMs / 1000) : bucketMs)
+      : new Date(bucketMs).toISOString();
+    const gap: Record<string, unknown> = { [labelKey]: gapLabel };
     for (const { key, fill } of fillCols) gap[key] = fill;
     return gap;
   });
+}
+
+function extractTimechartByField(query?: string): string | undefined {
+  if (!query) return undefined;
+  const m = query.match(/\|\s*timechart\b[^|]*?\bby\s+([A-Za-z_](?:[\w.]|~[01]|[-/](?=[A-Za-z0-9_]))*)/i);
+  return m?.[1];
 }
 
 /**
@@ -303,11 +618,14 @@ function densifyTimeBuckets(
  * Label/value roles come from {@link classifyColumns} (column_order-aware), so a
  * numeric group-by is kept as the category axis rather than plotted as a series
  * (DSH6). Absent split combos and missing whole buckets are filled per the
- * aggregate type (DSH30).
+ * aggregate type (DSH30). Client-pivoted split-by charts cap series at TOP_N = 10
+ * plus an `"Other"` roll-up (matching TimechartView).
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure split-by pivot helper exported for tests
 export function pivotSplitByData(
   data: Record<string, unknown>[],
-  columnOrder?: string[]
+  columnOrder?: string[],
+  query?: string,
 ): {
   data: Record<string, unknown>[];
   labelKey: string;
@@ -318,6 +636,10 @@ export function pivotSplitByData(
   spanMs?: number;
   /** The series are split-by values (`… by severity`), not aggregates. */
   splitSeries: boolean;
+  /** Source dimension field name for split-by series (used on chart drilldown). */
+  splitField?: string;
+  /** Synthetic roll-up series key (TOP_N `"Other"` or server `"OTHER"`), when generated. */
+  syntheticOtherKey?: string;
 } {
   if (!data.length) {
     return { data: [], labelKey: '', valueKeys: [], wasPivoted: false, isTimeSeries: false, splitSeries: false };
@@ -327,18 +649,24 @@ export function pivotSplitByData(
   // every selected/OTHER column and its effective span instead of treating the
   // metadata object as a dimension and pivoting the rows a second time.
   const serverMetadata = data.find(row => row._timechart)?._timechart as
-    | { span_seconds: number }
+    | { span_seconds: number; by_field?: string; split_by?: string }
     | undefined;
   if (serverMetadata) {
-    const responseKeys = Array.from(new Set(data.flatMap(row => Object.keys(row))));
-    const serverKeys = responseKeys.filter(key => key !== 'time_bucket' && key !== '_timechart');
+    const responseKeys = orderedColumnsFromRows(data);
+    const serverKeys = responseKeys.filter(key => key !== 'time_bucket');
+    const isSplit = serverKeys.some(key => !isMeasureKey(key));
+    const splitField = isSplit
+      ? (serverMetadata.by_field ?? serverMetadata.split_by ?? extractTimechartByField(query))
+      : undefined;
     return {
       data,
       labelKey: 'time_bucket',
       valueKeys: serverKeys,
       // The server's wide timechart names split series by their VALUE and an
       // unsplit one by its aggregate (`count`, `avg_bytes`, …).
-      splitSeries: serverKeys.some(key => !isMeasureKey(key)),
+      splitSeries: isSplit,
+      splitField,
+      syntheticOtherKey: isSplit && serverKeys.includes('OTHER') ? 'OTHER' : undefined,
       wasPivoted: false,
       isTimeSeries: true,
       timeKey: 'time_bucket',
@@ -347,8 +675,7 @@ export function pivotSplitByData(
   }
 
   const { keys, labelKey, timeKey, isTimeSeries, spanMs } = classifyColumns(data, columnOrder);
-  const sample = data[0];
-  const isNum = (k: string) => typeof sample[k] === 'number';
+  const isNum = (k: string) => typeof sampleValueForKey(data, k) === 'number';
 
   const rest = keys.filter(k => k !== labelKey);
   // Measures = aggregate columns; dimensions = everything else (incl. numeric
@@ -380,34 +707,74 @@ export function pivotSplitByData(
   const valueField = effectiveMeasures[0];
   // Absent split/bucket combos: 0 only for count/sum-class aggregates; a gap
   // (null) for avg/percentile so a quiet bucket doesn't read as "0" (DSH30).
-  const fillValue: number | null = isZeroFillAgg(valueField) ? 0 : null;
+  const zeroFill = isZeroFillAgg(valueField);
+  const fillValue: number | null = zeroFill ? 0 : null;
 
   const pivotMap = new Map<string, Record<string, unknown>>();
-  const allSplitValues = new Set<string>();
+  const seriesTotals = new Map<string, number>();
 
   data.forEach((row) => {
     const labelValue = String(row[labelKey] ?? '');
     const splitValue = String(row[splitField] ?? 'unknown');
-    const numValue = Number(row[valueField] ?? 0);
+    const rawVal = row[valueField];
+    const numValue = rawVal === null || rawVal === undefined ? null : Number(rawVal);
 
-    allSplitValues.add(splitValue);
+    if (!seriesTotals.has(splitValue)) {
+      seriesTotals.set(splitValue, 0);
+    }
+    if (numValue !== null && Number.isFinite(numValue)) {
+      seriesTotals.set(splitValue, (seriesTotals.get(splitValue) ?? 0) + numValue);
+    }
 
     if (!pivotMap.has(labelValue)) {
       pivotMap.set(labelValue, { [labelKey]: row[labelKey] });
     }
 
     const dataPoint = pivotMap.get(labelValue)!;
-    dataPoint[splitValue] = numValue;
+    if (numValue !== null && Number.isFinite(numValue)) {
+      dataPoint[splitValue] = numValue;
+    } else if (!(splitValue in dataPoint)) {
+      dataPoint[splitValue] = fillValue;
+    }
   });
 
-  const splitValueKeys = Array.from(allSplitValues).sort();
+  // Sort by descending total (tie-breaking alphabetically) and cap at TOP_N_SERIES + "Other"
+  // so high-cardinality split-by queries stay legible (matching TimechartView).
+  const rankedSplitKeys = Array.from(seriesTotals.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([k]) => k);
+
+  let splitValueKeys: string[];
+  let otherKeys: string[] = [];
+  let otherLabel = 'Other';
+  if (rankedSplitKeys.length > TOP_N_SERIES) {
+    const topKeys = rankedSplitKeys.slice(0, TOP_N_SERIES);
+    otherKeys = rankedSplitKeys.slice(TOP_N_SERIES);
+    otherLabel = topKeys.includes('Other') ? 'Other (remaining)' : 'Other';
+    splitValueKeys = [...topKeys, otherLabel];
+  } else {
+    splitValueKeys = rankedSplitKeys;
+  }
+
   let pivotedData = Array.from(pivotMap.values()).map((point) => {
-    splitValueKeys.forEach(key => {
-      if (!(key in point)) {
-        point[key] = fillValue;
+    const nextPoint: Record<string, unknown> = { [labelKey]: point[labelKey] };
+    for (const key of splitValueKeys) {
+      if (otherKeys.length > 0 && key === otherLabel) continue;
+      nextPoint[key] = key in point ? point[key] : fillValue;
+    }
+    if (otherKeys.length > 0) {
+      let sum = 0;
+      let count = 0;
+      for (const k of otherKeys) {
+        const v = point[k];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          sum += v;
+          count += 1;
+        }
       }
-    });
-    return point;
+      nextPoint[otherLabel] = count === 0 ? fillValue : zeroFill ? sum : sum / count;
+    }
+    return nextPoint;
   });
 
   if (isTimeSeries && spanMs) {
@@ -421,6 +788,8 @@ export function pivotSplitByData(
     valueKeys: splitValueKeys,
     wasPivoted: true,
     splitSeries: true,
+    splitField,
+    syntheticOtherKey: otherKeys.length > 0 ? otherLabel : undefined,
     isTimeSeries,
     timeKey,
     spanMs,
@@ -432,31 +801,38 @@ export function pivotSplitByData(
  *
  * `filters` = every group-by field/value pair on the element (numeric group-bys
  * included), i.e. all keys that are not aggregate/series values, the time
- * bucket, or internal. For a time-bucketed click we emit an anchored
+ * bucket, arrays/objects (`values(...)`), or internal. When `splitField` and
+ * `clickedSeriesKey` are provided (split-by chart clicks), the clicked series
+ * value is preserved as a filter too (unless it is the synthetic roll-up
+ * `syntheticOtherKey`). For a time-bucketed click we emit an anchored
  * `[start, start+span]` ISO window instead of a synthetic `time_bucket` filter
  * (DSH27).
  */
-function buildDrilldownPayload(
+// eslint-disable-next-line react-refresh/only-export-components -- pure drilldown payload builder exported for tests
+export function buildDrilldownPayload(
   entry: Record<string, unknown>,
   meta: {
     valueKeys: string[];
     timeKey?: string;
     isTimeSeries: boolean;
     spanMs?: number;
+    splitField?: string;
+    clickedSeriesKey?: string;
+    syntheticOtherKey?: string;
   }
 ): DrilldownPayload | null {
   // Defense-in-depth: a chart onClick can hand us an out-of-range/undefined datum
   // (e.g. a recharts handler whose arg shape differs by chart type). Never let
   // Object.entries(undefined) throw — just decline the drilldown.
   if (!entry) return null;
-  const { valueKeys, timeKey, isTimeSeries, spanMs } = meta;
+  const { valueKeys, timeKey, isTimeSeries, spanMs, splitField, clickedSeriesKey, syntheticOtherKey } = meta;
   const valueSet = new Set(valueKeys);
 
   let anchorStart: string | undefined;
   let anchorEnd: string | undefined;
-  if (isTimeSeries && timeKey && spanMs && spanMs > 0) {
+  if (isTimeSeries && timeKey) {
     const startMs = parseTimeMs(entry[timeKey]);
-    if (startMs != null) {
+    if (startMs != null && spanMs && spanMs > 0) {
       anchorStart = new Date(startMs).toISOString();
       anchorEnd = new Date(startMs + spanMs).toISOString();
     }
@@ -467,8 +843,25 @@ function buildDrilldownPayload(
     if (key === timeKey) continue;        // conveyed via the anchor window
     if (valueSet.has(key)) continue;      // aggregate / series value, not a filter
     if (key.startsWith('_')) continue;    // internal field
+    if (isHiddenResultColumn(key)) continue;
     if (value === null || value === undefined) continue;
+    // Skip arrays/objects (native or DuckDB stringified JSON arrays) and
+    // measure/time-summary columns (`values_src_ip`, `list_hosts`, `first_ip`,
+    // `latest_host`, `first_seen`, `last_seen`) that are not scalar group-by filters.
+    if (Array.isArray(value) || typeof value === 'object') continue;
+    if (isJsonArrayString(value)) continue;
+    if (isMeasureKey(key) || isTimeColumn(key)) continue;
     filters.push({ field: key, value: String(value) });
+  }
+
+  if (
+    splitField &&
+    clickedSeriesKey !== undefined &&
+    clickedSeriesKey !== '' &&
+    !(syntheticOtherKey !== undefined && clickedSeriesKey === syntheticOtherKey) &&
+    !filters.some(f => f.field === splitField)
+  ) {
+    filters.push({ field: splitField, value: clickedSeriesKey });
   }
 
   if (filters.length === 0 && !anchorStart) return null;
@@ -487,6 +880,8 @@ export interface VisualizationRendererProps {
    * (DSH6/DSH32/DSH53). Optional — falls back to a name/type heuristic.
    */
   columnOrder?: string[];
+  /** Panel query (used for `| rare` vs `| top` detection, transaction headers, and timechart split-by drilldown). */
+  query?: string;
 }
 
 export function VisualizationRenderer({
@@ -495,32 +890,33 @@ export function VisualizationRenderer({
   data,
   onDrilldown,
   columnOrder,
+  query,
 }: VisualizationRendererProps) {
   switch (type) {
     case 'bar':
-      return <BarVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <BarVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
     case 'line':
-      return <LineVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <LineVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
     case 'area':
-      return <AreaVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <AreaVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
     case 'pie':
-      return <PieVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <PieVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
     case 'table':
-      return <TableVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <TableVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
     case 'single_value':
       return <SingleValueVisualization data={data} config={config} columnOrder={columnOrder} />;
     case 'timeline':
-      return <TimelineVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <TimelineVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
     case 'tree':
       return <DashboardTreeVisualization data={data} config={config} onDrilldown={onDrilldown} />;
     case 'ranked_bar':
-      return <DashboardRankedBarChart data={data} onDrilldown={onDrilldown} />;
+      return <DashboardRankedBarChart data={data} config={config} query={query} onDrilldown={onDrilldown} />;
     case 'transaction':
-      return <DashboardTransactionCards data={data} onDrilldown={onDrilldown} />;
+      return <DashboardTransactionCards data={data} query={query} onDrilldown={onDrilldown} />;
     case 'flow':
       return <DashboardFlowVisualization data={data} onDrilldown={onDrilldown} />;
     default:
-      return <TableVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} />;
+      return <TableVisualization data={data} config={config} onDrilldown={onDrilldown} columnOrder={columnOrder} query={query} />;
   }
 }
 
@@ -530,15 +926,16 @@ interface ChartVisualizationProps {
   config: VisualizationConfig;
   onDrilldown?: (payload: DrilldownPayload) => void;
   columnOrder?: string[];
+  query?: string;
 }
 
-function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+function BarVisualization({ data, config, onDrilldown, columnOrder, query }: ChartVisualizationProps) {
   const isOcsf = useIsOcsfOptional();
   const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Pivot split-by data if needed (e.g., timechart count by action)
-  const { data: pivotedData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries } = useMemo(
-    () => pivotSplitByData(data, columnOrder),
-    [data, columnOrder]
+  const { data: pivotedData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries, splitField, syntheticOtherKey } = useMemo(
+    () => pivotSplitByData(data, columnOrder, query),
+    [data, columnOrder, query]
   );
 
   const isHorizontal = config?.orientation === 'horizontal';
@@ -558,17 +955,34 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
       ? pivotedData.slice(-maxBars)
       : pivotedData.slice(0, maxBars);
 
-  // Calculate dynamic Y-axis width for horizontal charts based on label length
+  const timeAxisMeta = useMemo(
+    () => getTimeAxisMeta(displayData, labelKey, isTimeSeries),
+    [displayData, labelKey, isTimeSeries],
+  );
+  const isTimeAxis = isTimeSeries || timeAxisMeta.isTimeAxis;
+
+  const axisTickFormatter = (value: unknown) =>
+    formatAxisTick(value, { isTimeSeries: isTimeAxis, spanMs, labelKey, maxLength: isHorizontal ? 25 : 20 });
+
+  // Calculate dynamic Y-axis width for horizontal charts based on formatted label length
   const maxLabelLength = isHorizontal
-    ? Math.max(...displayData.map(d => String(d[labelKey] || '').length))
+    ? Math.max(0, ...displayData.map(d => axisTickFormatter(d[labelKey]).length))
     : 0;
   const yAxisWidth = isHorizontal ? Math.min(Math.max(maxLabelLength * 7, 80), 200) : 60;
 
   // Handle click on bar - emits the full drilldown payload (all group-by
-  // field/value pairs + an anchored window for time buckets — DSH6/DSH27).
-  const handleBarClick = (entry: Record<string, unknown>) => {
+  // field/value pairs + clicked split series + an anchored window for time buckets).
+  const handleBarClick = (entry: Record<string, unknown>, clickedSeriesKey?: string) => {
     if (!onDrilldown) return;
-    const payload = buildDrilldownPayload(entry, { valueKeys, timeKey, isTimeSeries, spanMs });
+    const payload = buildDrilldownPayload(entry, {
+      valueKeys,
+      timeKey,
+      isTimeSeries,
+      spanMs,
+      splitField,
+      clickedSeriesKey: splitSeries ? clickedSeriesKey : undefined,
+      syntheticOtherKey,
+    });
     if (payload) onDrilldown(payload);
   };
 
@@ -595,7 +1009,7 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
                   {...AXIS_STYLE}
                   width={yAxisWidth}
                   tick={{ fill: CHART_AXIS_TEXT, fontSize: 10, fontFamily: 'var(--font-mono)' }}
-                  tickFormatter={(value) => String(value).length > 25 ? String(value).substring(0, 22) + '...' : String(value)}
+                  tickFormatter={axisTickFormatter}
                 />
               </>
             ) : (
@@ -604,6 +1018,7 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
                   dataKey={labelKey}
                   {...AXIS_STYLE}
                   tick={{ fill: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)' }}
+                  tickFormatter={axisTickFormatter}
                   interval="preserveStartEnd"
                   angle={-30}
                   textAnchor="end"
@@ -617,14 +1032,20 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
                 />
               </>
             )}
-            <Tooltip contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL_STYLE} cursor={false} />
+            <Tooltip
+              contentStyle={TOOLTIP_STYLE}
+              labelStyle={TOOLTIP_LABEL_STYLE}
+              cursor={false}
+              labelFormatter={(label) => formatTooltipLabel(label, { isTimeSeries: isTimeAxis, labelKey })}
+              formatter={(value) => formatTooltipValue(value)}
+            />
             {seriesNeedLegend(valueKeys, splitSeries) && <Legend wrapperStyle={{ color: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)', fontSize: '11px' }} />}
             {valueKeys.map((key, i) => (
               <Bar
                 key={key}
                 dataKey={key}
                 name={seriesDisplayName(key, splitSeries, { knownSchemaFields, isOcsf })}
-                fill={CHART_COLORS[i % CHART_COLORS.length]}
+                fill={seriesFillColor(key, i, syntheticOtherKey)}
                 radius={isHorizontal ? [0, 4, 4, 0] : [4, 4, 0, 0]}
                 stackId={config?.stacked ? 'stack' : undefined}
                 cursor={onDrilldown ? 'pointer' : 'default'}
@@ -632,14 +1053,14 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
                 // so read the clicked datum element-level via its index (the same
                 // pattern the Pie uses, which kept working across the upgrade). This
                 // is what actually fires drilldown for Bar charts (DSH27).
-                onClick={(_, index) => handleBarClick(displayData[index])}
+                onClick={(_, index) => handleBarClick(displayData[index], key)}
               />
             ))}
           </BarChart>
         </ResponsiveContainer>
       </div>
       {isLimited && (
-        <div className="py-1 text-center text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+        <div className="py-1 text-center text-[11px] text-muted-foreground">
           {isTimeSeries
             ? `Showing latest ${maxBars} of ${pivotedData.length} buckets`
             : `Showing top ${maxBars} of ${pivotedData.length} results`}
@@ -650,19 +1071,33 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
 }
 
 // Line Chart Visualization
-function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+function LineVisualization({ data, config, onDrilldown, columnOrder, query }: ChartVisualizationProps) {
   const isOcsf = useIsOcsfOptional();
   const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Pivot split-by data if needed (e.g., timechart count by action)
-  const { data: chartData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries } = useMemo(
-    () => pivotSplitByData(data, columnOrder),
-    [data, columnOrder]
+  const { data: chartData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries, splitField, syntheticOtherKey } = useMemo(
+    () => pivotSplitByData(data, columnOrder, query),
+    [data, columnOrder, query]
   );
 
-  // Handle click on line point - emits the full drilldown payload (DSH6/DSH27).
-  const handlePointClick = (entry: Record<string, unknown>) => {
+  const timeAxisMeta = useMemo(
+    () => getTimeAxisMeta(chartData, labelKey, isTimeSeries),
+    [chartData, labelKey, isTimeSeries],
+  );
+  const isTimeAxis = isTimeSeries || timeAxisMeta.isTimeAxis;
+
+  // Handle click on line point - emits the full drilldown payload + clicked series.
+  const handlePointClick = (entry: Record<string, unknown>, clickedSeriesKey?: string) => {
     if (!onDrilldown) return;
-    const payload = buildDrilldownPayload(entry, { valueKeys, timeKey, isTimeSeries, spanMs });
+    const payload = buildDrilldownPayload(entry, {
+      valueKeys,
+      timeKey,
+      isTimeSeries,
+      spanMs,
+      splitField,
+      clickedSeriesKey: splitSeries ? clickedSeriesKey : undefined,
+      syntheticOtherKey,
+    });
     if (payload) onDrilldown(payload);
   };
 
@@ -676,6 +1111,7 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
           dataKey={labelKey}
           {...AXIS_STYLE}
           tick={{ fill: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)' }}
+          tickFormatter={(value) => formatAxisTick(value, { isTimeSeries: isTimeAxis, spanMs, labelKey, maxLength: 20 })}
           interval="preserveStartEnd"
           minTickGap={32}
         />
@@ -685,7 +1121,12 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
           tickFormatter={formatCompactNumber}
           width={56}
         />
-        <Tooltip contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL_STYLE} />
+        <Tooltip
+          contentStyle={TOOLTIP_STYLE}
+          labelStyle={TOOLTIP_LABEL_STYLE}
+          labelFormatter={(label) => formatTooltipLabel(label, { isTimeSeries: isTimeAxis, labelKey })}
+          formatter={(value) => formatTooltipValue(value)}
+        />
         {seriesNeedLegend(valueKeys, splitSeries) && <Legend wrapperStyle={{ color: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)', fontSize: '11px' }} />}
         {valueKeys.map((key, i) => (
           <Line
@@ -693,7 +1134,7 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
             type={config?.smooth ? 'monotone' : 'linear'}
             dataKey={key}
             name={seriesDisplayName(key, splitSeries, { knownSchemaFields, isOcsf })}
-            stroke={CHART_COLORS[i % CHART_COLORS.length]}
+            stroke={seriesFillColor(key, i, syntheticOtherKey)}
             strokeWidth={2}
             dot={config?.showPoints !== false}
             activeDot={{
@@ -712,7 +1153,7 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
                 const idx = args
                   .map((x) => (x as { index?: number } | undefined)?.index)
                   .find((n): n is number => typeof n === 'number');
-                if (typeof idx === 'number') handlePointClick(chartData[idx]);
+                if (typeof idx === 'number') handlePointClick(chartData[idx], key);
               },
             }}
           />
@@ -723,21 +1164,40 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
 }
 
 // Area Chart Visualization
-function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+function AreaVisualization({ data, config, onDrilldown, columnOrder, query }: ChartVisualizationProps) {
   const isOcsf = useIsOcsfOptional();
   const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Pivot split-by data if needed (e.g., timechart count by action)
-  const { data: chartData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries } = useMemo(
-    () => pivotSplitByData(data, columnOrder),
-    [data, columnOrder]
+  const { data: chartData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries, splitField, syntheticOtherKey } = useMemo(
+    () => pivotSplitByData(data, columnOrder, query),
+    [data, columnOrder, query]
   );
 
-  // Handle click on area point - emits the full drilldown payload (DSH6/DSH27).
-  const handlePointClick = (entry: Record<string, unknown>) => {
+  const timeAxisMeta = useMemo(
+    () => getTimeAxisMeta(chartData, labelKey, isTimeSeries),
+    [chartData, labelKey, isTimeSeries],
+  );
+  const isTimeAxis = isTimeSeries || timeAxisMeta.isTimeAxis;
+
+  // Handle click on area point - emits the full drilldown payload + clicked series.
+  const handlePointClick = (entry: Record<string, unknown>, clickedSeriesKey?: string) => {
     if (!onDrilldown) return;
-    const payload = buildDrilldownPayload(entry, { valueKeys, timeKey, isTimeSeries, spanMs });
+    const payload = buildDrilldownPayload(entry, {
+      valueKeys,
+      timeKey,
+      isTimeSeries,
+      spanMs,
+      splitField,
+      clickedSeriesKey: splitSeries ? clickedSeriesKey : undefined,
+      syntheticOtherKey,
+    });
     if (payload) onDrilldown(payload);
   };
+
+  const safeFillOpacity =
+    typeof config?.fillOpacity === 'number' && Number.isFinite(config.fillOpacity)
+      ? Math.min(1, Math.max(0, config.fillOpacity))
+      : 0.3;
 
   return (
     <ResponsiveContainer width="100%" height="100%">
@@ -749,6 +1209,7 @@ function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
           dataKey={labelKey}
           {...AXIS_STYLE}
           tick={{ fill: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)' }}
+          tickFormatter={(value) => formatAxisTick(value, { isTimeSeries: isTimeAxis, spanMs, labelKey, maxLength: 20 })}
           interval="preserveStartEnd"
           minTickGap={32}
         />
@@ -758,7 +1219,12 @@ function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
           tickFormatter={formatCompactNumber}
           width={56}
         />
-        <Tooltip contentStyle={TOOLTIP_STYLE} labelStyle={TOOLTIP_LABEL_STYLE} />
+        <Tooltip
+          contentStyle={TOOLTIP_STYLE}
+          labelStyle={TOOLTIP_LABEL_STYLE}
+          labelFormatter={(label) => formatTooltipLabel(label, { isTimeSeries: isTimeAxis, labelKey })}
+          formatter={(value) => formatTooltipValue(value)}
+        />
         {seriesNeedLegend(valueKeys, splitSeries) && <Legend wrapperStyle={{ color: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)', fontSize: '11px' }} />}
         {valueKeys.map((key, i) => (
           <Area
@@ -766,9 +1232,10 @@ function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
             type={config?.smooth ? 'monotone' : 'linear'}
             dataKey={key}
             name={seriesDisplayName(key, splitSeries, { knownSchemaFields, isOcsf })}
-            stroke={CHART_COLORS[i % CHART_COLORS.length]}
-            fill={CHART_COLORS[i % CHART_COLORS.length]}
-            fillOpacity={config?.fillOpacity ?? 0.3}
+            stroke={seriesFillColor(key, i, syntheticOtherKey)}
+            fill={seriesFillColor(key, i, syntheticOtherKey)}
+            fillOpacity={safeFillOpacity}
+            stackId={config?.stacked ? '1' : undefined}
             activeDot={{
               r: 6,
               cursor: onDrilldown ? 'pointer' : 'default',
@@ -782,7 +1249,7 @@ function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
                 const idx = args
                   .map((x) => (x as { index?: number } | undefined)?.index)
                   .find((n): n is number => typeof n === 'number');
-                if (typeof idx === 'number') handlePointClick(chartData[idx]);
+                if (typeof idx === 'number') handlePointClick(chartData[idx], key);
               },
             }}
           />
@@ -798,7 +1265,10 @@ function PieVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
   // value = the aggregate that sizes the slices. Chosen from column_order/roles,
   // NOT by typeof, so slices aren't sized by the port number and aren't named
   // with an aggregate value (DSH6/DSH32).
-  const { keys, labelKey, valueKeys, timeKey, isTimeSeries, spanMs } = classifyColumns(data, columnOrder);
+  const { keys, labelKey, valueKeys, timeKey, isTimeSeries, spanMs } = useMemo(
+    () => classifyColumns(data, columnOrder),
+    [data, columnOrder],
+  );
   // Prefer an explicit `count` aggregate for slice size (the usual "X by
   // category" pie); otherwise the first aggregate column.
   const valueKey =
@@ -807,15 +1277,48 @@ function PieVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
     keys.find(k => k !== labelKey) ??
     keys[0];
 
-  // Calculate total for center display
-  const total = data.reduce((sum, item) => sum + (Number(item[valueKey]) || 0), 0);
+  // Roll up >10 slices into "Other" so high-cardinality pies stay legible.
+  const pieData = useMemo(() => {
+    const normalized = data.map((item) => {
+      const rawName = item[labelKey];
+      const displayName = formatCellValue(rawName, labelKey);
+      return {
+        ...item,
+        __pieName: displayName === '-' ? 'null' : displayName,
+        __pieVal: Number(item[valueKey]) || 0,
+      };
+    });
+    if (normalized.length <= MAX_PIE_SLICES) return normalized;
+    const sorted = [...normalized].sort((a, b) => b.__pieVal - a.__pieVal);
+    const top = sorted.slice(0, MAX_PIE_SLICES);
+    const rest = sorted.slice(MAX_PIE_SLICES);
+    const otherTotal = rest.reduce((sum, item) => sum + item.__pieVal, 0);
+    const otherName = top.some((item) => item.__pieName === 'Other')
+      ? 'Other (remaining)'
+      : 'Other';
+    return [
+      ...top,
+      {
+        [labelKey]: otherName,
+        [valueKey]: otherTotal,
+        __pieName: otherName,
+        __pieVal: otherTotal,
+        __isOther: true,
+      },
+    ];
+  }, [data, labelKey, valueKey]);
 
-  // Check if labels should be shown (default to false for clean donut look)
+  // Calculate total for center display
+  const total = pieData.reduce((sum, item) => sum + item.__pieVal, 0);
+
+  // Align defaults with PanelEditor: donut on by default (`config.donut !== false`),
+  // outside labels off by default (`config.showLabels === true`) with Legend shown instead.
+  const isDonut = config?.donut !== false;
   const showLabels = config?.showLabels === true;
 
-  // Handle click on pie slice - emits the full drilldown payload (DSH6/DSH27).
-  const handleSliceClick = (entry: Record<string, unknown>) => {
-    if (!onDrilldown) return;
+  // Handle click on pie slice - emits the full drilldown payload (skipping rolled-up Other).
+  const handleSliceClick = (entry: Record<string, unknown> & { __isOther?: boolean }) => {
+    if (!onDrilldown || entry?.__isOther) return;
     const payload = buildDrilldownPayload(entry, { valueKeys, timeKey, isTimeSeries, spanMs });
     if (payload) onDrilldown(payload);
   };
@@ -849,30 +1352,39 @@ function PieVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
     );
   } : false;
 
+  const pieCy = showLabels ? '50%' : '44%';
+
   return (
     <ResponsiveContainer width="100%" height="100%">
       <PieChart>
         <Pie
-          data={data}
-          dataKey={valueKey}
-          nameKey={labelKey}
+          data={pieData}
+          dataKey="__pieVal"
+          nameKey="__pieName"
           cx="50%"
-          cy="50%"
-          innerRadius="60%"
-          outerRadius={showLabels ? "70%" : "85%"}
+          cy={pieCy}
+          innerRadius={isDonut ? '60%' : 0}
+          outerRadius={showLabels ? '68%' : '76%'}
           paddingAngle={0}
           strokeWidth={0}
           label={renderLabel}
           labelLine={showLabels}
-          onClick={(_, index) => handleSliceClick(data[index])}
-          cursor={onDrilldown ? 'pointer' : 'default'}
+          onClick={(_, index) => handleSliceClick(pieData[index])}
         >
-          {data.map((_, i) => (
-            <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} stroke="none" />
-          ))}
+          {pieData.map((entry, i) => {
+            const isOther = '__isOther' in entry && Boolean(entry.__isOther);
+            return (
+              <Cell
+                key={i}
+                fill={isOther ? CHART_OTHER : CHART_COLORS[i % CHART_COLORS.length]}
+                stroke="none"
+                cursor={onDrilldown && !isOther ? 'pointer' : 'default'}
+              />
+            );
+          })}
         </Pie>
-        <Tooltip 
-          contentStyle={TOOLTIP_STYLE} 
+        <Tooltip
+          contentStyle={TOOLTIP_STYLE}
           itemStyle={{ color: CHART_VALUE_TEXT, fontFamily: 'var(--font-mono)', fontSize: '11px' }}
           formatter={(value, name) => {
             const coerced = typeof value === 'number' ? value : Number(value);
@@ -885,25 +1397,34 @@ function PieVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
             ];
           }}
         />
-        {/* Center text showing total */}
-        <text
-          x="50%"
-          y="46%"
-          textAnchor="middle"
-          dominantBaseline="middle"
-          style={{ fontSize: '24px', fontWeight: 'bold', fill: CHART_VALUE_TEXT, fontFamily: 'var(--font-mono)' }}
-        >
-          {formatCompactNumber(total)}
-        </text>
-        <text
-          x="50%"
-          y="56%"
-          textAnchor="middle"
-          dominantBaseline="middle"
-          style={{ fontSize: '11px', fill: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)', letterSpacing: '0.08em', textTransform: 'uppercase' }}
-        >
-          Total
-        </text>
+        {!showLabels && (
+          <Legend
+            wrapperStyle={{ color: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+          />
+        )}
+        {/* Center text showing total (donut mode only so solid pies aren't overlaid) */}
+        {isDonut && (
+          <>
+            <text
+              x="50%"
+              y={showLabels ? '46%' : '40%'}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              style={{ fontSize: '22px', fontWeight: 'bold', fill: CHART_VALUE_TEXT, fontFamily: 'var(--font-mono)' }}
+            >
+              {formatCompactNumber(total)}
+            </text>
+            <text
+              x="50%"
+              y={showLabels ? '56%' : '50%'}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              style={{ fontSize: '11px', fill: CHART_AXIS_TEXT, fontFamily: 'var(--font-mono)' }}
+            >
+              Total
+            </text>
+          </>
+        )}
       </PieChart>
     </ResponsiveContainer>
   );
@@ -922,14 +1443,13 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
   // Column roles for drilldown (group-by vs aggregate) — column_order-aware.
   const roles = useMemo(() => classifyColumns(data, columnOrder), [data, columnOrder]);
 
-  // Generate columns from config or data. Without an explicit column config, use
-  // the query/response column order so panel tables match the same query on
-  // Search instead of serde_json's alphabetical key order (DSH53).
+  // Generate columns from config or the union of columns across all rows.
+  // Strips internal helper columns (`_timechart`, `_time_bucket_ms`).
   const columns: TableColumnConfig[] = useMemo(() => {
     if (config?.columns && config.columns.length > 0) {
-      return config.columns;
+      return config.columns.filter(c => c.field !== '_timechart' && !isHiddenResultColumn(c.field));
     }
-    return orderedColumns(data[0] || {}, columnOrder).map(key => ({
+    return orderedColumnsFromRows(data, columnOrder).map(key => ({
       field: key,
       label: key,
       sortable: true,
@@ -939,11 +1459,11 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
   // Sort data
   const sortedData = useMemo(() => {
     if (!sortField) return data;
-    
+
     return [...data].sort((a, b) => {
       const aVal = a[sortField];
       const bVal = b[sortField];
-      
+
       if (aVal === bVal) return 0;
       if (aVal === null || aVal === undefined) return 1;
       if (bVal === null || bVal === undefined) return -1;
@@ -963,13 +1483,22 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
     });
   }, [data, sortField, sortDirection]);
 
+  const totalPages = Math.max(1, Math.ceil(data.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages - 1);
+
+  // Clamp currentPage whenever data shrinks or pageSize increases so pagination
+  // never lands out of bounds (e.g. "Showing 41-3 of 3").
+  useEffect(() => {
+    if (currentPage >= totalPages) {
+      setCurrentPage(Math.max(0, totalPages - 1));
+    }
+  }, [currentPage, totalPages]);
+
   // Paginate data
   const paginatedData = useMemo(() => {
-    const start = currentPage * pageSize;
+    const start = safePage * pageSize;
     return sortedData.slice(start, start + pageSize);
-  }, [sortedData, currentPage, pageSize]);
-
-  const totalPages = Math.ceil(data.length / pageSize);
+  }, [sortedData, safePage, pageSize]);
 
   const handleSort = (field: string) => {
     if (sortField === field) {
@@ -980,30 +1509,60 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
     }
   };
 
-  // Handle click on table row - emits ALL group-by field/value pairs (numeric
-  // group-bys included, aggregates and the time bucket excluded). Tables don't
-  // anchor a bucket window; they navigate with the dashboard time range (DSH27).
+  // Only anchor bucket windows when the table is genuinely time-bucketed
+  // (server `_timechart` metadata or a bucket/`_time` column). Raw event tables
+  // (`timestamp`, `user.name`, ...) and grouped stats tables with a summary
+  // timestamp (`max(timestamp) as latest_time`) must NOT infer tiny windows;
+  // fallback to time anchoring only when a non-anchored payload has 0 filters
+  // (e.g. a pure `(timestamp, count)` table).
+  const isTimeBucketedTable = useMemo(
+    () =>
+      data.some((r) => Boolean(r._timechart)) ||
+      (Boolean(roles.timeKey) &&
+        (/bucket/i.test(roles.timeKey!) || roles.timeKey === '_time')),
+    [data, roles.timeKey],
+  );
+
+  // Handle click on table row - emits ALL scalar group-by field/value pairs
+  // (ignoring drag-to-select text copy) and anchors the clicked bucket window
+  // only on genuinely time-bucketed tables (or pure time/count tables).
   const handleRowClick = (row: Record<string, unknown>) => {
     if (!onDrilldown) return;
-    const payload = buildDrilldownPayload(row, {
-      valueKeys: roles.valueKeys,
-      timeKey: roles.timeKey,
-      isTimeSeries: false,
-      spanMs: undefined,
-    });
+    if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
+    let payload = isTimeBucketedTable
+      ? buildDrilldownPayload(row, {
+          valueKeys: roles.valueKeys,
+          timeKey: roles.timeKey,
+          isTimeSeries: roles.isTimeSeries,
+          spanMs: roles.spanMs,
+        })
+      : buildDrilldownPayload(row, {
+          valueKeys: roles.valueKeys,
+          timeKey: roles.timeKey,
+          isTimeSeries: false,
+          spanMs: undefined,
+        });
+    if (!payload && !isTimeBucketedTable && roles.isTimeSeries) {
+      payload = buildDrilldownPayload(row, {
+        valueKeys: roles.valueKeys,
+        timeKey: roles.timeKey,
+        isTimeSeries: roles.isTimeSeries,
+        spanMs: roles.spanMs,
+      });
+    }
     if (payload) onDrilldown(payload);
   };
 
   return (
     <div className="h-full flex flex-col">
       <div className="flex-1 overflow-auto">
-        <table className="w-full text-sm">
+        <table className="w-full text-[12px]">
           <thead className="sticky top-0 bg-card">
             <tr className="border-b border-border">
               {columns.map((col) => (
-                <th 
-                  key={col.field} 
-                  className={`p-2 text-left text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground font-medium ${
+                <th
+                  key={col.field}
+                  className={`px-2.5 py-1 text-left text-[11px] leading-[18px] text-muted-foreground font-medium ${
                     col.sortable ? 'cursor-pointer hover:text-primary' : ''
                   }`}
                   style={col.width ? { width: col.width } : undefined}
@@ -1022,7 +1581,7 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
                       col.label
                     )}
                     {col.sortable && sortField === col.field && (
-                      sortDirection === 'asc' 
+                      sortDirection === 'asc'
                         ? <ChevronUp className="w-3 h-3 shrink-0" />
                         : <ChevronDown className="w-3 h-3 shrink-0" />
                     )}
@@ -1033,16 +1592,16 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
           </thead>
           <tbody>
             {paginatedData.map((row, i) => (
-              <tr 
-                key={i} 
+              <tr
+                key={i}
                 className={`border-b border-border hover:bg-accent/50 ${
                   onDrilldown ? 'cursor-pointer' : ''
                 }`}
                 onClick={() => handleRowClick(row)}
               >
                 {columns.map((col) => (
-                  <td key={col.field} className="p-2 font-mono text-[13px] text-foreground">
-                    {formatCellValue(row[col.field])}
+                  <td key={col.field} className="px-2.5 py-1 font-mono text-[12px] leading-[18px] text-foreground">
+                    {formatCellValue(row[col.field], col.field)}
                   </td>
                 ))}
               </tr>
@@ -1050,40 +1609,95 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
           </tbody>
         </table>
       </div>
-      
+
       {/* Pagination */}
-      {totalPages > 1 && (
-        <div className="flex items-center justify-between pt-2 border-t border-border mt-2">
-          <span className="text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-            Showing {currentPage * pageSize + 1}-{Math.min((currentPage + 1) * pageSize, data.length)} of {data.length}
+      {data.length > pageSize && (
+        <div className="flex items-center justify-between pt-1.5 border-t border-border mt-1.5">
+          <span className="text-[11px] text-muted-foreground tabular-nums">
+            Showing {safePage * pageSize + 1}-{Math.min((safePage + 1) * pageSize, data.length)} of {data.length}
           </span>
           <div className="flex items-center gap-1">
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setCurrentPage(p => Math.max(0, p - 1))}
-              disabled={currentPage === 0}
-              className="h-7 w-7 p-0 text-muted-foreground"
+              onClick={() => setCurrentPage(Math.max(0, safePage - 1))}
+              disabled={safePage === 0}
+              className="h-6 w-6 p-0 text-muted-foreground"
             >
-              <ChevronLeft className="w-4 h-4" />
+              <ChevronLeft className="w-3.5 h-3.5" />
             </Button>
-            <span className="px-2 text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-              {currentPage + 1} / {totalPages}
+            <span className="px-2 text-[11px] text-muted-foreground tabular-nums">
+              {safePage + 1} / {totalPages}
             </span>
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setCurrentPage(p => Math.min(totalPages - 1, p + 1))}
-              disabled={currentPage >= totalPages - 1}
-              className="h-7 w-7 p-0 text-muted-foreground"
+              onClick={() => setCurrentPage(Math.min(totalPages - 1, safePage + 1))}
+              disabled={safePage >= totalPages - 1}
+              className="h-6 w-6 p-0 text-muted-foreground"
             >
-              <ChevronRight className="w-4 h-4" />
+              <ChevronRight className="w-3.5 h-3.5" />
             </Button>
           </div>
         </div>
       )}
     </div>
   );
+}
+
+// Static Tailwind semantic threshold color map (avoids Tailwind v4 JIT purging
+// dynamic `text-${color}-500` classes and never interpolates raw hex into className).
+const SEMANTIC_THRESHOLD_CLASSES: Record<string, string> = {
+  red: 'text-destructive',
+  destructive: 'text-destructive',
+  danger: 'text-destructive',
+  critical: 'text-destructive',
+  yellow: 'text-warning',
+  amber: 'text-warning',
+  orange: 'text-warning',
+  warning: 'text-warning',
+  warn: 'text-warning',
+  green: 'text-success',
+  emerald: 'text-success',
+  success: 'text-success',
+  ok: 'text-success',
+  blue: 'text-primary',
+  cyan: 'text-primary',
+  primary: 'text-primary',
+  info: 'text-primary',
+  gray: 'text-muted-foreground',
+  slate: 'text-muted-foreground',
+  muted: 'text-muted-foreground',
+  foreground: 'text-foreground',
+  default: 'text-foreground',
+};
+
+const VALID_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const VALID_CSS_VAR_RE = /^var\(--[a-zA-Z0-9-]+\)$/;
+
+// eslint-disable-next-line react-refresh/only-export-components -- pure threshold color resolver exported for tests
+export function resolveThresholdColor(color: string | undefined): {
+  className: string;
+  style?: React.CSSProperties;
+} {
+  if (!color) return { className: 'text-foreground' };
+  const trimmed = color.trim();
+  const lower = trimmed.toLowerCase();
+
+  if (SEMANTIC_THRESHOLD_CLASSES[lower]) {
+    return { className: SEMANTIC_THRESHOLD_CLASSES[lower] };
+  }
+  if (lower.startsWith('text-')) {
+    const token = lower.slice(5).split('-')[0];
+    if (SEMANTIC_THRESHOLD_CLASSES[token]) {
+      return { className: SEMANTIC_THRESHOLD_CLASSES[token] };
+    }
+    return { className: 'text-foreground' };
+  }
+  if (VALID_HEX_COLOR_RE.test(trimmed) || VALID_CSS_VAR_RE.test(trimmed)) {
+    return { className: '', style: { color: trimmed } };
+  }
+  return { className: 'text-foreground' };
 }
 
 // Single Value Metric Visualization
@@ -1096,7 +1710,7 @@ interface SingleValueProps {
 function SingleValueVisualization({ data, config, columnOrder }: SingleValueProps) {
   const { keys, valueKeys } = classifyColumns(data, columnOrder);
   const valueKey =
-    valueKeys[0] ?? keys.find(k => typeof data[0]?.[k] === 'number') ?? keys[0];
+    valueKeys[0] ?? keys.find(k => typeof sampleValueForKey(data, k) === 'number') ?? keys[0];
 
   // For an ascending time series the newest bucket is LAST, so the current value
   // is the last row and the previous is the second-to-last — not data[0] (the
@@ -1106,9 +1720,13 @@ function SingleValueVisualization({ data, config, columnOrder }: SingleValueProp
   const previousIdx = isTimeSeries ? data.length - 2 : 1;
   const value = data[currentIdx]?.[valueKey];
 
-  // Calculate trend if we have multiple data points
+  const isTimeValue =
+    Boolean(valueKey) && (isTimeColumn(valueKey) || isTimeLikeKey(valueKey));
+  const formattedTime = isTimeValue ? formatTimeValue(value) : null;
+
+  // Calculate trend if we have multiple data points (never trend formatted timestamps)
   const trend = useMemo(() => {
-    if (!config?.showTrend || data.length < 2) return null;
+    if (!config?.showTrend || formattedTime || data.length < 2) return null;
 
     const current = Number(data[currentIdx]?.[valueKey]) || 0;
     const previous = Number(data[previousIdx]?.[valueKey]) || 0;
@@ -1120,50 +1738,60 @@ function SingleValueVisualization({ data, config, columnOrder }: SingleValueProp
       direction: percentChange > 0 ? 'up' : percentChange < 0 ? 'down' : 'flat',
       value: Math.abs(percentChange).toFixed(1),
     };
-  }, [data, valueKey, config?.showTrend, currentIdx, previousIdx]);
+  }, [data, valueKey, config?.showTrend, formattedTime, currentIdx, previousIdx]);
 
-  // Determine color based on thresholds
-  const getColor = (val: unknown): string => {
-    if (!config?.thresholds || typeof val !== 'number') {
-      return 'text-foreground';
+  // Determine threshold presentation safely (static Tailwind classes or validated inline color)
+  const thresholdColor = useMemo((): { className: string; style?: React.CSSProperties } => {
+    if (!config?.thresholds || typeof value !== 'number' || formattedTime) {
+      return { className: 'text-foreground' };
     }
-    
-    // Sort thresholds descending
     const sortedThresholds = [...config.thresholds].sort((a, b) => b.value - a.value);
-    
     for (const threshold of sortedThresholds) {
-      if (val >= threshold.value) {
-        // Handle both direct color classes and color names
-        if (threshold.color.startsWith('text-') || threshold.color.startsWith('#')) {
-          return threshold.color;
-        }
-        return `text-${threshold.color}-500`;
+      if (value >= threshold.value) {
+        return resolveThresholdColor(threshold.color);
       }
     }
-    
-    return 'text-foreground';
-  };
+    return { className: 'text-foreground' };
+  }, [config?.thresholds, value, formattedTime]);
 
-  const colorClass = getColor(value);
-  const displayValue = typeof value === 'number'
-    ? formatCompactNumber(value)
-    : String(value ?? '-');
+  const displayValue = useMemo(() => {
+    if (value === null || value === undefined) return '-';
+    if (formattedTime) return formattedTime;
+    if (typeof value === 'number') return formatCompactNumber(value);
+    const formatted = formatResultCell(value, valueKey);
+    return formatted || '-';
+  }, [value, valueKey, formattedTime]);
+
+  // Trend coloring defaults to neutral (`text-muted-foreground`) because in a
+  // SIEM an upward spike in failed logins or alerts is not "green / success".
+  const trendColorClass = useMemo(() => {
+    if (!trend || trend.direction === 'flat') return 'text-muted-foreground';
+    const mode = config?.trendColorMode ?? 'neutral';
+    if (mode === 'positive_up') {
+      return trend.direction === 'up' ? 'text-success' : 'text-destructive';
+    }
+    if (mode === 'negative_up') {
+      return trend.direction === 'up' ? 'text-destructive' : 'text-success';
+    }
+    return 'text-muted-foreground';
+  }, [trend, config?.trendColorMode]);
 
   return (
-    <div className="h-full flex flex-col items-center justify-center">
-      <div data-testid="viz-single-value" data-value={typeof value === 'number' ? value : String(value ?? '')} className={`font-mono text-4xl font-bold ${colorClass}`}>
+    <div className="h-full flex flex-col items-center justify-center px-2 text-center">
+      <div
+        data-testid="viz-single-value"
+        data-value={typeof value === 'number' ? value : String(value ?? '')}
+        className={`font-mono font-bold ${formattedTime ? 'text-xl' : 'text-4xl'} ${thresholdColor.className}`}
+        style={thresholdColor.style}
+      >
         {displayValue}
-        {config?.unit && (
+        {config?.unit && !formattedTime && (
           <span className="ml-1 text-lg text-muted-foreground">{config.unit}</span>
         )}
       </div>
-      
+
       {trend && (
-        <div className={`mt-2 flex items-center gap-1 font-mono text-xs uppercase tracking-[0.12em] ${
-          trend.direction === 'up' ? 'text-green-400' :
-          trend.direction === 'down' ? 'text-red-400' :
-          'text-muted-foreground'
-        }`}>
+        <div className={`mt-2 flex items-center gap-1 text-[12px] tabular-nums ${trendColorClass}`}>
           {trend.direction === 'up' && <TrendingUp className="w-4 h-4" />}
           {trend.direction === 'down' && <TrendingDown className="w-4 h-4" />}
           {trend.direction === 'flat' && <Minus className="w-4 h-4" />}
@@ -1175,7 +1803,7 @@ function SingleValueVisualization({ data, config, columnOrder }: SingleValueProp
 }
 
 // Timeline Visualization (essentially an area chart with time on X axis)
-function TimelineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+function TimelineVisualization({ data, config, onDrilldown, columnOrder, query }: ChartVisualizationProps) {
   // Timeline is an area chart with specific styling for time-based data
   return (
     <AreaVisualization
@@ -1187,26 +1815,29 @@ function TimelineVisualization({ data, config, onDrilldown, columnOrder }: Chart
       }}
       onDrilldown={onDrilldown}
       columnOrder={columnOrder}
+      query={query}
     />
   );
 }
 
-// Numbers render unformatted (no thousands separators) so dest_port / src_port /
-// numeric IDs match search-result rendering in PaginatedTable.formatCellValue.
-function formatCellValue(value: unknown): string {
+// Shared table cell formatter backed by `formatResultCell`: comma-joins scalar
+// arrays (including DuckDB JSON-encoded scalar arrays), renders booleans as
+// `true`/`false`, formats time columns (`last_seen`, `first_seen`, `time_bucket`,
+// `timestamp`, …) in UTC, and leaves numeric IDs / ports unformatted.
+// eslint-disable-next-line react-refresh/only-export-components -- pure table cell formatter exported for tests
+export function formatCellValue(value: unknown, columnName?: string): string {
   if (value === null || value === undefined) {
     return '-';
   }
-  if (typeof value === 'boolean') {
-    return value ? 'Yes' : 'No';
+  if (columnName && (isTimeColumn(columnName) || isTimeLikeKey(columnName))) {
+    const formatted = formatTimeValue(value);
+    if (formatted) return formatted;
   }
   if (value instanceof Date) {
-    return value.toLocaleString();
+    return formatUtcDateTime(value) ?? '-';
   }
-  if (typeof value === 'object') {
-    return JSON.stringify(value);
-  }
-  return String(value);
+  const formatted = formatResultCell(value, columnName);
+  return formatted === '' ? '-' : formatted;
 }
 
 // Dashboard wrapper for TreeVisualization
@@ -1219,11 +1850,11 @@ interface DashboardTreeProps {
 
 function DashboardTreeVisualization({ data, config, onDrilldown }: DashboardTreeProps) {
   // Tree config from visualization config (TreeConfig uses snake_case)
-  const treeConfig = {
+  const treeConfig = useMemo(() => ({
     parent_field: config?.parentField || 'parent_id',
     child_field: config?.childField || 'id',
     label_field: config?.labelField || 'name',
-  };
+  }), [config?.parentField, config?.childField, config?.labelField]);
 
   // Build tree nodes from flat data
   const nodes = useMemo((): TreeNode[] => {
@@ -1288,10 +1919,12 @@ function DashboardTreeVisualization({ data, config, onDrilldown }: DashboardTree
 // Dashboard wrapper for RankedBarChart
 interface DashboardRankedBarProps {
   data: Record<string, unknown>[];
+  config: VisualizationConfig;
+  query?: string;
   onDrilldown?: (payload: DrilldownPayload) => void;
 }
 
-function DashboardRankedBarChart({ data, onDrilldown }: DashboardRankedBarProps) {
+function DashboardRankedBarChart({ data, config, query, onDrilldown }: DashboardRankedBarProps) {
   // Convert dashboard data format to search result format
   const searchResults = data.map((row, idx) => ({
     id: String(idx),
@@ -1312,8 +1945,15 @@ function DashboardRankedBarChart({ data, onDrilldown }: DashboardRankedBarProps)
     : undefined;
 
   return (
-    <div className="h-full overflow-auto">
-      <RankedBarChart results={searchResults} onDrilldown={handleDrilldown} />
+    <div className="h-full overflow-hidden">
+      <RankedBarChart
+        results={searchResults}
+        query={query}
+        orientation={config?.orientation}
+        showPercent={config?.showPercent !== false}
+        defaultTableOpen={false}
+        onDrilldown={handleDrilldown}
+      />
     </div>
   );
 }
@@ -1321,10 +1961,11 @@ function DashboardRankedBarChart({ data, onDrilldown }: DashboardRankedBarProps)
 // Dashboard wrapper for TransactionCards
 interface DashboardTransactionProps {
   data: Record<string, unknown>[];
+  query?: string;
   onDrilldown?: (payload: DrilldownPayload) => void;
 }
 
-function DashboardTransactionCards({ data, onDrilldown }: DashboardTransactionProps) {
+function DashboardTransactionCards({ data, query, onDrilldown }: DashboardTransactionProps) {
   // Convert dashboard data format to search result format
   const searchResults = data.map((row, idx) => ({
     id: String(idx),
@@ -1348,6 +1989,7 @@ function DashboardTransactionCards({ data, onDrilldown }: DashboardTransactionPr
     <div className="h-full overflow-auto">
       <TransactionCards
         results={searchResults}
+        query={query}
         onDrilldown={handleDrilldown}
       />
     </div>

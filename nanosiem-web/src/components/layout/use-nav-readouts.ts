@@ -13,20 +13,28 @@
  *   in the background and refresh every 60s while the tab is visible.
  * - Zero, unknown, loading, failed, or unpermitted values stay `undefined` so
  *   callers render nothing (no spinners, no zeros, no dashes).
+ * - Reads go through the React Query cache, so what a page already fetched is
+ *   not fetched again and the cache guards clear it on user or enclave change.
  * - Every fetch routes through `api.*` or `getServiceUrl(...)` so `/t/<slug>`
  *   MSSP enclaves stay strictly inside the enclave boundary.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { getServiceUrl } from '@/lib/api/utils';
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
 import type { Capabilities } from '@/hooks/use-capabilities';
 import type { MitreCoverageResponse, TacticCoverage } from '@/components/mitre/types';
-import { orderTactics } from '@/components/mitre/CoverageMatrix';
+import { orderTactics } from '@/lib/mitre-tactics';
+import { SIEM_HEALTH_LATEST_KEY } from '@/hooks/use-api';
 
 const REFRESH_INTERVAL_MS = 60_000;
+/** Just under the interval, so each tick refetches but a remount of the shell (leaving Settings) does not. */
+const FRESH_MS = REFRESH_INTERVAL_MS - 5_000;
+/** The coverage payload is ~690 KB and changes only when rules do. */
+const MITRE_FRESH_MS = 5 * 60_000;
 const COUNT_QUERY_LIMIT = 100;
 
 export type NavReadoutSection = 'cases' | 'detections' | 'hunts' | 'automation' | 'ingestion' | null;
@@ -174,6 +182,17 @@ export function useNavReadouts({
 }: UseNavReadoutsOptions): NavReadouts {
   const [readouts, setReadouts] = useState<NavReadouts>({});
   const mountedRef = useRef(true);
+  const queryClient = useQueryClient();
+  const read = useCallback(
+    <T,>(queryKey: readonly unknown[], queryFn: () => Promise<T>, staleTime = FRESH_MS): Promise<T | null> =>
+      queryClient.fetchQuery<T | null>({
+        queryKey,
+        queryFn: async () => (await queryFn()) ?? null,
+        staleTime,
+        retry: false,
+      }),
+    [queryClient],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -212,15 +231,13 @@ export function useNavReadouts({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
       if (canAlerts && typeof api?.getAlertCounts === 'function') {
-        void api
-          .getAlertCounts()
+        void read(['nav', 'alert-counts'], () => api.getAlertCounts())
           .then((counts) => patch({ alertsChip: formatAlertChip(counts?.new) }))
           .catch(() => patch({ alertsChip: undefined }));
       }
 
       if (canAiTuning && typeof api?.listTuningProposals === 'function') {
-        void api
-          .listTuningProposals({ limit: COUNT_QUERY_LIMIT })
+        void read(['nav', 'tuning-proposals'], () => api.listTuningProposals({ limit: COUNT_QUERY_LIMIT }))
           .then((list) => {
             const items = Array.isArray(list) ? list : [];
             const count = items.filter(
@@ -241,8 +258,7 @@ export function useNavReadouts({
       }
 
       if (canLogSources && typeof api?.getHealthSeries === 'function') {
-        void api
-          .getHealthSeries(24)
+        void read(['nav', 'health-series'], () => api.getHealthSeries(24))
           .then((series) => {
             const silent = Array.isArray(series)
               ? series.filter((s) => s?.state === 'stale').length
@@ -253,8 +269,7 @@ export function useNavReadouts({
       }
 
       if (canSiemHealth && typeof api?.getSiemHealthLatest === 'function') {
-        void api
-          .getSiemHealthLatest()
+        void read(SIEM_HEALTH_LATEST_KEY, () => api.getSiemHealthLatest())
           .then((report) => {
             patch({ platformProblemStatus: classifyPlatformProblem(report?.overall_status) });
           })
@@ -275,14 +290,16 @@ export function useNavReadouts({
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, canAlerts, canAiTuning, canLogSources, canSiemHealth]);
+  }, [enabled, canAlerts, canAiTuning, canLogSources, canSiemHealth, read]);
 
   // 2) Open-group detail readouts (sparklines, MITRE ticks, list counts).
   //    Only fetched while that group is open.
+  //    `soar/settings` answers late and flips canAutomation; only the open
+  //    Automation group may react to that, or every other group loads twice.
+  const automationOpen = openSection === 'automation' && canAutomation;
   useEffect(() => {
     if (!enabled || !openSection) return;
     let cancelled = false;
-    const controller = new AbortController();
 
     const patch = (partial: Partial<NavReadouts>) => {
       if (cancelled || !mountedRef.current) return;
@@ -293,8 +310,7 @@ export function useNavReadouts({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
       if (openSection === 'cases' && canMyCases && typeof api?.getMyCases === 'function') {
-        void api
-          .getMyCases(COUNT_QUERY_LIMIT)
+        void read(['cases', 'my', COUNT_QUERY_LIMIT], () => api.getMyCases(COUNT_QUERY_LIMIT))
           .then((cases) => {
             const openMine = Array.isArray(cases)
               ? cases.filter((c) => c?.status !== 'closed' && c?.status !== 'resolved').length
@@ -306,8 +322,7 @@ export function useNavReadouts({
 
       if (openSection === 'detections') {
         if (canRuleVelocity && typeof api?.getAlertVelocity === 'function') {
-          void api
-            .getAlertVelocity(12, ['detection'])
+          void read(['nav', 'rule-velocity'], () => api.getAlertVelocity(12, ['detection']))
             .then((buckets) => {
               const pts = Array.isArray(buckets)
                 ? buckets.map((b) => ({ timestamp: b.bucket_start, count: b.count }))
@@ -317,8 +332,7 @@ export function useNavReadouts({
             .catch(() => {});
         }
         if (canLookups && typeof api?.listLookupTables === 'function') {
-          void api
-            .listLookupTables()
+          void read(['nav', 'lookup-tables'], () => api.listLookupTables())
             .then((tables) => {
               const count = Array.isArray(tables) ? tables.length : 0;
               patch({ lookupTablesCount: count > 0 ? count : undefined });
@@ -329,8 +343,7 @@ export function useNavReadouts({
           const iocApi = api.iocLists as {
             list: () => Promise<{ usage?: { indicators?: number } }>;
           };
-          void iocApi
-            .list()
+          void read(['nav', 'ioc-lists'], () => iocApi.list())
             .then((overview) => {
               const count = overview?.usage?.indicators ?? 0;
               patch({ iocIndicatorsCount: count > 0 ? count : undefined });
@@ -338,12 +351,23 @@ export function useNavReadouts({
             .catch(() => {});
         }
         if (canMitre) {
-          const mitrePath = '/api/mitre/coverage';
-          void authenticatedFetch(mitrePath, `${getServiceUrl(mitrePath)}${mitrePath}`, {
-            headers: { Accept: 'application/json' },
-            signal: controller.signal,
-          })
-            .then((resp) => (resp.ok ? (resp.json() as Promise<MitreCoverageResponse>) : null))
+          const mitrePath = '/api/mitre/coverage?view=summary';
+          void read(
+            ['nav', 'mitre-coverage'],
+            async () => {
+              const resp = await authenticatedFetch(
+                mitrePath,
+                `${getServiceUrl('/api/mitre/coverage')}${mitrePath}`,
+                {
+                  headers: { Accept: 'application/json' },
+                },
+              );
+              // Throw, so a failure is retried on the next tick instead of cached.
+              if (!resp.ok) throw new Error(`MITRE coverage: HTTP ${resp.status}`);
+              return (await resp.json()) as MitreCoverageResponse;
+            },
+            MITRE_FRESH_MS,
+          )
             .then((data) => {
               if (data) patch({ mitreCoverage: buildMitreReadout(data.tactics) });
             })
@@ -352,22 +376,22 @@ export function useNavReadouts({
       }
 
       if (openSection === 'ingestion' && canLogSources && typeof api?.getIngestionHistory === 'function') {
-        void api
-          .getIngestionHistory(12)
+        void read(['nav', 'ingestion-history'], () => api.getIngestionHistory(12))
           .then((points) => {
             patch({ pipelineEvents12h: bucketHourly12(points ?? []) });
           })
           .catch(() => {});
       }
 
-      if (openSection === 'automation' && canAutomation && api?.soar) {
+      if (automationOpen && api?.soar) {
         const soarApi = api.soar as {
           getRunVolume?: (q: { hours: number; bucket_minutes: number }) => Promise<{ buckets?: Array<{ start: string; runs: number }> }>;
           getFlows?: (q: Record<string, unknown>) => Promise<{ flows?: unknown[] }>;
         };
-        if (typeof soarApi.getRunVolume === 'function') {
-          void soarApi
-            .getRunVolume({ hours: 12, bucket_minutes: 60 })
+        const getRunVolume = soarApi.getRunVolume?.bind(soarApi);
+        const getFlows = soarApi.getFlows?.bind(soarApi);
+        if (getRunVolume) {
+          void read(['nav', 'soar-run-volume'], () => getRunVolume({ hours: 12, bucket_minutes: 60 }))
             .then((vol) => {
               const raw = vol?.buckets;
               if (Array.isArray(raw) && raw.length > 0) {
@@ -380,9 +404,8 @@ export function useNavReadouts({
             })
             .catch(() => {});
         }
-        if (typeof soarApi.getFlows === 'function') {
-          void soarApi
-            .getFlows({})
+        if (getFlows) {
+          void read(['nav', 'soar-flows'], () => getFlows({}))
             .then((res) => {
               const flows = Array.isArray(res?.flows) ? res.flows : [];
               patch({ automationFlowsCount: flows.length > 0 ? flows.length : undefined });
@@ -401,7 +424,6 @@ export function useNavReadouts({
 
     return () => {
       cancelled = true;
-      controller.abort();
       window.clearTimeout(startTimer);
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -415,7 +437,8 @@ export function useNavReadouts({
     canIocLists,
     canMitre,
     canLogSources,
-    canAutomation,
+    automationOpen,
+    read,
   ]);
 
   return readouts;

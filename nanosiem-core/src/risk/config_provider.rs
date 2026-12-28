@@ -9,13 +9,9 @@
 //!
 //! - the TTL decay factors (`system_settings.decay_0_24h/1_3d/3_5d/5_7d`,
 //!   mirrored from `RiskRepository::get_decay_config`), and
-//! - the cleared-entity boundaries (`risk_clears`, 7-day lookback, mirrored
-//!   from `RiskRepository::get_cleared_entities` — NAN-1810 moved the
-//!   boundary off the retired `entity_risk_scores` rollup onto the slim
-//!   `risk_clears` table).
+//! - the cleared-entity boundaries (7-day lookback, enterprise-only overlay).
 //!
-//! Both live behind enterprise-managed schema: the decay columns and the
-//! `risk_clears` table are enterprise overlays absent from open-core
+//! Both live behind enterprise-managed schema absent from open-core
 //! Postgres. Open-core still HAS a risk dataset (findings are written to
 //! ClickHouse by every deployment), so missing schema degrades to the shipped
 //! defaults (decay 1.0/0.7/0.4/0.2, nothing cleared) instead of erroring —
@@ -31,8 +27,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "enterprise")]
-use chrono::DateTime;
 use chrono::Utc;
 use sqlx::{PgPool, Row};
 use tracing::{debug, warn};
@@ -43,12 +37,6 @@ use super::types::RiskDecayConfig;
 /// How long a resolved decay/cleared snapshot is served before re-reading
 /// Postgres (design §4). Clears/decay edits are rare.
 pub const RISK_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
-
-/// Cleared-boundary lookback, mirroring the enterprise
-/// `CLEAR_BOUNDARY_LOOKBACK_DAYS` (`repository.rs`): only the trailing 7 days
-/// can affect a 7-day decay horizon.
-#[cfg(feature = "enterprise")]
-const CLEAR_BOUNDARY_LOOKBACK_DAYS: i64 = 7;
 
 #[derive(Clone)]
 struct CachedSnapshot {
@@ -62,7 +50,7 @@ struct CachedSnapshot {
 pub struct RiskQueryConfigProvider {
     pool: PgPool,
     weights: std::sync::Arc<dyn crate::extensions::RiskScoreWeightsSource>,
-    /// Snapshots per watchlist tenant key ([`tenant_cache_key`]): the weights
+    /// Snapshots per score-weight tenant key ([`tenant_cache_key`]): the weights
     /// are tenant-scoped (Fable rc15 P2-1), so one tenant's snapshot must
     /// never serve another's search.
     cache: tokio::sync::RwLock<HashMap<String, CachedSnapshot>>,
@@ -73,8 +61,8 @@ pub struct RiskQueryConfigProvider {
 /// entry is re-read within one TTL anyway).
 pub const MAX_CACHED_TENANTS: usize = 1024;
 
-/// The cache key for a caller's watch tenant: trimmed + ASCII-lowercased (the
-/// same folding `watchlist_tenant_uuid` applies), `""` for the dedicated scope.
+/// The cache key for a caller's score-weight tenant: trimmed + ASCII-lowercased
+/// (matching the enterprise tenant-key folding), `""` for the dedicated scope.
 pub fn tenant_cache_key(tenant: Option<&str>) -> String {
     tenant.map(str::trim).unwrap_or("").to_ascii_lowercase()
 }
@@ -105,13 +93,13 @@ impl RiskQueryConfigProvider {
     /// Served from cache within the TTL; infallible by design (see module
     /// docs for the degradation ladder).
     ///
-    /// SYSTEM / dedicated callers: the dedicated watchlist tenant. Request
+    /// SYSTEM / dedicated callers: the dedicated score-weight tenant. Request
     /// paths call [`Self::resolve_for_scope`].
     pub async fn resolve(&self) -> RiskQueryConfig {
         self.resolve_for_tenant(None).await
     }
 
-    /// [`Self::resolve`] with the watchlist weights of the caller's tenant
+    /// [`Self::resolve`] with the score weights of the caller's tenant
     /// (`ScopeSet::watch_tenant`), so `dataset=risk` scores equal the Risk
     /// page for that caller (Fable rc15 P2-1).
     pub async fn resolve_for_scope(&self, scope: &crate::auth::ScopeSet) -> RiskQueryConfig {
@@ -236,91 +224,13 @@ impl RiskQueryConfigProvider {
         }
     }
 
-    /// Mirror of the enterprise `RiskRepository::get_cleared_entities`
-    /// (7-day lookback, per-entity max `cleared_at`), scoped strictly to the
-    /// caller's tenant in `risk_tenant_clears`. For unscoped callers
-    /// (`UNSCOPED_RISK_CLEAR_TENANT`), takes the union with legacy `risk_clears`
-    /// for N-1 rolling-upgrade continuity. Tolerant of the open-core schema
-    /// (missing tables → nothing cleared).
     #[cfg(feature = "enterprise")]
     async fn fetch_cleared_boundaries(&self, tenant: Option<&str>) -> Option<ClearedBoundaries> {
-        let clear_tenant = crate::auth::risk_clear_tenant_key(tenant);
-        if clear_tenant == crate::auth::INVALID_TENANT_SENTINEL {
-            return Some(ClearedBoundaries::from_map(&HashMap::new()));
-        }
-        let cutoff = Utc::now() - chrono::Duration::days(CLEAR_BOUNDARY_LOOKBACK_DAYS);
-        let result = if clear_tenant == crate::auth::UNSCOPED_RISK_CLEAR_TENANT {
-            let union_res = sqlx::query(
-                r#"
-                SELECT entity, MAX(cleared_at) AS cleared_at
-                FROM (
-                    SELECT entity, cleared_at
-                    FROM risk_tenant_clears
-                    WHERE tenant_id = $1 AND cleared_at >= $2
-                    UNION ALL
-                    SELECT entity, cleared_at
-                    FROM risk_clears
-                    WHERE cleared_at >= $2
-                ) combined
-                GROUP BY entity
-                "#,
-            )
-            .bind(&clear_tenant)
-            .bind(cutoff)
-            .fetch_all(&self.pool)
-            .await;
-            match union_res {
-                Err(e) if is_missing_schema(&e) => {
-                    sqlx::query(
-                        r#"
-                        SELECT entity, MAX(cleared_at) AS cleared_at
-                        FROM risk_clears
-                        WHERE cleared_at >= $1
-                        GROUP BY entity
-                        "#,
-                    )
-                    .bind(cutoff)
-                    .fetch_all(&self.pool)
-                    .await
-                }
-                other => other,
-            }
-        } else {
-            sqlx::query(
-                r#"
-                SELECT entity, MAX(cleared_at) AS cleared_at
-                FROM risk_tenant_clears
-                WHERE tenant_id = $1 AND cleared_at >= $2
-                GROUP BY entity
-                "#,
-            )
-            .bind(&clear_tenant)
-            .bind(cutoff)
-            .fetch_all(&self.pool)
-            .await
-        };
-
-        match result {
-            Ok(rows) => {
-                let map: HashMap<String, DateTime<Utc>> = rows
-                    .into_iter()
-                    .map(|r| (r.get("entity"), r.get("cleared_at")))
-                    .collect();
-                Some(ClearedBoundaries::from_map(&map))
-            }
-            Err(e) if is_missing_schema(&e) => {
-                debug!("risk clear tables absent (open-core schema); no cleared boundaries");
-                Some(ClearedBoundaries::from_map(&HashMap::new()))
-            }
-            Err(e) => {
-                warn!("risk cleared-boundary read failed: {e}");
-                None
-            }
-        }
+        super::config_provider_enterprise::fetch_cleared_boundaries(&self.pool, tenant).await
     }
 
-    /// Open-core has no `risk_clears` relation, so its cleared-boundary set is
-    /// empty without issuing a query that is guaranteed to fail.
+    /// Open-core has no cleared-boundary overlay table, so its cleared-boundary
+    /// set is empty without issuing a query that is guaranteed to fail.
     #[cfg(not(feature = "enterprise"))]
     async fn fetch_cleared_boundaries(&self, _tenant: Option<&str>) -> Option<ClearedBoundaries> {
         Some(ClearedBoundaries::from_map(&HashMap::new()))
@@ -330,7 +240,7 @@ impl RiskQueryConfigProvider {
 /// Whether a Postgres error is "this deployment doesn't have the enterprise
 /// risk schema" — undefined table (42P01) or undefined column (42703) — as
 /// opposed to a transient failure.
-fn is_missing_schema(e: &sqlx::Error) -> bool {
+pub(super) fn is_missing_schema(e: &sqlx::Error) -> bool {
     matches!(
         e.as_database_error().and_then(|d| d.code()).as_deref(),
         Some("42P01") | Some("42703")

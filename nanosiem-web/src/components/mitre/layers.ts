@@ -45,8 +45,57 @@ export const COVERAGE_TABS: readonly CoverageTab[] = ['matrix', 'gaps', 'telemet
 export const GAP_KINDS: readonly GapKind[] = ['huntable_no_rule', 'rule_no_telemetry', 'no_coverage'];
 export const HUNT_WINDOWS: readonly HuntWindow[] = HUNTED_WINDOWS;
 export const RULE_MODES: readonly string[] = ['alerting', 'live', 'staging', 'paused'];
+export const RULE_SEVERITIES: readonly string[] = ['critical', 'high', 'medium', 'low', 'informational'];
 export const COVERAGE_CLASSES: readonly CoverageClass[] = ['both', 'detected', 'hunted', 'huntable', 'blind', 'unmapped'];
 export const DEFAULT_HUNT_WINDOW: HuntWindow = DEFAULT_HUNTED_WINDOW;
+
+export type KillChainGroup = 'done' | 'ready' | 'none';
+export const KILL_CHAIN_GROUPS: readonly KillChainGroup[] = ['done', 'ready', 'none'];
+
+export function groupOfClass(cls: CoverageClass): KillChainGroup {
+  if (cls === 'both' || cls === 'detected') return 'done';
+  if (cls === 'hunted' || cls === 'huntable') return 'ready';
+  return 'none';
+}
+
+export function classesForGroup(group: KillChainGroup, huntLayer: boolean): CoverageClass[] {
+  if (group === 'done') return huntLayer ? ['both', 'detected'] : ['detected'];
+  if (group === 'ready') return huntLayer ? ['hunted', 'huntable'] : ['huntable'];
+  return ['blind', 'unmapped'];
+}
+
+export function activeKillChainGroup(
+  classes: ReadonlySet<CoverageClass>,
+  huntLayer: boolean,
+): KillChainGroup | null {
+  if (classes.size === 0) return null;
+  for (const group of KILL_CHAIN_GROUPS) {
+    const expected = classesForGroup(group, huntLayer);
+    if (expected.length === classes.size && expected.every((c) => classes.has(c))) {
+      return group;
+    }
+  }
+  const groups = new Set([...classes].map(groupOfClass));
+  return groups.size === 1 ? [...groups][0] : null;
+}
+
+export function killChainStatusLabel(cls: CoverageClass, huntLayer: boolean): string {
+  switch (cls) {
+    case 'both':
+      return huntLayer ? 'Rule + hunted' : 'Has a rule';
+    case 'detected':
+      return 'Has a rule';
+    case 'hunted':
+      return huntLayer ? 'Hunted' : 'Ready';
+    case 'huntable':
+      return 'Ready';
+    case 'blind':
+      return 'No telemetry';
+    case 'unmapped':
+    default:
+      return 'Unmapped';
+  }
+}
 
 // ----------------------------------------------------------------------------
 // Layer states.
@@ -197,6 +246,7 @@ export interface UnifiedCoverageState {
   /** The view the URL asked for; `effectiveView` applies the hunt-layer gate. */
   view: CoverageView | null;
   modes: Set<string>;
+  severities: Set<string>;
   sources: Set<string>;
   tactic: string | null;
   hunted: HuntWindow;
@@ -214,13 +264,26 @@ function csvSet<T extends string>(raw: string | null, allowed?: readonly T[]): S
   );
 }
 
+function parseTabParam(raw: string | null): CoverageTab {
+  if (!raw) return 'matrix';
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'killchain' || normalized === 'kill-chain' || normalized === 'matrix') {
+    return 'matrix';
+  }
+  if (normalized === 'gaps') return 'gaps';
+  if (normalized === 'telemetry' || normalized === 'planner' || normalized === 'plan') {
+    return 'telemetry';
+  }
+  return 'matrix';
+}
+
 export function parseCoverageParams(params: URLSearchParams): UnifiedCoverageState {
   const view = params.get('view');
-  const tab = params.get('tab');
   const hunted = Number(params.get('hunted'));
   return {
     view: (COVERAGE_VIEWS as readonly string[]).includes(view ?? '') ? (view as CoverageView) : null,
     modes: csvSet(params.get('mode')?.toLowerCase() ?? null, RULE_MODES),
+    severities: csvSet(params.get('severity')?.toLowerCase() ?? null, RULE_SEVERITIES),
     sources: csvSet(params.get('source')?.toLowerCase() ?? null),
     tactic: params.get('tactic')?.trim().toUpperCase() || null,
     hunted: (HUNT_WINDOWS as readonly number[]).includes(hunted) ? (hunted as HuntWindow) : DEFAULT_HUNT_WINDOW,
@@ -228,7 +291,7 @@ export function parseCoverageParams(params: URLSearchParams): UnifiedCoverageSta
     classes: csvSet(params.get('class'), COVERAGE_CLASSES),
     q: params.get('q') ?? '',
     tech: params.get('tech')?.trim().toUpperCase() || null,
-    tab: (COVERAGE_TABS as readonly string[]).includes(tab ?? '') ? (tab as CoverageTab) : 'matrix',
+    tab: parseTabParam(params.get('tab')),
   };
 }
 
@@ -248,6 +311,7 @@ export function writeCoverageParams(
   const join = (s: Set<string>) => (s.size ? [...s].sort().join(',') : null);
   set('view', state.view);
   set('mode', join(state.modes));
+  set('severity', join(state.severities));
   set('source', join(state.sources));
   set('tactic', state.tactic);
   set('hunted', state.hunted === DEFAULT_HUNT_WINDOW ? null : String(state.hunted));
@@ -319,6 +383,12 @@ export function matchesUnifiedFilters(
   if (state.modes.size > 0 && !(t.rules || []).some((r) => state.modes.has(r.mode.toLowerCase()))) {
     return false;
   }
+  if (
+    state.severities.size > 0
+    && !(t.rules || []).some((r) => state.severities.has(r.severity.toLowerCase()))
+  ) {
+    return false;
+  }
   if (state.sources.size > 0 && !(ctx.sourceTypes ?? techniqueSourceTypes(t)).some((s) => state.sources.has(s))) {
     return false;
   }
@@ -332,6 +402,7 @@ export function matchesUnifiedFilters(
 
 export function hasNarrowingFilters(state: UnifiedCoverageState): boolean {
   return state.modes.size > 0
+    || state.severities.size > 0
     || state.sources.size > 0
     || state.classes.size > 0
     || state.q.trim().length > 0;

@@ -11,7 +11,7 @@ use nanosiem_core::audit::{
     DETECTION_CODE_TARGET_TOKEN_SET,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::detection_code_target::{
+use nanosiem_rules::detection_code_target::{
     DetectionCodeTarget, GitHubWriteClient, GitHubWriteError,
 };
 use uuid::Uuid;

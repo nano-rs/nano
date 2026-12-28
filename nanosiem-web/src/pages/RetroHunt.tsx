@@ -18,6 +18,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams, Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowUpRight } from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -47,10 +48,10 @@ function Field({
 }) {
   return (
     <div className="flex items-start gap-4 py-2.5 border-b border-border/60 last:border-b-0">
-      <div className="w-[180px] shrink-0 pt-1">
+      <div className="w-[220px] shrink-0 pt-1">
         <div className="text-[12px] text-foreground">{label}</div>
         {hint && (
-          <div className="text-[10.5px] text-muted-foreground mt-0.5 leading-snug">{hint}</div>
+          <div className="text-[11px] text-muted-foreground mt-0.5 leading-snug">{hint}</div>
         )}
       </div>
       <div className="flex-1 min-w-0">{children}</div>
@@ -59,7 +60,7 @@ function Field({
 }
 
 const inputCls =
-  'h-7 px-2 rounded-md border border-border bg-card text-[12px] text-foreground w-full focus:outline-none focus:ring-1 focus:ring-primary/40';
+  'h-8 px-2.5 rounded-md border border-border bg-background text-[12px] text-foreground w-full focus:outline-none focus:ring-1 focus:ring-primary/40';
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -107,9 +108,10 @@ function ChipMulti({
             key={opt}
             type="button"
             onClick={() => onToggle(opt)}
-            className={`h-6 px-2 rounded-md border text-[11px] font-mono transition-colors ${
+            aria-pressed={on}
+            className={`h-7 px-2 rounded-md border text-[11px] font-mono transition-colors ${
               on
-                ? 'border-primary bg-primary/10 text-foreground'
+                ? 'border-border bg-muted text-foreground'
                 : 'border-border text-muted-foreground hover:bg-foreground/5'
             }`}
           >
@@ -297,7 +299,7 @@ export function RetroHunt() {
   });
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex w-full flex-col gap-5 px-6 pt-5 pb-6">
       {loadError && (
         <div
           role="alert"
@@ -318,10 +320,9 @@ export function RetroHunt() {
         meta={
           !isNew ? (
             <MetaRow
-              className="gap-x-3 font-mono text-[10.5px]"
               items={[
                 view?.state?.last_run_at ? (
-                  <span key="last-run">last run {formatUTC(view.state.last_run_at)}</span>
+                  <span key="last-run">Last run <span className="ml-1 font-mono">{formatUTC(view.state.last_run_at)}</span></span>
                 ) : null,
                 <span key="hunted">{totals.hunted} indicators hunted</span>,
                 <span key="hits" className="text-foreground">{totals.hits} hits</span>,
@@ -334,7 +335,7 @@ export function RetroHunt() {
             {!isNew && (
               <Link
                 to={`/rules/${id}/matches`}
-                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
+                className="h-8 px-3 rounded-md border border-border text-[12px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
               >
                 <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={2} />
                 View hits
@@ -356,7 +357,7 @@ export function RetroHunt() {
                 type="button"
                 disabled={!canSubmit || (!isNew && !isDirty) || createMut.isPending || saveMut.isPending}
                 onClick={() => (isNew ? createMut.mutate() : saveMut.mutate())}
-                className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-50"
+                className="h-8 px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[12px] font-medium disabled:opacity-50"
               >
                 {isNew
                   ? createMut.isPending
@@ -373,8 +374,8 @@ export function RetroHunt() {
         }
       />
 
-      {/* Config card */}
-      <div className="border border-border rounded-md bg-card px-4 py-1">
+      {/* Config */}
+      <div className="border-t border-border">
         {isNew && (
           <>
             <Field label="Name">
@@ -397,33 +398,31 @@ export function RetroHunt() {
               />
             </Field>
             <Field label="Severity">
-              <select
-                data-testid="retro-hunt-severity"
-                aria-label="Severity"
-                className={inputCls}
-                value={severity}
-                onChange={(e) => setSeverity(e.target.value as typeof severity)}
-              >
-                <option value="critical">critical</option>
-                <option value="high">high</option>
-                <option value="medium">medium</option>
-                <option value="low">low</option>
-              </select>
+              <Select value={severity} onValueChange={(v) => setSeverity(v as typeof severity)}>
+                <SelectTrigger data-testid="retro-hunt-severity" aria-label="Severity" className="h-8 text-[12px] shadow-none">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="critical">Critical</SelectItem>
+                  <SelectItem value="high">High</SelectItem>
+                  <SelectItem value="medium">Medium</SelectItem>
+                  <SelectItem value="low">Low</SelectItem>
+                </SelectContent>
+              </Select>
             </Field>
             <Field
               label="Mode"
               hint="Live records hits but raises no alerts. Each indicator is hunted only once, so pick Alerting now if you want alerts for the indicators already waiting."
             >
-              <select
-                data-testid="retro-hunt-mode"
-                aria-label="Mode"
-                className={inputCls}
-                value={mode}
-                onChange={(e) => setMode(e.target.value as typeof mode)}
-              >
-                <option value="live">live (no alerts)</option>
-                <option value="alerting">alerting</option>
-              </select>
+              <Select value={mode} onValueChange={(v) => setMode(v as typeof mode)}>
+                <SelectTrigger data-testid="retro-hunt-mode" aria-label="Mode" className="h-8 text-[12px] shadow-none">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="live">Live (no alerts)</SelectItem>
+                  <SelectItem value="alerting">Alerting</SelectItem>
+                </SelectContent>
+              </Select>
             </Field>
             <Field label="Schedule" hint="A cron expression. Retro hunts don't need to run often.">
               <input
@@ -502,10 +501,10 @@ export function RetroHunt() {
 
       {/* Run history */}
       {!isNew && (
-        <div className="border border-border rounded-md bg-card overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-border flex items-center justify-between">
-            <div className="text-[12px] font-medium text-foreground">Run history</div>
-            <div className="text-[10.5px] text-muted-foreground">
+        <section>
+          <div className="mb-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <h2 className="text-[12.5px] font-semibold leading-5 text-foreground">Run history</h2>
+            <div className="text-[11px] text-muted-foreground">
               <Term id="retro-watermark">Watermark</Term>:{' '}
               <span className="font-mono">
                 {view?.state?.watermark
@@ -517,8 +516,8 @@ export function RetroHunt() {
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px]">
               <thead>
-                <tr className="text-[10.5px] uppercase tracking-wide text-muted-foreground border-b border-border">
-                  <th className="text-left font-medium px-4 py-1.5">Started</th>
+                <tr className="text-[11.5px] text-muted-foreground border-b border-border">
+                  <th className="text-left font-medium pr-3 py-1.5">Started</th>
                   <th className="text-left font-medium px-3 py-1.5">Status</th>
                   <th className="text-right font-medium px-3 py-1.5">Considered</th>
                   <th className="text-right font-medium px-3 py-1.5">Hunted</th>
@@ -529,28 +528,28 @@ export function RetroHunt() {
               <tbody>
                 {viewLoading && (
                   <tr>
-                    <td colSpan={6} className="px-4 py-4 text-muted-foreground text-[12px]">
+                    <td colSpan={6} className=" py-4 text-muted-foreground text-[12px]">
                       Loading…
                     </td>
                   </tr>
                 )}
                 {runsError && (
                   <tr>
-                    <td colSpan={6} role="alert" className="px-4 py-4 text-destructive text-[12px]">
+                    <td colSpan={6} role="alert" className=" py-4 text-destructive text-[12px]">
                       Could not load runs: {errorMessage(runsError)}
                     </td>
                   </tr>
                 )}
                 {!viewLoading && !runsError && runs.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="px-4 py-4 text-muted-foreground text-[12px]">
+                    <td colSpan={6} className=" py-4 text-muted-foreground text-[12px]">
                       No runs yet. The rule runs on its schedule ({rule?.schedule_cron || 'cron'}).
                     </td>
                   </tr>
                 )}
                 {runs.map((run: RetroHuntRun) => (
                   <tr key={run.id} className="border-b border-border/60 last:border-b-0 h-[26px]">
-                    <td className="px-4 py-1 font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
+                    <td className="pr-3 py-1 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
                       {formatUTC(run.started_at)}
                     </td>
                     <td className="px-3 py-1">
@@ -567,14 +566,14 @@ export function RetroHunt() {
                         {run.status}
                       </span>
                     </td>
-                    <td className="px-3 py-1 text-right font-mono text-[10.5px]">
+                    <td className="px-3 py-1 text-right font-mono text-[11px]">
                       {run.candidates_considered}
                     </td>
-                    <td className="px-3 py-1 text-right font-mono text-[10.5px]">
+                    <td className="px-3 py-1 text-right font-mono text-[11px]">
                       {run.indicators_hunted}
                     </td>
                     <td
-                      className={`px-3 py-1 text-right font-mono text-[10.5px] ${
+                      className={`px-3 py-1 text-right font-mono text-[11px] ${
                         run.hits > 0 ? 'text-foreground font-medium' : 'text-muted-foreground'
                       }`}
                     >
@@ -587,12 +586,12 @@ export function RetroHunt() {
                           title={`Hit the per-run limit. ${run.overflow_remaining} indicator(s) wait for the next run.`}
                         >
                           <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
-                          <span className="font-mono text-[10.5px]">
+                          <span className="font-mono text-[11px]">
                             +{run.overflow_remaining} carried
                           </span>
                         </span>
                       ) : (
-                        <span className="text-muted-foreground">—</span>
+                        <span className="text-muted-foreground">-</span>
                       )}
                     </td>
                   </tr>
@@ -600,7 +599,7 @@ export function RetroHunt() {
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
       )}
     </div>
   );

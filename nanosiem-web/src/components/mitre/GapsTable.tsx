@@ -11,7 +11,11 @@ import { Link } from 'react-router-dom';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
-import { type TechniqueCoverage, readinessOf } from './types';
+import type { TechniqueCoverage } from './types';
+import {
+  type PlannerFeedInput,
+  matchingFeedsForFamily,
+} from './coverage-planner-model';
 import {
   type TechniqueLayers,
   classLabel,
@@ -28,12 +32,12 @@ export interface GapRow {
 
 type SortKey = 'default' | 'technique' | 'tactic' | 'class' | 'live' | 'hunts' | 'last' | 'findings' | 'telemetry';
 
-function missingSources(t: TechniqueCoverage, facts: TechniqueLayers): string {
-  if (facts.t === 'active') return '';
-  const inactive = (t.data_sources ?? []).filter((d) => readinessOf(d) !== 'active' && d.mapping_known !== false);
-  const types = [...new Set(inactive.flatMap((d) => d.source_types ?? []))];
-  if (types.length) return types.join(', ');
-  return inactive.map((d) => d.name).join(', ');
+function formatRowFeeds(t: TechniqueCoverage, feeds: readonly PlannerFeedInput[]): string {
+  const matched = matchingFeedsForFamily([t], feeds);
+  if (matched.length === 0) return '-';
+  return matched
+    .map((f) => (f.origin === 'onboarding' ? `${f.name} (onboarding)` : f.name))
+    .join(', ');
 }
 
 function lastHunted(facts: TechniqueLayers, now: number): string {
@@ -52,6 +56,8 @@ interface GapsTableProps {
   huntLayer: boolean;
   days: number;
   selectedId: string | null;
+  /** Tenant's actual onboarded and onboarding feeds. */
+  feeds?: readonly PlannerFeedInput[];
   /** Destination permissions; an action the viewer cannot take is not offered. */
   actionPerms: CoverageActionPerms;
   regressed?: ReadonlySet<string>;
@@ -60,7 +66,16 @@ interface GapsTableProps {
 
 const NO_REGRESSIONS: ReadonlySet<string> = new Set();
 
-export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regressed = NO_REGRESSIONS, onOpenTechnique }: GapsTableProps) {
+export function GapsTable({
+  rows,
+  huntLayer,
+  days,
+  selectedId,
+  feeds = [],
+  actionPerms,
+  regressed = NO_REGRESSIONS,
+  onOpenTechnique,
+}: GapsTableProps) {
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'default', desc: false });
   const now = Date.now();
 
@@ -89,14 +104,14 @@ export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regr
   const header = (key: SortKey, label: string, className?: string) => (
     <th
       className={cn(
-        'sticky top-0 z-[1] bg-background h-7 px-2 text-left font-medium text-[10.5px] uppercase tracking-wider text-muted-foreground border-b border-border whitespace-nowrap',
+        'sticky top-0 z-[1] bg-background h-7 px-2 text-left font-medium text-[11px] text-muted-foreground border-b border-border whitespace-nowrap',
         className,
       )}
       aria-sort={sort.key === key ? (sort.desc ? 'descending' : 'ascending') : undefined}
     >
       <button
         type="button"
-        className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-foreground"
+        className="inline-flex items-center gap-1 hover:text-foreground"
         onClick={() => setSort((s) => (s.key === key ? { key, desc: !s.desc } : { key, desc: key === 'findings' || key === 'live' || key === 'hunts' }))}
       >
         {label}
@@ -120,7 +135,7 @@ export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regr
         <thead>
           <tr>
             {header('technique', 'Technique')}
-            <th className="sticky top-0 z-[1] bg-background h-7 px-2 text-left font-medium text-[10.5px] uppercase tracking-wider text-muted-foreground border-b border-border">Name</th>
+            <th className="sticky top-0 z-[1] bg-background h-7 px-2 text-left font-medium text-[11px] text-muted-foreground border-b border-border">Name</th>
             {header('tactic', 'Tactic', 'hidden md:table-cell')}
             {header('class', 'Class')}
             {header('live', 'Live rules')}
@@ -128,7 +143,7 @@ export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regr
             {huntLayer && header('last', 'Last hunted', 'hidden lg:table-cell')}
             {huntLayer && header('findings', `Findings ${days}d`)}
             {header('telemetry', 'Telemetry', 'hidden sm:table-cell')}
-            <th className="sticky top-0 z-[1] bg-background h-7 px-2 text-left font-medium text-[10.5px] uppercase tracking-wider text-muted-foreground border-b border-border hidden 2xl:table-cell">Missing sources</th>
+            <th className="sticky top-0 z-[1] bg-background h-7 px-2 text-left font-medium text-[11px] text-muted-foreground border-b border-border hidden 2xl:table-cell">Your feeds</th>
             <th className="sticky top-0 z-[1] bg-background h-7 px-2 border-b border-border"><span className="sr-only">Action</span></th>
           </tr>
         </thead>
@@ -137,6 +152,10 @@ export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regr
             const id = t.technique_id;
             const ready = huntLayer && (facts.layer?.rule_ideas.ready ?? 0) > 0;
             const open = () => onOpenTechnique(t.tactic_ids[0] ?? '', id);
+            const matchedOnboardingFeed = matchingFeedsForFamily([t], feeds).find(
+              (f) => f.origin === 'onboarding',
+            );
+            const rowFeedsLabel = formatRowFeeds(t, feeds);
             return (
               <tr
                 key={id}
@@ -176,10 +195,10 @@ export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regr
                 {huntLayer && <td className={cn(td, 'font-mono text-[10.5px] tabular-nums')}>{facts.findings}</td>}
                 <td className={cn(td, 'font-mono text-[10.5px] text-muted-foreground hidden sm:table-cell')}>
                   {telemetryLabel(facts.t)}
-                  {regressed.has(id) ? <span className="ml-1 text-rose-500"><EnterpriseTerm id="regressed">regressed</EnterpriseTerm></span> : null}
+                  {regressed.has(id) ? <span className="ml-1 text-destructive"><EnterpriseTerm id="regressed">regressed</EnterpriseTerm></span> : null}
                 </td>
-                <td className={cn(td, 'font-mono text-[10.5px] text-muted-foreground hidden 2xl:table-cell')} title={missingSources(t, facts)}>
-                  <span className="block max-w-[160px] truncate">{missingSources(t, facts)}</span>
+                <td className={cn(td, 'font-mono text-[10.5px] text-muted-foreground hidden 2xl:table-cell')} title={rowFeedsLabel}>
+                  <span className="block max-w-[180px] truncate">{rowFeedsLabel}</span>
                 </td>
                 <td className={cn(td, 'text-right')} onClick={(e) => e.stopPropagation()}>
                   {ready ? (
@@ -200,8 +219,13 @@ export function GapsTable({ rows, huntLayer, days, selectedId, actionPerms, regr
                         Draft rule
                       </Link>
                     ) : null
-                  ) : actionPerms.onboard ? (
-                    <Link to="/ingestion/log-sources/new" className="text-[11px] text-primary hover:underline">Onboard</Link>
+                  ) : matchedOnboardingFeed && actionPerms.onboard ? (
+                    <Link
+                      to={`/ingestion/log-sources/new?source=${encodeURIComponent(matchedOnboardingFeed.sourceType)}`}
+                      className="text-[11px] text-primary hover:underline"
+                    >
+                      Finish onboarding
+                    </Link>
                   ) : null}
                 </td>
               </tr>

@@ -17,7 +17,7 @@ use axum::{
 use chrono::Utc;
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, LOG_SOURCE_UPDATED};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::log_sources::pipe_route_keys;
+use nanosiem_parsers::log_sources::pipe_route_keys;
 use nanosiem_core::models::detection_rule::RuleMode;
 use nanosiem_core::query::extract_query_field_refs;
 use nanosiem_core::source_onboarding::csv::export_csv;

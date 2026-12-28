@@ -110,7 +110,7 @@ export function worstAttention(items: readonly { level: string }[]): DeliveryAtt
   return worst;
 }
 
-/** One tooltip line per item: `pull · CloudTrail prod: blocked (not deployed)`. */
+/** One tooltip line per item: `pull, CloudTrail prod: blocked (not deployed)`. */
 export function attentionSummary(items: readonly DeliveryAttention[]): string[] {
-  return items.map((i) => `${i.kind} · ${i.name}: ${i.level}${i.reason && i.reason !== i.level ? ` (${i.reason})` : ''}`);
+  return items.map((i) => `${i.kind}, ${i.name}: ${i.level}${i.reason && i.reason !== i.level ? ` (${i.reason})` : ''}`);
 }

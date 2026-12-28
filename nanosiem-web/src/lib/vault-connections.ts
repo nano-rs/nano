@@ -6,7 +6,7 @@ import type { CloudCredential } from '@/lib/api/types';
  * Positive allow-list of vault credential providers compatible with outbound HTTP/SaaS
  * authentication for lookup ingestion and declarative bulk feeds (R2-13).
  *
- * Mirrors backend `CONNECTOR_CREDENTIAL_PROVIDERS` (`nanosiem-core/src/parsers/types.rs`),
+ * Mirrors backend `CONNECTOR_CREDENTIAL_PROVIDERS` (`nanosiem-core/src/credentials/types.rs`),
  * excluding non-HTTP providers such as `aws_s3`, `gcp_pubsub`, `kafka`, `azure_event_hubs`,
  * `smtp`, `azure_blob`, and `splunk_hec`.
  */

@@ -12,7 +12,7 @@ mod health;
 mod helpers;
 mod status;
 
-pub use status::FORGED_VERSION_CHANGE_REASON;
+pub use status::{ForgedOcsfAttestation, FORGED_VERSION_CHANGE_REASON};
 
 use clickhouse::Client as ClickHouseClient;
 use sqlx::PgPool;

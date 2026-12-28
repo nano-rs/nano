@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-504 / NAN-505 — slide-over drawers for the redesigned Rule Repositories
-// page. Hosts:
-//   • SyncHistoryDrawer — single "last sync" entry until backend history lands.
-//   • BulkImportDrawer  — per-rule severity/mode/source-merge with bulk-apply
-//                         toolbar, folder grouping, and live progress.
-//   • FolderSelectionDrawer — sync scope picker (lists folders + rule counts,
-//                         persists selected_paths, kicks a sync).
+// NAN-6165: Calibrated v2.7.4 slide-over drawers for /rules/repositories.
+// Hosts:
+//   - SideDrawer: shared Radix Sheet chrome matching CaseWallSheet scale
+//   - SyncHistoryDrawer: last sync details + manual Sync now
+//   - BulkImportDrawer: per-rule severity/mode/source-merge + folder groups
+//   - FolderSelectionDrawer: sync scope picker persisting selected_paths
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
-  Check,
   ChevronDown,
   ChevronRight,
   CircleAlert,
@@ -27,6 +25,20 @@ import {
   XCircle,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { api } from '@/lib/api';
 import type { RuleRepository } from '@/lib/api/rule-repositories';
@@ -38,7 +50,7 @@ import { PermissionAction } from './PermissionAction';
 import type { ActionAccess } from './repository-action-policy';
 
 // ------------------------------------------------------------------
-// Side drawer shell
+// Side drawer shell (Radix Sheet matching v2.7.4 flyout chrome)
 // ------------------------------------------------------------------
 
 interface DrawerShellProps {
@@ -46,6 +58,7 @@ interface DrawerShellProps {
   onClose: () => void;
   title: string;
   subtitle?: React.ReactNode;
+  breadcrumb?: string[];
   width?: number;
   footer?: React.ReactNode;
   children: React.ReactNode;
@@ -56,46 +69,86 @@ export function SideDrawer({
   onClose,
   title,
   subtitle,
-  width = 460,
+  breadcrumb,
+  width = 500,
   footer,
   children,
 }: DrawerShellProps) {
-  if (!open) return null;
+  const isMobile = useIsMobile();
+  const resolvedSide = isMobile ? 'bottom' : 'right';
+  const crumbs = breadcrumb?.filter(Boolean) ?? [];
+
   return (
-    <div className="fixed inset-0 z-50">
-      <div className="absolute inset-0 bg-black/50" onClick={onClose} />
-      <div
-        className="absolute right-0 top-0 bottom-0 border-l border-border bg-card flex flex-col shadow-2xl"
-        style={{ width }}
-      >
-        <div className="flex items-start gap-2 px-4 pt-3 pb-3 border-b border-border shrink-0">
-          <div className="flex-1 min-w-0">
-            <div className="text-[13px] font-semibold text-foreground">{title}</div>
-            {subtitle && (
-              <div className="text-[11px] text-muted-foreground mt-0.5 truncate">{subtitle}</div>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-[24px] w-[24px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-            aria-label="Close drawer"
-          >
-            <X className="w-[13px] h-[13px]" strokeWidth={1.5} />
-          </button>
-        </div>
-        {/* min-h-0: without it `flex-1` sizes to content and never scrolls (NAN-2361). */}
-        <div className="flex-1 min-h-0 overflow-auto">{children}</div>
-        {footer && (
-          <div className="border-t border-border px-4 py-3 shrink-0 bg-card">{footer}</div>
+    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
+      <SheetContent
+        side={resolvedSide}
+        hideClose
+        overlayClassName="bg-black/40 backdrop-blur-none"
+        className={cn(
+          'flex flex-col gap-0 overflow-hidden bg-card p-0 text-foreground shadow-xl',
+          resolvedSide === 'right'
+            ? 'max-w-[calc(100vw-24px)] border-l border-border sm:max-w-[calc(100vw-24px)]'
+            : 'max-h-[88vh] w-full rounded-t-xl border-t border-border',
         )}
-      </div>
-    </div>
+        style={resolvedSide === 'right' ? { width } : undefined}
+        {...(subtitle == null ? { 'aria-describedby': undefined } : {})}
+      >
+        <header className="shrink-0 border-b border-border px-6 pt-5 pb-4">
+          {crumbs.length > 0 && (
+            <div className="mb-1.5 flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+              {crumbs.map((crumb, idx) => (
+                <span key={`${crumb}-${idx}`} className="inline-flex min-w-0 items-center gap-1.5">
+                  {idx > 0 && (
+                    <span aria-hidden="true" className="opacity-60">
+                      /
+                    </span>
+                  )}
+                  <span className={cn('truncate', idx === crumbs.length - 1 && 'text-foreground/80')}>
+                    {crumb}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <SheetTitle className="min-w-0 truncate text-[16px] font-semibold leading-[1.3] tracking-[-0.015em] text-foreground">
+                {title}
+              </SheetTitle>
+              {subtitle != null && (
+                <SheetDescription className="mt-1 truncate text-[12.5px] leading-[1.45] text-muted-foreground">
+                  {subtitle}
+                </SheetDescription>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              aria-label="Close drawer"
+            >
+              <X className="h-4 w-4" strokeWidth={1.5} />
+            </button>
+          </div>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain text-[13px]">
+          {children}
+        </div>
+
+        {footer && (
+          <footer className="shrink-0 border-t border-border bg-card px-6 py-3.5">
+            {footer}
+          </footer>
+        )}
+      </SheetContent>
+    </Sheet>
   );
 }
 
 // ------------------------------------------------------------------
-// Sync history — single "last sync" entry until backend history lands.
+// Last sync details
 // ------------------------------------------------------------------
 
 interface SyncHistoryProps {
@@ -119,121 +172,123 @@ export function SyncHistoryDrawer({
     <SideDrawer
       open={open}
       onClose={onClose}
-      title="Sync history"
-      subtitle={<span className="font-mono">{repo.slug}</span>}
-      width={460}
+      breadcrumb={['Rule repositories', repo.slug]}
+      title="Last sync details"
+      subtitle="Most recent repository synchronization and cadence"
+      width={500}
       footer={
-        <div className="flex items-center gap-2">
-          <div className="flex-1 text-[10.5px] text-muted-foreground font-mono">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0 truncate text-[12px] text-muted-foreground">
             {repo.autoSync !== 'off' ? (
               <>
-                next auto-sync in{' '}
-                <span className="text-foreground/70">{repo.nextSync.in}</span> ·{' '}
-                {repo.nextSync.cadence}
+                Next auto-sync in{' '}
+                <span className="font-mono text-foreground">{repo.nextSync.in}</span>{' '}
+                <span className="text-muted-foreground">({repo.nextSync.cadence})</span>
               </>
             ) : (
-              'auto-sync disabled'
+              'Auto-sync disabled (manual only)'
             )}
           </div>
           {onSyncNow && (
-          <button
-            type="button"
-            onClick={() => onSyncNow(repo.id)}
-            disabled={syncing}
-            className={cn(
-              'h-[28px] px-3 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 border',
-              syncing
-                ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                : 'bg-primary border-primary text-primary-foreground hover:bg-primary/90',
-            )}
-          >
-            <RefreshCw
-              className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
-              strokeWidth={1.5}
-            />
-            {syncing ? 'Syncing' : 'Sync now'}
-          </button>
+            <button
+              type="button"
+              onClick={() => onSyncNow(repo.id)}
+              disabled={syncing}
+              className={cn(
+                'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors',
+                syncing
+                  ? 'cursor-not-allowed border border-border bg-muted text-muted-foreground'
+                  : 'bg-primary text-primary-foreground hover:bg-primary/90',
+              )}
+            >
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', syncing && 'animate-spin')}
+                strokeWidth={1.5}
+              />
+              {syncing ? 'Syncing' : 'Sync now'}
+            </button>
           )}
         </div>
       }
     >
-      <div className="p-4">
-        <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2.5">
-          Last sync
-        </div>
+      <div className="space-y-5 px-6 py-5">
+        <div>
+          <h3 className="m-0 mb-3 text-[13px] font-semibold text-foreground">Last sync</h3>
 
-        {repo.lastSync.ts ? (
-          <ol className="relative border-l border-border ml-2 pl-4 space-y-3">
-            <li className="relative">
-              <span
-                className="absolute -left-[21px] top-[5px] w-[9px] h-[9px] rounded-full ring-2 ring-card"
-                style={{
-                  background:
+          {repo.lastSync.ts ? (
+            <ol className="relative ml-2 space-y-4 border-l border-border pl-5">
+              <li className="relative">
+                <span
+                  className={cn(
+                    'absolute -left-[25px] top-[5px] h-2.5 w-2.5 rounded-full ring-4 ring-card',
                     repo.lastSync.result === 'failed'
-                      ? 'var(--color-destructive)'
+                      ? 'bg-destructive'
                       : repo.lastSync.result === 'warn'
-                        ? 'var(--color-warning)'
-                        : 'var(--color-success)',
-                }}
-              />
-              <div className="flex items-baseline gap-2">
-                <span className="font-mono text-[11px] text-foreground/70">
-                  {repo.lastSync.ts}
-                </span>
-                <span className="text-[10.5px] text-muted-foreground">
-                  ({repo.lastSync.relative})
-                </span>
-              </div>
-              <div className="mt-1 flex items-center gap-2 text-[10.5px] font-mono text-foreground/70">
-                <GitCommit
-                  className="w-[11px] h-[11px] text-muted-foreground"
-                  strokeWidth={1.5}
+                        ? 'bg-warning'
+                        : 'bg-success',
+                  )}
                 />
-                <span>{repo.lastCommit.sha}</span>
-              </div>
-              <div className="mt-1 flex items-center gap-3 text-[10.5px]">
-                <span className="text-foreground">
-                  <span className="font-mono tabular-nums">{repo.total}</span> rules cached
-                </span>
-                {repo.counts.imported > 0 && (
-                  <span className="text-success">
-                    <span className="font-mono tabular-nums">{repo.counts.imported}</span> imported
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="font-mono text-[12.5px] font-medium text-foreground tabular-nums">
+                    {repo.lastSync.ts}
                   </span>
-                )}
-                {repo.counts.needsUpdate > 0 && (
-                  <span className="text-warning">
-                    ↑<span className="font-mono tabular-nums">{repo.counts.needsUpdate}</span>{' '}
-                    updated
+                  <span className="text-[12px] text-muted-foreground">
+                    ({repo.lastSync.relative})
                   </span>
-                )}
-                {repo.counts.deleted > 0 && (
-                  <span className="text-destructive">
-                    −<span className="font-mono tabular-nums">{repo.counts.deleted}</span>{' '}
-                    deleted
-                  </span>
-                )}
-              </div>
-              {repo.raw.last_sync_error && (
-                <div className="mt-1 rounded-md bg-destructive/10 text-destructive text-[10.5px] px-2 py-1">
-                  {repo.raw.last_sync_error}
                 </div>
-              )}
-            </li>
-          </ol>
-        ) : (
-          <div className="text-[11px] text-muted-foreground">
-            This repo has not been synced yet.
-          </div>
-        )}
 
+                <div className="mt-1.5 flex items-center gap-2 font-mono text-[12px] text-muted-foreground">
+                  <GitCommit className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                  <span>{repo.branch}</span>
+                  <span className="text-foreground/80">{repo.lastCommit.sha}</span>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12.5px]">
+                  <span className="text-foreground">
+                    <span className="font-mono font-medium tabular-nums">{repo.total}</span> rules cached
+                  </span>
+                  {repo.counts.imported > 0 && (
+                    <span className="text-success">
+                      <span className="font-mono font-medium tabular-nums">{repo.counts.imported}</span>{' '}
+                      imported
+                    </span>
+                  )}
+                  {repo.counts.needsUpdate > 0 && (
+                    <span className="text-warning">
+                      <span className="font-mono font-medium tabular-nums">
+                        {repo.counts.needsUpdate}
+                      </span>{' '}
+                      updated
+                    </span>
+                  )}
+                  {repo.counts.deleted > 0 && (
+                    <span className="text-destructive">
+                      <span className="font-mono font-medium tabular-nums">{repo.counts.deleted}</span>{' '}
+                      removed
+                    </span>
+                  )}
+                </div>
+
+                {repo.raw.last_sync_error && (
+                  <div className="mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px] leading-relaxed text-destructive">
+                    {repo.raw.last_sync_error}
+                  </div>
+                )}
+              </li>
+            </ol>
+          ) : (
+            <p className="m-0 text-[13px] text-muted-foreground">
+              This repository has not been synced yet.
+            </p>
+          )}
+        </div>
       </div>
     </SideDrawer>
   );
 }
 
 // ------------------------------------------------------------------
-// Bulk import — per-rule severity / mode / source-merge with bulk-apply
-// toolbar, folder grouping, and live progress.
+// Bulk import
 // ------------------------------------------------------------------
 
 type ImportMode = 'staging' | 'live' | 'alerting';
@@ -245,6 +300,14 @@ const MODE_OPTIONS: { id: ImportMode; label: string }[] = [
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'informational'] as const;
 type Severity = (typeof SEVERITIES)[number];
+
+const SEVERITY_LABELS: Record<Severity, string> = {
+  critical: 'Critical',
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low',
+  informational: 'Info',
+};
 
 interface BulkRowConfig {
   selected: boolean;
@@ -289,10 +352,7 @@ export function BulkImportDrawer({
   const [configs, setConfigs] = useState<Record<string, BulkRowConfig>>({});
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
-  // Reset on the false→true open transition only. The parent rebuilds the
-  // `rules` array on every render, and 3s sync polling refetches while the
-  // drawer is open — depending on `rules` here would wipe per-row edits
-  // mid-edit. Capture rules at open time via a ref instead.
+  // Reset on the false->true open transition only so sync polls do not wipe edits.
   const wasOpenRef = useRef(false);
   const rulesRef = useRef(rules);
   rulesRef.current = rules;
@@ -397,21 +457,22 @@ export function BulkImportDrawer({
     <SideDrawer
       open={open}
       onClose={running ? () => undefined : onClose}
+      breadcrumb={['Rule repositories', 'Bulk import']}
       title={`Import ${rules.length} rule${rules.length === 1 ? '' : 's'}`}
-      subtitle={`${selectedCount} selected · ${grouped.length} folder${grouped.length === 1 ? '' : 's'}`}
-      width={760}
+      subtitle={`${selectedCount} selected across ${grouped.length} folder${grouped.length === 1 ? '' : 's'}`}
+      width={780}
       footer={
-        <div className="flex items-center gap-2">
-          <div className="flex-1 text-[10.5px] text-muted-foreground">
+        <div className="flex items-center gap-3">
+          <div className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">
             {running
-              ? 'Importing — please don\u2019t close this drawer'
-              : 'Source type left blank uses upstream default'}
+              ? 'Importing selected rules, keep this panel open'
+              : 'Blank source types keep the repository default'}
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={running}
-            className="h-[28px] px-3 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px] disabled:opacity-50"
+            className="inline-flex h-8 items-center rounded-md border border-border bg-transparent px-3 text-[13px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
           >
             Cancel
           </button>
@@ -420,10 +481,10 @@ export function BulkImportDrawer({
               type="button"
               onClick={submit}
               disabled={running || selectedCount === 0 || !importAccess.allowed}
-              className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[13px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Download className="w-[11px] h-[11px]" strokeWidth={2} />
-              {running ? 'Importing…' : `Import ${selectedCount}`}
+              <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {running ? 'Importing...' : `Import ${selectedCount}`}
             </button>
           </PermissionAction>
         </div>
@@ -431,65 +492,61 @@ export function BulkImportDrawer({
     >
       {/* Bulk-apply toolbar */}
       {!running && (
-        <div className="px-4 pt-3 pb-2 border-b border-border bg-card/30 space-y-2">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <button
-              type="button"
-              onClick={() => toggleAll(true)}
-              className="h-[24px] px-2 rounded-md text-[10.5px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-            >
-              Select all
-            </button>
-            <button
-              type="button"
-              onClick={() => toggleAll(false)}
-              className="h-[24px] px-2 rounded-md text-[10.5px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-            >
-              Deselect all
-            </button>
-            <span className="w-px h-4 bg-border mx-1" />
-            <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
-              Set selected to:
-            </span>
-            <BulkSeverityMenu onApply={(s) => applyToSelected({ severity: s })} />
-            <BulkModeMenu onApply={(m) => applyToSelected({ mode: m })} />
-            <SourceTypeCombobox
-              value=""
-              onSelect={(s) => applyToSelected({ mergeSourceType: s })}
-              sourceTypes={availableSourceTypes}
-              placeholder="Merge source type…"
-              size="sm"
-              className="w-[160px]"
-            />
-          </div>
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-background/40 px-6 py-3">
+          <button
+            type="button"
+            onClick={() => toggleAll(true)}
+            className="text-[12.5px] font-medium text-primary hover:underline"
+          >
+            Select all
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleAll(false)}
+            className="text-[12.5px] text-muted-foreground hover:text-foreground"
+          >
+            Deselect all
+          </button>
+          <span className="mx-1 h-4 w-px bg-border" />
+          <span className="text-[12px] text-muted-foreground">Set selected to</span>
+          <BulkSeverityMenu onApply={(s) => applyToSelected({ severity: s })} />
+          <BulkModeMenu onApply={(m) => applyToSelected({ mode: m })} />
+          <SourceTypeCombobox
+            value=""
+            onSelect={(s) => applyToSelected({ mergeSourceType: s })}
+            sourceTypes={availableSourceTypes}
+            placeholder="Merge source type..."
+            size="sm"
+            className="w-[170px]"
+          />
         </div>
       )}
 
       {/* Live progress */}
       {progress && (
-        <div className="px-4 pt-3 pb-2 border-b border-border bg-card/30">
-          <div className="h-1.5 rounded-full bg-foreground/10 overflow-hidden">
+        <div className="border-b border-border bg-background/40 px-6 py-3.5">
+          <div className="h-1.5 overflow-hidden rounded-full bg-muted">
             <div
               className="h-full bg-primary transition-all"
               style={{ width: `${Math.min(100, pct)}%` }}
             />
           </div>
-          <div className="mt-2 flex items-center gap-3 text-[10.5px] font-mono">
-            <span className="text-success flex items-center gap-1">
-              <CircleCheck className="w-[11px] h-[11px]" strokeWidth={2} />
-              {progress.imported ?? 0} imported
+          <div className="mt-2.5 flex flex-wrap items-center gap-4 text-[12px]">
+            <span className="inline-flex items-center gap-1.5 text-success">
+              <CircleCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span className="font-mono tabular-nums">{progress.imported ?? 0}</span> imported
             </span>
-            <span className="text-muted-foreground flex items-center gap-1">
-              <CircleAlert className="w-[11px] h-[11px]" strokeWidth={2} />
-              {progress.skipped ?? 0} skipped
+            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+              <CircleAlert className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span className="font-mono tabular-nums">{progress.skipped ?? 0}</span> skipped
             </span>
             {(progress.failed ?? 0) > 0 && (
-              <span className="text-destructive flex items-center gap-1">
-                <XCircle className="w-[11px] h-[11px]" strokeWidth={2} />
-                {progress.failed} failed
+              <span className="inline-flex items-center gap-1.5 text-destructive">
+                <XCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span className="font-mono tabular-nums">{progress.failed}</span> failed
               </span>
             )}
-            <span className="ml-auto text-muted-foreground">
+            <span className="ml-auto font-mono text-muted-foreground tabular-nums">
               {done} / {progress.total}
             </span>
           </div>
@@ -497,32 +554,32 @@ export function BulkImportDrawer({
       )}
 
       {/* Folder-grouped rule list */}
-      <div className="p-3 flex flex-col gap-2">
+      <div className="flex flex-col gap-3 px-6 py-4">
         {grouped.map(([folder, list]) => {
           const isCollapsed = collapsed.has(folder);
           const folderSelectedCount = list.filter((r) => configs[r.id]?.selected).length;
           return (
-            <div key={folder} className="rounded-md border border-border bg-card">
+            <div key={folder} className="overflow-hidden rounded-lg border border-border bg-background/40">
               <button
                 type="button"
                 onClick={() => toggleFolder(folder)}
-                className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-muted/40 rounded-t-md text-left"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/40"
               >
                 {isCollapsed ? (
-                  <ChevronRight className="w-[12px] h-[12px] text-muted-foreground" strokeWidth={1.5} />
+                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" strokeWidth={1.75} />
                 ) : (
-                  <ChevronDown className="w-[12px] h-[12px] text-muted-foreground" strokeWidth={1.5} />
+                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" strokeWidth={1.75} />
                 )}
-                <Folder className="w-[12px] h-[12px] text-muted-foreground" strokeWidth={1.5} />
-                <span className="font-mono text-[11.5px] text-foreground truncate flex-1">
+                <Folder className="h-3.5 w-3.5 text-muted-foreground" strokeWidth={1.5} />
+                <span className="flex-1 truncate font-mono text-[12.5px] font-medium text-foreground">
                   {folder}
                 </span>
-                <span className="text-[10px] font-mono text-muted-foreground tabular-nums">
+                <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
                   {folderSelectedCount}/{list.length}
                 </span>
               </button>
               {!isCollapsed && (
-                <div className="border-t border-border divide-y divide-border/60">
+                <div className="divide-y divide-border/60 border-t border-border bg-card">
                   {list.map((r) => {
                     const c = configs[r.id];
                     if (!c) return null;
@@ -563,8 +620,8 @@ function BulkRow({
   return (
     <div
       className={cn(
-        'px-2.5 py-2 flex items-center gap-2.5',
-        !config.selected && 'opacity-60',
+        'flex items-center gap-2.5 px-3 py-2.5',
+        !config.selected && 'opacity-55',
       )}
     >
       <Chk
@@ -574,10 +631,11 @@ function BulkRow({
         ariaLabel={`Select ${rule.name}`}
       />
       <StatusChip status={rule.status} mini />
-      <div className="flex-1 min-w-0">
-        <div className="font-mono text-[11.5px] text-foreground truncate">{rule.name}</div>
-        <div className="text-[10px] text-muted-foreground truncate">
-          <span className="font-mono">{rule.source}</span> · {rule.desc}
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-mono text-[12.5px] text-foreground">{rule.name}</div>
+        <div className="truncate text-[11.5px] text-muted-foreground">
+          <span className="font-mono">{rule.source}</span>
+          {rule.desc ? ` ${rule.desc}` : ''}
         </div>
       </div>
       <SeveritySelect
@@ -590,15 +648,15 @@ function BulkRow({
         onChange={(m) => onChange({ mode: m })}
         disabled={disabled || !config.selected}
       />
-      <ArrowRight className="w-3 h-3 text-muted-foreground/60 shrink-0" strokeWidth={2} />
+      <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/60" strokeWidth={1.75} />
       <SourceTypeCombobox
         value={config.mergeSourceType}
         onSelect={(s) => onChange({ mergeSourceType: s })}
         sourceTypes={availableSourceTypes}
-        placeholder={rule.source !== '—' ? rule.source : 'source…'}
+        placeholder={rule.source !== '-' && rule.source !== '—' ? rule.source : 'source...'}
         size="sm"
         overridden={!!config.mergeSourceType && config.mergeSourceType !== rule.source}
-        className="w-[150px]"
+        className="w-[156px]"
       />
     </div>
   );
@@ -614,20 +672,22 @@ function SeveritySelect({
   disabled?: boolean;
 }) {
   return (
-    <select
+    <Select
       value={value}
       disabled={disabled}
-      onChange={(e) => onChange(e.target.value as Severity)}
-      className={cn(
-        'h-[22px] rounded-md border border-border bg-card text-[10.5px] font-mono px-1.5 focus:outline-none focus:border-primary disabled:opacity-50',
-      )}
+      onValueChange={(v) => onChange(v as Severity)}
     >
-      {SEVERITIES.map((s) => (
-        <option key={s} value={s}>
-          {s}
-        </option>
-      ))}
-    </select>
+      <SelectTrigger aria-label="Rule severity" className="h-7 w-[96px] px-2 text-[12px]">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {SEVERITIES.map((s) => (
+          <SelectItem key={s} value={s} className="text-[12.5px]">
+            {SEVERITY_LABELS[s]}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -641,80 +701,87 @@ function ModeSelect({
   disabled?: boolean;
 }) {
   return (
-    <select
+    <Select
       value={value}
       disabled={disabled}
-      onChange={(e) => onChange(e.target.value as ImportMode)}
-      className="h-[22px] rounded-md border border-border bg-card text-[10.5px] font-mono px-1.5 focus:outline-none focus:border-primary disabled:opacity-50"
+      onValueChange={(v) => onChange(v as ImportMode)}
     >
-      {MODE_OPTIONS.map((m) => (
-        <option key={m.id} value={m.id}>
-          {m.label}
-        </option>
-      ))}
-    </select>
+      <SelectTrigger aria-label="Rule mode" className="h-7 w-[92px] px-2 text-[12px]">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {MODE_OPTIONS.map((m) => (
+          <SelectItem key={m.id} value={m.id} className="text-[12.5px]">
+            {m.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
 function BulkSeverityMenu({ onApply }: { onApply: (s: Severity) => void }) {
+  const [val, setVal] = useState('');
   return (
-    <select
-      defaultValue=""
-      onChange={(e) => {
-        if (!e.target.value) return;
-        onApply(e.target.value as Severity);
-        e.currentTarget.value = '';
+    <Select
+      value={val}
+      onValueChange={(v) => {
+        if (!v) return;
+        onApply(v as Severity);
+        setVal('');
       }}
-      className="h-[24px] rounded-md border border-border bg-card text-[10.5px] font-mono px-1.5 focus:outline-none focus:border-primary"
     >
-      <option value="" disabled>
-        Severity…
-      </option>
-      {SEVERITIES.map((s) => (
-        <option key={s} value={s}>
-          {s}
-        </option>
-      ))}
-    </select>
+      <SelectTrigger aria-label="Bulk severity" className="h-8 w-[112px] px-2.5 text-[12.5px]">
+        <SelectValue placeholder="Severity" />
+      </SelectTrigger>
+      <SelectContent>
+        {SEVERITIES.map((s) => (
+          <SelectItem key={s} value={s} className="text-[12.5px]">
+            {SEVERITY_LABELS[s]}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
 function BulkModeMenu({ onApply }: { onApply: (m: ImportMode) => void }) {
+  const [val, setVal] = useState('');
   return (
-    <select
-      defaultValue=""
-      onChange={(e) => {
-        if (!e.target.value) return;
-        onApply(e.target.value as ImportMode);
-        e.currentTarget.value = '';
+    <Select
+      value={val}
+      onValueChange={(v) => {
+        if (!v) return;
+        onApply(v as ImportMode);
+        setVal('');
       }}
-      className="h-[24px] rounded-md border border-border bg-card text-[10.5px] font-mono px-1.5 focus:outline-none focus:border-primary"
     >
-      <option value="" disabled>
-        Mode…
-      </option>
-      {MODE_OPTIONS.map((m) => (
-        <option key={m.id} value={m.id}>
-          {m.label}
-        </option>
-      ))}
-    </select>
+      <SelectTrigger aria-label="Bulk mode" className="h-8 w-[104px] px-2.5 text-[12.5px]">
+        <SelectValue placeholder="Mode" />
+      </SelectTrigger>
+      <SelectContent>
+        {MODE_OPTIONS.map((m) => (
+          <SelectItem key={m.id} value={m.id} className="text-[12.5px]">
+            {m.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
 // Shared labelled form field (also used by DetectionCodeTargetsDrawer).
 export function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div>
-      <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1">{label}</div>
+    <div className="flex flex-col gap-1.5">
+      <div className="text-[12.5px] font-medium text-foreground">{label}</div>
       {children}
     </div>
   );
 }
 
 // ------------------------------------------------------------------
-// Folder selection — sync scope picker. Lists folders with rule counts,
-// persists `selected_paths`, kicks a sync.
+// Folder selection
 // ------------------------------------------------------------------
 
 interface FolderSelectionProps {
@@ -828,18 +895,15 @@ export function FolderSelectionDrawer({
     <SideDrawer
       open={open}
       onClose={isPending ? () => undefined : onClose}
+      breadcrumb={['Rule repositories', repository.name]}
       title="Configure folders"
-      subtitle={
-        <>
-          <span className="font-mono">{repository.name}</span> · pick which folders to sync
-        </>
-      }
-      width={520}
+      subtitle="Choose which repository directories to sync into your rule catalog"
+      width={560}
       footer={
-        <div className="flex items-center gap-2">
-          <div className="flex-1 text-[10.5px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">
             {selected.size > 0
-              ? `${selected.size} folder${selected.size === 1 ? '' : 's'} · ~${selectedRules} rules`
+              ? `${selected.size} folder${selected.size === 1 ? '' : 's'} (~${selectedRules.toLocaleString()} rules)`
               : isSyncingAll
                 ? 'Currently syncing all folders'
                 : 'No folders selected'}
@@ -848,7 +912,7 @@ export function FolderSelectionDrawer({
             type="button"
             onClick={onClose}
             disabled={isPending}
-            className="h-[28px] px-3 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px]"
+            className="inline-flex h-8 items-center rounded-md border border-border bg-transparent px-3 text-[13px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
           >
             Cancel
           </button>
@@ -856,12 +920,12 @@ export function FolderSelectionDrawer({
             type="button"
             onClick={handleSyncSelected}
             disabled={isPending || selected.size === 0}
-            className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 disabled:opacity-60 disabled:cursor-not-allowed flex items-center gap-1.5"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-input-border bg-background px-3 text-[13px] font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isPending && selected.size > 0 ? (
-              <LoadingIcon className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              <LoadingIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
             ) : (
-              <RefreshCw className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
             )}
             Sync selected
           </button>
@@ -869,87 +933,88 @@ export function FolderSelectionDrawer({
             type="button"
             onClick={handleSyncAll}
             disabled={isPending}
-            className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-60 flex items-center gap-1.5"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[13px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
           >
             {isPending && selected.size === 0 ? (
-              <LoadingIcon className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              <LoadingIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
             ) : (
-              <FolderTree className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              <FolderTree className="h-3.5 w-3.5" strokeWidth={1.5} />
             )}
             Sync all
           </button>
         </div>
       }
     >
-      <div className="p-4 space-y-3">
+      <div className="space-y-4 px-6 py-5">
         {repository.last_synced_at && (
-          <div className="rounded-md border border-border bg-card/30 px-3 py-2 flex items-start gap-2 text-[10.5px] text-muted-foreground">
-            <CircleAlert className="w-[12px] h-[12px] mt-0.5" strokeWidth={1.5} />
+          <div className="flex items-start gap-2.5 rounded-lg border border-border bg-background/60 px-3.5 py-2.5 text-[12.5px] text-muted-foreground">
+            <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
             <div className="leading-relaxed">
-              Currently:{' '}
+              Currently{' '}
               {isSyncingAll ? (
-                <span className="text-foreground/80">syncing all folders</span>
+                <span className="font-medium text-foreground">syncing all folders</span>
               ) : repository.selected_paths?.length ? (
-                <span className="text-foreground/80">
+                <span className="font-medium text-foreground">
                   syncing {repository.selected_paths.length} folder
                   {repository.selected_paths.length === 1 ? '' : 's'}
                 </span>
               ) : (
-                <span className="text-foreground/80">no folders selected</span>
+                <span className="font-medium text-foreground">no folders selected</span>
               )}
+              .
             </div>
           </div>
         )}
 
-        <div className="flex items-center justify-between text-[10.5px] text-muted-foreground">
+        <div className="flex items-center justify-between gap-3 text-[12.5px] text-muted-foreground">
           <span>
-            <span className="font-mono tabular-nums">{selected.size}</span> /{' '}
-            <span className="font-mono tabular-nums">{folders.length}</span> selected
+            <span className="font-mono text-foreground tabular-nums">{selected.size}</span> of{' '}
+            <span className="font-mono text-foreground tabular-nums">{folders.length}</span> selected
             {selected.size > 0 && (
               <span className="ml-2">
-                (~<span className="font-mono tabular-nums">{selectedRules}</span> rules)
+                (~<span className="font-mono tabular-nums">{selectedRules.toLocaleString()}</span> rules)
               </span>
             )}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => setSelected(new Set(folders.map((f) => f.path)))}
-              className="h-[22px] px-2 rounded-md text-[10.5px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-foreground/5"
+              className="text-[12.5px] font-medium text-primary hover:underline"
             >
-              All
+              Select all
             </button>
             <button
               type="button"
               onClick={() => setSelected(new Set())}
-              className="h-[22px] px-2 rounded-md text-[10.5px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-foreground/5"
+              className="text-[12.5px] text-muted-foreground hover:text-foreground"
             >
-              None
+              Clear
             </button>
           </div>
         </div>
 
         {isLoading ? (
-          <div className="flex items-center justify-center py-8 text-muted-foreground">
-            <LoadingIcon className="w-5 h-5" strokeWidth={1.5} />
+          <div className="flex items-center justify-center py-10 text-muted-foreground">
+            <LoadingIcon className="h-5 w-5" strokeWidth={1.5} />
           </div>
         ) : folders.length === 0 ? (
-          <div className="text-center py-8">
-            <div className="text-[12px] text-foreground/70 mb-1">No folders found</div>
-            <div className="text-[10.5px] text-muted-foreground leading-relaxed max-w-[280px] mx-auto">
-              Sync the repo to list its folders.
+          <div className="rounded-lg border border-dashed border-border px-4 py-10 text-center">
+            <div className="text-[13.5px] font-medium text-foreground">No folders found</div>
+            <div className="mt-1 text-[12.5px] text-muted-foreground">
+              Sync the repository first to discover its directories.
             </div>
           </div>
         ) : (
-          <div className="rounded-md border border-border max-h-[420px] overflow-auto divide-y divide-border/60">
+          <div className="max-h-[420px] divide-y divide-border/60 overflow-y-auto rounded-lg border border-border bg-background/40">
             {folders.map((f) => {
               const checked = selected.has(f.path);
               return (
                 <label
                   key={f.path}
                   className={cn(
-                    'flex items-center gap-2 px-2.5 py-1.5 cursor-pointer hover:bg-muted/40',
-                    checked && 'bg-primary/[0.04]',
+                    'flex cursor-pointer items-center gap-3 px-3.5 py-2.5 transition-colors hover:bg-muted/40',
+                    checked && 'bg-primary/[0.05]',
                   )}
                 >
                   <span className="shrink-0">
@@ -959,12 +1024,12 @@ export function FolderSelectionDrawer({
                       ariaLabel={`Toggle folder ${f.path}`}
                     />
                   </span>
-                  <Folder className="w-[12px] h-[12px] text-muted-foreground" strokeWidth={1.5} />
-                  <span className="flex-1 font-mono text-[11.5px] text-foreground truncate">
+                  <Folder className="h-4 w-4 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-foreground">
                     {f.path || f.name}
                   </span>
-                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0">
-                    {f.rule_count} rules
+                  <span className="shrink-0 font-mono text-[12px] text-muted-foreground tabular-nums">
+                    {f.rule_count.toLocaleString()} {f.rule_count === 1 ? 'rule' : 'rules'}
                   </span>
                 </label>
               );
@@ -972,16 +1037,14 @@ export function FolderSelectionDrawer({
           </div>
         )}
 
-        <div className="rounded-md border border-border bg-card/30 px-3 py-2 flex items-start gap-2">
-          <AlertTriangle className="w-[12px] h-[12px] text-muted-foreground mt-0.5" strokeWidth={1.5} />
-          <div className="text-[10.5px] text-muted-foreground leading-relaxed">
-            Resync fetches only the selected folders.
-          </div>
-        </div>
-        <div className="text-[10px] font-mono text-muted-foreground/70 flex items-center gap-1.5">
-          <Check className="w-[10px] h-[10px]" strokeWidth={2} /> total{' '}
-          <span className="text-foreground/70">{totalRules}</span> rules across{' '}
-          <span className="text-foreground/70">{folders.length}</span> folders
+        <div className="flex items-center justify-between gap-3 text-[12px] text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+            Resyncing fetches only the selected folders.
+          </span>
+          <span className="shrink-0 font-mono tabular-nums">
+            {totalRules.toLocaleString()} total rules
+          </span>
         </div>
       </div>
     </SideDrawer>

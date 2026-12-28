@@ -14,16 +14,9 @@
  */
 
 import { useEffect, useState } from 'react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -42,7 +35,7 @@ import type {
   MetricMonitorRequest,
 } from '@/lib/api/types';
 
-const FIELD_LABEL = 'text-[10px] uppercase tracking-[0.1em] text-fg-3 font-medium';
+const FIELD_LABEL = 'text-[11.5px] font-medium text-muted-foreground';
 
 const COMPARATOR_LABEL: Record<MetricMonitorComparator, string> = {
   gt: '>',
@@ -212,21 +205,26 @@ export function MetricMonitorDialog({
     ...querySeed.filters.map((f) => `${f.key}=${f.value}`),
   ]
     .filter(Boolean)
-    .join(' · ');
+    .join(', ');
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-[460px] flex flex-col overflow-y-auto gap-0 p-0 bg-card border-border text-foreground">
-        <SheetHeader className="space-y-1.5 border-b border-border px-5 py-4 text-left">
-          <SheetTitle>{editing ? 'Edit metric monitor' : 'New metric monitor'}</SheetTitle>
-          <SheetDescription className="sr-only">Alert when a metric aggregate breaches a threshold.</SheetDescription>
-        </SheetHeader>
-
-        <div className="flex flex-col gap-3.5 px-5 py-4">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title={editing ? 'Edit metric monitor' : 'New metric monitor'}
+      description="Alert when a metric aggregate breaches a threshold."
+      onSubmit={() => void handleSubmit()}
+      submitLabel={editing ? 'Save changes' : 'Create monitor'}
+      pending={submitting}
+      submitDisabled={!valid}
+      submitOnEnter={false}
+    >
+      <div className="flex flex-col gap-3.5">
           {/* Query summary (prefilled, read-only) */}
-          <div className="rounded-md border border-border bg-foreground/[0.03] px-3 py-2">
+          <div>
             <div className={FIELD_LABEL}>Query</div>
-            <div className="mt-1 font-mono text-[11.5px] text-fg-2 break-words">
+            <div className="mt-1 font-mono text-[11.5px] text-foreground break-words">
               {querySummary}
             </div>
           </div>
@@ -259,7 +257,7 @@ export function MetricMonitorDialog({
                   {(Object.keys(COMPARATOR_LABEL) as MetricMonitorComparator[]).map((c) => (
                     <SelectItem key={c} value={c}>
                       <span className="font-mono">{COMPARATOR_LABEL[c]}</span>
-                      <span className="text-fg-3 ml-1.5 text-[10px]">{c}</span>
+                      <span className="text-muted-foreground ml-1.5 text-[11px]">{c}</span>
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -270,7 +268,7 @@ export function MetricMonitorDialog({
                 step="any"
                 value={threshold}
                 onChange={(e) => setThreshold(e.target.value)}
-                placeholder="threshold"
+                placeholder="Threshold"
                 className="font-mono tabular-nums"
               />
             </div>
@@ -315,38 +313,16 @@ export function MetricMonitorDialog({
             </div>
           </div>
           {!windowValid && (
-            <span className="text-[10.5px] text-danger">
+            <span className="text-[11px] text-destructive">
               Evaluation window must be at least as long as the check interval.
             </span>
           )}
 
           {error != null && (
-            <div className="rounded-md border border-danger/30 bg-danger/[0.06] px-3 py-2 text-[11px] text-danger">
-              {error}
-            </div>
+            <Notice tone="danger" role="alert">{error}</Notice>
           )}
         </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
-          <Button
-            variant="outline"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={submitting}
-          >
-            Cancel
-          </Button>
-          <Button
-            className="h-8 gap-1.5 text-[11.5px]"
-            onClick={handleSubmit}
-            disabled={!valid || submitting}
-          >
-            {submitting && <LoadingIcon className="h-[11px] w-[11px]" />}
-            {editing ? 'Save changes' : 'Create monitor'}
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 

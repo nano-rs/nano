@@ -34,6 +34,19 @@ fn search_combines_with_other_filters() {
     assert_eq!(f.conditions, vec!["action = ?", AUDIT_SEARCH_CONDITION]);
 }
 
+/// NAN-6182: the routine filter names every routine action, keeps their
+/// failures, and binds nothing.
+#[test]
+fn routine_rows_are_left_out_only_on_request() {
+    assert!(resolve_filters(&ClickHouseAuditQuery::default()).conditions.is_empty());
+    let q = ClickHouseAuditQuery { exclude_routine: true, ..Default::default() };
+    assert_eq!(resolve_filters(&q).conditions, vec![NOT_ROUTINE_CONDITION]);
+    assert!(!NOT_ROUTINE_CONDITION.contains('?'));
+    assert!(NOT_ROUTINE_CONDITION.contains("status = 'success'"));
+    let named: Vec<&str> = NOT_ROUTINE_CONDITION.split('\'').skip(3).step_by(2).collect();
+    assert_eq!(named, ROUTINE_AUDIT_ACTIONS);
+}
+
 #[test]
 fn search_needle_is_capped() {
     let long = "x".repeat(1000);

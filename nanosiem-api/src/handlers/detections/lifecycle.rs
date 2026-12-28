@@ -12,7 +12,7 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, RULE_DEMOTED, RULE_PAUSED, RULE_PROMOTED, RULE_RESUMED,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::detection::service::circuit_breaker::{
+use nanosiem_rules::detection::service::circuit_breaker::{
     rule_breaker_health_dedup_key, RuleBreakerState, AUDIT_RULE_BREAKER_RESUMED,
 };
 use nanosiem_core::system_health::SystemHealthRepository;
@@ -529,7 +529,7 @@ mod tests {
         parse_lifecycle_transition, CircuitBreakerResetResponse,
     };
     use chrono::{Duration, Utc};
-    use nanosiem_core::detection::service::circuit_breaker::{
+    use nanosiem_rules::detection::service::circuit_breaker::{
         BreakerTripReason, RuleBreakerState, RuleCircuitBreaker, RuleCircuitBreakerConfig,
     };
     use nanosiem_core::RuleMode;

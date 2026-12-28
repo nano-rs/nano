@@ -17,55 +17,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 
-/// Generation-key stem of every platform feed row (CH migration 184).
-pub const PLATFORM_FEED_NAMESPACE: &str = "platform_feed";
-/// Bare name of the commit-marker table (CH migration 184).
-pub const PLATFORM_FEED_COMMITS_TABLE: &str = "platform_feed_commits";
-
-/// Generation key of `feed` in the install with `sequence`.
-pub fn storage_key(feed: &str, sequence: u64) -> String {
-    format!("{PLATFORM_FEED_NAMESPACE}/{feed}/{sequence}")
-}
-
-/// Ownership marker column on `custom_enrichment_results` and
-/// `ip_enrichments` (CH migration 184): 1 only on rows the platform feed
-/// loader wrote. Every pre-existing or tenant-written row has the column
-/// DEFAULT 0, so no name — not even a tenant namespace that happens to start
-/// with `platform_feed/` — can make a row hidden or reclaimable (NAN-4948
-/// review P1).
-pub const PLATFORM_FEED_MARKER: &str = "platform_feed";
-
-/// SQL predicate over `key_column` (`namespace` of
-/// `custom_enrichment_results`, `source_id` of `ip_enrichments`): the row is
-/// not a platform feed row (marker 0), or it belongs to its feed's active
-/// (latest committed) generation. `commits_table` is the fully-qualified,
-/// cluster-routed commits table.
-pub fn visible_predicate(key_column: &str, commits_table: &str) -> String {
-    format!(
-        "({PLATFORM_FEED_MARKER} = 0 OR {key_column} GLOBAL IN \
-         (SELECT argMax(storage_key, (sequence, committed_at)) FROM {commits_table} GROUP BY feed_id))"
-    )
-}
-
-/// Bundle feeds whose rows go to `custom_enrichment_results` (the IOC feeds).
-pub const IOC_BUNDLE_FEEDS: &[&str] = &["threatfox", "tor_exit_nodes"];
-
-/// NAN-4959 (IOC parity): the row-level visibility predicate for
-/// `custom_enrichment_results`, matching CH migration 187's IOC dictionary
-/// refresh. On top of [`visible_predicate`] (`namespace` key), a legacy
-/// MARKETPLACE IOC row (marker 0, `is_marketplace = 1`: a retired Deno
-/// ThreatFox / Tor install or an air-gap IOC import) is visible only while the
-/// bundle has never committed a ThreatFox or Tor generation. User custom
-/// enrichments and IOC lists (`is_marketplace = 0`) are untouched.
-pub fn ioc_visible_predicate(commits_table: &str) -> String {
-    let feeds = IOC_BUNDLE_FEEDS.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>().join(", ");
-    format!(
-        "(({PLATFORM_FEED_MARKER} = 0 AND (is_marketplace = 0 OR 'ioc' GLOBAL NOT IN \
-         (SELECT 'ioc' FROM {commits_table} WHERE feed_id IN ({feeds}) AND storage_key != ''))) \
-         OR ({PLATFORM_FEED_MARKER} = 1 AND namespace GLOBAL IN \
-         (SELECT argMax(storage_key, (sequence, committed_at)) FROM {commits_table} GROUP BY feed_id)))"
-    )
-}
+pub use nanosiem_query::ioc_sql::{
+    ioc_visible_predicate, storage_key, visible_predicate, IOC_BUNDLE_FEEDS,
+    PLATFORM_FEED_COMMITS_TABLE, PLATFORM_FEED_MARKER, PLATFORM_FEED_NAMESPACE,
+};
 
 /// A feed produced longer ago than this is reported stale. It still stamps
 /// until its `hard_expiry`.

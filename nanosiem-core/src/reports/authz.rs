@@ -8,7 +8,7 @@
 //! the request permission cache so a scheduler cannot keep executing after a
 //! role or dashboard share is revoked.
 
-use sqlparser::dialect::ClickHouseDialect;
+use sqlparser::dialect::{ClickHouseDialect, DuckDbDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
 use sqlx::PgPool;
 use thiserror::Error;
@@ -19,6 +19,7 @@ use crate::db::repository::DashboardRepositoryError;
 use crate::query::{parse_query, Command, EvalExpression, Query, RiskScoreExpr, SearchExpr};
 use crate::{Dashboard, DashboardRepository};
 
+use super::service::SqlDialect;
 use super::{ReportDefinition, ReportSourceType};
 
 /// Maximum number of dashboard panels classified and executed for one report.
@@ -200,18 +201,32 @@ pub fn report_search_query_requires_enrichments_view(source_query: Option<&str>)
 }
 
 /// Whether a raw-SQL report panel references `entity_directory_leases` or
-/// `entity_directory_sensors` and therefore requires `enrichments:view` (R2-14).
+/// `entity_directory_sensors` and therefore requires `enrichments:view` (R2-14),
+/// tokenized with the target engine's SQL dialect (`ClickHouseDialect` vs
+/// `DuckDbDialect` for `nano/spool`).
 ///
 /// Fails closed (`true`) on SQL tokenization errors.
-pub fn sql_query_requires_enrichments_view(sql: &str) -> bool {
+pub fn sql_query_requires_enrichments_view_for_dialect(
+    sql: &str,
+    sql_dialect: SqlDialect,
+) -> bool {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return false;
     }
     let now = chrono::Utc::now();
     let expanded = crate::sql_hygiene::expand_sql_time_macros_rfc3339(trimmed, &now, &now);
-    let dialect = ClickHouseDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, &expanded).tokenize() else {
+    let tokens = match sql_dialect {
+        SqlDialect::DuckDb => {
+            let dialect = DuckDbDialect {};
+            Tokenizer::new(&dialect, &expanded).tokenize()
+        }
+        SqlDialect::ClickHouse => {
+            let dialect = ClickHouseDialect {};
+            Tokenizer::new(&dialect, &expanded).tokenize()
+        }
+    };
+    let Ok(tokens) = tokens else {
         return true;
     };
     tokens.iter().any(|tok| match tok {
@@ -223,11 +238,26 @@ pub fn sql_query_requires_enrichments_view(sql: &str) -> bool {
     })
 }
 
-/// Whether this exact stored dashboard panel requires `enrichments:view` (R2-14).
+/// Whether a raw-SQL report panel references `entity_directory_leases` or
+/// `entity_directory_sensors` and therefore requires `enrichments:view` (R2-14).
+///
+/// Fails closed (`true`) on SQL tokenization errors.
+pub fn sql_query_requires_enrichments_view(sql: &str) -> bool {
+    sql_query_requires_enrichments_view_for_dialect(sql, SqlDialect::ClickHouse)
+}
+
+/// Whether this exact stored dashboard panel requires `enrichments:view` (R2-14),
+/// after substituting declared dashboard variable defaults using `sql_dialect`
+/// (NAN-6252, Fable R2 P2-1).
 ///
 /// Shares metric/empty-query filtering with [`dashboard_panel_executes_search_sql`]
-/// and `ReportService::run_panel`.
-pub fn dashboard_panel_requires_enrichments_view(panel: &serde_json::Value) -> bool {
+/// and `ReportService::run_panel`. Fails closed (`true`) if variable substitution
+/// or query parsing fails.
+pub fn dashboard_panel_requires_enrichments_view_with_variables_and_dialect(
+    panel: &serde_json::Value,
+    variables: &std::collections::HashMap<String, String>,
+    sql_dialect: SqlDialect,
+) -> bool {
     let visualization_type = panel
         .get("visualizationType")
         .and_then(|value| value.as_str())
@@ -239,7 +269,7 @@ pub fn dashboard_panel_requires_enrichments_view(panel: &serde_json::Value) -> b
     if is_metric {
         return false;
     }
-    let Some(query) = panel
+    let Some(raw_query) = panel
         .get("query")
         .and_then(|value| value.as_str())
         .map(str::trim)
@@ -247,21 +277,75 @@ pub fn dashboard_panel_requires_enrichments_view(panel: &serde_json::Value) -> b
     else {
         return false;
     };
-    if dashboard_panel_executes_search_sql(panel) {
-        sql_query_requires_enrichments_view(query)
+    let is_sql = dashboard_panel_executes_search_sql(panel);
+    let query = if variables.is_empty() {
+        raw_query.to_string()
     } else {
-        npl_query_requires_enrichments_view(query)
+        match super::service::substitute_dashboard_variables(
+            raw_query,
+            variables,
+            is_sql,
+            sql_dialect,
+            false,
+        ) {
+            Ok(substituted) => substituted,
+            Err(_) => return true,
+        }
+    };
+    if is_sql {
+        sql_query_requires_enrichments_view_for_dialect(&query, sql_dialect)
+    } else {
+        npl_query_requires_enrichments_view(&query)
     }
 }
 
-/// Whether any executable panel in a dashboard requires `enrichments:view` (R2-14).
-pub fn dashboard_requires_enrichments_view(dashboard: &Dashboard) -> bool {
+/// Whether this exact stored dashboard panel requires `enrichments:view` (R2-14),
+/// after substituting declared dashboard variable defaults (ClickHouse dialect).
+pub fn dashboard_panel_requires_enrichments_view_with_variables(
+    panel: &serde_json::Value,
+    variables: &std::collections::HashMap<String, String>,
+) -> bool {
+    dashboard_panel_requires_enrichments_view_with_variables_and_dialect(
+        panel,
+        variables,
+        SqlDialect::ClickHouse,
+    )
+}
+
+/// Whether this exact stored dashboard panel requires `enrichments:view` (R2-14).
+///
+/// Shares metric/empty-query filtering with [`dashboard_panel_executes_search_sql`]
+/// and `ReportService::run_panel`.
+pub fn dashboard_panel_requires_enrichments_view(panel: &serde_json::Value) -> bool {
+    let empty = std::collections::HashMap::new();
+    dashboard_panel_requires_enrichments_view_with_variables(panel, &empty)
+}
+
+/// Whether any executable panel in a dashboard requires `enrichments:view` (R2-14),
+/// using `sql_dialect` for SQL variable substitution and tokenization.
+pub fn dashboard_requires_enrichments_view_for_dialect(
+    dashboard: &Dashboard,
+    sql_dialect: SqlDialect,
+) -> bool {
+    let variables = super::service::extract_dashboard_variable_defaults(&dashboard.layout);
     dashboard.panels.as_array().is_some_and(|panels| {
-        panels
-            .iter()
-            .take(MAX_DASHBOARD_PANELS)
-            .any(dashboard_panel_requires_enrichments_view)
+        panels.iter().take(MAX_DASHBOARD_PANELS).any(|panel| {
+            dashboard_panel_requires_enrichments_view_with_variables_and_dialect(
+                panel,
+                &variables,
+                sql_dialect,
+            )
+        })
     })
+}
+
+/// Whether any executable panel in a dashboard requires `enrichments:view` (R2-14).
+///
+/// Substitutes declared `dashboard.layout.variables` defaults before AST/SQL
+/// parsing so dashboards using canonical unquoted `field=$var` filters parse
+/// cleanly instead of tripping the fail-closed parser guard.
+pub fn dashboard_requires_enrichments_view(dashboard: &Dashboard) -> bool {
+    dashboard_requires_enrichments_view_for_dialect(dashboard, SqlDialect::ClickHouse)
 }
 
 /// Whether a report definition's template requires `enrichments:view` (R2-14).
@@ -398,11 +482,22 @@ pub fn required_report_permissions(
 #[derive(Clone)]
 pub struct ReportAuthorizer {
     pool: PgPool,
+    sql_dialect: SqlDialect,
 }
 
 impl ReportAuthorizer {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            sql_dialect: SqlDialect::ClickHouse,
+        }
+    }
+
+    /// Configure the SQL dialect used when substituting and tokenizing raw-SQL
+    /// dashboard panels (`SqlDialect::DuckDb` on `nano/spool`, `ClickHouse` otherwise).
+    pub fn with_sql_dialect(mut self, sql_dialect: SqlDialect) -> Self {
+        self.sql_dialect = sql_dialect;
+        self
     }
 
     /// Re-authorize a report immediately before execution.
@@ -513,7 +608,8 @@ impl ReportAuthorizer {
             ));
         }
         let requires_search_sql = dashboard_executes_search_sql(&dashboard);
-        let requires_enrichments_view = dashboard_requires_enrichments_view(&dashboard);
+        let requires_enrichments_view =
+            dashboard_requires_enrichments_view_for_dialect(&dashboard, self.sql_dialect);
         Ok(ReportDashboardAuthorization {
             dashboard,
             requires_search_sql,
@@ -842,5 +938,118 @@ mod signals_authorization_tests {
             "visualizationType": "table"
         });
         assert!(dashboard_requires_enrichments_view(&dashboard));
+    }
+
+    /// NAN-6252 / Fable P1-1: dashboards using unquoted `field=$var` variables
+    /// must substitute declared `layout.variables` defaults before AST parsing
+    /// so non-privileged scheduled dashboard reports are not wrongly rejected
+    /// with 403 `enrichments:view`, while privileged panels or undeclared/broken
+    /// queries still fail closed.
+    #[test]
+    fn nan_6252_dashboard_enrichments_classifier_substitutes_declared_variable_defaults() {
+        let now = chrono::Utc::now();
+        let make_dashboard = |layout: serde_json::Value, panels: serde_json::Value| Dashboard {
+            id: Uuid::now_v7(),
+            name: "var-authz-test".to_string(),
+            description: None,
+            layout,
+            panels,
+            refresh_interval: None,
+            owner_id: None,
+            visibility: "private".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let layout_vars = json!({
+            "variables": [
+                { "name": "source", "label": "Source", "type": "query", "defaultValue": "windows_sysmon" },
+                { "name": "user", "label": "User", "type": "text", "defaultValue": "" }
+            ]
+        });
+
+        // Canonical unquoted `$source` and empty `$user` reduce to valid nPL with no enrichments.
+        let plain_vars_dashboard = make_dashboard(
+            layout_vars.clone(),
+            json!([
+                {
+                    "queryMode": "piped",
+                    "query": "metadata.log_source=$source (user.name=$user OR actor.user.name=$user) | stats count()",
+                    "visualizationType": "table"
+                },
+                {
+                    "queryMode": "sql",
+                    "query": "SELECT count() FROM ocsf_logs WHERE $__timeFilter(timestamp) AND \"user.name\" = $user",
+                    "visualizationType": "single_value"
+                }
+            ]),
+        );
+        assert!(
+            !dashboard_requires_enrichments_view(&plain_vars_dashboard),
+            "canonical unquoted field=$var dashboard without identity enrichment must not fail closed"
+        );
+
+        // A dashboard with variables that DOES use `| resolve_identity` must still require enrichments:view.
+        let privileged_vars_dashboard = make_dashboard(
+            layout_vars.clone(),
+            json!([
+                {
+                    "queryMode": "piped",
+                    "query": "metadata.log_source=$source (user.name=$user OR actor.user.name=$user) | resolve_identity | stats count()",
+                    "visualizationType": "table"
+                }
+            ]),
+        );
+        assert!(dashboard_requires_enrichments_view(&privileged_vars_dashboard));
+
+        // Undeclared `$unknown` fails nPL parsing -> fails closed (`true`).
+        let undeclared_dashboard = make_dashboard(
+            layout_vars.clone(),
+            json!([
+                {
+                    "queryMode": "piped",
+                    "query": "metadata.log_source=$undeclared_var | stats count()",
+                    "visualizationType": "table"
+                }
+            ]),
+        );
+        assert!(dashboard_requires_enrichments_view(&undeclared_dashboard));
+
+        // Fable R2 P2-1: DuckDB SQL (`standard_conforming_strings = true`) with trailing
+        // backslash in `'C:\Windows\'` followed by `AND "user.name" = '$user'` must tokenize
+        // cleanly under `SqlDialect::DuckDb` (not fail closed as unterminated ClickHouse string)
+        // while STILL catching real `entity_directory_leases` references after `'C:\Windows\'`!
+        let duckdb_plain = make_dashboard(
+            layout_vars.clone(),
+            json!([
+                {
+                    "queryMode": "sql",
+                    "query": r#"SELECT count() FROM ocsf_events WHERE "file.path" = 'C:\Windows\' AND "user.name" = '$user'"#,
+                    "visualizationType": "single_value"
+                }
+            ]),
+        );
+        assert!(
+            !dashboard_requires_enrichments_view_for_dialect(&duckdb_plain, SqlDialect::DuckDb),
+            "DuckDB SQL with trailing backslash literal must not fail closed"
+        );
+
+        let duckdb_enrichment = make_dashboard(
+            layout_vars,
+            json!([
+                {
+                    "queryMode": "sql",
+                    "query": r#"SELECT count() FROM entity_directory_leases WHERE "file.path" = 'C:\Windows\' AND "user.name" = '$user'"#,
+                    "visualizationType": "single_value"
+                }
+            ]),
+        );
+        assert!(
+            dashboard_requires_enrichments_view_for_dialect(
+                &duckdb_enrichment,
+                SqlDialect::DuckDb
+            ),
+            "DuckDB SQL referencing entity_directory_leases must still require enrichments:view"
+        );
     }
 }

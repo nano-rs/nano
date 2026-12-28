@@ -17,19 +17,20 @@
 //!    `ScopeSet` / tenant RBAC isolation.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
 use nano_spool::ingest::deterministic_source_type_id;
+use nano_spool::query::npl::CiCompiledFilter;
 use nano_spool::query::{optimize_plan, AggFunc, AggSpec, NplPlan, PipeStage, SortKey};
 use nano_spool::storage::dremel::{
-    ArrayStructStripe, ColumnData, COL_CLASS_UID, COL_EVENT_TIME_MS, COL_SOURCE_TYPE_ID,
+    ArrayStructStripe, ColumnData, COL_CLASS_UID, COL_EVENT_TIME_MS, COL_SOURCE_TYPE,
+    COL_SOURCE_TYPE_ID,
 };
 use nano_spool::storage::{ColdSegmentRef, LiveStoreSnapshot, SegmentReader};
 use nano_spool::types::{CmpOp, FilterExpr, RbacScope};
 use nanosiem_core::audit::query::normalize_audit_search;
-use nanosiem_core::audit::{ClickHouseAuditEntry, ClickHouseAuditQuery};
+use nanosiem_core::audit::{ClickHouseAuditEntry, ClickHouseAuditQuery, ROUTINE_AUDIT_ACTIONS};
 use nanosiem_core::auth::{deny_bind_values, ScopeSet};
 use nanosiem_core::risk::clickhouse_sql::{
     cleared_at_for, normalize_cleared_map, risk_entity_key, CLOUD_ACCOUNT_ENTITY_TYPE,
@@ -40,32 +41,29 @@ use nanosiem_core::risk::{
     EntityDailyCount, EntityRiskSummary, RiskAnalyticsOverview, RiskDecayConfig, RiskFilter,
     RiskLevel, RiskNotableConfig, RiskTimeWindow, TimeWindowedRiskScore,
 };
+use nanosiem_core::EntitySignalSummary;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::backend::NanoOcsfBackend;
-use super::fields::map_udm_to_ocsf_field;
 use crate::error::SearchError;
 
-/// Default `nanostore` HTTP ingest endpoint when `NANO_OCSF_DATA_DIR` is active
-/// and `NANO_OCSF_INGEST_URL` is not explicitly overridden.
-pub const DEFAULT_NANO_OCSF_INGEST_URL: &str = "http://127.0.0.1:18080/ingest";
-
-/// OCSF `class_uid` for Detection Finding events.
-pub const OCSF_CLASS_DETECTION_FINDING: u32 = 2004;
+pub use nanosiem_rules::detection::nano_signals::finding_2004::{
+    build_ocsf_detection_finding_2004, default_risk_score_for_severity,
+    extract_origin_source_types, extract_risk_entity_from_alert, infer_risk_entity_type,
+    infer_risk_entity_type_for_rows, map_subject_kind_to_risk_entity_type,
+    ocsf_analytic_state_for_rule_mode, ocsf_observable_type_for_entity, ocsf_risk_level_for_score,
+    DetectionFinding2004Input, OCSF_CLASS_DETECTION_FINDING,
+};
+use nanosiem_rules::detection::nano_signals::finding_2004::json_value_to_i64;
+#[cfg(test)]
+use nanosiem_rules::detection::nano_signals::finding_2004::MAX_FINDING_EVIDENCE_ITEM_BYTES;
+pub use nanosiem_rules::detection::nano_signals::DEFAULT_NANO_OCSF_INGEST_URL;
 
 /// Maximum number of raw audit rows scanned in a single nanostore query/export call on large hosts.
 const AUDIT_SCAN_CAP: usize = 200_000;
 /// Maximum number of finding rows scanned in a single risk aggregation call on large hosts.
 const RISK_SCAN_CAP: usize = 500_000;
-/// Maximum number of evidence samples embedded in a single OCSF `2004` finding.
-const MAX_FINDING_EVIDENCES: usize = 5;
-/// Maximum character length for any string retained inside `evidences[].data` (`512` chars).
-const MAX_FINDING_EVIDENCE_STRING_CHARS: usize = 512;
-/// Maximum serialized JSON byte size for a single `evidences[]` entry (`2 KiB`).
-const MAX_FINDING_EVIDENCE_ITEM_BYTES: usize = 2 * 1024;
-/// Maximum cumulative serialized JSON byte size for the entire `evidences[]` array (`8 KiB`).
-const MAX_FINDING_EVIDENCES_TOTAL_BYTES: usize = 8 * 1024;
 /// Hard ceiling for `risk_notable_count`, matching `MAX_RISK_RESULT_ROWS`.
 const MAX_RISK_RESULT_ROWS: i64 = 1_000;
 
@@ -189,815 +187,6 @@ pub fn resolve_nano_ocsf_ingest_urls() -> Vec<String> {
 /// 4. `None` (ClickHouse mode)
 pub fn resolve_nano_ocsf_ingest_url() -> Option<String> {
     resolve_nano_ocsf_ingest_urls().into_iter().next()
-}
-
-/// Default per-finding risk score (0-100) by rule severity string, mirroring
-/// `nanosiem_core::detection::risk::defaults::default_score_for_severity`.
-pub fn default_risk_score_for_severity(severity: &str) -> i32 {
-    match severity.trim().to_ascii_lowercase().as_str() {
-        "critical" => 90,
-        "high" => 75,
-        "medium" => 50,
-        "low" => 25,
-        "info" | "informational" => 10,
-        _ => 25,
-    }
-}
-
-// ============================================================================
-// 1. OCSF 1.10.0 Detection Finding (`class_uid = 2004`) Builder
-// ============================================================================
-
-/// Map a 0-100 risk score onto OCSF `1.10.0` `risk_level_id` (`0..=4`) and its caption.
-///
-/// Matches the official OCSF `1.10.0` enum (`0` Info, `1` Low, `2` Medium, `3` High, `4` Critical)
-/// and aligns score bands with `nanosiem_core::risk::RiskLevel::from_score`.
-pub fn ocsf_risk_level_for_score(score: i32) -> (i64, &'static str) {
-    match score {
-        ..=0 => (0, "Info"),
-        1..=30 => (1, "Low"),
-        31..=50 => (2, "Medium"),
-        51..=70 => (3, "High"),
-        _ => (4, "Critical"),
-    }
-}
-
-/// Map a nano detection `rule_mode` onto OCSF `1.10.0` `analytic.state_id` and `state`.
-///
-/// - `alerting` / `active` -> `(1, "Active")`
-/// - `paused` / `disabled` / `suppressed` -> `(2, "Suppressed")`
-/// - `live` / `staging` / `experimental` -> `(3, "Experimental")`
-/// - empty -> `(0, "Unknown")`
-/// - anything else -> `(99, other)`
-pub fn ocsf_analytic_state_for_rule_mode(rule_mode: &str) -> (i64, String) {
-    match rule_mode.trim().to_ascii_lowercase().as_str() {
-        "alerting" | "active" => (1, "Active".to_string()),
-        "paused" | "disabled" | "suppressed" => (2, "Suppressed".to_string()),
-        "live" | "staging" | "experimental" => (3, "Experimental".to_string()),
-        "" => (0, "Unknown".to_string()),
-        other => (99, other.to_string()),
-    }
-}
-
-/// Map a resolved entity type onto OCSF `1.10.0` `observable.type_id` and `type`.
-pub fn ocsf_observable_type_for_entity(entity_type: &str) -> (i64, &'static str) {
-    match entity_type.trim().to_ascii_lowercase().as_str() {
-        "hostname" | "host" | "domain" => (1, "Hostname"),
-        "ip" => (2, "IP Address"),
-        "user" => (4, "User Name"),
-        "email" => (5, "Email Address"),
-        "hash" => (8, "Hash"),
-        "cloud_account" => (10, "Resource UID"),
-        _ => (99, "Other"),
-    }
-}
-
-fn is_valid_ocsf_email(s: &str) -> bool {
-    let Some((local, domain)) = s.split_once('@') else {
-        return false;
-    };
-    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
-        return false;
-    }
-    let local_ok = local.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'/'
-                    | b'='
-                    | b'?'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'{'
-                    | b'|'
-                    | b'}'
-                    | b'~'
-                    | b'.'
-                    | b'-'
-            )
-    });
-    let (dom_head, dom_tail) = match domain.split_once('.') {
-        Some((h, t)) if !h.is_empty() && !t.is_empty() => (h, t),
-        _ => return false,
-    };
-    let head_ok = dom_head
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let tail_ok = dom_tail
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-    local_ok && head_ok && tail_ok
-}
-
-fn build_ocsf_tactic_obj(uid: &str) -> Value {
-    let mut obj = Map::new();
-    obj.insert("uid".to_string(), json!(uid));
-    if let Some(name) = nanosiem_core::mitre::attack_names::tactic_name(uid) {
-        obj.insert("name".to_string(), json!(name));
-    }
-    Value::Object(obj)
-}
-
-fn build_ocsf_technique_obj(uid: &str) -> Value {
-    let mut obj = Map::new();
-    obj.insert("uid".to_string(), json!(uid));
-    if let Some(name) = nanosiem_core::mitre::attack_names::technique_name(uid) {
-        obj.insert("name".to_string(), json!(name));
-    }
-    Value::Object(obj)
-}
-
-/// Build canonical OCSF `1.10.0` `attacks[]` objects from `mitre_tactics` and `mitre_techniques`.
-///
-/// - Splits dotted sub-techniques (e.g. `T1546.003` -> `technique: { uid: "T1546" }`,
-///   `sub_technique: { uid: "T1546.003" }`).
-/// - Pairs techniques with matching rule tactics via the compiled-in ATT&CK catalog, populating
-///   BOTH `tactic` (satisfying OCSF `attack` `at_least_one`) and `tactics: [{ uid, name }]`.
-/// - Emits any remaining unpaired rule tactics as tactic-only `attack` objects so no tactic
-///   mapping is ever dropped.
-fn build_ocsf_attacks(mitre_tactics: &[String], mitre_techniques: &[String]) -> Vec<Value> {
-    let clean_unique = |items: &[String]| -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for raw in items {
-            let norm = raw.trim().to_ascii_uppercase();
-            if !norm.is_empty() && seen.insert(norm.clone()) {
-                out.push(norm);
-            }
-        }
-        out
-    };
-
-    let tactics = clean_unique(mitre_tactics);
-    let techniques = clean_unique(mitre_techniques);
-    let mut paired_tactics: HashSet<String> = HashSet::new();
-    let mut attacks: Vec<Value> = Vec::new();
-
-    for tech_uid in &techniques {
-        let catalog_tactics = nanosiem_core::mitre::attack_names::technique_tactics(tech_uid);
-        let paired: Vec<&String> = tactics
-            .iter()
-            .filter(|t| catalog_tactics.iter().any(|known| known.eq_ignore_ascii_case(t)))
-            .collect();
-
-        let mut attack = Map::new();
-        if let Some((parent, sub)) = tech_uid.split_once('.') {
-            if !parent.is_empty() && !sub.is_empty() {
-                attack.insert("technique".to_string(), build_ocsf_technique_obj(parent));
-                attack.insert("sub_technique".to_string(), build_ocsf_technique_obj(tech_uid));
-            } else {
-                attack.insert("technique".to_string(), build_ocsf_technique_obj(tech_uid));
-            }
-        } else {
-            attack.insert("technique".to_string(), build_ocsf_technique_obj(tech_uid));
-        }
-
-        if let Some(first) = paired.first() {
-            attack.insert("tactic".to_string(), build_ocsf_tactic_obj(first));
-            let tactics_arr: Vec<Value> = paired
-                .iter()
-                .map(|t| build_ocsf_tactic_obj(t))
-                .collect();
-            attack.insert("tactics".to_string(), Value::Array(tactics_arr));
-            for t in paired {
-                paired_tactics.insert(t.clone());
-            }
-        }
-
-        attacks.push(Value::Object(attack));
-    }
-
-    for tactic_uid in &tactics {
-        if !paired_tactics.contains(tactic_uid) {
-            let t_obj = build_ocsf_tactic_obj(tactic_uid);
-            let mut attack = Map::new();
-            attack.insert("tactic".to_string(), t_obj.clone());
-            attack.insert("tactics".to_string(), Value::Array(vec![t_obj]));
-            attacks.push(Value::Object(attack));
-        }
-    }
-
-    attacks
-}
-
-/// Input payload for [`build_ocsf_detection_finding_2004`].
-#[derive(Debug, Clone)]
-pub struct DetectionFinding2004Input<'a> {
-    pub finding_uid: &'a str,
-    pub rule_id: &'a str,
-    pub rule_name: &'a str,
-    pub severity: &'a str,
-    pub risk_score: i32,
-    pub risk_entity: &'a str,
-    pub risk_entity_type: &'a str,
-    pub risk_entity_field: Option<&'a str>,
-    pub detection_path: &'a str,
-    pub signal_type: &'a str,
-    pub rule_mode: &'a str,
-    pub is_late_arrival_backcheck: bool,
-    pub dedup_hash: &'a str,
-    pub match_count: u64,
-    pub event_time_ms: i64,
-    pub matched_rows: &'a [Value],
-    pub origin_source_types: &'a [String],
-    pub mitre_tactics: &'a [String],
-    pub mitre_techniques: &'a [String],
-    pub tenant_id: Option<&'a str>,
-}
-
-/// Build a pure canonical **OCSF 1.10.0 `class_uid = 2004` (`Detection Finding`)** JSON event
-/// ready for `POST /ingest` into `nanostore` (`source_type = "signals"`).
-///
-/// Promotes every detection/risk attribute into its official OCSF `1.10.0` `2004` slot
-/// (`finding_info.{uid,title,types,data_sources,related_events_count,analytic}`, `attacks[]`,
-/// `risk_score`, `risk_level_id`, `risk_level`, `risk_details`, `resources[]`, `observables[]`,
-/// `metadata.{version,uid,log_source,log_name,correlation_uid,tenant_uid,labels,profiles,product}`,
-/// `evidences[]`, `count`, `is_alert`) and **omits `unmapped` completely** (zero `unmapped.*` keys).
-pub fn build_ocsf_detection_finding_2004(input: &DetectionFinding2004Input<'_>) -> Value {
-    let (severity_id, severity_title) = match input.severity.trim().to_ascii_lowercase().as_str() {
-        "critical" => (5i64, "Critical"),
-        "high" => (4i64, "High"),
-        "medium" => (3i64, "Medium"),
-        "low" => (2i64, "Low"),
-        "info" | "informational" => (1i64, "Informational"),
-        _ => (0i64, "Unknown"),
-    };
-
-    const CLASS_UID: i64 = 2004;
-    const ACTIVITY_ID: i64 = 1; // Create
-
-    let entity_trimmed = input.risk_entity.trim();
-    let effective_entity = if entity_trimmed.eq_ignore_ascii_case("unknown") {
-        ""
-    } else {
-        entity_trimmed
-    };
-    let resolved_entity_type = if effective_entity.is_empty() {
-        String::new()
-    } else if !input.risk_entity_type.trim().is_empty() {
-        input.risk_entity_type.trim().to_ascii_lowercase()
-    } else {
-        infer_risk_entity_type_for_rows(
-            effective_entity,
-            input.risk_entity_field,
-            input.matched_rows,
-        )
-        .to_string()
-    };
-
-    let resources: Vec<Value> = if effective_entity.is_empty() {
-        Vec::new()
-    } else {
-        let mut res = Map::new();
-        res.insert("uid".to_string(), json!(effective_entity));
-        res.insert("name".to_string(), json!(effective_entity));
-        if !resolved_entity_type.is_empty() {
-            res.insert("type".to_string(), json!(resolved_entity_type));
-        }
-        match resolved_entity_type.as_str() {
-            "hostname" | "host" => {
-                res.insert("hostname".to_string(), json!(effective_entity));
-            }
-            "ip" => {
-                if effective_entity.parse::<IpAddr>().is_ok() {
-                    res.insert("ip".to_string(), json!(effective_entity));
-                }
-            }
-            "email" => {
-                let mut u = Map::new();
-                u.insert("name".to_string(), json!(effective_entity));
-                if is_valid_ocsf_email(effective_entity) {
-                    u.insert("email_addr".to_string(), json!(effective_entity));
-                }
-                res.insert("user".to_string(), Value::Object(u));
-            }
-            "user" => {
-                res.insert("user".to_string(), json!({ "name": effective_entity }));
-            }
-            _ => {}
-        }
-        vec![Value::Object(res)]
-    };
-
-    let observables: Vec<Value> = if effective_entity.is_empty() {
-        Vec::new()
-    } else {
-        let (obs_type_id, obs_type_name) = ocsf_observable_type_for_entity(&resolved_entity_type);
-        let obs_name = input
-            .risk_entity_field
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .unwrap_or("risk_entity");
-        vec![json!({
-            "name": obs_name,
-            "value": effective_entity,
-            "type_id": obs_type_id,
-            "type": obs_type_name,
-        })]
-    };
-
-    let mut evidences: Vec<Value> = Vec::new();
-    let mut evidences_bytes: usize = 2; // "[]"
-    for row in input.matched_rows.iter().take(MAX_FINDING_EVIDENCES) {
-        let item = build_bounded_finding_evidence(row);
-        let item_bytes = nanosiem_core::detection::match_payload::json_len(&item)
-            + usize::from(!evidences.is_empty());
-        if !evidences.is_empty()
-            && evidences_bytes.saturating_add(item_bytes) > MAX_FINDING_EVIDENCES_TOTAL_BYTES
-        {
-            break;
-        }
-        evidences_bytes = evidences_bytes.saturating_add(item_bytes);
-        evidences.push(item);
-    }
-
-    let count = input.match_count.max(1);
-    let message = if effective_entity.is_empty() {
-        format!(
-            "{} [{}] - {} event(s)",
-            input.rule_name, input.rule_mode, count
-        )
-    } else {
-        format!(
-            "{} [{}] - {}={} ({} event(s))",
-            input.rule_name,
-            input.rule_mode,
-            input.risk_entity_field.unwrap_or("entity"),
-            effective_entity,
-            count
-        )
-    };
-
-    let origin_normalized: Vec<String> = input
-        .origin_source_types
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-
-    let extract_row_factors = |row: &Value| -> Option<Vec<String>> {
-        row.get("risk_factors").and_then(|v| match v {
-            Value::Array(arr) => {
-                let out: Vec<String> = arr
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .flat_map(|s| s.split('\u{1f}'))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                (!out.is_empty()).then_some(out)
-            }
-            Value::String(s) => {
-                let out: Vec<String> = s
-                    .split('\u{1f}')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                (!out.is_empty()).then_some(out)
-            }
-            _ => None,
-        })
-    };
-    let row_query_risk_score = |row: &Value| -> Option<i32> {
-        let parse_num = |v: &Value| -> Option<f64> {
-            match v {
-                Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-                Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
-                _ => None,
-            }
-        };
-        let raw = row
-            .get("raw_risk_score")
-            .and_then(parse_num)?
-            .clamp(0.0, 100.0);
-        let weight = row
-            .get("risk_weight")
-            .and_then(parse_num)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        Some((raw * weight).round() as i32)
-    };
-    // Prefer `risk_factors` from the highest-risk row (matching `compute_risk_and_entity`'s
-    // `max_by_key`), falling back to the first row with factors when no query risk scores exist
-    // (NAN-6078 F-07).
-    let winning_row_by_score = input
-        .matched_rows
-        .iter()
-        .filter_map(|row| row_query_risk_score(row).map(|score| (score, row)))
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, row)| row);
-    let risk_factors: Vec<String> = match winning_row_by_score {
-        Some(row) => extract_row_factors(row).unwrap_or_default(),
-        None => input
-            .matched_rows
-            .iter()
-            .find_map(extract_row_factors)
-            .unwrap_or_default(),
-    };
-
-    let (risk_level_id, risk_level) = ocsf_risk_level_for_score(input.risk_score);
-    let (analytic_state_id, analytic_state) = ocsf_analytic_state_for_rule_mode(input.rule_mode);
-    let attacks = build_ocsf_attacks(input.mitre_tactics, input.mitre_techniques);
-
-    let mut metadata = Map::new();
-    metadata.insert("version".to_string(), json!("1.10.0"));
-    metadata.insert("uid".to_string(), json!(input.finding_uid));
-    metadata.insert("log_source".to_string(), json!("signals"));
-    metadata.insert("log_name".to_string(), json!("signals"));
-    metadata.insert(
-        "product".to_string(),
-        json!({
-            "name": "nano",
-            "vendor_name": "nano",
-        }),
-    );
-    if !input.dedup_hash.trim().is_empty() {
-        metadata.insert(
-            "correlation_uid".to_string(),
-            json!(input.dedup_hash.trim()),
-        );
-    }
-    if let Some(tid) = input
-        .tenant_id
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        metadata.insert("tenant_uid".to_string(), json!(tid));
-    }
-    if input.is_late_arrival_backcheck {
-        metadata.insert("labels".to_string(), json!(["late_arrival_backcheck"]));
-    }
-    if !attacks.is_empty() {
-        metadata.insert("profiles".to_string(), json!(["security_control"]));
-    }
-
-    let mut analytic = Map::new();
-    let rule_id_trimmed = input.rule_id.trim();
-    let rule_name_trimmed = input.rule_name.trim();
-    if !rule_id_trimmed.is_empty() {
-        analytic.insert("uid".to_string(), json!(rule_id_trimmed));
-    } else if rule_name_trimmed.is_empty() {
-        // Satisfy OCSF `analytic` constraint `at_least_one: [name, uid]`.
-        analytic.insert("uid".to_string(), json!(input.finding_uid));
-    }
-    if !rule_name_trimmed.is_empty() {
-        analytic.insert("name".to_string(), json!(rule_name_trimmed));
-    }
-    analytic.insert("type_id".to_string(), json!(1));
-    analytic.insert("type".to_string(), json!("Rule"));
-    analytic.insert("state_id".to_string(), json!(analytic_state_id));
-    analytic.insert("state".to_string(), json!(analytic_state));
-    if !input.detection_path.trim().is_empty() {
-        analytic.insert(
-            "algorithm".to_string(),
-            json!(input.detection_path.trim()),
-        );
-    }
-
-    let mut finding_info = Map::new();
-    finding_info.insert("uid".to_string(), json!(input.finding_uid));
-    if !rule_name_trimmed.is_empty() {
-        finding_info.insert("title".to_string(), json!(rule_name_trimmed));
-    }
-    if !input.signal_type.trim().is_empty() {
-        finding_info.insert("types".to_string(), json!([input.signal_type.trim()]));
-    }
-    if !origin_normalized.is_empty() {
-        finding_info.insert("data_sources".to_string(), json!(origin_normalized));
-    }
-    finding_info.insert("related_events_count".to_string(), json!(count));
-    finding_info.insert("analytic".to_string(), Value::Object(analytic));
-
-    let mut root = Map::new();
-    root.insert("class_uid".to_string(), json!(CLASS_UID));
-    root.insert("class_name".to_string(), json!("Detection Finding"));
-    root.insert("category_uid".to_string(), json!(2));
-    root.insert("category_name".to_string(), json!("Findings"));
-    root.insert("activity_id".to_string(), json!(ACTIVITY_ID));
-    root.insert("activity_name".to_string(), json!("Create"));
-    root.insert("type_uid".to_string(), json!(CLASS_UID * 100 + ACTIVITY_ID));
-    root.insert("time".to_string(), json!(input.event_time_ms));
-    root.insert("severity_id".to_string(), json!(severity_id));
-    root.insert("severity".to_string(), json!(severity_title));
-    root.insert("status_id".to_string(), json!(1));
-    root.insert("status".to_string(), json!("New"));
-    root.insert(
-        "is_alert".to_string(),
-        json!(input.signal_type.trim().eq_ignore_ascii_case("alert")),
-    );
-    root.insert("risk_score".to_string(), json!(input.risk_score));
-    root.insert("risk_level_id".to_string(), json!(risk_level_id));
-    root.insert("risk_level".to_string(), json!(risk_level));
-    if !risk_factors.is_empty() {
-        root.insert("risk_details".to_string(), json!(risk_factors.join("; ")));
-    }
-    root.insert("count".to_string(), json!(count));
-    root.insert("source_type".to_string(), json!("signals"));
-    root.insert("message".to_string(), json!(message));
-    root.insert("metadata".to_string(), Value::Object(metadata));
-    root.insert("finding_info".to_string(), Value::Object(finding_info));
-    if !attacks.is_empty() {
-        root.insert("attacks".to_string(), Value::Array(attacks));
-    }
-    if !resources.is_empty() {
-        root.insert("resources".to_string(), Value::Array(resources));
-    }
-    if !observables.is_empty() {
-        root.insert("observables".to_string(), Value::Array(observables));
-    }
-    if !evidences.is_empty() {
-        root.insert("evidences".to_string(), Value::Array(evidences));
-    }
-
-    Value::Object(root)
-}
-
-/// Infer entity type from field-name tokens first, falling back to value-based inference.
-/// Mirrors `FindingLogger::infer_entity_type` in `nanosiem-core/src/detection/findings.rs`.
-pub fn infer_risk_entity_type(entity: &str, field_name: Option<&str>) -> &'static str {
-    let entity = entity.trim();
-    if entity.contains('@') {
-        return "email";
-    }
-    if let Some(etype) = field_name.and_then(infer_entity_type_from_field_name) {
-        return etype;
-    }
-    infer_entity_type_from_value(entity)
-}
-
-/// Infer canonical risk entity type using field-name tokens first, then explicit or
-/// relation-derived deviation `subject_kind` metadata on matched `class_uid = 2099` /
-/// behavioral rows, before falling back to heuristic value-based inference.
-///
-/// Prevents dotless hostnames (e.g. `ws-01`) on deviation rows from being guessed as `"user"`,
-/// and dotted usernames (e.g. `jane.doe`) with `subject_kind = "user"` from being guessed as
-/// `"hostname"`.
-pub fn infer_risk_entity_type_for_rows(
-    entity: &str,
-    field_name: Option<&str>,
-    matched_rows: &[Value],
-) -> &'static str {
-    let entity = entity.trim();
-    if entity.contains('@') {
-        return "email";
-    }
-    if let Some(etype) = field_name.and_then(infer_entity_type_from_field_name) {
-        return etype;
-    }
-    if let Some(etype) = matched_rows
-        .iter()
-        .find_map(|row| infer_deviation_row_entity_type(entity, row))
-    {
-        return etype;
-    }
-    infer_entity_type_from_value(entity)
-}
-
-/// Map a deviation/baseline `subject_kind` (or `entity_kind`) value onto NanoSIEM's canonical
-/// risk entity type vocabulary (`hostname`, `ip`, `user`, `email`, `domain`, `hash`,
-/// `cloud_account`), matching `ENTITY_TYPE_PRECEDENCE` and `canonical_risk_entity_type`.
-pub fn map_subject_kind_to_risk_entity_type(kind: &str, entity: &str) -> Option<&'static str> {
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "host" | "hostname" | "device" | "computer" | "endpoint" | "fqdn" | "server" | "node"
-        | "workload" | "asset" | "machine" => Some("hostname"),
-        "ip" | "src_ip" | "dst_ip" | "dest_ip" | "ip_address" | "ipaddress" | "address" => {
-            Some("ip")
-        }
-        "domain" | "dns_domain" => Some("domain"),
-        "email" | "email_addr" | "email_address" => Some("email"),
-        "hash" | "file_hash" | "sha256" | "sha1" | "md5" => Some("hash"),
-        "cloud_account" | "aws_account" | "gcp_project" | "azure_subscription" => {
-            Some(CLOUD_ACCOUNT_ENTITY_TYPE)
-        }
-        "user" | "username" | "user_name" | "principal" | "account" | "actor" | "identity"
-        | "role" | "service" | "service_account" => {
-            Some(if entity.trim().contains('@') { "email" } else { "user" })
-        }
-        _ => None,
-    }
-}
-
-fn infer_entity_type_from_field_name(field: &str) -> Option<&'static str> {
-    if field_has_token(field, "cloud") && field_has_token(field, "account") {
-        return Some(CLOUD_ACCOUNT_ENTITY_TYPE);
-    }
-    if field_has_token(field, "ip") {
-        return Some("ip");
-    }
-    if field_has_token(field, "host") || field_has_token(field, "hostname") {
-        return Some("hostname");
-    }
-    if field_has_token(field, "user") {
-        return Some("user");
-    }
-    if field_has_token(field, "hash") || field_has_token(field, "hashes") {
-        return Some("hash");
-    }
-    if field_has_token(field, "domain") {
-        return Some("domain");
-    }
-    None
-}
-
-fn infer_deviation_row_entity_type(entity: &str, row: &Value) -> Option<&'static str> {
-    // Ignore unrelated non-deviation OCSF classes (e.g. class_uid = 3002) that carry no
-    // `deviation.*` attributes so a stray top-level `subject_kind` never mislabels them.
-    let has_deviation_keys = row.get("deviation").is_some()
-        || row
-            .as_object()
-            .is_some_and(|o| o.keys().any(|k| k.starts_with("deviation.")));
-    if let Some(cid) = row.get("class_uid").and_then(json_value_to_i64) {
-        if cid != nanosiem_core::schema::DEVIATION_CLASS_UID as i64 && !has_deviation_keys {
-            return None;
-        }
-    }
-
-    // Only apply deviation subject metadata when `deviation.subject` is absent or matches `entity`,
-    // so a host deviation row's `subject_kind` never overrides an unrelated entity column.
-    if let Some(subj) = lookup_json_field_str(row, "deviation.subject") {
-        if !subj.eq_ignore_ascii_case(entity) {
-            return None;
-        }
-    }
-
-    for key in [
-        "deviation.subject_kind",
-        "subject_kind",
-        "entity_kind",
-        "primary_subject_kind",
-    ] {
-        if let Some(kind) = lookup_json_field_str(row, key) {
-            if let Some(mapped) = map_subject_kind_to_risk_entity_type(&kind, entity) {
-                return Some(mapped);
-            }
-        }
-    }
-
-    if let Some(relation) = lookup_json_field_str(row, "deviation.relation") {
-        let object = lookup_json_field_str(row, "deviation.object").unwrap_or_default();
-        let (_, derived_kind, _) =
-            nanosiem_core::behavior::episodes::classify_deviation_relation(
-                &relation, entity, &object,
-            );
-        if let Some(mapped) = map_subject_kind_to_risk_entity_type(derived_kind, entity) {
-            return Some(mapped);
-        }
-    }
-
-    None
-}
-
-fn infer_entity_type_from_value(entity: &str) -> &'static str {
-    if entity.contains('@') {
-        return "email";
-    }
-    if entity.parse::<IpAddr>().is_ok() {
-        return "ip";
-    }
-    if entity.len() >= 32 && entity.chars().all(|c| c.is_ascii_hexdigit()) {
-        return "hash";
-    }
-    if entity.contains('.') && !entity.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return "hostname";
-    }
-    "user"
-}
-
-fn field_has_token(field: &str, token: &str) -> bool {
-    field
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case(token))
-}
-
-/// Extract `(risk_entity, risk_entity_type, risk_entity_field)` from a fired nanostore alert.
-///
-/// Priority:
-/// 1. Explicit `rule_risk_entity_field` looked up in `matched_rows[0]` (direct or OCSF alias)
-/// 2. Grouped `alert.entity_key` (`"field=value"` or `"f1=v1|f2=v2"`, ignoring `"__global__"`)
-/// 3. First populated OCSF entity column in `matched_rows[0]`
-pub fn extract_risk_entity_from_alert(
-    rule_risk_entity_field: Option<&str>,
-    entity_key: &str,
-    matched_rows: &[Value],
-) -> (String, String, Option<String>) {
-    // 1. Explicit rule.risk_entity_field
-    if let Some(raw_field) = rule_risk_entity_field
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mapped = map_udm_to_ocsf_field(raw_field);
-        for row in matched_rows {
-            if let Some(val) = lookup_json_field_str(row, raw_field)
-                .or_else(|| lookup_json_field_str(row, mapped.as_ref()))
-            {
-                if !val.eq_ignore_ascii_case("unknown") {
-                    let etype = infer_risk_entity_type_for_rows(
-                        &val,
-                        Some(raw_field),
-                        std::slice::from_ref(row),
-                    )
-                    .to_string();
-                    return (val, etype, Some(raw_field.to_string()));
-                }
-            }
-        }
-    }
-
-    // 2. Grouped entity_key from NanoOcsfDetectionRunner (`"field=value|..."`)
-    let ek = entity_key.trim();
-    if !ek.is_empty() && ek != "__global__" {
-        for segment in ek.split('|') {
-            if let Some((field, val)) = segment.split_once('=') {
-                let f = field.trim();
-                let v = val.trim();
-                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
-                    let field_opt = (!f.is_empty()).then_some(f);
-                    let etype =
-                        infer_risk_entity_type_for_rows(v, field_opt, matched_rows).to_string();
-                    return (v.to_string(), etype, field_opt.map(str::to_string));
-                }
-            } else {
-                let v = segment.trim();
-                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
-                    let etype = infer_risk_entity_type_for_rows(v, None, matched_rows).to_string();
-                    return (v.to_string(), etype, None);
-                }
-            }
-        }
-    }
-
-    // 3. Auto-detect from matched_rows using canonical OCSF entity fields.
-    const OCSF_ENTITY_CANDIDATES: &[&str] = &[
-        "src_endpoint.ip",
-        "actor.user.name",
-        "user.name",
-        "device.hostname",
-        "dst_endpoint.ip",
-        "src_endpoint.hostname",
-        "dst_endpoint.hostname",
-        "actor.user.email_addr",
-        "user.email_addr",
-        "cloud.account.uid",
-        "file.hashes.sha256",
-        "process.file.hashes.sha256",
-        "deviation.subject",
-    ];
-    for row in matched_rows {
-        for &field in OCSF_ENTITY_CANDIDATES {
-            if let Some(val) = lookup_json_field_str(row, field) {
-                if !val.eq_ignore_ascii_case("unknown") {
-                    let etype = infer_risk_entity_type_for_rows(
-                        &val,
-                        Some(field),
-                        std::slice::from_ref(row),
-                    )
-                    .to_string();
-                    return (val, etype, Some(field.to_string()));
-                }
-            }
-        }
-    }
-
-    (String::new(), String::new(), None)
-}
-
-/// Extract normalized distinct origin `source_type` values from matched detection rows
-/// so downstream risk queries enforce per-source RBAC cleanly.
-pub fn extract_origin_source_types(matched_rows: &[Value]) -> Vec<String> {
-    let mut origins = BTreeSet::new();
-    for row in matched_rows {
-        for key in ["source_type", "_source_type", "metadata.log_source"] {
-            if let Some(st) = lookup_json_field_str(row, key) {
-                let lc = st.trim().to_ascii_lowercase();
-                if !lc.is_empty() && !nanosiem_core::auth::is_reserved_source_type(&lc) {
-                    origins.insert(lc);
-                }
-            }
-        }
-        if let Some(arr) = row.get("_nano_source_types").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(st) = item.as_str() {
-                    let lc = st.trim().to_ascii_lowercase();
-                    if !lc.is_empty() {
-                        origins.insert(lc);
-                    }
-                }
-            }
-        }
-    }
-    origins.into_iter().collect()
 }
 
 // ============================================================================
@@ -1316,13 +505,72 @@ impl AuditDecayCutoffs {
     }
 }
 
+/// Returns `true` when a `class_uid = 2004` segment header's complete `source_type_names`
+/// inventory proves it contains ZERO internal NanoSIEM detection-finding sources (e.g., an
+/// external customer or Etch-forged `gcp_logging`, `aws_guardduty`, or `crowdstrike_edr` segment),
+/// so Risk Index readers can prune it before opening or downloading.
+///
+/// Conservative: returns `false` (keep for row-level filtering) when `source_type_ids` is empty,
+/// contains catch-all quarantine `0`, omits any ID from `source_type_names`, or contains any empty
+/// or internal detection-finding source name.
+pub(crate) fn segment_is_exclusively_external_2004(
+    source_type_ids: &[u16],
+    source_type_names: &BTreeMap<u16, String>,
+) -> bool {
+    !source_type_ids.is_empty()
+        && !source_type_ids.contains(&0)
+        && !source_type_names.is_empty()
+        && source_type_ids
+            .iter()
+            .all(|id| source_type_names.contains_key(id))
+        && source_type_names.values().all(|name| {
+            let lc = name.trim().to_ascii_lowercase();
+            !lc.is_empty() && !super::adapter::is_detection_finding_source_name(&lc)
+        })
+}
+
+/// Returns `true` if a projected `class_uid = 2004` row belongs to NanoSIEM's internal
+/// detection-finding pipeline rather than an external customer or Etch-forged `2004` source.
+///
+/// Backward-compatible with legacy/minimal rows where neither `source_type` nor
+/// `metadata.log_source` is present; whenever either is present and non-empty, it MUST match
+/// [`super::adapter::is_detection_finding_source_name`].
+pub(crate) fn is_internal_detection_finding_row(row: &BTreeMap<String, Value>) -> bool {
+    if let Some(st) = row_str(row, "source_type") {
+        return super::adapter::is_detection_finding_source_name(&st.to_ascii_lowercase());
+    }
+    if let Some(ls) = row_str(row, "metadata.log_source") {
+        return super::adapter::is_detection_finding_source_name(&ls.to_ascii_lowercase());
+    }
+    true
+}
+
+/// Pushed-down `source_type` filter restricting `class_uid = 2004` Risk scans to NanoSIEM's
+/// internal detection-finding source names (plus legacy empty `source_type`, which is then
+/// verified against `metadata.log_source` row-by-row) so external vendor/Etch `2004` rows never
+/// crowd real findings out of `RISK_SCAN_CAP` or `SIGNALS_RISK_SCAN_CAP`.
+pub(crate) fn internal_detection_finding_source_filter() -> FilterExpr {
+    let mut allowed: Vec<String> = super::adapter::DETECTION_FINDING_SOURCE_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    allowed.push(String::new());
+    FilterExpr::InSet {
+        field: "source_type".to_string(),
+        values: Arc::new(allowed),
+    }
+}
+
 /// Per-row entity-risk contribution of a projected `2004` finding row (the exact filter and
 /// extraction the raw rollup applies; origin RBAC, clears and decay are applied by callers).
 fn audit_row_contribution(
     row: &BTreeMap<String, Value>,
     cutoff_7d_us: i64,
 ) -> Option<super::risk_aggregate::RiskContribution> {
-    if is_live_bakein_finding(row) || is_finding_rate_cap_summary(row) {
+    if !is_internal_detection_finding_row(row)
+        || is_live_bakein_finding(row)
+        || is_finding_rate_cap_summary(row)
+    {
         return None;
     }
     let ts_ms = extract_row_i64(row, "event_time_ms")?;
@@ -1333,6 +581,10 @@ fn audit_row_contribution(
     if entity.is_empty() || entity.eq_ignore_ascii_case("unknown") {
         return None;
     }
+    let score = extract_finding_risk_score(row);
+    if score <= 0 {
+        return None;
+    }
     let stamped_type = extract_finding_stamped_type(row);
     let row_etype = resolve_finding_row_entity_type(&entity, &stamped_type);
     Some(super::risk_aggregate::RiskContribution {
@@ -1340,7 +592,7 @@ fn audit_row_contribution(
         entity_type: row_etype.to_string(),
         entity,
         ts_ms,
-        score: extract_finding_risk_score(row) as f64,
+        score: score as f64,
         rule_id: extract_finding_rule_id(row),
         rule_name: extract_finding_rule_name(row),
         severity: extract_finding_severity(row),
@@ -2017,6 +1269,46 @@ impl NanoOcsfBackend {
         })?
     }
 
+    /// Fetch recent positive-score internal NanoSIEM detection findings for the given entities
+    /// (backing Entity Context / Risk Detail Sheet Recent Matches). Excludes external/Etch
+    /// `class_uid = 2004` telemetry, `risk_score <= 0` ghosts, `RuleMode::Live` bake-in rows,
+    /// breaker summaries, cleared findings, and origin-denied findings under restricted scopes.
+    pub async fn risk_entity_signals_for_tenant(
+        self: &Arc<Self>,
+        entities: &[String],
+        lookback_days: i64,
+        limit: i64,
+        cleared: &HashMap<String, DateTime<Utc>>,
+        scope: &ScopeSet,
+        tenant_override: Option<&str>,
+    ) -> Result<Vec<EntitySignalSummary>, SearchError> {
+        if entities.is_empty() || limit <= 0 || scope.signals_denied() {
+            return Ok(Vec::new());
+        }
+        let this = Arc::clone(self);
+        let entities = entities.to_vec();
+        let cleared = normalize_cleared_map(cleared);
+        let scope = scope.clone();
+        let tenant = self.effective_risk_tenant(tenant_override);
+        let now = Utc::now();
+
+        tokio::task::spawn_blocking(move || {
+            this.risk_entity_signals_sync_at(
+                &entities,
+                lookback_days,
+                limit,
+                &cleared,
+                &scope,
+                tenant.as_deref(),
+                now,
+            )
+        })
+        .await
+        .map_err(|e| {
+            SearchError::InternalError(format!("risk_entity_signals worker failed: {e}"))
+        })?
+    }
+
     /// Tenant-scoped variant of [`Self::risk_entities`] returning explicit truncation & warning
     /// metadata (`A5.3`).
     #[allow(clippy::too_many_arguments)]
@@ -2435,6 +1727,38 @@ impl NanoOcsfBackend {
         self.risk_2004_segments_for_aggregate_with_hot(snap, rbac, from_ms, None)
     }
 
+    /// Resolve hot `class_uid = 2004` segments overlapping `[start_ms, end_ms]` with pre-open
+    /// internal-finding source pruning (P3-8) so single-source external/Etch `2004` segments
+    /// (e.g. `gcp_logging`, `aws_guardduty`) are skipped before disk/HTTP `.seg` open.
+    fn resolve_internal_finding_segments_for_window(
+        &self,
+        snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+    ) -> Vec<Arc<SegmentReader>> {
+        let source_filter =
+            CiCompiledFilter::compile(&internal_detection_finding_source_filter()).ok();
+        self.resolve_segments_for_query_with_filter_and_cancel(
+            snap,
+            rbac,
+            Some(OCSF_CLASS_DETECTION_FINDING),
+            None,
+            start_ms,
+            end_ms,
+            source_filter.as_ref(),
+            None,
+        )
+        .map(|o| o.segments)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            let m = s.meta();
+            !segment_is_exclusively_external_2004(&m.source_type_ids, &m.source_type_names)
+        })
+        .collect()
+    }
+
     /// [`Self::risk_2004_segments_for_aggregate`] reusing hot `2004` readers the caller already
     /// opened for the same snapshot and RBAC scope (audit P2-4: `dataset=risk` used to open every
     /// hot `2004` segment twice). Readers ending before `from_ms` are dropped.
@@ -2445,22 +1769,23 @@ impl NanoOcsfBackend {
         from_ms: i64,
         prefetched_hot: Option<&[Arc<SegmentReader>]>,
     ) -> (Vec<Arc<SegmentReader>>, Vec<ColdSegmentRef>) {
-        let hot = match prefetched_hot {
+        let hot: Vec<Arc<SegmentReader>> = match prefetched_hot {
             Some(h) => h
                 .iter()
                 .filter(|s| {
-                    s.meta().class_uid == OCSF_CLASS_DETECTION_FINDING
-                        && s.meta().max_event_time_ms >= from_ms
+                    let m = s.meta();
+                    m.class_uid == OCSF_CLASS_DETECTION_FINDING
+                        && m.max_event_time_ms >= from_ms
+                        && !segment_is_exclusively_external_2004(
+                            &m.source_type_ids,
+                            &m.source_type_names,
+                        )
                 })
                 .cloned()
                 .collect(),
-            None => self.resolve_segments_for_query(
-                snap,
-                rbac,
-                Some(OCSF_CLASS_DETECTION_FINDING),
-                Some(from_ms),
-                None,
-            ),
+            None => {
+                self.resolve_internal_finding_segments_for_window(snap, rbac, Some(from_ms), None)
+            }
         };
         let mut cold = Vec::new();
         if self.has_overlapping_cold_for_window(
@@ -2479,7 +1804,13 @@ impl NanoOcsfBackend {
             );
             cold = surviving
                 .into_iter()
-                .filter(|c| !hot_ids.contains(c.segment_id.as_str()))
+                .filter(|c| {
+                    !hot_ids.contains(c.segment_id.as_str())
+                        && !segment_is_exclusively_external_2004(
+                            &c.source_type_ids,
+                            &c.source_type_names,
+                        )
+                })
                 .cloned()
                 .collect();
         }
@@ -2512,13 +1843,8 @@ impl NanoOcsfBackend {
         let risk_scope = scope.clone().with_signals_denied(false);
         let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
-        let active_segs = self.resolve_segments_for_query(
-            &snap,
-            &rbac,
-            Some(OCSF_CLASS_DETECTION_FINDING),
-            Some(cutoff_7d_ms),
-            None,
-        );
+        let active_segs =
+            self.resolve_internal_finding_segments_for_window(&snap, &rbac, Some(cutoff_7d_ms), None);
         let has_cold = self.has_overlapping_cold_for_window(
             &snap,
             Some(OCSF_CLASS_DETECTION_FINDING),
@@ -3012,13 +2338,8 @@ impl NanoOcsfBackend {
         let risk_scope = scope.clone().with_signals_denied(false);
         let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
-        let active_segs = self.resolve_segments_for_query(
-            &snap,
-            &rbac,
-            Some(OCSF_CLASS_DETECTION_FINDING),
-            Some(cutoff_ms),
-            None,
-        );
+        let active_segs =
+            self.resolve_internal_finding_segments_for_window(&snap, &rbac, Some(cutoff_ms), None);
         let has_cold = self.has_overlapping_cold_for_window(
             &snap,
             Some(OCSF_CLASS_DETECTION_FINDING),
@@ -3077,7 +2398,11 @@ impl NanoOcsfBackend {
 
         let mut counts: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
         for row in scanned.rows {
-            if is_live_bakein_finding(&row) {
+            if !is_internal_detection_finding_row(&row)
+                || is_live_bakein_finding(&row)
+                || is_finding_rate_cap_summary(&row)
+                || extract_finding_risk_score(&row) <= 0
+            {
                 continue;
             }
             let Some(ts_ms) = extract_row_i64(&row, "event_time_ms") else {
@@ -3274,13 +2599,8 @@ impl NanoOcsfBackend {
         let risk_scope = scope.clone().with_signals_denied(false);
         let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
-        let active_segs = self.resolve_segments_for_query(
-            &snap,
-            &rbac,
-            Some(OCSF_CLASS_DETECTION_FINDING),
-            Some(start_ms),
-            None,
-        );
+        let active_segs =
+            self.resolve_internal_finding_segments_for_window(&snap, &rbac, Some(start_ms), None);
         let has_cold = self.has_overlapping_cold_for_window(
             &snap,
             Some(OCSF_CLASS_DETECTION_FINDING),
@@ -3330,7 +2650,11 @@ impl NanoOcsfBackend {
         let mut observed: HashMap<String, ObservedEntity> = HashMap::new();
 
         for row in scanned.rows {
-            if is_live_bakein_finding(&row) {
+            if !is_internal_detection_finding_row(&row)
+                || is_live_bakein_finding(&row)
+                || is_finding_rate_cap_summary(&row)
+                || extract_finding_risk_score(&row) <= 0
+            {
                 continue;
             }
             let Some(ts_ms) = extract_row_i64(&row, "event_time_ms") else {
@@ -3537,10 +2861,9 @@ impl NanoOcsfBackend {
         let risk_scope = scope.clone().with_signals_denied(false);
         let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
-        let active_segs = self.resolve_segments_for_query(
+        let active_segs = self.resolve_internal_finding_segments_for_window(
             &snap,
             &rbac,
-            Some(OCSF_CLASS_DETECTION_FINDING),
             Some(lookback_ms),
             Some(anchor_ms),
         );
@@ -3622,7 +2945,11 @@ impl NanoOcsfBackend {
         let mut accs: HashMap<BucketKey, BucketAcc> = HashMap::new();
 
         for row in scanned.rows {
-            if is_live_bakein_finding(&row) {
+            if !is_internal_detection_finding_row(&row)
+                || is_live_bakein_finding(&row)
+                || is_finding_rate_cap_summary(&row)
+                || extract_finding_risk_score(&row) <= 0
+            {
                 continue;
             }
             let Some(ts_ms) = extract_row_i64(&row, "event_time_ms") else {
@@ -3730,6 +3057,138 @@ impl NanoOcsfBackend {
         })
     }
 
+    /// Synchronous core for [`Self::risk_entity_signals_for_tenant`] (NAN-6256 P1-3).
+    ///
+    /// Queries internal `class_uid = 2004` detection findings via [`Self::scan_finding_rows_with_filter`]
+    /// so external/Etch `2004` logs, `risk_score <= 0` ghosts, `RuleMode::Live` bake-in rows,
+    /// breaker summaries, cleared findings, and origin-denied findings never leak into Entity
+    /// Context / Risk Detail Sheet Recent Matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn risk_entity_signals_sync_at(
+        &self,
+        entities: &[String],
+        lookback_days: i64,
+        limit: i64,
+        cleared: &HashMap<String, DateTime<Utc>>,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<EntitySignalSummary>, SearchError> {
+        if entities.is_empty() || limit <= 0 || scope.signals_denied() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<String> = entities
+            .iter()
+            .map(|e| risk_entity_key(e))
+            .filter(|e| !e.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let snap = self.risk_audit_snapshot();
+        let start = now - Duration::days(lookback_days.max(1));
+        let start_ms = start.timestamp_millis();
+
+        let risk_scope = scope.clone().with_signals_denied(false);
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
+
+        let active_segs =
+            self.resolve_internal_finding_segments_for_window(&snap, &rbac, Some(start_ms), None);
+        let has_cold = self.has_overlapping_cold_for_window(
+            &snap,
+            Some(OCSF_CLASS_DETECTION_FINDING),
+            Some(start_ms),
+            None,
+            &rbac,
+        );
+        if active_segs.is_empty() && !has_cold {
+            return Ok(Vec::new());
+        }
+
+        let entity_filter = build_finding_entity_filter(entities);
+        let scanned = self.scan_finding_rows_with_filter(
+            &active_segs,
+            &snap,
+            &rbac,
+            start_ms,
+            entity_filter,
+        )?;
+        if scanned.rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let cleared_norm = normalize_cleared_map(cleared);
+        let origin_deny: Option<HashSet<String>> = if scope.is_restricted() {
+            Some(
+                deny_bind_values(scope.deny_set())
+                    .into_iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let mut out: Vec<EntitySignalSummary> = Vec::new();
+        for row in scanned.rows {
+            if !is_internal_detection_finding_row(&row)
+                || is_live_bakein_finding(&row)
+                || is_finding_rate_cap_summary(&row)
+            {
+                continue;
+            }
+            if let Some(ref deny_set) = origin_deny {
+                if !finding_origin_visible(&row, deny_set) {
+                    continue;
+                }
+            }
+            let score = extract_finding_risk_score(&row);
+            if score <= 0 {
+                continue;
+            }
+            let Some(ts_ms) = extract_row_i64(&row, "event_time_ms") else {
+                continue;
+            };
+            if ts_ms < start_ms {
+                continue;
+            }
+            let Some(timestamp) = DateTime::<Utc>::from_timestamp_millis(ts_ms) else {
+                continue;
+            };
+            let entity = extract_finding_entity(&row);
+            if entity.is_empty() || !wanted.contains(&risk_entity_key(&entity)) {
+                continue;
+            }
+            if cleared_at_for(&cleared_norm, &entity).is_some_and(|c| timestamp <= *c) {
+                continue;
+            }
+            let id = first_non_empty_row_str(
+                &row,
+                &["_id", "id", "metadata.uid", "finding_info.uid"],
+            )
+            .unwrap_or_default();
+            let rule_id = extract_finding_rule_id(&row);
+            let rule_name = extract_finding_rule_name(&row);
+            let severity = extract_finding_severity(&row);
+            let signal_type =
+                extract_finding_signal_type(&row).unwrap_or_else(|| "detection".to_string());
+
+            out.push(EntitySignalSummary {
+                id,
+                timestamp,
+                rule_id,
+                rule_name,
+                severity,
+                risk_score: score.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                signal_type,
+            });
+        }
+
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
     /// Cold `2004` refs overlapping `[from_ms, until_ms)` that are not already
     /// covered by the `hot` readers (the bounded twin of
     /// [`Self::risk_2004_segments_for_aggregate_with_hot`]'s cold half).
@@ -3750,7 +3209,13 @@ impl NanoOcsfBackend {
         );
         surviving
             .into_iter()
-            .filter(|c| !hot_ids.contains(c.segment_id.as_str()))
+            .filter(|c| {
+                !hot_ids.contains(c.segment_id.as_str())
+                    && !segment_is_exclusively_external_2004(
+                        &c.source_type_ids,
+                        &c.source_type_names,
+                    )
+            })
             .cloned()
             .collect()
     }
@@ -3806,6 +3271,10 @@ impl NanoOcsfBackend {
                 m.class_uid == OCSF_CLASS_DETECTION_FINDING
                     && m.max_event_time_ms >= from_ms
                     && until_ms.is_none_or(|u| m.min_event_time_ms < u)
+                    && !segment_is_exclusively_external_2004(
+                        &m.source_type_ids,
+                        &m.source_type_names,
+                    )
             })
             .cloned()
             .collect();
@@ -3815,6 +3284,10 @@ impl NanoOcsfBackend {
                 (c.class_uid == 0 || c.class_uid == OCSF_CLASS_DETECTION_FINDING)
                     && c.max_event_time_ms >= from_ms
                     && until_ms.is_none_or(|u| c.min_event_time_ms < u)
+                    && !segment_is_exclusively_external_2004(
+                        &c.source_type_ids,
+                        &c.source_type_names,
+                    )
             })
             .cloned()
             .collect();
@@ -3854,6 +3327,7 @@ impl NanoOcsfBackend {
                 op: CmpOp::Gte,
                 value: from_ms.to_string(),
             },
+            internal_detection_finding_source_filter(),
             super::cutover::not_live_bakein_finding_filter(),
         ];
         if let Some(until) = until_ms {
@@ -3922,11 +3396,17 @@ impl NanoOcsfBackend {
             if rbac.allows_segment(&seg.meta().tenant_id, &seg.meta().source_type_ids)
                 && seg.meta().class_uid == OCSF_CLASS_DETECTION_FINDING
                 && seg.meta().max_event_time_ms >= from_ms
+                && !segment_is_exclusively_external_2004(
+                    &seg.meta().source_type_ids,
+                    &seg.meta().source_type_names,
+                )
             {
                 let rate_cap_prefix =
                     format!("unmapped.{}", super::finding_breaker::FINDING_RATE_CAP_MARKER);
                 const STATIC_FOLD_SCALAR_COLS: &[&str] = &[
                     "event_time_ms",
+                    "source_type",
+                    "metadata.log_source",
                     "severity",
                     "severity_id",
                     "risk_score",
@@ -3966,8 +3446,13 @@ impl NanoOcsfBackend {
                         .get("unmapped_tail")
                         .is_none_or(|c| c.null_count == Some(s_dir.row_count));
                     let mut fold_cols: Vec<&str> =
-                        Vec::with_capacity(STATIC_FOLD_SCALAR_COLS.len() + 4);
-                    for &sys_col in &[COL_EVENT_TIME_MS, COL_SOURCE_TYPE_ID, COL_CLASS_UID] {
+                        Vec::with_capacity(STATIC_FOLD_SCALAR_COLS.len() + 5);
+                    for &sys_col in &[
+                        COL_EVENT_TIME_MS,
+                        COL_SOURCE_TYPE_ID,
+                        COL_SOURCE_TYPE,
+                        COL_CLASS_UID,
+                    ] {
                         if s_dir.columns.contains_key(sys_col) {
                             fold_cols.push(sys_col);
                         }
@@ -4063,6 +3548,7 @@ impl NanoOcsfBackend {
                             let n = name.as_str();
                             if n == COL_EVENT_TIME_MS
                                 || n == COL_SOURCE_TYPE_ID
+                                || n == COL_SOURCE_TYPE
                                 || n == COL_CLASS_UID
                                 || n == "event_time_ms"
                             {
@@ -4108,12 +3594,47 @@ impl NanoOcsfBackend {
                         if !rbac.allows(st_id) {
                             continue;
                         }
+                        // NAN-6256 (P1-2): read `COL_SOURCE_TYPE` (`_source_type`) first so even
+                        // quarantine (`source_type_id == 0`) external `2004` rows (e.g.
+                        // `aws_guardduty` with `st_id == 0` and no payload `source_type`) are
+                        // identified authoritatively and rejected before row allocation.
+                        let resolved_st_name: Option<&str> = {
+                            let col_st = batch.get_str(COL_SOURCE_TYPE, r).trim();
+                            if !col_st.is_empty() {
+                                Some(col_st)
+                            } else if st_id != 0 {
+                                seg.meta()
+                                    .source_type_names
+                                    .get(&st_id)
+                                    .map(String::as_str)
+                                    .or_else(|| {
+                                        seg.source_type_ranges()
+                                            .iter()
+                                            .find(|sr| sr.source_type_id == st_id)
+                                            .map(|sr| sr.source_type.as_str())
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(st_name) = resolved_st_name {
+                            if !super::adapter::is_detection_finding_source_name(
+                                &st_name.to_ascii_lowercase(),
+                            ) {
+                                continue;
+                            }
+                        }
                         let mut row = BTreeMap::new();
                         row.insert("event_time_ms".to_string(), json!(ts_ms));
                         for &(col_name, col_data) in &payload_cols {
                             if let Some(val) = col_data.to_json_value(r) {
                                 row.insert(col_name.to_string(), val);
                             }
+                        }
+                        if let Some(st_name) = resolved_st_name {
+                            row.insert("source_type".to_string(), Value::String(st_name.to_string()));
                         }
                         if let Some(ref ft_arr) = finding_types_arr {
                             let val = ft_arr.reconstruct_row(r);
@@ -4162,7 +3683,8 @@ impl NanoOcsfBackend {
                                 }
                             }
                         }
-                        if is_live_bakein_finding(&row) {
+                        if !is_internal_detection_finding_row(&row) || is_live_bakein_finding(&row)
+                        {
                             continue;
                         }
                         if folded_rows >= cap {
@@ -4184,80 +3706,89 @@ impl NanoOcsfBackend {
                 }
             }
         } else if let Some(cref) = cold {
-            if let Some(cold_store) = self.effective_cold_store() {
-                let cache_dir = self.cold_cache_dir();
-                let cache = nano_spool::query::gear2_duckdb::shared_cold_lru_cache(&cache_dir)
-                    .map_err(|e| {
-                        SearchError::QueryError(format!("cold LRU cache open failed: {e}"))
-                    })?;
-                let lane = super::lanes::current_active_search_lane()
-                    .unwrap_or_else(|| self.default_search_lane());
-                let (duck_cfg, _spill_guard) = self.try_duckdb_config_for_lane(lane)?;
-                let plan = optimize_plan(NplPlan {
-                    search: FilterExpr::And(vec![
-                        FilterExpr::Compare {
-                            field: "class_uid".to_string(),
-                            op: CmpOp::Eq,
-                            value: OCSF_CLASS_DETECTION_FINDING.to_string(),
-                        },
-                        FilterExpr::Compare {
-                            field: "event_time_ms".to_string(),
-                            op: CmpOp::Gte,
-                            value: from_ms.to_string(),
-                        },
-                        super::cutover::not_live_bakein_finding_filter(),
-                    ]),
-                    stages: vec![PipeStage::Table(finding_fold_projection_columns())],
-                });
-                let empty_array_leaves = HashSet::new();
-                let (_scan_stats, cstats, _stopped) =
-                    nano_spool::query::gear2_duckdb::stream_cold_parquet_plan_arrow_only_with_cache(
-                        &plan,
-                        std::slice::from_ref(cref),
-                        &cold_store,
-                        &cache,
-                        rbac,
-                        &duck_cfg,
-                        Some(self.engine_for_lane(lane).duckdb_gate()),
-                        lane.cold_parquet_pool(),
-                        None,
-                        |batch| {
-                            if batch.num_rows() == 0 {
-                                return Ok(true);
-                            }
-                            let remaining = cap.saturating_sub(folded_rows);
-                            if remaining == 0 {
-                                truncated = true;
-                                return Ok(false);
-                            }
-                            let (_, rows, _) =
-                                nano_spool::query::gear2_duckdb::record_batches_to_rows_with_array_leaves_capped(
-                                    std::slice::from_ref(&batch),
-                                    remaining.saturating_add(1),
-                                    &empty_array_leaves,
-                                    0,
-                                );
-                            let mut batch_contribs = Vec::with_capacity(rows.len());
-                            for row in &rows {
-                                if folded_rows >= cap {
+            if !segment_is_exclusively_external_2004(&cref.source_type_ids, &cref.source_type_names)
+            {
+                if let Some(cold_store) = self.effective_cold_store() {
+                    let cache_dir = self.cold_cache_dir();
+                    let cache = nano_spool::query::gear2_duckdb::shared_cold_lru_cache(&cache_dir)
+                        .map_err(|e| {
+                            SearchError::QueryError(format!("cold LRU cache open failed: {e}"))
+                        })?;
+                    let lane = super::lanes::current_active_search_lane()
+                        .unwrap_or_else(|| self.default_search_lane());
+                    let (duck_cfg, _spill_guard) = self.try_duckdb_config_for_lane(lane)?;
+                    let plan = optimize_plan(NplPlan {
+                        search: FilterExpr::And(vec![
+                            FilterExpr::Compare {
+                                field: "class_uid".to_string(),
+                                op: CmpOp::Eq,
+                                value: OCSF_CLASS_DETECTION_FINDING.to_string(),
+                            },
+                            FilterExpr::Compare {
+                                field: "event_time_ms".to_string(),
+                                op: CmpOp::Gte,
+                                value: from_ms.to_string(),
+                            },
+                            internal_detection_finding_source_filter(),
+                            super::cutover::not_live_bakein_finding_filter(),
+                        ]),
+                        stages: vec![PipeStage::Table(finding_fold_projection_columns())],
+                    });
+                    let empty_array_leaves = HashSet::new();
+                    let (_scan_stats, cstats, _stopped) =
+                        nano_spool::query::gear2_duckdb::stream_cold_parquet_plan_arrow_only_with_cache(
+                            &plan,
+                            std::slice::from_ref(cref),
+                            &cold_store,
+                            &cache,
+                            rbac,
+                            &duck_cfg,
+                            Some(self.engine_for_lane(lane).duckdb_gate()),
+                            lane.cold_parquet_pool(),
+                            None,
+                            |batch| {
+                                if batch.num_rows() == 0 {
+                                    return Ok(true);
+                                }
+                                let remaining = cap.saturating_sub(folded_rows);
+                                if remaining == 0 {
                                     truncated = true;
-                                    break;
+                                    return Ok(false);
                                 }
-                                folded_rows += 1;
-                                if let Some(c) = audit_row_contribution(row, from_us) {
-                                    batch_contribs.push(c);
+                                let (_, rows, _) =
+                                    nano_spool::query::gear2_duckdb::record_batches_to_rows_with_array_leaves_capped(
+                                        std::slice::from_ref(&batch),
+                                        remaining.saturating_add(1),
+                                        &empty_array_leaves,
+                                        0,
+                                    );
+                                let mut batch_contribs = Vec::with_capacity(rows.len());
+                                for row in &rows {
+                                    if !is_internal_detection_finding_row(row)
+                                        || is_live_bakein_finding(row)
+                                    {
+                                        continue;
+                                    }
+                                    if folded_rows >= cap {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    folded_rows += 1;
+                                    if let Some(c) = audit_row_contribution(row, from_us) {
+                                        batch_contribs.push(c);
+                                    }
                                 }
-                            }
-                            if !batch_contribs.is_empty() {
-                                let partial =
-                                    super::risk_aggregate::fold_contributions(batch_contribs);
-                                merge_hour_buckets(&mut acc_buckets, partial);
-                            }
-                            Ok(!truncated)
-                        },
-                    )
-                    .map_err(|e| SearchError::QueryError(e.to_string()))?;
-                truncated |= cstats.truncated;
+                                if !batch_contribs.is_empty() {
+                                    let partial =
+                                        super::risk_aggregate::fold_contributions(batch_contribs);
+                                    merge_hour_buckets(&mut acc_buckets, partial);
+                                }
+                                Ok(!truncated)
+                            },
+                        )
+                        .map_err(|e| SearchError::QueryError(e.to_string()))?;
+                    truncated |= cstats.truncated;
+                }
             }
         }
 
@@ -4314,7 +3845,12 @@ impl NanoOcsfBackend {
             .iter()
             .filter(|s| {
                 let m = s.meta();
-                m.class_uid == OCSF_CLASS_DETECTION_FINDING && m.max_event_time_ms >= cutoff_ms
+                m.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    && m.max_event_time_ms >= cutoff_ms
+                    && !segment_is_exclusively_external_2004(
+                        &m.source_type_ids,
+                        &m.source_type_names,
+                    )
             })
             .cloned()
             .collect();
@@ -4327,7 +3863,16 @@ impl NanoOcsfBackend {
                 (Some(cutoff_ms), None),
                 rbac,
             );
-            surviving.into_iter().cloned().collect()
+            surviving
+                .into_iter()
+                .filter(|c| {
+                    !segment_is_exclusively_external_2004(
+                        &c.source_type_ids,
+                        &c.source_type_names,
+                    )
+                })
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
@@ -4367,6 +3912,7 @@ impl NanoOcsfBackend {
                 op: CmpOp::Gte,
                 value: cutoff_ms.to_string(),
             },
+            internal_detection_finding_source_filter(),
             // Push RuleMode::Live bake-in exclusion into the scan filter BEFORE top-K capping so
             // noisy bake-in rules can never starve real Alerting findings out of `RISK_SCAN_CAP`!
             super::cutover::not_live_bakein_finding_filter(),
@@ -4766,29 +4312,49 @@ impl NanoOcsfBackend {
             || query.success.is_some()
             || search_needle_lc.is_some();
 
+        // Pushed into every scan and the count below, so routine rows never use
+        // up the scan cap. `is_routine` re-checks each entry: it reads fallback
+        // columns this predicate does not.
+        let routine_preds: Vec<FilterExpr> = if query.exclude_routine {
+            let eq = |field: &str, value: &str| FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: value.to_string(),
+            };
+            vec![FilterExpr::Not(Box::new(FilterExpr::And(vec![
+                FilterExpr::Or(ROUTINE_AUDIT_ACTIONS.iter().map(|a| eq("api.operation", a)).collect()),
+                eq("status_id", "1"),
+            ])))]
+        } else {
+            Vec::new()
+        };
+        extra_preds.extend(routine_preds.iter().cloned());
+
         // When no client-side text/entity filter reduces rows and `offset + limit < eff_scan_cap`,
         // count total rows via zero-materialization `stats count` and fetch ONLY `Head(offset + limit)`
         // projected rows instead of materializing up to 50k–200k full audit rows in RAM.
         let page_end = offset.saturating_add(limit);
         if !has_post_filter && page_end < eff_scan_cap {
+            let mut count_preds = vec![
+                FilterExpr::Compare {
+                    field: "source_type".to_string(),
+                    op: CmpOp::Eq,
+                    value: "audit".to_string(),
+                },
+                FilterExpr::Compare {
+                    field: "event_time_ms".to_string(),
+                    op: CmpOp::Gte,
+                    value: start_ms.to_string(),
+                },
+                FilterExpr::Compare {
+                    field: "event_time_ms".to_string(),
+                    op: CmpOp::Lte,
+                    value: end_ms.to_string(),
+                },
+            ];
+            count_preds.extend(routine_preds.iter().cloned());
             let count_plan = optimize_plan(NplPlan {
-                search: FilterExpr::And(vec![
-                    FilterExpr::Compare {
-                        field: "source_type".to_string(),
-                        op: CmpOp::Eq,
-                        value: "audit".to_string(),
-                    },
-                    FilterExpr::Compare {
-                        field: "event_time_ms".to_string(),
-                        op: CmpOp::Gte,
-                        value: start_ms.to_string(),
-                    },
-                    FilterExpr::Compare {
-                        field: "event_time_ms".to_string(),
-                        op: CmpOp::Lte,
-                        value: end_ms.to_string(),
-                    },
-                ]),
+                search: FilterExpr::And(count_preds),
                 stages: vec![PipeStage::Stats {
                     aggs: vec![AggSpec {
                         func: AggFunc::Count,
@@ -4830,7 +4396,7 @@ impl NanoOcsfBackend {
                     &rbac,
                     start_ms,
                     Some(end_ms),
-                    Vec::new(),
+                    routine_preds,
                     page_end,
                     true,
                 )?;
@@ -4855,6 +4421,10 @@ impl NanoOcsfBackend {
                     };
                     let ts_ms = entry.timestamp.timestamp_millis();
                     if ts_ms < start_ms || ts_ms > end_ms {
+                        skipped_in_page += 1;
+                        continue;
+                    }
+                    if query.exclude_routine && entry.is_routine() {
                         skipped_in_page += 1;
                         continue;
                     }
@@ -4985,6 +4555,9 @@ impl NanoOcsfBackend {
                 if is_success != expected_success {
                     continue;
                 }
+            }
+            if query.exclude_routine && entry.is_routine() {
+                continue;
             }
             if let Some(ref needle_lc) = search_needle_lc {
                 if !audit_entry_matches_search(&entry, needle_lc) {
@@ -5420,6 +4993,8 @@ fn merge_hour_buckets(
 fn finding_fold_projection_columns() -> Vec<String> {
     [
         "event_time_ms",
+        "source_type",
+        "metadata.log_source",
         "severity",
         "severity_id",
         "risk_score",
@@ -5534,6 +5109,7 @@ fn finding_projection_columns() -> Vec<String> {
         "_id",
         "event_time_ms",
         "source_type",
+        "metadata.log_source",
         "severity",
         "severity_id",
         "is_alert",
@@ -6570,283 +6146,6 @@ fn extract_row_i64(row: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
     row.get(key).and_then(json_value_to_i64)
 }
 
-fn json_value_to_i64(val: &Value) -> Option<i64> {
-    match val {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
-        Value::String(s) => s.trim().parse::<i64>().ok().or_else(|| {
-            s.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|f| f.is_finite())
-                .map(|f| f as i64)
-        }),
-        _ => None,
-    }
-}
-
-fn lookup_json_field_str(row: &Value, path: &str) -> Option<String> {
-    // 1. Direct flat dotted key (e.g. Gear-1 row map `"src_endpoint.ip": "10.0.0.1"`).
-    if let Some(v) = row.as_object().and_then(|o| o.get(path)) {
-        if let Some(s) = scalar_json_to_non_empty_str(v) {
-            return Some(s);
-        }
-    }
-    // 2. Nested object traversal (e.g. `row["src_endpoint"]["ip"]`).
-    let mut cur = row;
-    for part in path.split('.') {
-        cur = cur.as_object()?.get(part)?;
-    }
-    scalar_json_to_non_empty_str(cur)
-}
-
-fn scalar_json_to_non_empty_str(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
-        _ => None,
-    }
-}
-
-fn truncate_evidence_str(s: &str, max_chars: usize) -> String {
-    if s.len() <= max_chars {
-        return s.to_string();
-    }
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => s[..idx].to_string(),
-        None => s.to_string(),
-    }
-}
-
-fn is_bloated_evidence_raw_key(k: &str) -> bool {
-    matches!(k, "raw_data" | "unmapped_tail" | "_raw" | "raw")
-}
-
-fn is_core_evidence_key(k: &str) -> bool {
-    matches!(
-        k,
-        "source_type"
-            | "_id"
-            | "id"
-            | "log_id"
-            | "time"
-            | "event_time_ms"
-            | "timestamp"
-            | "class_uid"
-            | "activity_id"
-            | "severity_id"
-    )
-}
-
-fn is_essential_evidence_key(k: &str) -> bool {
-    if is_core_evidence_key(k) {
-        return true;
-    }
-    const PREFIXES: &[&str] = &[
-        "entity",
-        "process",
-        "network",
-        "connection_info",
-        "src_endpoint",
-        "dst_endpoint",
-        "user",
-        "device",
-        "actor",
-        "file",
-        "http_request",
-        "query",
-        "api",
-        "cloud",
-        "risk_entity",
-        "raw_risk_score",
-        "risk_factors",
-        "risk_weight",
-    ];
-    PREFIXES.iter().any(|p| {
-        k == *p || k.strip_prefix(p).is_some_and(|rest| rest.starts_with('.'))
-    })
-}
-
-fn sanitize_evidence_value(val: &Value, max_str_chars: usize, preserve_full_str: bool) -> Value {
-    match val {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                if is_bloated_evidence_raw_key(k) {
-                    continue;
-                }
-                if k == "message" {
-                    if let Value::String(s) = v {
-                        if s.is_empty() || s.chars().count() > MAX_FINDING_EVIDENCE_STRING_CHARS {
-                            continue;
-                        }
-                    }
-                }
-                match v {
-                    Value::Null => continue,
-                    Value::String(s) if s.is_empty() => continue,
-                    Value::Array(a) if a.is_empty() => continue,
-                    Value::Object(o) if o.is_empty() => continue,
-                    Value::String(s) => {
-                        let keep_full = preserve_full_str || k == "source_type";
-                        let clean = if keep_full {
-                            s.clone()
-                        } else {
-                            truncate_evidence_str(s, max_str_chars)
-                        };
-                        out.insert(k.clone(), Value::String(clean));
-                    }
-                    Value::Array(_) | Value::Object(_) => {
-                        let cleaned = sanitize_evidence_value(v, max_str_chars, false);
-                        let is_empty = match &cleaned {
-                            Value::Array(a) => a.is_empty(),
-                            Value::Object(m) => m.is_empty(),
-                            Value::Null => true,
-                            _ => false,
-                        };
-                        if !is_empty {
-                            out.insert(k.clone(), cleaned);
-                        }
-                    }
-                    _ => {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len().min(16));
-            for item in arr.iter().take(16) {
-                match item {
-                    Value::Null => continue,
-                    Value::String(s) if s.is_empty() => continue,
-                    Value::String(s) => {
-                        out.push(Value::String(truncate_evidence_str(s, max_str_chars)));
-                    }
-                    Value::Array(_) | Value::Object(_) => {
-                        let cleaned = sanitize_evidence_value(item, max_str_chars, false);
-                        if !matches!(&cleaned, Value::Null) {
-                            out.push(cleaned);
-                        }
-                    }
-                    _ => out.push(item.clone()),
-                }
-            }
-            Value::Array(out)
-        }
-        Value::String(s) => {
-            if preserve_full_str {
-                Value::String(s.clone())
-            } else {
-                Value::String(truncate_evidence_str(s, max_str_chars))
-            }
-        }
-        other => other.clone(),
-    }
-}
-
-/// Build one OCSF `2004` `evidences[]` entry (`{"uid": ..., "data": ...}`) stripped of raw-text
-/// bloat, with strings truncated to `<= 512` chars and total serialized JSON capped at `<= 2 KiB`,
-/// populating `uid` from the matched event's `id` / `_id` / `metadata.uid` when non-empty and
-/// ALWAYS preserving `data.source_type` for row-level `finding_origin_visible` RBAC.
-fn build_bounded_finding_evidence(row: &Value) -> Value {
-    use nanosiem_core::detection::match_payload::json_len;
-
-    let evidence_uid = lookup_json_field_str(row, "id")
-        .or_else(|| lookup_json_field_str(row, "_id"))
-        .or_else(|| lookup_json_field_str(row, "metadata.uid"))
-        .map(|s| truncate_evidence_str(&s, MAX_FINDING_EVIDENCE_STRING_CHARS));
-
-    let data = sanitize_evidence_value(row, MAX_FINDING_EVIDENCE_STRING_CHARS, false);
-    let mut item_map = Map::new();
-    if let Some(ref uid) = evidence_uid {
-        item_map.insert("uid".to_string(), Value::String(uid.clone()));
-    }
-    item_map.insert("data".to_string(), data);
-    let mut item = Value::Object(item_map);
-    if json_len(&item) <= MAX_FINDING_EVIDENCE_ITEM_BYTES {
-        return item;
-    }
-
-    if !item.get("data").is_some_and(Value::is_object) {
-        let mut fallback = Map::new();
-        if let Some(uid) = evidence_uid {
-            let bounded_uid = if uid.len() > 256 {
-                truncate_evidence_str(&uid, 128)
-            } else {
-                uid
-            };
-            fallback.insert("uid".to_string(), Value::String(bounded_uid));
-        }
-        fallback.insert("data".to_string(), json!({}));
-        return Value::Object(fallback);
-    }
-
-    // 1. Drop non-essential keys while retaining `source_type`, identity/envelope, and entity/
-    //    process/network/user/device/actor/file fields.
-    if let Some(obj) = item.get_mut("data").and_then(Value::as_object_mut) {
-        obj.retain(|k, _| is_essential_evidence_key(k));
-    }
-    if json_len(&item) <= MAX_FINDING_EVIDENCE_ITEM_BYTES {
-        return item;
-    }
-
-    // 2. Tighten remaining string values (except `source_type`) to 128 chars, and bound
-    //    oversized multi-byte `uid` strings so the 2 KiB cap is always achievable.
-    if let Some(Value::String(uid)) = item.get_mut("uid") {
-        if uid.len() > 256 {
-            *uid = truncate_evidence_str(uid, 128);
-        }
-    }
-    if let Some(obj) = item.get_mut("data").and_then(Value::as_object_mut) {
-        let shrunk = sanitize_evidence_value(&Value::Object(std::mem::take(obj)), 128, false);
-        if let Value::Object(new_map) = shrunk {
-            *obj = new_map;
-        }
-    }
-    if json_len(&item) <= MAX_FINDING_EVIDENCE_ITEM_BYTES {
-        return item;
-    }
-
-    // 3. Drop largest non-core keys first, then largest remaining non-`source_type` keys,
-    //    ALWAYS preserving `source_type` for row-level `finding_origin_visible` RBAC.
-    for drop_core in [false, true] {
-        let mut candidates: Vec<(usize, String)> = item
-            .get("data")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter(|(k, _)| {
-                        k.as_str() != "source_type" && (drop_core || !is_core_evidence_key(k))
-                    })
-                    .map(|(k, v)| (json_len(v).saturating_add(k.len()), k.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, k) in candidates {
-            if json_len(&item) <= MAX_FINDING_EVIDENCE_ITEM_BYTES {
-                break;
-            }
-            if let Some(m) = item.get_mut("data").and_then(Value::as_object_mut) {
-                m.remove(&k);
-            }
-        }
-        if json_len(&item) <= MAX_FINDING_EVIDENCE_ITEM_BYTES {
-            break;
-        }
-    }
-
-    item
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -7314,6 +6613,64 @@ mod tests {
             !scoped_rollups.iter().any(|r| r.entity == "exec@corp.com"),
             "restricted origin finding must be hidden from restricted viewer"
         );
+    }
+
+    /// NAN-6182: `exclude_routine` drops successful key use and refreshes, on
+    /// the counted page and on the filtered scan, and keeps their failures.
+    #[test]
+    fn exclude_routine_drops_successful_access_rows_and_keeps_failures() {
+        let tmp = TempDirGuard::new("nano_audit_routine");
+        let coord = ManifestCoordinator::open(&tmp.0).unwrap();
+        let registry = permissive_registry();
+        let now = Utc.with_ymd_and_hms(2026, 11, 20, 15, 0, 0).unwrap();
+        let actions = [
+            ("token_refresh", true),
+            ("token_refresh", false),
+            ("apikey_authenticated", true),
+            ("rule_created", true),
+            ("auth_session_refreshed", true),
+            ("login_success", true),
+            ("rule_created", false),
+        ];
+        let mut by_class: std::collections::BTreeMap<i64, Vec<_>> = Default::default();
+        for (i, (action, success)) in actions.iter().enumerate() {
+            let source = if action.starts_with("rule") { AuditSource::Detection } else { AuditSource::Auth };
+            let mut ev = AuditEvent::builder(source, *action)
+                .actor(Some(Uuid::now_v7()), Some("alice".to_string()))
+                .success(*success)
+                .build();
+            ev.occurred_at = now - Duration::minutes(i as i64 + 1);
+            let ocsf = AuditEmitter::to_nano_ocsf_event(&ev);
+            let class = ocsf["class_uid"].as_i64().unwrap();
+            by_class.entry(class).or_default().push(ingest_ocsf_json(
+                &registry,
+                "tenant_alpha",
+                "audit",
+                &ocsf,
+                now.timestamp_millis(),
+            ));
+        }
+        for (class, records) in by_class {
+            commit_seg(&tmp.0, &coord, &format!("seg_audit_{class}"), "tenant_alpha", records);
+        }
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp.0).unwrap());
+        let ask = |query: ClickHouseAuditQuery| {
+            let (rows, total) = backend
+                .query_audit_logs_sync_at(&query, &ScopeSet::unrestricted(), Some("tenant_alpha"), now, 50, 1_000)
+                .unwrap();
+            let names: Vec<(String, bool)> = rows
+                .iter()
+                .map(|r| (r.action.clone().unwrap(), r.status.as_deref() == Some("success")))
+                .collect();
+            (names, total)
+        };
+        let named = |rows: &[(&str, bool)]| rows.iter().map(|(a, s)| (a.to_string(), *s)).collect::<Vec<_>>();
+        assert_eq!(ask(ClickHouseAuditQuery::default()), (named(&actions), 7));
+        let kept = [("token_refresh", false), ("rule_created", true), ("login_success", true), ("rule_created", false)];
+        let only = ClickHouseAuditQuery { exclude_routine: true, ..Default::default() };
+        assert_eq!(ask(only.clone()), (named(&kept), 4));
+        assert_eq!(ask(ClickHouseAuditQuery { limit: Some(2), ..only.clone() }), (named(&kept[..2]), 4));
+        assert_eq!(ask(ClickHouseAuditQuery { success: Some(true), ..only }), (named(&kept[1..3]), 2));
     }
 
     #[test]
@@ -8319,7 +7676,7 @@ mod tests {
             // Validate directly against the embedded OCSF 1.10.0 contract!
             let mut ocsf_only = ev.clone();
             ocsf_only.as_object_mut().unwrap().remove("source_type");
-            let res = nanosiem_core::parsers::validate_ocsf_event(&ocsf_only);
+            let res = nanosiem_core::schema::ocsf_validation::validate_ocsf_event(&ocsf_only);
             assert!(
                 res.valid,
                 "case={etype} mode={mode}: OCSF 1.10.0 contract validation failed: {:#?}\n{ocsf_only:#}",
@@ -9919,7 +9276,7 @@ mod tests {
         assert_eq!(evidences[0]["uid"], "019a0000-0000-8000-8000-000000000111");
         assert_eq!(evidences[0]["data"]["source_type"], "windows_sysmon");
         assert!(
-            nanosiem_core::detection::match_payload::json_len(&evidences[0])
+            nanosiem_rules::detection::match_payload::json_len(&evidences[0])
                 <= MAX_FINDING_EVIDENCE_ITEM_BYTES,
             "evidence item with uid must remain within 2 KiB cap"
         );
@@ -9933,7 +9290,7 @@ mod tests {
 
         let mut ocsf_only = finding.clone();
         ocsf_only.as_object_mut().unwrap().remove("source_type");
-        let res = nanosiem_core::parsers::validate_ocsf_event(&ocsf_only);
+        let res = nanosiem_core::schema::ocsf_validation::validate_ocsf_event(&ocsf_only);
         assert!(
             res.valid,
             "OCSF 1.10.0 contract validation failed with evidences[].uid: {:#?}",
@@ -10135,5 +9492,727 @@ mod tests {
             infer_risk_entity_type_for_rows("jdoe", None, &[non_dev_row]),
             "user"
         );
+    }
+
+    #[tokio::test]
+    async fn nan_6256_risk_isolates_external_2004_sources_and_drops_zero_score_ghosts() {
+        use nano_spool::types::{mint_uuidv8, OcsfVersion};
+
+        let dir = TempDirGuard::new("nan_6256_risk_iso");
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let coord = ManifestCoordinator::open(&dir.0).unwrap();
+
+        let sig_stid = deterministic_source_type_id("signals");
+        let gcp_stid = deterministic_source_type_id("gcp_logging");
+        let gd_stid = deterministic_source_type_id("aws_guardduty");
+
+        // 1. Real internal `signals` finding with positive risk_score = 75 (3 hours ago, outside
+        //    the current residual hour so it exercises BOTH the aggregate fold AND raw scan).
+        let real_ts = now_ms - 3 * 3_600_000;
+        let real_finding = OcsfRecord {
+            id: mint_uuidv8(real_ts, 2004, sig_stid, 1),
+            event_time_ms: real_ts,
+            ingest_time_ms: real_ts + 5,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: sig_stid,
+            source_type: "signals".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "high",
+                "severity_id": 4,
+                "risk_score": 75,
+                "source_type": "signals",
+                "metadata": { "log_source": "signals", "uid": "f-real-1" },
+                "finding_info": {
+                    "uid": "f-real-1",
+                    "title": "Real Brute Force Rule",
+                    "types": ["alert"],
+                    "data_sources": ["okta"],
+                    "analytic": { "uid": "rule-real-1", "name": "Real Brute Force Rule", "state": "Active", "state_id": 1 }
+                },
+                "resources": [{ "uid": "alice@corp.local", "name": "alice@corp.local", "type": "email" }]
+            }),
+            wire_bytes: 280,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 2. Newer internal `signals` ghost finding on the SAME entity with `risk_score = 0`
+        //    (must NOT inflate findings_24h/7d or overwrite last_rule_name/last_severity!).
+        let zero_same_ts = now_ms - 2 * 3_600_000;
+        let zero_same_entity = OcsfRecord {
+            id: mint_uuidv8(zero_same_ts, 2004, sig_stid, 2),
+            event_time_ms: zero_same_ts,
+            ingest_time_ms: zero_same_ts + 5,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: sig_stid,
+            source_type: "signals".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "informational",
+                "severity_id": 1,
+                "risk_score": 0,
+                "source_type": "signals",
+                "metadata": { "log_source": "signals", "uid": "f-zero-same" },
+                "finding_info": {
+                    "uid": "f-zero-same",
+                    "title": "Zero Score Ghost Rule",
+                    "types": ["alert"],
+                    "data_sources": ["okta"],
+                    "analytic": { "uid": "rule-zero-ghost", "name": "Zero Score Ghost Rule", "state": "Active", "state_id": 1 }
+                },
+                "resources": [{ "uid": "alice@corp.local", "name": "alice@corp.local", "type": "email" }]
+            }),
+            wire_bytes: 260,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 3. Internal `signals` zero-score finding on a DIFFERENT entity inside the residual hour.
+        let zero_other_ts = now_ms - 15 * 60_000;
+        let zero_other_entity = OcsfRecord {
+            id: mint_uuidv8(zero_other_ts, 2004, sig_stid, 3),
+            event_time_ms: zero_other_ts,
+            ingest_time_ms: zero_other_ts + 5,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: sig_stid,
+            source_type: "signals".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "low",
+                "severity_id": 2,
+                "risk_score": 0,
+                "source_type": "signals",
+                "metadata": { "log_source": "signals", "uid": "f-zero-other" },
+                "finding_info": {
+                    "uid": "f-zero-other",
+                    "title": "Zero Only Entity Rule",
+                    "types": ["alert"],
+                    "data_sources": ["okta"],
+                    "analytic": { "uid": "rule-zero-only", "name": "Zero Only Entity Rule", "state": "Active", "state_id": 1 }
+                },
+                "resources": [{ "uid": "ghost@corp.local", "name": "ghost@corp.local", "type": "email" }]
+            }),
+            wire_bytes: 260,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 4. External/Etch `gcp_logging` misclassified 2004 row with `risk_score = 0` (standalone seg).
+        let gcp_ts = now_ms - 2 * 3_600_000;
+        let gcp_2004 = OcsfRecord {
+            id: mint_uuidv8(gcp_ts, 2004, gcp_stid, 4),
+            event_time_ms: gcp_ts,
+            ingest_time_ms: gcp_ts + 5,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: gcp_stid,
+            source_type: "gcp_logging".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "high",
+                "severity_id": 4,
+                "risk_score": 0,
+                "source_type": "gcp_logging",
+                "metadata": { "log_source": "gcp_logging", "uid": "gcp-err-1" },
+                "finding_info": {
+                    "uid": "gcp-err-1",
+                    "title": "Phase 1e Continuous Behavior Ledger cycle failed",
+                    "analytic": { "uid": "gcp-nano-spool", "name": "gcp_logging" }
+                },
+                "resources": [{ "uid": "nano-spool-0", "name": "nano-spool-0", "type": "hostname" }]
+            }),
+            wire_bytes: 260,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 5. External vendor `aws_guardduty` 2004 row with `risk_score = 90` — one in a standalone
+        //    segment AND one co-located in the same mixed segment as `signals` (to test BOTH
+        //    segment-level pruning AND row-level isolation!).
+        let gd_ts = now_ms - 30 * 60_000;
+        let gd_standalone = OcsfRecord {
+            id: mint_uuidv8(gd_ts, 2004, gd_stid, 5),
+            event_time_ms: gd_ts,
+            ingest_time_ms: gd_ts + 5,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: gd_stid,
+            source_type: "aws_guardduty".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "critical",
+                "severity_id": 5,
+                "risk_score": 90,
+                "source_type": "aws_guardduty",
+                "metadata": { "log_source": "aws_guardduty", "uid": "gd-1" },
+                "finding_info": {
+                    "uid": "gd-1",
+                    "title": "UnauthorizedAccess:EC2/SSHBruteForce",
+                    "analytic": { "uid": "gd-rule-1", "name": "GuardDuty" }
+                },
+                "resources": [{ "uid": "ec2-prod-01.aws", "name": "ec2-prod-01.aws", "type": "hostname" }]
+            }),
+            wire_bytes: 280,
+            matched_rule_ids: Vec::new(),
+        };
+        let gd_mixed = OcsfRecord {
+            id: mint_uuidv8(real_ts + 60_000, 2004, gd_stid, 6),
+            event_time_ms: real_ts + 60_000,
+            ingest_time_ms: real_ts + 60_005,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: gd_stid,
+            source_type: "aws_guardduty".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "critical",
+                "severity_id": 5,
+                "risk_score": 90,
+                "source_type": "aws_guardduty",
+                "metadata": { "log_source": "aws_guardduty", "uid": "gd-mixed-1" },
+                "finding_info": {
+                    "uid": "gd-mixed-1",
+                    "title": "GuardDuty Mixed Segment Alert",
+                    "analytic": { "uid": "gd-rule-2", "name": "GuardDuty" }
+                },
+                "resources": [{ "uid": "alice@corp.local", "name": "alice@corp.local", "type": "email" }]
+            }),
+            wire_bytes: 280,
+            matched_rule_ids: Vec::new(),
+        };
+
+        commit_seg(
+            &dir.0,
+            &coord,
+            "seg_mixed_signals",
+            "tenant_iso",
+            vec![real_finding, zero_same_entity, zero_other_entity, gd_mixed],
+        );
+        commit_seg(&dir.0, &coord, "seg_gcp_external", "tenant_iso", vec![gcp_2004]);
+        commit_seg(&dir.0, &coord, "seg_gd_external", "tenant_iso", vec![gd_standalone]);
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir.0).unwrap());
+        let decay = RiskDecayConfig::default();
+        let cleared = HashMap::new();
+        let weights = EntityScoreWeights::default();
+        let scope = ScopeSet::unrestricted();
+        let tenant = Some("tenant_iso");
+
+        // Direct unit check on `audit_row_contribution`: rejects zero-score and external source_type.
+        let mut ext_row = BTreeMap::new();
+        ext_row.insert("event_time_ms".into(), json!(real_ts));
+        ext_row.insert("source_type".into(), json!("aws_guardduty"));
+        ext_row.insert("risk_score".into(), json!(90));
+        ext_row.insert("resources.uid".into(), json!("ec2-prod-01.aws"));
+        assert!(
+            audit_row_contribution(&ext_row, (now - Duration::days(7)).timestamp_micros())
+                .is_none(),
+            "external source_type 2004 row must be rejected"
+        );
+        let mut zero_row = BTreeMap::new();
+        zero_row.insert("event_time_ms".into(), json!(real_ts));
+        zero_row.insert("source_type".into(), json!("signals"));
+        zero_row.insert("risk_score".into(), json!(0));
+        zero_row.insert("resources.uid".into(), json!("alice@corp.local"));
+        assert!(
+            audit_row_contribution(&zero_row, (now - Duration::days(7)).timestamp_micros())
+                .is_none(),
+            "zero-score internal 2004 row must be rejected"
+        );
+
+        // Segment pruning drops standalone external 2004 segments before folding/scanning.
+        let snap = backend.risk_audit_snapshot();
+        let rbac = backend.scope_set_to_rbac_for_snapshot_and_tenant(&scope, &snap, tenant);
+        let (hot_agg, _) =
+            backend.risk_2004_segments_for_aggregate(&snap, &rbac, (now - Duration::days(7)).timestamp_millis());
+        let hot_ids: Vec<&str> = hot_agg.iter().map(|s| s.meta().segment_id.as_str()).collect();
+        assert_eq!(
+            hot_ids,
+            vec!["seg_mixed_signals"],
+            "pure external 2004 segments (gcp_logging, aws_guardduty) must be pruned"
+        );
+
+        // 1. Entity risk rollups (aggregate path AND raw scan path must match identically).
+        let agg_rollups = backend
+            .risk_rollups_via_aggregate(&decay, &cleared, &weights, &scope, tenant, now)
+            .unwrap()
+            .expect("aggregate applies to unrestricted scope")
+            .data;
+        let raw_rollups = backend
+            .risk_rollups_with_scan_cap_sync_at(
+                &decay,
+                &cleared,
+                &weights,
+                &scope,
+                tenant,
+                now,
+                RISK_SCAN_CAP,
+            )
+            .unwrap()
+            .data;
+        assert_rollups_equal(&sorted_rollups(raw_rollups), &sorted_rollups(agg_rollups.clone()));
+
+        assert_eq!(
+            agg_rollups.len(),
+            1,
+            "only alice@corp.local from real positive internal signal may appear: {agg_rollups:?}"
+        );
+        let alice = &agg_rollups[0];
+        assert_eq!(alice.entity, "alice@corp.local");
+        assert_eq!(alice.score_24h, 75, "aws_guardduty risk_score=90 must not inject into alice");
+        assert_eq!(alice.score_7d, 75);
+        assert_eq!(alice.findings_24h, 1, "zero-score ghost and external row must not inflate findings_24h");
+        assert_eq!(alice.findings_7d, 1, "zero-score ghost and external row must not inflate findings_7d");
+        assert_eq!(
+            alice.last_rule_name.as_deref(),
+            Some("Real Brute Force Rule"),
+            "newer zero-score ghost must not overwrite last_rule_name"
+        );
+        assert_eq!(
+            alice.last_severity.as_deref(),
+            Some("high"),
+            "newer zero-score ghost must not overwrite last_severity"
+        );
+
+        // 2. Overview & Notable count match rollups cleanly.
+        let overview = backend
+            .risk_overview_sync_at(&decay, &cleared, &weights, &scope, tenant, now)
+            .unwrap();
+        assert_eq!(overview.overview_24h.total_entities, 1);
+        assert_eq!(overview.overview_7d.total_entities, 1);
+        assert_eq!(overview.overview_7d.total_signals, 1);
+
+        let notable = backend
+            .risk_notable_count_sync_at(
+                &RiskNotableConfig {
+                    enabled: true,
+                    threshold_24h: 70,
+                    threshold_7d: 70,
+                    cooldown_minutes: 60,
+                    entity_type_overrides: HashMap::new(),
+                },
+                &decay,
+                &cleared,
+                &weights,
+                &scope,
+                tenant,
+                now,
+            )
+            .unwrap();
+        assert_eq!(notable, 1, "only alice (75) counts as notable; ec2-prod-01.aws (90) excluded");
+
+        // 3. Risk timeline buckets exclude external and zero-score rows.
+        let (timeline, _) = backend
+            .risk_timeline_buckets_sync_at(
+                &[
+                    "alice@corp.local".to_string(),
+                    "ghost@corp.local".to_string(),
+                    "nano-spool-0".to_string(),
+                    "ec2-prod-01.aws".to_string(),
+                ],
+                now,
+                24,
+                100,
+                &cleared,
+                &scope,
+                tenant,
+            )
+            .unwrap();
+        assert_eq!(timeline.len(), 1, "only alice's real positive finding may appear: {timeline:?}");
+        assert_eq!(timeline[0].entity, "alice@corp.local");
+        assert_eq!(timeline[0].fires, 1);
+        assert_eq!(timeline[0].score_sum, 75);
+
+        // 4. Entity activity excludes external and zero-score rows.
+        let activity = backend
+            .risk_entity_activity_sync_at(
+                &[
+                    ("alice@corp.local".to_string(), "email".to_string()),
+                    ("ghost@corp.local".to_string(), "email".to_string()),
+                    ("nano-spool-0".to_string(), "hostname".to_string()),
+                    ("ec2-prod-01.aws".to_string(), "hostname".to_string()),
+                ],
+                &scope,
+                tenant,
+                now,
+            )
+            .unwrap();
+        let alice_act: i64 = activity
+            .get("alice@corp.local|email")
+            .map(|v| v.iter().map(|d| d.count).sum())
+            .unwrap_or(0);
+        assert_eq!(alice_act, 1, "only alice's 1 real positive finding may be counted");
+        assert!(!activity.contains_key("ghost@corp.local|email"));
+        assert!(!activity.contains_key("nano-spool-0|hostname"));
+        assert!(!activity.contains_key("ec2-prod-01.aws|hostname"));
+
+        // 5. `dataset=risk` (aggregate path) stays 100% consistent with Risk Index rollups.
+        let (ds_rows, _) = backend
+            .risk_dataset_rows_via_aggregate(&snap, &rbac, None, now_ms)
+            .unwrap()
+            .expect("dataset=risk aggregate applies");
+        assert_eq!(ds_rows.len(), 1, "dataset=risk must contain only alice: {ds_rows:?}");
+        assert_eq!(ds_rows[0]["entity"], json!("alice@corp.local"));
+        assert_eq!(ds_rows[0]["score_24h"], json!(75));
+        assert_eq!(ds_rows[0]["findings_7d"], json!(1));
+        assert_eq!(ds_rows[0]["last_rule_name"], json!("Real Brute Force Rule"));
+    }
+
+    #[test]
+    fn nan_6256_quarantine_st_id_zero_external_2004_excluded_by_aggregate_and_raw_scan() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{OcsfRecord, OcsfVersion};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_risk_nan6256_quarantine_{}",
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let signals_stid = deterministic_source_type_id("signals");
+
+        // Mixed `2004` segment holding:
+        //  (a) a quarantine (`source_type_id == 0`) external `aws_guardduty` row with NO payload
+        //      `source_type` and NO `metadata.log_source` (only the envelope `COL_SOURCE_TYPE`)
+        //  (b) a real internal `signals` finding for `alice@corp.local` (score 70)
+        // Place both rows 3 hours before `now` (outside the residual hour) so
+        // `risk_rollups_via_aggregate` MUST run `fold_finding_segment_streaming` (exercising
+        // `COL_SOURCE_TYPE` on quarantine `st_id == 0`) while `risk_rollups_with_scan_cap_sync_at`
+        // exercises the raw scan path.
+        let past_ms = now_ms - 3 * 3_600_000;
+        let guardduty_quarantine = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(past_ms - 30_000, 2004, 0, 1),
+            event_time_ms: past_ms - 30_000,
+            ingest_time_ms: past_ms - 29_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 0,
+            source_type: "aws_guardduty".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "category_uid": 2,
+                "activity_id": 1,
+                "type_uid": 200401,
+                "severity": "critical",
+                "severity_id": 5,
+                "risk_score": 95,
+                "finding_info": {
+                    "uid": "gd-quarantine-1",
+                    "title": "GuardDuty Quarantine Finding"
+                },
+                "resources": [
+                    { "uid": "quarantine-ec2.aws", "type": "hostname" }
+                ]
+            }),
+            wire_bytes: 240,
+            matched_rule_ids: Vec::new(),
+        };
+        let real_signal = build_ocsf_detection_finding_2004(&DetectionFinding2004Input {
+            finding_uid: "019a0000-0000-7000-8000-000000009001",
+            rule_id: "rule-q-real",
+            rule_name: "Real Internal Finding",
+            rule_mode: "alerting",
+            severity: "high",
+            risk_score: 70,
+            signal_type: "alert",
+            detection_path: "scheduled",
+            risk_entity: "alice@corp.local",
+            risk_entity_type: "email",
+            risk_entity_field: Some("user.email_addr"),
+            origin_source_types: &["okta".to_string()],
+            mitre_tactics: &["TA0001".to_string()],
+            mitre_techniques: &[],
+            dedup_hash: "q-real-1",
+            is_late_arrival_backcheck: false,
+            tenant_id: Some("tenant_q"),
+            matched_rows: &[],
+            match_count: 1,
+            event_time_ms: past_ms,
+        });
+        let real_rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(past_ms, 2004, signals_stid, 2),
+            event_time_ms: past_ms,
+            ingest_time_ms: past_ms + 1_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: signals_stid,
+            source_type: "signals".to_string(),
+            payload: real_signal,
+            wire_bytes: 280,
+            matched_rule_ids: Vec::new(),
+        };
+        let mut recs = vec![guardduty_quarantine, real_rec];
+        recs.sort_by_key(|r| (r.source_type_id, r.event_time_ms, r.id));
+        let fname = "seg_mixed_quarantine_2004.seg";
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join(fname),
+            recs,
+            WriterConfig {
+                segment_id: "seg_mixed_quarantine_2004".into(),
+                tenant_id: "tenant_q".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, fname.to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let decay = RiskDecayConfig::default();
+        let cleared = HashMap::new();
+        let weights = EntityScoreWeights::default();
+        let scope = ScopeSet::unrestricted();
+        let tenant = Some("tenant_q");
+
+        let agg_rollups = backend
+            .risk_rollups_via_aggregate(&decay, &cleared, &weights, &scope, tenant, now)
+            .unwrap()
+            .expect("aggregate path applies")
+            .data;
+        let raw_rollups = backend
+            .risk_rollups_with_scan_cap_sync_at(
+                &decay,
+                &cleared,
+                &weights,
+                &scope,
+                tenant,
+                now,
+                configured_risk_scan_cap(),
+            )
+            .unwrap()
+            .data;
+
+        assert_eq!(
+            agg_rollups.len(),
+            1,
+            "aggregate fold must drop quarantine st_id=0 external aws_guardduty 2004 row: {agg_rollups:?}"
+        );
+        assert_eq!(agg_rollups[0].entity, "alice@corp.local");
+        assert_eq!(agg_rollups[0].score_24h, 70);
+        assert_eq!(
+            raw_rollups.len(),
+            1,
+            "raw scan must drop quarantine st_id=0 external aws_guardduty 2004 row: {raw_rollups:?}"
+        );
+        assert_eq!(raw_rollups[0].entity, "alice@corp.local");
+        assert_eq!(raw_rollups[0].score_24h, 70);
+    }
+
+    #[tokio::test]
+    async fn nan_6256_risk_entity_signals_excludes_external_2004_zero_score_live_cleared_and_denied_origin() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{OcsfRecord, OcsfVersion};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_risk_nan6256_entity_signals_{}",
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+
+        let signals_stid = deterministic_source_type_id("signals");
+        let gd_stid = deterministic_source_type_id("aws_guardduty");
+        let gcp_stid = deterministic_source_type_id("gcp_logging");
+
+        let make_signal_rec = |seq: u64,
+                               ts_ms: i64,
+                               rule_id: &str,
+                               rule_name: &str,
+                               rule_mode: &str,
+                               risk_score: i32,
+                               origin: &str| {
+            let finding_uid = format!("019a0000-0000-7000-8000-{seq:012}");
+            let signal_type = if rule_mode == "live" {
+                "detection_match"
+            } else {
+                "alert"
+            };
+            let payload = build_ocsf_detection_finding_2004(&DetectionFinding2004Input {
+                finding_uid: &finding_uid,
+                event_time_ms: ts_ms,
+                rule_id,
+                rule_name,
+                rule_mode,
+                severity: "high",
+                risk_score,
+                signal_type,
+                detection_path: "scheduled",
+                risk_entity: "alice@corp.local",
+                risk_entity_type: "email",
+                risk_entity_field: Some("user.email_addr"),
+                origin_source_types: &[origin.to_string()],
+                mitre_tactics: &["TA0001".to_string()],
+                mitre_techniques: &[],
+                dedup_hash: rule_id,
+                is_late_arrival_backcheck: false,
+                tenant_id: Some("tenant_sig"),
+                matched_rows: &[],
+                match_count: 1,
+            });
+            OcsfRecord {
+                id: nano_spool::types::mint_uuidv8(ts_ms, 2004, signals_stid, seq),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms + 500,
+                class_uid: 2004,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: signals_stid,
+                source_type: "signals".to_string(),
+                payload,
+                wire_bytes: 300,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        // Internal signals segment:
+        //  1) Real positive finding (okta, alerting, score=75, t - 2m) -> MUST be returned
+        //  2) Zero-score ghost finding (okta, alerting, score=0, t - 1m) -> MUST be excluded
+        //  3) RuleMode::Live bake-in finding (okta, live, score=80, t - 90s) -> MUST be excluded
+        //  4) Cleared older finding (okta, alerting, score=60, t - 2h) -> excluded when cleared at t - 1h
+        //  5) Restricted-origin finding (hr_payroll, alerting, score=90, t - 3m) -> excluded when hr_payroll denied
+        let mut sig_recs = vec![
+            make_signal_rec(1, now_ms - 120_000, "r-real", "Real Okta Alert", "alerting", 75, "okta"),
+            make_signal_rec(2, now_ms - 60_000, "r-zero", "Zero Ghost", "alerting", 0, "okta"),
+            make_signal_rec(3, now_ms - 90_000, "r-live", "Live Bake-in Rule", "live", 80, "okta"),
+            make_signal_rec(4, now_ms - 7_200_000, "r-old", "Pre-Clear Alert", "alerting", 60, "okta"),
+            make_signal_rec(5, now_ms - 180_000, "r-hr", "HR Secret Alert", "alerting", 90, "hr_payroll"),
+        ];
+        sig_recs.sort_by_key(|r| (r.source_type_id, r.event_time_ms, r.id));
+
+        // External `aws_guardduty` and `gcp_logging` `2004` segments targeting the SAME entity!
+        let gd_rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(now_ms - 30_000, 2004, gd_stid, 10),
+            event_time_ms: now_ms - 30_000,
+            ingest_time_ms: now_ms - 29_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: gd_stid,
+            source_type: "aws_guardduty".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "critical",
+                "risk_score": 95,
+                "finding_info": { "uid": "gd-alice", "title": "External GuardDuty Alert" },
+                "resources": [ { "uid": "alice@corp.local", "type": "email" } ]
+            }),
+            wire_bytes: 240,
+            matched_rule_ids: Vec::new(),
+        };
+        let gcp_rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(now_ms - 20_000, 2004, gcp_stid, 11),
+            event_time_ms: now_ms - 20_000,
+            ingest_time_ms: now_ms - 19_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: gcp_stid,
+            source_type: "gcp_logging".to_string(),
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "error",
+                "risk_score": 0,
+                "finding_info": { "uid": "gcp-alice", "title": "External GCP Container Error" },
+                "resources": [ { "uid": "alice@corp.local", "type": "email" } ]
+            }),
+            wire_bytes: 240,
+            matched_rule_ids: Vec::new(),
+        };
+
+        for (seg_id, recs) in [
+            ("seg_sig_entity", sig_recs),
+            ("seg_gd_entity", vec![gd_rec]),
+            ("seg_gcp_entity", vec![gcp_rec]),
+        ] {
+            let fname = format!("{seg_id}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &dir.join(&fname),
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.into(),
+                    tenant_id: "tenant_sig".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, "l0"), None)
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let mut cleared = HashMap::new();
+        // Mixed-case clear key at now - 1h must drop r-old (now - 2h) case-insensitively.
+        cleared.insert("ALICE@CORP.LOCAL".to_string(), now - Duration::hours(1));
+
+        // 1) Unrestricted scope: returns ONLY r-real (75) and r-hr (90), newest first.
+        let unrestricted = backend
+            .risk_entity_signals_for_tenant(
+                &["alice@corp.local".to_string()],
+                7,
+                50,
+                &cleared,
+                &ScopeSet::unrestricted(),
+                Some("tenant_sig"),
+            )
+            .await
+            .unwrap();
+        let rule_ids_open: Vec<&str> = unrestricted.iter().map(|s| s.rule_id.as_str()).collect();
+        assert_eq!(
+            rule_ids_open,
+            vec!["r-real", "r-hr"],
+            "external 2004, score<=0, RuleMode::Live, and cleared rows must be excluded: {unrestricted:?}"
+        );
+        assert_eq!(unrestricted[0].risk_score, 75);
+        assert_eq!(unrestricted[1].risk_score, 90);
+
+        // 2) Restricted scope denying `hr_payroll`: drops r-hr too, returning ONLY r-real.
+        let denied_hr = ScopeSet::from_denied(BTreeSet::from(["hr_payroll".to_string()]));
+        let restricted = backend
+            .risk_entity_signals_sync_at(
+                &["ALICE@CORP.LOCAL".to_string()],
+                7,
+                50,
+                &cleared,
+                &denied_hr,
+                Some("tenant_sig"),
+                now,
+            )
+            .unwrap();
+        let rule_ids_restricted: Vec<&str> = restricted.iter().map(|s| s.rule_id.as_str()).collect();
+        assert_eq!(
+            rule_ids_restricted,
+            vec!["r-real"],
+            "restricted scope must also filter out hr_payroll origin finding: {restricted:?}"
+        );
+
+        // 3) signals_denied scope: fail closed with empty vec.
+        let denied_signals = ScopeSet::unrestricted().with_signals_denied(true);
+        let empty = backend
+            .risk_entity_signals_for_tenant(
+                &["alice@corp.local".to_string()],
+                7,
+                50,
+                &cleared,
+                &denied_signals,
+                Some("tenant_sig"),
+            )
+            .await
+            .unwrap();
+        assert!(empty.is_empty(), "signals_denied scope must return empty");
     }
 }

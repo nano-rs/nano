@@ -456,6 +456,8 @@ pub struct NotebookTabWithDetails {
     #[serde(skip_serializing_if = "Option::is_none", with = "typeid::case::opt")]
     #[schema(value_type = Option<String>)]
     pub case_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_number: Option<i32>,
 }
 
 /// Input for opening a notebook as a tab
@@ -553,4 +555,174 @@ pub struct NotebookShareResult {
     pub shared_groups: Vec<NotebookSharedGroup>,
     /// Users who lost access due to this change
     pub users_who_lost_access: Vec<NotebookAffectedUser>,
+}
+
+/// NAN-5023 / P1-5 / P1-R2-2 / NAN-6217: Redact `soar_enrichment` and
+/// `shadow_gauntlet` notebook entries on EVERY notebook reader path
+/// (`GET /api/notebooks/{id}/entries`, Notebook Chat, `ClosureDraftSnapshot`,
+/// and Closure Summary) whenever the viewer holds a non-empty effective source
+/// deny set and the entry's `source_types` provenance is missing/empty,
+/// incomplete, or overlaps the viewer's denied sources (or
+/// [`crate::auth::UNRESOLVED_SOURCE_SENTINEL`]).
+pub fn redact_restricted_soar_entries(
+    mut entries: Vec<NotebookEntryWithCreator>,
+    denied: &std::collections::BTreeSet<String>,
+) -> Vec<NotebookEntryWithCreator> {
+    if denied.is_empty() {
+        return entries;
+    }
+    for entry in &mut entries {
+        if entry.entry_type != "ai_suggestion" {
+            continue;
+        }
+        let suggestion_type = entry
+            .content
+            .get("suggestion_type")
+            .and_then(|v| v.as_str());
+        let is_soar_enrichment = suggestion_type == Some("soar_enrichment");
+        let is_shadow_gauntlet = suggestion_type == Some("shadow_gauntlet");
+        if !is_soar_enrichment && !is_shadow_gauntlet {
+            continue;
+        }
+
+        let top_sources: Vec<String> = entry
+            .content
+            .get("source_types")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut sources = top_sources.clone();
+        let mut any_item_unprovenanced = false;
+        if is_soar_enrichment {
+            if let Some(items) = entry
+                .content
+                .get("soar_enrichments")
+                .and_then(|v| v.as_array())
+            {
+                for item in items {
+                    let item_sources: Vec<String> = item
+                        .get("source_types")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if top_sources.is_empty() && item_sources.is_empty() {
+                        any_item_unprovenanced = true;
+                    }
+                    sources.extend(item_sources);
+                }
+            }
+        }
+
+        let restricted = sources.is_empty()
+            || any_item_unprovenanced
+            || sources.iter().any(|st| {
+                st == "unknown"
+                    || st == crate::auth::UNRESOLVED_SOURCE_SENTINEL
+                    || denied.contains(st)
+            });
+
+        if restricted {
+            if is_shadow_gauntlet {
+                let gauntlet_passed = entry
+                    .content
+                    .get("gauntlet_passed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                entry.content = serde_json::json!({
+                    "suggestion_type": "shadow_gauntlet",
+                    "text": "Redacted: Shadow Judge gauntlet summary derived from a restricted log source.",
+                    "gauntlet_passed": gauntlet_passed,
+                    "untrusted_content": true,
+                    "redacted": true,
+                    "blocking_gaps": [],
+                    "probes": [],
+                    "requested_pivots": [],
+                });
+            } else {
+                entry.content = serde_json::json!({
+                    "suggestion_type": "soar_enrichment",
+                    "text": "Redacted: SOAR enrichment derived from a restricted log source.",
+                    "untrusted_content": true,
+                    "redacted": true,
+                    "soar_enrichments": [],
+                });
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn entry(content: serde_json::Value) -> NotebookEntryWithCreator {
+        NotebookEntryWithCreator {
+            id: Uuid::new_v4(),
+            notebook_id: Uuid::new_v4(),
+            entry_type: "ai_suggestion".to_string(),
+            content,
+            source_url: None,
+            created_by: None,
+            created_at: Utc::now(),
+            creator_name: None,
+            source: Some("shadow_investigation".to_string()),
+            original_created_at: None,
+            merged_from_notebook_id: None,
+            merged_from_notebook_title: None,
+        }
+    }
+
+    #[test]
+    fn redact_restricted_soar_entries_treats_unknown_as_restricted_for_scoped_viewers() {
+        let deny = BTreeSet::from(["hr_payroll".to_string()]);
+        let entries = vec![
+            entry(serde_json::json!({
+                "suggestion_type": "shadow_gauntlet",
+                "text": "Unknown source gauntlet prose",
+                "gauntlet_passed": false,
+                "source_types": ["Unknown"],
+            })),
+            entry(serde_json::json!({
+                "suggestion_type": "soar_enrichment",
+                "text": "Item-level unknown SOAR prose",
+                "source_types": ["windows_sysmon"],
+                "soar_enrichments": [{"run_id": "r1", "source_types": ["unknown"]}],
+            })),
+            entry(serde_json::json!({
+                "suggestion_type": "shadow_gauntlet",
+                "text": "Allowed sysmon gauntlet prose",
+                "gauntlet_passed": true,
+                "source_types": ["windows_sysmon"],
+            })),
+        ];
+
+        let out = redact_restricted_soar_entries(entries.clone(), &deny);
+        assert_eq!(out[0].content["redacted"], serde_json::json!(true));
+        assert_eq!(out[1].content["redacted"], serde_json::json!(true));
+        assert_eq!(
+            out[2].content["text"],
+            serde_json::json!("Allowed sysmon gauntlet prose")
+        );
+
+        let unrestricted = redact_restricted_soar_entries(entries, &BTreeSet::new());
+        assert_eq!(
+            unrestricted[0].content["text"],
+            serde_json::json!("Unknown source gauntlet prose")
+        );
+    }
 }

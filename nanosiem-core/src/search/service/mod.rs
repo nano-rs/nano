@@ -110,6 +110,8 @@ pub use sql_execution::RawSqlAuditAccess;
 #[doc(hidden)]
 pub use prevalence_join::prevalence_where_sql;
 mod streaming;
+#[cfg(test)]
+mod regex_numeric_field_tests;
 mod timechart;
 mod tree_view;
 mod window_clamp;
@@ -269,7 +271,8 @@ fn signals_token_in_text(raw: &str) -> bool {
 }
 
 /// Does any subsearch in `query` (at any depth) select `target`?
-pub(crate) fn query_selects_dataset(query: &crate::query::Query, target: crate::query::Dataset) -> bool {
+#[doc(hidden)]
+pub fn query_selects_dataset(query: &crate::query::Query, target: crate::query::Dataset) -> bool {
     use crate::query::{Command, Query, SearchExpr};
     fn expr(e: &SearchExpr, t: crate::query::Dataset) -> bool {
         match e {
@@ -849,7 +852,8 @@ pub(crate) fn normalize_whitespace_outside_literals(input: &str) -> String {
         }
 
         if c == '/' {
-            let after_eq = out.trim_end().ends_with('=');
+            let trimmed_out = out.trim_end();
+            let after_eq = trimmed_out.ends_with('=') || trimmed_out.ends_with("<>");
             if pending_space {
                 out.push(' ');
                 pending_space = false;
@@ -914,7 +918,8 @@ pub(crate) fn apply_time_bounds(
 /// Callers that canonicalize the query text before searching (detection
 /// execution) must do this FIRST: `parse_query` drops the tokens, so the
 /// search would otherwise never see them.
-pub(crate) fn apply_query_time_bounds_at(
+#[doc(hidden)]
+pub fn apply_query_time_bounds_at(
     query: &str,
     range: &TimeRangeInput,
     now: chrono::DateTime<chrono::Utc>,
@@ -1593,7 +1598,10 @@ impl SearchService {
     }
 
     /// Install hard ClickHouse output limits on a one-shot cloned service.
-    pub(crate) fn with_execution_limits(
+    ///
+    /// Public for the detection engine only; API callers must not set limits.
+    #[doc(hidden)]
+    pub fn with_execution_limits(
         mut self,
         limits: super::types::SearchExecutionLimits,
     ) -> Self {
@@ -2220,13 +2228,19 @@ mod tests {
         .unwrap();
         assert_eq!(cleaned, r#"file.path="C:\Windows\System32\" | head 5"#);
 
-        // Multiple spaces inside `/regex/` literals are preserved verbatim.
+        // Multiple spaces inside `/regex/` literals are preserved verbatim (for both `=` and `<>`).
         let (cleaned, _, _) = extract_time_bounds_at(
             r#"message=/Jan  5  \d+:\d+/i   earliest=-24h   |   head 5"#,
             now,
         )
         .unwrap();
         assert_eq!(cleaned, r#"message=/Jan  5  \d+:\d+/i | head 5"#);
+        let (cleaned, _, _) = extract_time_bounds_at(
+            r#""actor.user.name" <> /foo  bar/   earliest=-24h   |   head 5"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(cleaned, r#""actor.user.name" <> /foo  bar/ | head 5"#);
 
         // Glued `unmapped."..."` key segment with escaped quote and double spaces.
         let (cleaned, _, _) = extract_time_bounds_at(
@@ -2243,5 +2257,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleaned, "uri_path=/var/log/auth.log | head 5");
+    }
+
+    /// NAN-5265: doubled spill namespace becomes a 400-class `FieldNotFound`
+    /// through the search service's shared field-name gate.
+    #[test]
+    fn search_gate_returns_field_not_found_for_the_doubled_form() {
+        let ocsf = crate::schema::OcsfProfile::new();
+        let q = crate::query::parse_query(
+            "source_type=windows_sysmon unmapped.unmapped.task=7 | stats count",
+        )
+        .unwrap();
+        match validate_query_field_names(&q, &ocsf) {
+            Err(SearchError::FieldNotFound {
+                field,
+                suggestions,
+                ..
+            }) => {
+                assert_eq!(field, "unmapped.unmapped.task");
+                assert_eq!(suggestions, vec!["unmapped.task".to_string()]);
+            }
+            other => panic!("expected FieldNotFound, got {other:?}"),
+        }
+        let ok =
+            crate::query::parse_query("source_type=windows_sysmon unmapped.task=7 | stats count")
+                .unwrap();
+        assert!(validate_query_field_names(&ok, &ocsf).is_ok());
     }
 }

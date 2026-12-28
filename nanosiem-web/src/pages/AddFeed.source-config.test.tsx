@@ -498,7 +498,7 @@ it('Syslog Connect shows the private-networks-only exposure security warning abo
   fireEvent.click(within(screen.getByTestId('transport-syslog')).getByRole('radio'));
   fireEvent.click(screen.getByTestId('transport-continue'));
   const warning = await screen.findByTestId('syslog-security-warning');
-  expect(warning.textContent).toContain('Private networks only — do not expose Syslog to the internet');
+  expect(warning.textContent).toContain('Private networks only: do not expose Syslog to the internet');
   expect(warning.textContent).toContain('NANO_OCSF_SYSLOG_ALLOW_CIDRS');
 });
 

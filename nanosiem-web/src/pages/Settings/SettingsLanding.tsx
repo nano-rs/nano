@@ -38,15 +38,7 @@ import {
   isSectionVisible,
   isSectionChildVisible,
   type SettingsSection,
-  type SectionStatus,
 } from '@/components/layout/settings/sections';
-
-const STATUS_DOT: Record<NonNullable<SectionStatus>, string> = {
-  ok: '',
-  attention: 'bg-primary',
-  warn: 'bg-yellow-500',
-  danger: 'bg-red-500',
-};
 
 interface SearchResult {
   id: string;
@@ -108,13 +100,13 @@ function LandingSearch({ visibleSections }: { visibleSections: SettingsSection[]
   };
 
   return (
-    <div className="relative max-w-[680px] mx-auto w-full">
+    <div className="relative w-full max-w-[680px]">
       <div className={cn(
         'rounded-md border border-border bg-card overflow-hidden',
         results.length > 0 && 'rounded-b-none',
       )}>
-        <div className="flex items-center gap-2.5 px-3.5 py-3">
-          <SearchIcon className="w-[16px] h-[16px] text-muted-foreground" />
+        <div className="flex items-center gap-2.5 px-3 h-9">
+          <SearchIcon className="w-[14px] h-[14px] text-muted-foreground" />
           <input
             ref={inputRef}
             value={q}
@@ -122,7 +114,7 @@ function LandingSearch({ visibleSections }: { visibleSections: SettingsSection[]
             onKeyDown={handleKey}
             aria-keyshortcuts="Meta+K Control+K"
             placeholder="Search all settings: session timeout, SSO, storage retention…"
-            className="flex-1 bg-transparent outline-none text-[14px] text-foreground placeholder:text-muted-foreground"
+            className="flex-1 bg-transparent outline-none text-[13px] text-foreground placeholder:text-muted-foreground"
           />
         </div>
       </div>
@@ -141,7 +133,7 @@ function LandingSearch({ visibleSections }: { visibleSections: SettingsSection[]
                 )}
               >
                 <span className="text-[12.5px] text-foreground">{r.label}</span>
-                <span className="text-[10.5px] text-muted-foreground/70 ml-auto uppercase tracking-wider">
+                <span className="text-[11px] text-muted-foreground/70 ml-auto">
                   {GROUP_LABEL[r.group as keyof typeof GROUP_LABEL]}
                 </span>
                 {active && <ChevronRight className="w-[11px] h-[11px] text-muted-foreground" />}
@@ -163,29 +155,24 @@ function SettingsGrid({ visibleSections }: { visibleSections: SettingsSection[] 
         if (items.length === 0) return null;
         return (
           <div key={g.id}>
-            <div className="flex items-baseline gap-2 mb-2">
-              <span className="text-[11px] uppercase tracking-[0.12em] text-foreground/80 font-medium">{g.label}</span>
-              <span className="text-[11px] text-muted-foreground">— {g.desc}</span>
+            <div className="flex items-baseline gap-2 border-b border-border pb-1.5">
+              <h2 className="text-[12.5px] text-foreground font-semibold">{g.label}</h2>
+              <span className="text-[12px] text-muted-foreground">{g.desc}</span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 gap-x-6 sm:grid-cols-2 xl:grid-cols-3">
               {items.map(s => {
                 const Icon = s.icon;
-                const dotCls = s.status && s.status !== 'ok' ? STATUS_DOT[s.status] : '';
                 return (
                   <button
                     key={s.id}
                     onClick={() => navigate(s.href)}
-                    className="group text-left rounded-lg border border-border/60 bg-card hover:border-foreground/20 transition-colors px-3 py-2.5"
+                    className="group border-b border-border/60 px-2 py-2.5 text-left transition-colors hover:bg-card/50"
                   >
                     <div className="flex items-center gap-2">
                       <Icon className="w-[14px] h-[14px] text-muted-foreground group-hover:text-foreground/80" />
                       <span className="text-[12.5px] text-foreground font-medium">{s.label}</span>
-                      {dotCls && <span className={cn('w-1.5 h-1.5 rounded-full ml-auto', dotCls)} />}
-                      {s.comingSoon && (
-                        <span className="ml-auto text-[9px] uppercase tracking-wider text-muted-foreground/70 font-mono">soon</span>
-                      )}
                     </div>
-                    <div className="text-[10.5px] text-muted-foreground mt-1 leading-snug">{s.desc}</div>
+                    <div className="text-[11.5px] text-muted-foreground mt-1 leading-snug">{s.desc}</div>
                   </button>
                 );
               })}
@@ -215,12 +202,11 @@ function RecentChangesPreview() {
 
   return (
     <div>
-      <div className="flex items-center gap-2 mb-2">
-        <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">Recent changes</span>
-        <div className="flex-1 h-px bg-border/60 mx-1" />
-        <span className="text-[10.5px] text-muted-foreground/70">last 6</span>
+      <div className="flex items-baseline gap-2 border-b border-border pb-1.5">
+        <h2 className="text-[12.5px] font-semibold text-foreground">Recent changes</h2>
+        <span className="text-[11px] text-muted-foreground">Last 6</span>
       </div>
-      <div className="rounded-lg border border-border/60 bg-card divide-y divide-border/60 overflow-hidden">
+      <div className="divide-y divide-border/60">
         {loading && entries.length === 0 && (
           <div className="px-3 py-6 text-center text-[11px] text-muted-foreground">Loading…</div>
         )}
@@ -251,34 +237,34 @@ function RecentChangesPreview() {
               key={ev.id}
               onClick={() => navigate(isBlockedSummary ? AUTH_DENIED_AUDIT_HREF : '/settings/audit')}
               data-testid={isBlockedSummary ? 'recent-changes-blocked-summary' : undefined}
-              className="w-full text-left flex items-center gap-2 px-3 py-2 hover:bg-foreground/[0.03] transition-colors"
+              className="w-full text-left flex items-center gap-2 py-2 hover:bg-card/50 transition-colors"
             >
               <span className={cn(
-                'w-1 h-1 rounded-full shrink-0',
-                tone === 'good' && 'bg-emerald-500',
-                tone === 'warn' && 'bg-yellow-500',
-                tone === 'danger' && 'bg-red-500',
+                'w-1.5 h-1.5 rounded-full shrink-0',
+                tone === 'good' && 'bg-success',
+                tone === 'warn' && 'bg-warning',
+                tone === 'danger' && 'bg-destructive',
                 tone === 'neutral' && 'bg-muted-foreground',
               )} />
-              <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums w-[34px] shrink-0">{relativeAge(ev.timestamp)}</span>
+              <span className="font-mono text-[11px] text-muted-foreground/70 tabular-nums w-[34px] shrink-0">{relativeAge(ev.timestamp)}</span>
               {isBlockedSummary ? (
                 <>
-                  <span className="text-[10.5px] font-medium text-foreground/90 flex-1 min-w-0 truncate">
+                  <span className="text-[11px] font-medium text-foreground/90 flex-1 min-w-0 truncate">
                     {ev.message || ev.resource_name}
                   </span>
-                  <span className="text-[10px] text-muted-foreground/70 ml-auto shrink-0 uppercase tracking-wider">
+                  <span className="text-[11px] text-muted-foreground/70 ml-auto shrink-0">
                     <Term id="audit-log">Audit log</Term>
                   </span>
                 </>
               ) : (
                 <>
-                  <span className="font-mono text-[10.5px] text-foreground/80 shrink-0 truncate max-w-[80px]">
+                  <span className="font-mono text-[11px] text-foreground/80 shrink-0 truncate max-w-[80px]">
                     {auditActorLabel(ev)}
                   </span>
-                  <span className="text-[10.5px] text-muted-foreground min-w-0 truncate">{ev.action}</span>
-                  <span className="text-[10.5px] text-foreground/90 flex-1 min-w-0 truncate">{ev.message || ev.resource_name}</span>
+                  <span className="text-[11px] text-muted-foreground min-w-0 truncate">{ev.action}</span>
+                  <span className="text-[11px] text-foreground/90 flex-1 min-w-0 truncate">{ev.message || ev.resource_name}</span>
                   {ev.resource_type && (
-                    <span className="text-[10px] text-muted-foreground/70 ml-auto shrink-0 uppercase tracking-wider">
+                    <span className="text-[11px] text-muted-foreground/70 ml-auto shrink-0">
                       {ev.resource_type.replace(/_/g, ' ')}
                     </span>
                   )}
@@ -332,7 +318,6 @@ export function SettingsLanding() {
           label: s.label,
           group: s.group,
           href: s.href,
-          status: s.status ?? 'ok',
         })),
       },
     }),
@@ -340,21 +325,20 @@ export function SettingsLanding() {
   });
 
   return (
-    <div className="h-full">
-      <div className="max-w-[1040px] mx-auto px-8 py-10 flex flex-col gap-8">
+    <div className="w-full px-6 pt-5 pb-6 flex flex-col gap-6">
         <PageHeader
           title="Settings"
           description="Configure access control, workspace workflows, storage retention, and detection behavior."
           meta={
             <MetaRow>
-              <span className="font-mono text-[10.5px] tabular-nums">{visibleSections.length} sections</span>
+              <span className="tabular-nums">{visibleSections.length} sections</span>
             </MetaRow>
           }
         />
 
         <LandingSearch visibleSections={visibleSections} />
 
-        <div className="grid grid-cols-[1fr_360px] gap-6">
+        <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_360px]">
           <SettingsGrid visibleSections={visibleSections} />
           <div className="flex flex-col gap-6">
             {/* NAN-5204: open core, admins only (the endpoint needs settings:system). */}
@@ -362,9 +346,6 @@ export function SettingsLanding() {
             {hasPermission(SHELL_READ_PERMISSIONS.audit) && <RecentChangesPreview />}
           </div>
         </div>
-
-        <div className="h-4" />
-      </div>
     </div>
   );
 }

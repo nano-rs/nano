@@ -249,3 +249,18 @@ test('trailing // line comments never swallow appended filters, closing parens, 
     `a=1 // note\n| stats count by user.name | sort -count | head ${GROUP_BY_ROW_LIMIT}`,
   );
 });
+
+test('does not split on pipes inside [...] subsearches', () => {
+  const q = 'src_endpoint.ip IN [class_uid=4001 | table dst_endpoint.ip] | stats count by user.name';
+  assert.equal(getBaseSearch(q), 'src_endpoint.ip IN [class_uid=4001 | table dst_endpoint.ip]');
+  assert.equal(getPipeCommands(q), '| stats count by user.name');
+
+  const nested = 'a IN [b IN [c=1 | fields x] | table y] | head 10';
+  assert.equal(getBaseSearch(nested), 'a IN [b IN [c=1 | fields x] | table y]');
+  assert.equal(getPipeCommands(nested), '| head 10');
+
+  // Bracket inside a quoted string or regex character class does not unbalance bracketDepth.
+  const regexClass = 'msg=/[a-z|0-9]+/ | stats count';
+  assert.equal(getBaseSearch(regexClass), 'msg=/[a-z|0-9]+/');
+  assert.equal(getPipeCommands(regexClass), '| stats count');
+});

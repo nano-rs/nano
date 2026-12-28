@@ -25,8 +25,8 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, CREDENTIAL_CREATED, CREDENTIAL_DELETED,
     CREDENTIAL_ROLLED_BACK, CREDENTIAL_ROTATED, CREDENTIAL_UPDATED, SOURCE_CONFIG_DEPLOYED,
 };
-use nanosiem_core::source_configs::{CredentialRefresh, CredentialRefreshOutcome};
-use nanosiem_core::parsers::{
+use nanosiem_parsers::source_configs::{CredentialRefresh, CredentialRefreshOutcome};
+use nanosiem_parsers::parsers::{
     is_supported_credential_provider, normalize_credential_payload, validate_credential_payload,
     CloudCredential,
     CloudCredentialVersion, CreateCloudCredential, CredentialRepository,

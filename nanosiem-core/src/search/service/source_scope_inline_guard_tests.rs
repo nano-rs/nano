@@ -28,9 +28,14 @@ use std::path::{Path, PathBuf};
 /// exact number of times it may, and the reason a `?` is inert there.
 const LITERAL_ALLOWED: &[(&str, usize, &str)] = &[
     (
+        "nanosiem-query/src/scope.rs",
+        4,
+        "the canonical definition and its three unit test calls",
+    ),
+    (
         "nanosiem-core/src/search/service/lateral.rs",
         3,
-        "the definition and its two unit tests",
+        "the re-export and its two unit tests",
     ),
     (
         "nanosiem-core/src/search/service/mod.rs",
@@ -43,7 +48,7 @@ const LITERAL_ALLOWED: &[(&str, usize, &str)] = &[
         "the real-ClickHouse test proving the inline form breaks",
     ),
     (
-        "nanosiem-core/src/query/clickhouse_sql_gen/identity.rs",
+        "nanosiem-query/src/query/clickhouse_sql_gen/identity.rs",
         1,
         "nPL-generated SQL: its executors double `?` inside literals",
     ),
@@ -79,20 +84,63 @@ const EXECUTORS: &[&str] = &[
     ".execute_clickhouse_sql(",
 ];
 
-/// Workspace crates whose sources build ClickHouse SQL.
-const CRATES: &[&str] = &[
+/// Open-core workspace crates whose sources build ClickHouse SQL (always required).
+const OPEN_CRATES: &[&str] = &[
+    "nanosiem-query",
     "nanosiem-core",
+    "nanosiem-behavior",
+    "nanosiem-rules",
+    "nanosiem-parsers",
     "nanosiem-api",
     "nanosiem-api-lib",
     "nanosiem-search",
-    "nanosiem-enterprise",
 ];
+
+/// Enterprise-only crates stripped by `tools/sync-to-nano-mirror.sh`.
+const ENTERPRISE_CRATES: &[&str] = &["nanosiem-cases", "nanosiem-hunts", "nanosiem-soar", "nanosiem-risk", "nanosiem-melod", "nanosiem-enterprise"];
 
 /// This file talks about the patterns it hunts for.
 const SELF: &str = "nanosiem-core/src/search/service/source_scope_inline_guard_tests.rs";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn is_stripped_open_mirror(root: &Path) -> bool {
+    if root.join("tools/sync-to-nano-mirror.sh").exists() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(manifest) = toml::from_str::<toml::Value>(&text) else {
+        return false;
+    };
+    let Some(members) = manifest
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+    else {
+        return false;
+    };
+    let member_set: BTreeSet<&str> = members.iter().filter_map(|m| m.as_str()).collect();
+    ENTERPRISE_CRATES
+        .iter()
+        .all(|k| !member_set.contains(k) && !root.join(k).exists())
+}
+
+fn crates_to_scan(root: &Path) -> Result<Vec<&'static str>, String> {
+    let mut crates: Vec<&'static str> = OPEN_CRATES.to_vec();
+    if !is_stripped_open_mirror(root) {
+        crates.extend_from_slice(ENTERPRISE_CRATES);
+    }
+    for krate in &crates {
+        let src = root.join(krate).join("src");
+        if !src.is_dir() {
+            return Err(format!("guard crate {krate} has no src/ at {}", src.display()));
+        }
+    }
+    Ok(crates)
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -116,10 +164,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn sources() -> Vec<(String, String)> {
     let root = workspace_root();
     let mut files = Vec::new();
-    for krate in CRATES {
-        let src = root.join(krate).join("src");
-        assert!(src.is_dir(), "guard crate {krate} has no src/ at {}", src.display());
-        rust_files(&src, &mut files);
+    for krate in crates_to_scan(&root).unwrap_or_else(|e| panic!("{e}")) {
+        rust_files(&root.join(krate).join("src"), &mut files);
     }
     assert!(files.len() > 100, "guard found too few sources under {}", root.display());
     files
@@ -597,4 +643,39 @@ fn the_bound_predicate_text_is_independent_of_the_deny_list() {
         source_scope_param_values(&hostile).unwrap(),
         vec!["o'brien?fields".to_string(), "we?ird".to_string(), "x') or 1=1 --".to_string()]
     );
+}
+
+#[test]
+fn scanned_crates_support_stripped_mirror_without_weakening_full_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Stripped open-core mirror scans all OPEN_CRATES and permits enterprise crates absent.
+    let mirror = tmp.path().join("mirror");
+    for k in OPEN_CRATES {
+        std::fs::create_dir_all(mirror.join(k).join("src")).unwrap();
+    }
+    std::fs::write(
+        mirror.join("Cargo.toml"),
+        format!("[workspace]\nmembers = {:?}\n", OPEN_CRATES),
+    )
+    .unwrap();
+    assert_eq!(crates_to_scan(&mirror).unwrap(), OPEN_CRATES.to_vec());
+
+    // 2. Missing open crate in stripped mirror fails loudly.
+    std::fs::remove_dir_all(mirror.join("nanosiem-query")).unwrap();
+    assert!(crates_to_scan(&mirror).unwrap_err().contains("nanosiem-query"));
+
+    // 3. Full private repo (tools/sync-to-nano-mirror.sh present) missing enterprise crates fails loudly.
+    let private_repo = tmp.path().join("private_repo");
+    for k in OPEN_CRATES {
+        std::fs::create_dir_all(private_repo.join(k).join("src")).unwrap();
+    }
+    std::fs::create_dir_all(private_repo.join("tools")).unwrap();
+    std::fs::write(private_repo.join("tools/sync-to-nano-mirror.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        private_repo.join("Cargo.toml"),
+        format!("[workspace]\nmembers = {:?}\n", OPEN_CRATES),
+    )
+    .unwrap();
+    assert!(crates_to_scan(&private_repo).unwrap_err().contains("nanosiem-cases"));
 }

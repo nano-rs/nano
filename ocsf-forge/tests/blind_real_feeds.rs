@@ -194,6 +194,7 @@ fn build_mock_ir(name: &str, class_uid: u32) -> OcsfParserIr {
         },
         router: RouterSpec {
             discriminator_path: None,
+            discriminator_normalize: None,
             branches: vec![BranchSpec {
                 name: "http".to_string(),
                 match_values: Vec::new(),

@@ -396,7 +396,7 @@ export function MetricsExplorer({
           ))}
         </div>
 
-        {loading && <LoadingIcon className="w-3.5 h-3.5 text-fg-4" />}
+        {loading && <LoadingIcon variant="stripes" className="w-3.5 h-3.5 text-fg-4" />}
         <span className="flex-1" />
         <CachedNotice meta={cacheMeta} onRefresh={refresh} refreshing={loading} />
         {onRemove && (
@@ -485,7 +485,7 @@ export function MetricsExplorer({
           </div>
         ) : loading && series.length === 0 ? (
           <div className="flex items-center justify-center h-[220px]">
-            <LoadingIcon className="w-5 h-5 text-fg-4" />
+            <LoadingIcon variant="stripes" className="w-5 h-5 text-fg-4" />
           </div>
         ) : series.length === 0 || series.every((s) => s.points.length === 0) ? (
           <div className="py-12 text-center text-[12px] text-fg-3">
@@ -617,7 +617,7 @@ function MetricPicker({
         </div>
         {catalog.status === 'loading' && (
           <div role="status" className="px-2 py-1.5 flex items-center gap-1.5 text-[11px] text-fg-3">
-            <LoadingIcon className="w-3 h-3" /> Loading metric catalog…
+            <LoadingIcon variant="stripes" className="w-3 h-3" /> Loading metric catalog…
           </div>
         )}
         {catalog.status === 'error' && (
@@ -810,7 +810,7 @@ function FiltersRow({
             <>
               <div className="px-2 py-1 text-[9.5px] uppercase tracking-[0.1em] text-fg-4 flex items-center gap-1">
                 {pendingKey}
-                {valuesLoading && <LoadingIcon className="w-3 h-3" />}
+                {valuesLoading && <LoadingIcon variant="stripes" className="w-3 h-3" />}
               </div>
               {!valuesLoading && pendingValues.length === 0 && (
                 <div className="px-2 py-1.5 text-[11px] text-fg-4">

@@ -11,12 +11,21 @@ use std::path::{Path, PathBuf};
 const THIS_MODULE: &str = "nanosiem-core/src/search/companion_query_id.rs";
 
 /// Workspace crates whose production sources are scanned (when present: the
-/// open-core mirror has no enterprise crate).
+/// open-core mirror has no enterprise crates).
 const SCANNED_CRATES: &[&str] = &[
+    "nanosiem-query",
     "nanosiem-core",
+    "nanosiem-behavior",
+    "nanosiem-rules",
+    "nanosiem-parsers",
     "nanosiem-search",
     "nanosiem-api",
     "nanosiem-api-lib",
+    "nanosiem-cases",
+    "nanosiem-hunts",
+    "nanosiem-soar",
+    "nanosiem-risk",
+    "nanosiem-melod",
     "nanosiem-enterprise",
 ];
 
@@ -25,8 +34,8 @@ const SCANNED_CRATES: &[&str] = &[
 /// whose argument names a query/request id are.
 const SEARCH_DIR: &str = "nanosiem-core/src/search/";
 
-/// Search-module `format!` literals that start `"{…}-` but are NOT companion
-/// query ids: (file, text after the separator, reason).
+/// Production `format!` literals matching the derived-id shape that are NOT
+/// interactive `/api/search` companion query ids: (file, exact tail, reason).
 const NOT_COMPANION_IDS: &[(&str, &str, &str)] = &[
     (
         "nanosiem-core/src/search/background/repository.rs",
@@ -37,6 +46,11 @@ const NOT_COMPANION_IDS: &[(&str, &str, &str)] = &[
         "nanosiem-core/src/search/service/lateral_graph.rs",
         "other",
         "an auth-method label, not a query id",
+    ),
+    (
+        "nanosiem-enterprise/src/hunts_agent/signals.rs",
+        "{chunk_idx}",
+        "autonomous hunt-agent chunk query id derived from a fresh `hunt-signals-<uuid>`, not a user /api/search companion tracked by cancel",
     ),
 ];
 
@@ -501,11 +515,11 @@ fn kill_set_covers_every_derived_companion_query_id() {
             if !(id_like || (in_search && sep == '-')) {
                 continue;
             }
-            if let Some((file, prefix, _)) = NOT_COMPANION_IDS
+            if let Some((file, expected_tail, _)) = NOT_COMPANION_IDS
                 .iter()
-                .find(|(file, prefix, _)| *file == rel && tail.starts_with(prefix))
+                .find(|(file, expected_tail, _)| *file == rel && tail == *expected_tail)
             {
-                allowlist_hits.insert((*file, *prefix));
+                allowlist_hits.insert((*file, *expected_tail));
                 continue;
             }
             let line = code[..call.offset].lines().count();
@@ -524,10 +538,17 @@ fn kill_set_covers_every_derived_companion_query_id() {
         "companions in the kill set that no production code constructs: {unused:?}"
     );
     // A stale allowlist entry could later mask a real companion: keep it exact.
-    for (file, prefix, _) in NOT_COMPANION_IDS {
+    // Enterprise crate entries are verified whenever that crate's `src/` exists
+    // (skipped only in the stripped open-core mirror).
+    let root = workspace_root();
+    for (file, expected_tail, _) in NOT_COMPANION_IDS {
+        let krate = file.split('/').next().unwrap_or("");
+        if !root.join(krate).join("src").is_dir() {
+            continue;
+        }
         assert!(
-            allowlist_hits.contains(&(*file, *prefix)),
-            "NOT_COMPANION_IDS entry ({file}, {prefix}) matched nothing; remove it"
+            allowlist_hits.contains(&(*file, *expected_tail)),
+            "NOT_COMPANION_IDS entry ({file}, {expected_tail}) matched nothing; remove it"
         );
     }
 }
@@ -580,6 +601,53 @@ mod tests {
     let body = &code[code.find('{').unwrap() + 1..code.find('}').unwrap()];
     let names: Vec<&str> = body.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     assert_eq!(names, ["A", "B"]);
+}
+
+/// P2 #1 regression: `NOT_COMPANION_IDS` exemptions are exact on BOTH file path
+/// and tail (and `nanosiem-parsers` is scanned alongside core/enterprise).
+#[test]
+fn hunt_signals_allowlist_entry_is_narrowly_scoped() {
+    assert!(
+        SCANNED_CRATES.contains(&"nanosiem-behavior"),
+        "nanosiem-behavior must remain in SCANNED_CRATES"
+    );
+    assert!(
+        SCANNED_CRATES.contains(&"nanosiem-parsers"),
+        "nanosiem-parsers must remain in SCANNED_CRATES"
+    );
+    let is_allowed = |rel: &str, literal: &str| -> bool {
+        let Some((_, _, tail)) = derived_id_shape(literal) else {
+            return false;
+        };
+        NOT_COMPANION_IDS
+            .iter()
+            .any(|(file, expected_tail, _)| *file == rel && tail == *expected_tail)
+    };
+    assert!(is_allowed(
+        "nanosiem-enterprise/src/hunts_agent/signals.rs",
+        "{query_id}-{chunk_idx}"
+    ));
+    assert!(
+        !is_allowed(
+            "nanosiem-enterprise/src/hunts_agent/signals.rs",
+            "{query_id}-{chunk_idx}-extra"
+        ),
+        "allowlist must match exact tail, not arbitrary suffixes"
+    );
+    assert!(
+        !is_allowed(
+            "nanosiem-enterprise/src/hunts_agent/signals.rs",
+            "{query_id}-sneaky"
+        ),
+        "other derived query ids in signals.rs must still be caught"
+    );
+    assert!(
+        !is_allowed(
+            "nanosiem-parsers/src/parsers/service/mod.rs",
+            "{query_id}-{chunk_idx}"
+        ),
+        "other crates must not inherit the signals.rs exemption"
+    );
 }
 
 // ---------------------------------------------------------------------------

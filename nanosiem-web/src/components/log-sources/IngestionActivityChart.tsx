@@ -12,9 +12,10 @@
  */
 import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
-import { AlertTriangle, Rss } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
 import { formatUTCCompact, parseUTCTimestamp } from '@/lib/date-utils';
 import { INTERNAL_SERIES } from '@/lib/log-source-lanes';
 import { cn } from '@/lib/utils';
@@ -239,17 +240,15 @@ export function IngestionActivityChart({
   const xTicks = [0, 0.25, 0.5, 0.75, 1];
 
   return (
-    <div className="rounded-lg border border-border bg-card overflow-hidden">
-      <div className="flex items-center gap-2 px-4 py-2.5 border-b border-border">
-        <Rss className="w-3.5 h-3.5 text-muted-foreground" />
-        <div className="text-[11.5px] font-medium text-foreground whitespace-nowrap">Ingestion activity</div>
-        <span className="text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground whitespace-nowrap">
-          24h · stacked by source type
+    <section aria-label="Ingestion activity" className="min-w-0">
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 pb-2">
+        <h2 className="text-[12.5px] font-semibold text-foreground whitespace-nowrap">Ingestion activity</h2>
+        <span className="text-[11px] text-muted-foreground whitespace-nowrap">
+          Last 24h, stacked by source type
         </span>
-        <div className="flex-1" />
         {peakPerMin > 0 && (
           <div
-            className="text-[10.5px] font-mono text-muted-foreground tabular-nums whitespace-nowrap"
+            className="text-[11px] text-muted-foreground tabular-nums whitespace-nowrap"
             data-testid="ingest-chart-peak"
           >
             Peak ≈ <span className="text-foreground">{fmtRate(peakPerMin)}</span>{' '}
@@ -257,7 +256,7 @@ export function IngestionActivityChart({
           </div>
         )}
       </div>
-      <div className="p-2 min-w-0">
+      <div className="min-w-0">
         {loading && series.length === 0 ? (
           <div
             role="status"
@@ -267,16 +266,14 @@ export function IngestionActivityChart({
           >
             <div className="flex flex-1 items-end gap-1.5">
               {[38, 62, 50, 80, 68, 45, 74, 58, 90, 64, 52, 70].map((pct, idx) => (
-                <div
+                <Skeleton
                   key={idx}
-                  className="flex-1 animate-pulse rounded-t-sm bg-muted/60"
+                  className="flex-1 rounded-b-none rounded-t-sm"
                   style={{ height: `${pct}%` }}
                 />
               ))}
             </div>
-            <div className="flex justify-between font-mono text-[10px] text-muted-foreground/60">
-              <span>Loading 24h ingestion activity…</span>
-            </div>
+            <div className="text-[11px] text-muted-foreground">Loading 24h ingestion activity…</div>
           </div>
         ) : error && series.length === 0 ? (
           <div
@@ -288,7 +285,7 @@ export function IngestionActivityChart({
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
               Couldn&apos;t load ingestion activity.
             </div>
-            <div className="font-mono text-[10.5px] text-muted-foreground max-w-md truncate">
+            <div className="font-mono text-[10.5px] text-muted-foreground max-w-full truncate">
               {error instanceof Error ? error.message : String(error)}
             </div>
             {onRetry && (
@@ -436,7 +433,7 @@ export function IngestionActivityChart({
                   key={s.id}
                   type="button"
                   aria-pressed={!isHidden}
-                  title={`${isHidden ? 'Show' : 'Hide'} ${s.label}${s.title ? ` · ${s.title}` : ''}`}
+                  title={`${isHidden ? 'Show' : 'Hide'} ${s.label}${s.title ? ` (${s.title})` : ''}`}
                   data-testid={`ingest-chart-legend-${s.id}`}
                   onClick={() => toggle(s.id)}
                   className={cn(
@@ -457,7 +454,7 @@ export function IngestionActivityChart({
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
 }
 

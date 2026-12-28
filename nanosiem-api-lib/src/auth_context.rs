@@ -137,6 +137,46 @@ impl AuthContext {
         nanosiem_core::auth::explicit_tenant_from_roles(&self.claims.roles)
     }
 
+    /// Resolve the authoritative effective tenant ID for this request (R4-01),
+    /// shared across `/api/baselines/*` and Case Entity Graph baseline enrichment
+    /// to match `middleware/auth.rs` (`with_gdpr_tenant`) in exact precedence:
+    ///
+    /// 1. Request-local GDPR/enclave tenant (`current_gdpr_tenant()` — pinned
+    ///    unconditionally to `enclave_id` on Hosted MSSP Enclaves, overriding
+    ///    any conflicting `tenant:<id>` role claim).
+    /// 2. Explicit `tenant:<id>` role claim (`self.explicit_tenant_id()`).
+    /// 3. Deployment default tenant (`resolve_default_gdpr_tenant_id()`, which
+    ///    honors `NANO_ENCLAVE_ID` / `NANO_TENANT_ID` / `"default"`).
+    ///
+    /// Always trimmed and ASCII-lowercased.
+    pub fn effective_tenant_id(&self) -> String {
+        Self::resolve_effective_tenant_id_with(
+            nanosiem_core::search::external_executor::current_gdpr_tenant(),
+            self.explicit_tenant_id(),
+            nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id,
+        )
+    }
+
+    /// Deterministic lookup-driven variant of [`Self::effective_tenant_id`] for unit tests.
+    pub fn resolve_effective_tenant_id_with<F>(
+        request_tenant: Option<String>,
+        explicit_claim: Option<String>,
+        default_tenant: F,
+    ) -> String
+    where
+        F: FnOnce() -> String,
+    {
+        request_tenant
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                explicit_claim
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| default_tenant().trim().to_ascii_lowercase())
+    }
+
     /// NAN-1801: compose the caller's EFFECTIVE per-source ROW-FILTER deny set
     /// — the per-source RBAC deny set (NAN-1799, `denied_sources`) unioned with
     /// the `audit` source unless the caller holds `audit:view`. This is the same
@@ -844,5 +884,50 @@ mod tests {
         });
         assert!(desktop_agent_auth.is_agent_credential());
         assert!(desktop_agent_auth.effective_viewer_scope().deny_set().contains("audit"));
+    }
+
+    #[tokio::test]
+    async fn effective_tenant_id_enforces_enclave_pinning_over_claims_and_deployment_default() {
+        let mut claimed_auth = jwt_auth(vec!["cases:view".to_string()]);
+        claimed_auth.claims.roles = vec!["analyst".to_string(), "tenant:Beta-Corp".to_string()];
+
+        // 1. Active MSSP enclave pinning (`with_gdpr_tenant`) MUST override conflicting role claim.
+        let pinned = nanosiem_core::search::external_executor::with_gdpr_tenant(
+            "Enclave-Alpha",
+            async { claimed_auth.effective_tenant_id() },
+        )
+        .await;
+        assert_eq!(pinned, "enclave-alpha");
+
+        // 2. When unpinned, explicit `tenant:<id>` claim takes precedence over deployment default.
+        assert_eq!(
+            AuthContext::resolve_effective_tenant_id_with(
+                None,
+                claimed_auth.explicit_tenant_id(),
+                || "deploy-default".to_string(),
+            ),
+            "beta-corp"
+        );
+
+        // 3. Whitespace-only request tenant falls through cleanly to explicit claim.
+        assert_eq!(
+            AuthContext::resolve_effective_tenant_id_with(
+                Some("   ".to_string()),
+                claimed_auth.explicit_tenant_id(),
+                || "deploy-default".to_string(),
+            ),
+            "beta-corp"
+        );
+
+        // 4. When neither request-local tenant nor explicit claim is present, use deployment config.
+        let plain_auth = jwt_auth(vec!["cases:view".to_string()]);
+        assert_eq!(
+            AuthContext::resolve_effective_tenant_id_with(
+                None,
+                plain_auth.explicit_tenant_id(),
+                || "Acme-Prod".to_string(),
+            ),
+            "acme-prod"
+        );
     }
 }

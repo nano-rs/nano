@@ -1387,6 +1387,34 @@ impl WebhookService {
             .await)
     }
 
+    /// Deliver a payload to a channel explicitly chosen by an operator (e.g.
+    /// per-source health alert rules, NAN-6187).
+    ///
+    /// Unlike broadcast [`Self::deliver_persisted`], this does not require the
+    /// channel's global `event_types` filter to include the stream because the
+    /// operator explicitly bound this channel to the source rule. Still enforces
+    /// `webhook.enabled`, SSRF pinning, auth circuit breaker, HMAC signing /
+    /// provider formatting (Slack, Teams, PagerDuty), retries, and delivery logs.
+    pub async fn deliver_to_channel(
+        &self,
+        webhook_id: Uuid,
+        payload: &WebhookPayload,
+        delivery_event_type: &str,
+    ) -> Result<WebhookTestResult, String> {
+        let webhook = self
+            .repo
+            .get(webhook_id)
+            .await
+            .map_err(|e| format!("Webhook not found: {e}"))?;
+        if !webhook.enabled {
+            return Err("notification channel is disabled".to_string());
+        }
+        let _permit = self.semaphore.acquire().await;
+        Ok(self
+            .deliver(&webhook, payload, None, delivery_event_type)
+            .await)
+    }
+
     /// Deliver one extension event to ONE pre-selected channel and wait for
     /// the result (the durable path: the caller owns its outbox and retry
     /// state). The link is resolved here, the payload is the same bounded

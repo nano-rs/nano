@@ -5800,8 +5800,9 @@ fn split_top_level_pipes(input: &str) -> Vec<String> {
                 continue;
             }
             '/' => {
-                let prev = cur.trim_end().chars().last();
-                if matches!(prev, Some('=' | '~'))
+                let trimmed = cur.trim_end();
+                if (matches!(trimmed.chars().last(), Some('=' | '~'))
+                    || trimmed.ends_with("<>"))
                     && looks_like_regex_literal_at_bytes(input, i)
                 {
                     in_regex = true;
@@ -14139,6 +14140,7 @@ mod tests {
             custom_privileged: None,
             definition_id: None,
             definition_version: None,
+            subject_display: None,
         }
         .to_ocsf_record(1, 2);
         let secret_dev = DeviationRecord {
@@ -14170,6 +14172,7 @@ mod tests {
             custom_privileged: None,
             definition_id: None,
             definition_version: None,
+            subject_display: None,
         }
         .to_ocsf_record(1, 3);
 

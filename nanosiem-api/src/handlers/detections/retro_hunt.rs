@@ -425,11 +425,11 @@ async fn create_nano_retro_hunt_rule(
             .await
             .map_err(|e| ApiError::DatabaseError(e.to_string()))?;
 
-        let next_run = nanosiem_core::detection::scheduler::calculate_next_run_phased(
+        let next_run = nanosiem_rules::detection::scheduler::calculate_next_run_phased(
             &cron,
             chrono::Utc::now(),
             rule.id,
-            nanosiem_core::detection::scheduler::configured_phase_cap_secs(),
+            nanosiem_rules::detection::scheduler::configured_phase_cap_secs(),
         );
         rule_repo
             .update_next_run_at(rule.id, Some(next_run))

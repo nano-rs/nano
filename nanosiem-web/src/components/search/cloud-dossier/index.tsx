@@ -55,6 +55,10 @@ export function CloudPrincipalDossier({
   // Intentionally NOT wired to `onAddToQuery` — the outer query stays at
   // `| cloud principal=X`, while these filters scope the dossier view only.
   type FacetKey = 'services' | 'regions' | 'accounts' | 'resource_types' | 'change_types';
+  const [selectedProvider, setSelectedProvider] = useState<string | null>(provider ?? null);
+  useEffect(() => {
+    setSelectedProvider(provider ?? null);
+  }, [provider]);
   const [filters, setFilters] = useState<Record<FacetKey, string[]>>({
     services: [],
     regions: [],
@@ -68,7 +72,7 @@ export function CloudPrincipalDossier({
     return {
       principal,
       account: account ?? null,
-      provider: provider ?? null,
+      provider: selectedProvider ?? null,
       services: filters.services,
       regions: filters.regions,
       accounts: filters.accounts,
@@ -76,7 +80,7 @@ export function CloudPrincipalDossier({
       change_types: filters.change_types,
       time_range: timeRange,
     };
-  }, [principal, account, provider, timeRange, filters]);
+  }, [principal, account, selectedProvider, timeRange, filters]);
 
   // Primary dossier fetch (NAN-1595). Owned locally (rather than via the
   // useCloudDossier hook) so we can capture the server cache status via
@@ -151,7 +155,7 @@ export function CloudPrincipalDossier({
     void fetchDossier(true);
   }, [fetchDossier]);
 
-  const providerLabel = dossier?.facets.provider[0]?.name ?? provider ?? 'aws';
+  const providerLabel = selectedProvider ?? dossier?.facets.provider[0]?.name ?? provider ?? 'aws';
   const eventsTotal = dossier?.error_rate.events_total ?? 0;
   const accountId = dossier?.identity.account ?? account ?? null;
 
@@ -165,6 +169,10 @@ export function CloudPrincipalDossier({
   });
 
   const handleFacetClick = (dim: string, value: string) => {
+    if (dim === 'provider') {
+      setSelectedProvider((prev) => (prev === value ? null : value));
+      return;
+    }
     const key = facetDimToFilterKey(dim);
     if (!key) return;
     setFilters((prev) => {
@@ -224,11 +232,16 @@ export function CloudPrincipalDossier({
     }
   };
 
-  const clearFilter = (key: FacetKey, value: string) => {
+  const clearFilter = (key: FacetKey | 'provider', value: string) => {
+    if (key === 'provider') {
+      setSelectedProvider(null);
+      return;
+    }
     setFilters((prev) => ({ ...prev, [key]: prev[key].filter((v) => v !== value) }));
   };
 
   const clearAllFilters = () => {
+    setSelectedProvider(null);
     setFilters({
       services: [],
       regions: [],
@@ -238,7 +251,10 @@ export function CloudPrincipalDossier({
     });
   };
 
-  const activeFilters: Array<{ key: FacetKey; value: string; label: string }> = [];
+  const activeFilters: Array<{ key: FacetKey | 'provider'; value: string; label: string }> = [];
+  if (selectedProvider) {
+    activeFilters.push({ key: 'provider', value: selectedProvider, label: 'provider' });
+  }
   for (const [key, values] of Object.entries(filters) as [FacetKey, string[]][]) {
     for (const value of values) {
       activeFilters.push({ key, value, label: filterKeyToLabel(key) });
@@ -316,7 +332,7 @@ export function CloudPrincipalDossier({
                 facets={dossier.facets}
                 eventsTotal={eventsTotal}
                 onFacetClick={handleFacetClick}
-                activeFilters={filters}
+                activeFilters={{ ...filters, provider: selectedProvider }}
               />
 
               <div className="grid grid-cols-[1.15fr_1fr] gap-3">
@@ -394,8 +410,6 @@ function facetDimToFilterKey(
     case 'change_type':
       return 'change_types';
     default:
-      // `provider` scope belongs in the `| cloud provider=X` command arg, not
-      // a dossier-local filter. Click falls through to a no-op for now.
       return null;
   }
 }

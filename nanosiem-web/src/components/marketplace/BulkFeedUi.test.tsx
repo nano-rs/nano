@@ -72,6 +72,22 @@ import { IntegrationCard } from './IntegrationCard';
 import { InstallDialog } from './InstallDialog';
 import { MarketplaceDrawer } from './MarketplaceDrawer';
 
+// jsdom lacks scrollIntoView, which Radix Select calls on open.
+Element.prototype.scrollIntoView ??= () => {};
+
+/** Opens the shared (Radix) connection picker. */
+async function openConnections(trigger: HTMLElement) {
+  fireEvent.keyDown(trigger, { key: 'Enter' });
+  await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('true'));
+}
+
+async function pickConnection(trigger: HTMLElement, option: RegExp) {
+  await openConnections(trigger);
+  const item = await screen.findByRole('option', { name: option });
+  fireEvent.keyDown(item, { key: 'Enter' });
+  await waitFor(() => expect(trigger.textContent).toMatch(option));
+}
+
 function makeBulkFeedEntry(overrides: Partial<MarketplaceCatalogEntry> = {}): MarketplaceCatalogEntry {
   return {
     id: 'cat_spur_1',
@@ -202,9 +218,8 @@ describe('Marketplace BulkFeed UI & Spur packs', () => {
     expect(installBtn.disabled).toBe(true);
 
     // Selecting a saved vault credential satisfies required auth for bulk_feed
-    const connSelect = (await screen.findByTestId('bulk-feed-install-connection-select')) as HTMLSelectElement;
-    await waitFor(() => expect(connSelect.innerHTML).toContain('Spur Production API Token'));
-    fireEvent.change(connSelect, { target: { value: 'cred_spur_vault' } });
+    const connSelect = await screen.findByTestId('bulk-feed-install-connection-select');
+    await pickConnection(connSelect, /Spur Production API Token/);
     expect(installBtn.disabled).toBe(false);
 
     // P2-27: Toggle MUST default OFF even when spec declares replaces_slot: ip_geo
@@ -237,9 +252,8 @@ describe('Marketplace BulkFeed UI & Spur packs', () => {
       </MemoryRouter>,
     );
 
-    const connSelect = (await screen.findByTestId('bulk-feed-install-connection-select')) as HTMLSelectElement;
-    await waitFor(() => expect(connSelect.innerHTML).toContain('Spur Production API Token'));
-    fireEvent.change(connSelect, { target: { value: 'cred_spur_vault' } });
+    const connSelect = await screen.findByTestId('bulk-feed-install-connection-select');
+    await pickConnection(connSelect, /Spur Production API Token/);
 
     const toggle = screen.getByTestId('bulk-feed-replaces-slot-toggle');
     expect(toggle.getAttribute('aria-checked')).toBe('false');
@@ -351,8 +365,8 @@ describe('Marketplace BulkFeed UI & Spur packs', () => {
     expect(screen.getByTestId('drawer-record-count').textContent).toBe('42,500');
     expect(screen.getByTestId('drawer-last-sync')).toBeTruthy();
 
-    const connSelect = (await screen.findByTestId('bulk-feed-config-connection-select')) as HTMLSelectElement;
-    await waitFor(() => expect(connSelect.value).toBe('cred_spur_vault'));
+    const connSelect = await screen.findByTestId('bulk-feed-config-connection-select');
+    await waitFor(() => expect(connSelect.textContent).toContain('Spur Production API Token'));
 
     const toggle = screen.getByTestId('bulk-feed-config-replaces-slot-toggle');
     expect(toggle.getAttribute('aria-checked')).toBe('false');
@@ -368,7 +382,7 @@ describe('Marketplace BulkFeed UI & Spur packs', () => {
     expect(screen.queryByRole('button', { name: /Save bulk feed settings/i })).toBeNull();
 
     // Switching connection back to "None" saves directly (no ip_geo ConfirmDialog) with clear_connection_id: true
-    fireEvent.change(connSelect, { target: { value: '' } });
+    await pickConnection(connSelect, /None/);
     fireEvent.click(screen.getByRole('button', { name: /Save bulk feed settings/i }));
 
     await waitFor(() => expect(mocks.configureEnrichment).toHaveBeenCalledTimes(1));

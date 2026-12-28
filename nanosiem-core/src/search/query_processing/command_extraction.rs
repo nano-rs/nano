@@ -5,7 +5,7 @@
 //! This module provides functions to extract and analyze commands from parsed query ASTs.
 
 use crate::query::{
-    AggFunc, BinaryOperator, Command, Comparator, EvalExpression, InputLookupFormat,
+    Command, Comparator, InputLookupFormat,
     PrevalenceCondition, PrevalenceTimeWindow as AstTimeWindow, Query, SearchExpr, UrlTemplate,
     Value,
 };
@@ -30,9 +30,9 @@ pub fn extract_base_query(query: &str) -> &str {
                 // Check if this is a regex delimiter
                 // A regex starts with = or != followed by /
                 if !in_regex {
-                    // Look back to see if preceded by = or !=
+                    // Look back to see if preceded by =, !=, or <>
                     let before = query[..i].trim_end();
-                    if before.ends_with('=') || before.ends_with("!=") {
+                    if before.ends_with('=') || before.ends_with("!=") || before.ends_with("<>") {
                         in_regex = true;
                     }
                 } else {
@@ -301,416 +301,10 @@ pub fn check_prevalence_pushdown_eligible(query: &Query) -> Result<(), String> {
     Ok(())
 }
 
-/// Describes why a query poses an OOM risk, enabling specific error messages.
-#[derive(Debug, Clone, PartialEq)]
-pub enum OomRisk {
-    /// eventstats/streamstats without filters
-    UnboundedWindowFunction,
-    /// dedup without filters — materializes full dataset to deduplicate
-    UnboundedDedup,
-    /// reverse without a preceding head/tail — loads entire result set
-    UnboundedReverse,
-    /// transaction without filters — holds all events in memory
-    UnboundedTransaction,
-    /// anomaly without filters — scores every row in the window (NAN-1648)
-    UnboundedAnomaly,
-    /// values()/list() aggregation without filters — collects unbounded arrays
-    UnboundedCollectAggregation,
-    /// GROUP BY on a high-cardinality string field without filters
-    HighCardinalityGroupBy { field: String },
-    /// enrich-only prevalence without filters whose pushdown sorts the newest
-    /// 1M full-width rows (no result window to push, no projection) (NAN-5660)
-    UnboundedPrevalenceScan,
-}
-
-impl OomRisk {
-    /// Human-readable error message for this risk.
-    pub fn message(&self) -> String {
-        match self {
-            OomRisk::UnboundedWindowFunction => {
-                "eventstats/streamstats requires search filters to avoid unbounded memory usage. \
-                 Add a source_type filter or other search terms before the command."
-                    .to_string()
-            }
-            OomRisk::UnboundedDedup => "dedup on an unfiltered search can exhaust memory (OOM). \
-                 Add a source_type filter, search terms, or a | head before | dedup."
-                .to_string(),
-            OomRisk::UnboundedReverse => {
-                "reverse on an unfiltered search loads the entire result set into memory. \
-                 Add a | head or search filters before | reverse."
-                    .to_string()
-            }
-            OomRisk::UnboundedTransaction => {
-                "transaction on an unfiltered search can exhaust memory (OOM). \
-                 Add a source_type filter or other search terms before | transaction."
-                    .to_string()
-            }
-            OomRisk::UnboundedAnomaly => {
-                "anomaly on an unfiltered search scores every event in the time range. \
-                 Add a source_type filter or other search terms before | anomaly."
-                    .to_string()
-            }
-            OomRisk::UnboundedCollectAggregation => {
-                "values()/list() on an unfiltered search collects unbounded data per group. \
-                 Add search filters or use dc() (distinct count) instead."
-                    .to_string()
-            }
-            OomRisk::UnboundedPrevalenceScan => {
-                "prevalence on an unfiltered search that cannot stop at the page (a where, sort or \
-                 dedup after it, or a sort before it) buffers the newest events at full width and \
-                 can exhaust memory (OOM). Add a source_type filter, search terms, or a | head \
-                 before | prevalence, or end the search with | table <fields>."
-                    .to_string()
-            }
-            OomRisk::HighCardinalityGroupBy { field } => {
-                format!(
-                    "stats ... by {field} on an unfiltered search groups by a high-cardinality field, \
-                     causing unbounded memory usage. Add search filters or group by a lower-cardinality field."
-                )
-            }
-        }
-    }
-}
-
-/// Known high-cardinality fields that are essentially unique per row.
-/// GROUP BY on these without filters causes unbounded memory.
-const HIGH_CARDINALITY_FIELDS: &[&str] = &[
-    "message",
-    "command_line",
-    "parent_command_line",
-    "id",
-    "process",
-    "url",
-    "file_path",
-    "raw",
-];
-
-/// Detect OOM risks in a query. Returns the first risk found, or None if safe.
-///
-/// This is the STRUCTURAL candidate check (no data volume). Search does not
-/// refuse on it directly any more (NAN-5635): `oom_admission` classifies each
-/// site as spillable (ClickHouse spills or caps it, admitted) or cost-gated
-/// (admitted when a row estimate over the time window fits the install's
-/// memory budget). Callers that cannot estimate keep using it as a refusal.
-pub fn detect_oom_risk(query: &Query) -> Option<OomRisk> {
-    oom_risk_sites(query).into_iter().next().map(|site| site.risk)
-}
-
-/// One structural OOM candidate: the risk, the command that raised it, the
-/// (sub)query whose search stage feeds that command, and the command's index
-/// in that (sub)query's pipeline (NAN-5635).
-#[derive(Debug, Clone)]
-pub struct OomRiskSite<'a> {
-    pub risk: OomRisk,
-    pub command: &'a Command,
-    /// The pipeline the command belongs to: the top-level query or an
-    /// append/join/IN subsearch.
-    pub scope: &'a Query,
-    /// Index of `command` in `scope`'s commands, in pipeline order.
-    pub command_index: usize,
-    /// The scope is (inside) a subsearch that reads another dataset than the
-    /// request (`[dataset=… search …]`).
-    pub foreign_dataset: bool,
-}
-
-/// NAN-5660: the structural candidate for the prevalence pushdown's newest-1M
-/// scan: the query's first `prevalence` on an unfiltered search with no
-/// `head`/`tail`/`sample` before it (the same precondition as the other
-/// sites). Not part of [`oom_risk_sites`]: only the pushdown materializes
-/// that scan, and whether it does depends on the plan the search service
-/// picks (`prevalence_scan`), so the service admits it there.
-pub fn prevalence_scan_site(query: &Query) -> Option<OomRiskSite<'_>> {
-    let mut commands = Vec::new();
-    collect_commands_in_order(query, &mut commands);
-    let index = commands
-        .iter()
-        .position(|cmd| matches!(cmd, Command::Prevalence { .. }))?;
-    let has_limit_before = commands[..index].iter().any(|cmd| {
-        matches!(cmd, Command::Head { .. } | Command::Tail { .. } | Command::Sample { .. })
-    });
-    if search_has_meaningful_filter(query) || has_limit_before {
-        return None;
-    }
-    Some(OomRiskSite {
-        risk: OomRisk::UnboundedPrevalenceScan,
-        command: commands[index],
-        scope: query,
-        command_index: index,
-        foreign_dataset: false,
-    })
-}
-
-/// Every structural OOM candidate in the query, in the order
-/// [`detect_oom_risk`] reports them (the first one is its answer).
-pub fn oom_risk_sites(query: &Query) -> Vec<OomRiskSite<'_>> {
-    let mut out = Vec::new();
-    collect_oom_risk_sites(query, false, &mut out);
-    out
-}
-
-fn collect_oom_risk_sites<'a>(
-    query: &'a Query,
-    foreign_dataset: bool,
-    out: &mut Vec<OomRiskSite<'a>>,
-) {
-    let mut commands = Vec::new();
-    collect_commands_in_order(query, &mut commands);
-
-    let has_filter = search_has_meaningful_filter(query);
-
-    // Check if there's a row-bounding limit preceding a given command index.
-    // `sample N` emits `ORDER BY … LIMIT N` just like head/tail, so it bounds
-    // the downstream row set identically (NAN-1648).
-    let has_limit_before = |target_idx: usize| -> bool {
-        commands[..target_idx].iter().any(|cmd| {
-            matches!(
-                cmd,
-                Command::Head { .. } | Command::Tail { .. } | Command::Sample { .. }
-            )
-        })
-    };
-    let mut push = |risk: OomRisk, command: &'a Command, command_index: usize| {
-        out.push(OomRiskSite {
-            risk,
-            command,
-            scope: query,
-            command_index,
-            foreign_dataset,
-        });
-    };
-
-    for (i, &cmd) in commands.iter().enumerate() {
-        match cmd {
-            // 1. eventstats/streamstats without filters (existing NAN-224 guardrail)
-            Command::EventStats { .. } | Command::StreamStats { .. } => {
-                if !has_filter && !has_limit_before(i) {
-                    push(OomRisk::UnboundedWindowFunction, cmd, i);
-                }
-            }
-            // 2. dedup without filters — materializes full dataset
-            Command::Dedup { .. } => {
-                if !has_filter && !has_limit_before(i) {
-                    push(OomRisk::UnboundedDedup, cmd, i);
-                }
-            }
-            // 3. reverse without filters or preceding limit
-            Command::Reverse => {
-                if !has_filter && !has_limit_before(i) {
-                    push(OomRisk::UnboundedReverse, cmd, i);
-                }
-            }
-            // 4. transaction without filters
-            Command::Transaction { .. } => {
-                if !has_filter && !has_limit_before(i) {
-                    push(OomRisk::UnboundedTransaction, cmd, i);
-                }
-            }
-            // 5. anomaly without filters — scores every row in the window; the
-            //    same filters-required rule as eventstats (NAN-1648: this arm was
-            //    missing, so `* | anomaly …` ran unbounded while eventstats/dedup
-            //    were rejected; pre-NAN-1642 emissions also buffered whole
-            //    partitions and OOMed). Aggregation-first anomaly
-            //    (`… | stats count by user | anomaly count`) is a first-class
-            //    mode operating on already-collapsed groups, not raw rows —
-            //    a preceding aggregation bounds it, so it stays allowed.
-            Command::Anomaly { .. } => {
-                let has_agg_before = commands[..i].iter().any(|c| {
-                    matches!(
-                        c,
-                        Command::Stats { .. } | Command::Chart { .. } | Command::Timechart { .. }
-                    )
-                });
-                if !has_filter && !has_limit_before(i) && !has_agg_before {
-                    push(OomRisk::UnboundedAnomaly, cmd, i);
-                }
-            }
-            // 6. stats with values()/list() or high-cardinality GROUP BY without filters
-            Command::Stats {
-                aggregations,
-                group_by,
-            }
-            | Command::Chart {
-                aggregations,
-                group_by,
-            } => {
-                if !has_filter && !has_limit_before(i) {
-                    let has_collect = aggregations
-                        .iter()
-                        .any(|agg| matches!(agg.func, AggFunc::Values | AggFunc::List));
-                    let high_cardinality = group_by.iter().flatten().find(|field| {
-                        let lower = field.to_lowercase();
-                        HIGH_CARDINALITY_FIELDS.iter().any(|&hc| hc == lower)
-                    });
-                    if has_collect {
-                        push(OomRisk::UnboundedCollectAggregation, cmd, i);
-                    } else if let Some(field) = high_cardinality {
-                        push(
-                            OomRisk::HighCardinalityGroupBy {
-                                field: field.clone(),
-                            },
-                            cmd,
-                            i,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Executable nested pipelines get their own SCOPED pass (NAN-1649):
-    // append/join subsearches generate full command chains as CTEs, so an
-    // unfiltered dedup/eventstats/anomaly inside one runs for real — and the
-    // parent's filters/limits/aggregations bound only the parent's rows, never
-    // the subsearch's, so nothing from this scope may exempt it (the recursion
-    // re-derives has_filter from the SUBSEARCH's own search stage).
-    // NAN-5620: `field IN [search … | <stages> | return f]` now runs its whole
-    // pipeline too, so its stages get the same scoped pass.
-    for &cmd in &commands {
-        match cmd {
-            Command::Append { subsearch, .. } => {
-                collect_oom_risk_sites(subsearch, foreign_dataset, out)
-            }
-            Command::Join {
-                subsearch,
-                subsearch_dataset,
-                ..
-            } => collect_oom_risk_sites(
-                subsearch,
-                foreign_dataset || subsearch_dataset.is_some(),
-                out,
-            ),
-            _ => {}
-        }
-    }
-    let mut in_subsearches = Vec::new();
-    collect_in_subsearches_of_query(query, &mut in_subsearches);
-    for (subsearch, own_dataset) in in_subsearches {
-        collect_oom_risk_sites(subsearch, foreign_dataset || own_dataset, out);
-    }
-}
-
-/// Every `field IN [ … ]` subsearch in the query's search stage and its
-/// `where` conditions (NAN-5620).
-fn collect_in_subsearches_of_query<'a>(query: &'a Query, out: &mut Vec<(&'a Query, bool)>) {
-    fn walk<'a>(expr: &'a SearchExpr, out: &mut Vec<(&'a Query, bool)>) {
-        match expr {
-            SearchExpr::InSubsearch {
-                subsearch,
-                subsearch_dataset,
-                ..
-            } => out.push((subsearch, subsearch_dataset.is_some())),
-            SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
-                walk(l, out);
-                walk(r, out);
-            }
-            SearchExpr::Not(e) | SearchExpr::Group(e) => walk(e, out),
-            _ => {}
-        }
-    }
-    match query {
-        Query::Search(expr) => walk(expr, out),
-        Query::Piped { source, command } => {
-            collect_in_subsearches_of_query(source, out);
-            match command {
-                Command::Where { condition } => walk(condition, out),
-                Command::Transaction { startswith, endswith, .. } => {
-                    startswith.iter().chain(endswith.iter()).for_each(|e| walk(e, out))
-                }
-                Command::Sequence { conditions, .. } => conditions.iter().for_each(|e| walk(e, out)),
-                Command::Funnel { steps, .. } => steps.iter().for_each(|(_, e)| walk(e, out)),
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Check if the query's search expression has meaningful filters
-/// (field filters, keywords other than *, etc.)
-fn search_has_meaningful_filter(query: &Query) -> bool {
-    match query {
-        Query::Search(expr) => search_expr_has_filter(expr),
-        Query::Piped { source, .. } => search_has_meaningful_filter(source),
-    }
-}
-
-fn search_expr_has_filter(expr: &SearchExpr) -> bool {
-    match expr {
-        SearchExpr::Keyword(kw) => kw != "*",
-        SearchExpr::FieldFilter { op, .. } => {
-            // Negation operators (!=, NOT LIKE, etc.) don't meaningfully narrow the dataset —
-            // e.g., source_type!="audit" still scans essentially everything.
-            // Only positive/equality filters count as meaningful.
-            !matches!(
-                op,
-                Comparator::Ne
-                    | Comparator::NotRegex
-                    | Comparator::NotLike
-                    | Comparator::NotContains
-                    | Comparator::NotStartsWith
-                    | Comparator::NotEndsWith
-            )
-        }
-        // An intersection is narrowed when either side is narrowed. A union is
-        // narrowed only when both sides are: `* OR x` still matches every row.
-        SearchExpr::And(left, right) => {
-            search_expr_has_filter(left) || search_expr_has_filter(right)
-        }
-        SearchExpr::Or(left, right) => {
-            search_expr_has_filter(left) && search_expr_has_filter(right)
-        }
-        // Negating a selective predicate can produce its broad complement, so
-        // it is not evidence that an OOM-sensitive command is bounded.
-        SearchExpr::Not(_) => false,
-        SearchExpr::Group(inner) => search_expr_has_filter(inner),
-        SearchExpr::BooleanFunction { .. } => true,
-        SearchExpr::EvalPredicate(expression) => eval_predicate_has_filter(expression),
-        _ => false,
-    }
-}
-
-/// Admit only the arithmetic predicate family whose narrowing intent is
-/// structurally clear: a range comparison between the difference of two
-/// distinct fields and a finite numeric bound.
-///
-/// This guard is a hard rejection protecting memory-sensitive commands. An
-/// unknown or merely plausible expression must therefore fail closed. In
-/// particular, accepting every comparison would let identities such as
-/// `(bytes_in - bytes_in) = 0` claim to narrow an otherwise unfiltered search.
-fn eval_predicate_has_filter(expression: &EvalExpression) -> bool {
-    let EvalExpression::BinaryOp { left, op, right } = expression else {
-        return false;
-    };
-    if !matches!(
-        op,
-        BinaryOperator::Gt | BinaryOperator::Lt | BinaryOperator::Gte | BinaryOperator::Lte
-    ) {
-        return false;
-    }
-
-    (distinct_field_difference(left) && finite_numeric_literal(right))
-        || (finite_numeric_literal(left) && distinct_field_difference(right))
-}
-
-fn distinct_field_difference(expression: &EvalExpression) -> bool {
-    matches!(
-        expression,
-        EvalExpression::BinaryOp {
-            left,
-            op: BinaryOperator::Sub,
-            right,
-        } if matches!(
-            (&**left, &**right),
-            (EvalExpression::Field(left), EvalExpression::Field(right))
-                if crate::query::normalize_field_name(left)
-                    != crate::query::normalize_field_name(right)
-        )
-    )
-}
-
-fn finite_numeric_literal(expression: &EvalExpression) -> bool {
-    matches!(expression, EvalExpression::Literal(Value::Number(value)) if value.is_finite())
-}
+pub use nanosiem_query::query_helpers::oom::{
+    detect_oom_risk, oom_risk_sites, prevalence_scan_site, query_has_per_row_filters, OomRisk,
+    OomRiskSite,
+};
 
 /// Check if the query contains any aggregation commands (stats, timechart, top, rare, streamstats)
 /// These queries need all data to produce correct results, so limits should not be applied.
@@ -729,51 +323,6 @@ pub fn query_has_aggregation(query: &Query) -> bool {
                 | Command::Anomaly { .. }
         )
     })
-}
-
-/// NAN-1635 (finding 2.3): does the query's WHERE carry per-row filters beyond
-/// the time bounds and the injected `source_type != "<internal>"` exclusion?
-///
-/// Drives the count companion's conditional bound: a filtered count can stop
-/// scanning at `max_limit + 1` matches (Saturn: 9.5x fewer rows read on a broad
-/// keyword), but a filter-free count is served from part metadata and the
-/// bounded row-reading form measured 12.8x MORE expensive — so the bound must
-/// only apply when this returns true. Row-reducing pipe commands (`where`,
-/// `dedup`, `sample`) count as filters too.
-///
-/// Conservative by construction: anything not recognized as the match-all
-/// baseline is treated as filtered. Misclassification is a perf tradeoff, never
-/// a correctness one — both count forms clamp to the same reported total.
-pub fn query_has_per_row_filters(query: &Query) -> bool {
-    fn is_match_all_baseline(expr: &SearchExpr) -> bool {
-        match expr {
-            SearchExpr::Keyword(kw) => kw == "*",
-            SearchExpr::Group(inner) => is_match_all_baseline(inner),
-            // The audit-gate wrap injected by `enforce_source_type_exclusion`:
-            // `(<expr>) AND source_type != "audit"`. source_type leads the sort
-            // key, so the exclusion prunes at the granule level and the count
-            // stays metadata-served — it is part of the filter-free baseline.
-            SearchExpr::And(left, right) => {
-                is_match_all_baseline(left) && is_match_all_baseline(right)
-            }
-            SearchExpr::FieldFilter {
-                field,
-                op: Comparator::Ne,
-                ..
-            } => field == "source_type" || field == "sourcetype",
-            _ => false,
-        }
-    }
-    match query {
-        Query::Search(expr) => !is_match_all_baseline(expr),
-        Query::Piped { source, command } => {
-            query_has_per_row_filters(source)
-                || matches!(
-                    command,
-                    Command::Where { .. } | Command::Dedup { .. } | Command::Sample { .. }
-                )
-        }
-    }
 }
 
 /// Check if post-prevalence commands are safe for JOIN-based prevalence optimization.
@@ -1036,15 +585,7 @@ pub fn extract_tree_command(query: &Query) -> Option<TreeCommandInfo> {
 /// still requires matching `argMax` expressions in the SQL generator's local
 /// field table (for per-field casts like `toString(dest_port)`), but the name
 /// set is canonical here.
-pub const FUNNEL_DROPPER_FIELDS: &[&str] = &[
-    "process_name",
-    "src_host",
-    "dest_host",
-    "dest_ip",
-    "dest_port",
-    "user",
-    "action",
-];
+pub use nanosiem_query::query_helpers::FUNNEL_DROPPER_FIELDS;
 
 /// Information about a funnel command extracted from a query.
 ///
@@ -1690,6 +1231,10 @@ mod tests {
         assert_eq!(
             extract_base_query("message=\"hello | world\" | head 10"),
             "message=\"hello | world\""
+        );
+        assert_eq!(
+            extract_base_query(r#""actor.user.name" <> /bob|charlie/ | stats count"#),
+            r#""actor.user.name" <> /bob|charlie/"#
         );
     }
 

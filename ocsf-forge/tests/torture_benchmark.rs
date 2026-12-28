@@ -407,6 +407,7 @@ fn load_corpus_feeds_from(
 fn format_label(fmt: &DetectedFormat) -> &'static str {
     match fmt {
         DetectedFormat::Json => "json",
+        DetectedFormat::NativeOcsf => "native_ocsf",
         DetectedFormat::Xml => "xml",
         DetectedFormat::ApacheCombined => "apache_combined",
         DetectedFormat::ApacheCommon => "apache_common",

@@ -652,6 +652,25 @@ pub fn ingest_deny(ingest_url: &str) -> EgressDeny {
     EgressDeny { hosts: host.into_iter().map(|h| h.trim_end_matches('.').to_ascii_lowercase()).collect(), cidrs: vec![] }
 }
 
+pub const EGRESS_DENY_CIDRS_ENV: &str = "CONNECTOR_EGRESS_DENY_CIDRS";
+pub const EGRESS_DENY_HOSTS_ENV: &str = "CONNECTOR_EGRESS_DENY_HOSTS";
+
+/// Load the operator's platform-wide egress deny list from
+/// `CONNECTOR_EGRESS_DENY_CIDRS` and `CONNECTOR_EGRESS_DENY_HOSTS` (same
+/// contract as `nano-connector-runner`). Fails closed (`Err`) on malformed values.
+pub fn platform_egress_deny_from_env() -> Result<EgressDeny, String> {
+    let read = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    platform_egress_deny(
+        read(EGRESS_DENY_CIDRS_ENV).as_deref(),
+        read(EGRESS_DENY_HOSTS_ENV).as_deref(),
+    )
+}
+
 /// The operator egress deny for a runner, from `CONNECTOR_EGRESS_DENY_CIDRS`
 /// and `CONNECTOR_EGRESS_DENY_HOSTS` (comma-separated). The broker already
 /// refuses private, loopback and link-local addresses; this adds the

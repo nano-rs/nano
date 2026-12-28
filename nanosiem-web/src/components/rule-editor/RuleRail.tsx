@@ -42,6 +42,7 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
+import { InputGroup } from '@/components/ui/input-group';
 import { cn } from '@/lib/utils';
 import { DEVIATIONS_ALERTING_DISABLED_REASON, isDeviationsRule } from '@/lib/detection-metadata';
 import type { DetectionRule } from '@/lib/api/types';
@@ -169,13 +170,13 @@ const RuleRow = React.forwardRef<
         {name}
       </span>
       {modeKey === 'unsaved' ? (
-        <span className="ml-auto shrink-0 text-[9.5px] font-mono uppercase tracking-[0.08em] text-[var(--warning)]">
-          unsaved
+        <span className="ml-auto shrink-0 text-[11px] text-[var(--warning)]">
+          Unsaved
         </span>
       ) : mode ? (
-        <span className={cn('ml-auto flex items-center gap-1 shrink-0 text-[9.5px] font-mono uppercase tracking-[0.08em]', mode.tone)}>
+        <span className={cn('ml-auto flex items-center gap-1 shrink-0 text-[11px]', mode.tone)}>
           <span className="w-1 h-1 rounded-full" style={{ background: mode.dotVar }} />
-          {modeKey}
+          <span className="capitalize">{modeKey}</span>
         </span>
       ) : null}
     </button>
@@ -314,7 +315,7 @@ function RuleRowWithContext({
         {actions.onDelete && !rule.archived && (
           <ContextMenuItem
             onClick={() => actions.onDelete?.(rule.id)}
-            className="text-[var(--destructive,_#F87171)] focus:text-[var(--destructive,_#F87171)]"
+            className="text-[var(--destructive)] focus:text-[var(--destructive)]"
           >
             <Trash2 className="w-3.5 h-3.5 mr-2" strokeWidth={1.75} />
             Delete
@@ -502,11 +503,11 @@ export function RuleRail({ rules, selectedId, draft, draftSelected, onSelect, on
       <div className="px-3 pt-3 pb-2 border-b border-border">
         {/* Active / Archived segmented control — matches the rule-editor
             mock: chunky outer container with subtle border, the active
-            segment is highlighted with a primary-tinted border + text.
+            segment is highlighted with a fill.
             Custom radio pair instead of shadcn Tabs so the active state's
             visual weight (border + color) lands on the segment itself
             rather than on a thin underline. */}
-        <div className="flex h-9 rounded-md border border-border bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] p-1 gap-1" role="tablist" aria-label="Rule list filter">
+        <div className="flex h-8 rounded-md border border-border bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] p-0.5 gap-0.5" role="tablist" aria-label="Rule list filter">
           {(['active', 'archived'] as const).map((key) => {
             const active = tab === key;
             const label = key === 'active' ? 'Active rules' : 'Archived';
@@ -518,9 +519,9 @@ export function RuleRail({ rules, selectedId, draft, draftSelected, onSelect, on
                 aria-selected={active}
                 onClick={() => setTab(key)}
                 className={cn(
-                  'flex-1 inline-flex items-center justify-center rounded-[5px] text-[11px] font-mono font-semibold uppercase tracking-[0.1em] transition-colors',
+                  'flex-1 inline-flex items-center justify-center rounded-[5px] text-[11px] font-medium transition-colors',
                   active
-                    ? 'bg-[color-mix(in_srgb,var(--primary)_18%,transparent)] text-[var(--primary)]'
+                    ? 'bg-muted text-foreground'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -540,22 +541,21 @@ export function RuleRail({ rules, selectedId, draft, draftSelected, onSelect, on
             New rule
           </Button>
         </div>
-        <div className="mt-2 relative">
-          <SearchIcon className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" strokeWidth={2} />
+        <InputGroup icon={SearchIcon} size="sm" className="mt-2">
           <Input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="filter rules…"
-            className="h-7 pl-7 pr-2 text-[11.5px] font-mono"
+            placeholder="Filter rules…"
+            className="h-7 pr-2 text-[11.5px]"
           />
-        </div>
+        </InputGroup>
       </div>
 
       <ScrollArea className="flex-1 min-h-0">
         <div className="px-2 py-2 space-y-0.5">
           {draft && (
             <div className="mb-1.5">
-              <div className="text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground px-1.5 pb-1">
+              <div className="text-[11px] text-muted-foreground px-1.5 pb-1">
                 Draft
               </div>
               <RuleRow
@@ -684,7 +684,7 @@ export function RuleRail({ rules, selectedId, draft, draftSelected, onSelect, on
                     className="ml-5 mt-1 mb-1 rounded-md border border-border bg-card px-2 py-2 space-y-1.5"
                   >
                     <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[9.5px] tracking-[0.12em] uppercase text-muted-foreground/70 flex-1">
+                      <span className="text-[11px] text-muted-foreground flex-1">
                         Icon for {folder.name}
                       </span>
                       <button
@@ -803,17 +803,17 @@ export function RuleRail({ rules, selectedId, draft, draftSelected, onSelect, on
           )}
 
           {folders.length > 0 && !loading && (
-            <div className="mt-3 px-2 text-[10px] font-mono text-muted-foreground/70 leading-relaxed">
+            <div className="mt-3 px-2 text-[11px] text-muted-foreground leading-relaxed">
               Drag rules between folders to re-organize.
             </div>
           )}
         </div>
       </ScrollArea>
 
-      <div className="border-t border-border px-3 py-2 flex items-center justify-between text-[10.5px] font-mono text-muted-foreground">
+      <div className="border-t border-border flex items-center px-3 py-2 text-[11px] tabular-nums text-muted-foreground">
         <span className="flex items-center gap-1.5">
           <Shield className="w-3 h-3" strokeWidth={1.75} />
-          {counts.total} rule{counts.total === 1 ? '' : 's'} · {counts.folders} folder{counts.folders === 1 ? '' : 's'}
+          {counts.total} rule{counts.total === 1 ? '' : 's'}, {counts.folders} folder{counts.folders === 1 ? '' : 's'}
         </span>
       </div>
 

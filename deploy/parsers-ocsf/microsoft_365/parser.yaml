@@ -94,14 +94,14 @@ parser_vrl: |
 
       # ---- acting principal ----
       actor_id = string(p.UserId) ?? ""
-      actor_user = { "name": downcase(actor_id) }
-      if actor_id == "" { actor_user = { "name": "unknown" } }
+      actor_id_lc = downcase(actor_id)
+      actor_user = if actor_id == "" { { "name": "unknown" } } else { { "name": actor_id_lc } }
       user_key = string(p.UserKey) ?? ""
-      if user_key != "" { actor_user = set!(actor_user, ["uid"], user_key) }
-      if match(actor_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
-          actor_user = set!(actor_user, ["email_addr"], downcase(actor_id))
-          apx = split(actor_id, "@")
-          if length(apx) == 2 { actor_user = set!(actor_user, ["domain"], downcase(string(apx[1]) ?? "")) }
+      if user_key != "" { actor_user.uid = user_key }
+      if actor_id != "" && contains(actor_id, "@") && match(actor_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
+          actor_user.email_addr = actor_id_lc
+          apx = split(actor_id_lc, "@")
+          if length(apx) == 2 { actor_user.domain = string(apx[1]) ?? "" }
       }
 
       # ---- Azure AD Target[] -> the subject of a directory change ----
@@ -112,9 +112,10 @@ parser_vrl: |
           tval = string(to_.ID) ?? ""
           if target_id == "" && tval != "" { target_id = tval }
       }
-      subject = { "name": downcase(target_id) }
-      if match(target_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
-          subject = set!(subject, ["email_addr"], downcase(target_id))
+      target_id_lc = downcase(target_id)
+      subject = { "name": target_id_lc }
+      if target_id != "" && contains(target_id, "@") && match(target_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
+          subject.email_addr = target_id_lc
       }
       have_subject = target_id != ""
 
@@ -143,26 +144,25 @@ parser_vrl: |
       # ---- workload dispatch ----
       is_message_trace = workload == "Exchange" && (operation == "MessageTrace" || exists(p.SenderAddress) || exists(p.MessageTraceId))
       is_aad = workload == "AzureActiveDirectory"
-      aad_auth = operation == "UserLoggedIn" || operation == "UserLoginFailed" || operation == "UserLoggedOut" || operation == "UserLoggedInFromNewDevice"
-      aad_usermgmt = starts_with(op_l, "add user") || starts_with(op_l, "delete user") || starts_with(op_l, "update user") ||
-                     starts_with(op_l, "reset user password") || starts_with(op_l, "change user password") ||
-                     starts_with(op_l, "set force change user password") ||
-                     starts_with(op_l, "disable strong authentication") || starts_with(op_l, "enable strong authentication") ||
-                     starts_with(op_l, "enable account") || starts_with(op_l, "disable account")
-      aad_groupmgmt = starts_with(op_l, "add group") || starts_with(op_l, "delete group") || starts_with(op_l, "update group") ||
-                      starts_with(op_l, "add member to group") || starts_with(op_l, "remove member from group")
 
       class_uid = 6003
       if is_message_trace {
           class_uid = 4009
       } else if workload == "SharePoint" || workload == "OneDrive" {
           class_uid = 6006
-      } else if is_aad && aad_auth {
-          class_uid = 3002
-      } else if is_aad && aad_usermgmt {
-          class_uid = 3007
-      } else if is_aad && aad_groupmgmt {
-          class_uid = 3006
+      } else if is_aad {
+          if operation == "UserLoggedIn" || operation == "UserLoginFailed" || operation == "UserLoggedOut" || operation == "UserLoggedInFromNewDevice" {
+              class_uid = 3002
+          } else if starts_with(op_l, "add user") || starts_with(op_l, "delete user") || starts_with(op_l, "update user") ||
+                    starts_with(op_l, "reset user password") || starts_with(op_l, "change user password") ||
+                    starts_with(op_l, "set force change user password") ||
+                    starts_with(op_l, "disable strong authentication") || starts_with(op_l, "enable strong authentication") ||
+                    starts_with(op_l, "enable account") || starts_with(op_l, "disable account") {
+              class_uid = 3007
+          } else if starts_with(op_l, "add group") || starts_with(op_l, "delete group") || starts_with(op_l, "update group") ||
+                    starts_with(op_l, "add member to group") || starts_with(op_l, "remove member from group") {
+              class_uid = 3006
+          }
       }
 
       ocsf = {}
@@ -184,14 +184,14 @@ parser_vrl: |
           sender = string(p.SenderAddress) ?? ""
           recipient = string(p.RecipientAddress) ?? ""
           email_obj = {}
-          if match(sender, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj = set!(email_obj, ["from"], downcase(sender)) }
-          if match(recipient, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj = set!(email_obj, ["to"], [downcase(recipient)]) }
+          if sender != "" && contains(sender, "@") && match(sender, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj.from = downcase(sender) }
+          if recipient != "" && contains(recipient, "@") && match(recipient, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj.to = [downcase(recipient)] }
           subj = string(p.Subject) ?? ""
-          if subj != "" { email_obj = set!(email_obj, ["subject"], subj) }
+          if subj != "" { email_obj.subject = subj }
           mid = string(p.MessageId) ?? ""
-          if mid != "" { email_obj = set!(email_obj, ["message_uid"], mid) }
+          if mid != "" { email_obj.message_uid = mid }
           size = to_int(p.Size) ?? 0
-          if size > 0 { email_obj = set!(email_obj, ["size"], size) }
+          if size > 0 { email_obj.size = size }
           # email requires at_least_one(from, to)
           if length(email_obj) == 0 { email_obj = { "from": "unknown@invalid.local" } }
 
@@ -225,31 +225,31 @@ parser_vrl: |
           activity_id = 99
           activity_name = "Other"
           if op_l == "fileuploaded" || op_l == "fileuploadedtoonedrive" { activity_id = 1; activity_name = "Upload" }
-          if op_l == "filedownloaded" || op_l == "filesyncdownloadedfull" { activity_id = 2; activity_name = "Download" }
-          if op_l == "filemodified" || op_l == "filecheckedin" { activity_id = 3; activity_name = "Update" }
-          if op_l == "filedeleted" || op_l == "filerecycled" || op_l == "filedeletedfirststagerecyclebin" { activity_id = 4; activity_name = "Delete" }
-          if op_l == "filerenamed" { activity_id = 5; activity_name = "Rename" }
-          if op_l == "filecopied" { activity_id = 6; activity_name = "Copy" }
-          if op_l == "filemoved" { activity_id = 7; activity_name = "Move" }
-          if op_l == "filerestored" { activity_id = 8; activity_name = "Restore" }
-          if op_l == "filepreviewed" { activity_id = 9; activity_name = "Preview" }
-          if op_l == "filecheckedout" { activity_id = 10; activity_name = "Lock" }
-          if op_l == "filecheckincancelled" { activity_id = 11; activity_name = "Unlock" }
-          if op_l == "sharinginvitationcreated" || op_l == "anonymouslinkcreated" || op_l == "companylinkcreated" || op_l == "addedtosecurelink" || op_l == "sharingset" { activity_id = 12; activity_name = "Share" }
-          if op_l == "sharingrevoked" || op_l == "anonymouslinkremoved" { activity_id = 13; activity_name = "Unshare" }
-          if op_l == "fileaccessed" || op_l == "fileaccessedextended" { activity_id = 14; activity_name = "Open" }
-          if op_l == "filesyncuploadedfull" || op_l == "filesyncdownloadedpartial" { activity_id = 15; activity_name = "Sync" }
+          else if op_l == "filedownloaded" || op_l == "filesyncdownloadedfull" { activity_id = 2; activity_name = "Download" }
+          else if op_l == "filemodified" || op_l == "filecheckedin" { activity_id = 3; activity_name = "Update" }
+          else if op_l == "filedeleted" || op_l == "filerecycled" || op_l == "filedeletedfirststagerecyclebin" { activity_id = 4; activity_name = "Delete" }
+          else if op_l == "filerenamed" { activity_id = 5; activity_name = "Rename" }
+          else if op_l == "filecopied" { activity_id = 6; activity_name = "Copy" }
+          else if op_l == "filemoved" { activity_id = 7; activity_name = "Move" }
+          else if op_l == "filerestored" { activity_id = 8; activity_name = "Restore" }
+          else if op_l == "filepreviewed" { activity_id = 9; activity_name = "Preview" }
+          else if op_l == "filecheckedout" { activity_id = 10; activity_name = "Lock" }
+          else if op_l == "filecheckincancelled" { activity_id = 11; activity_name = "Unlock" }
+          else if op_l == "sharinginvitationcreated" || op_l == "anonymouslinkcreated" || op_l == "companylinkcreated" || op_l == "addedtosecurelink" || op_l == "sharingset" { activity_id = 12; activity_name = "Share" }
+          else if op_l == "sharingrevoked" || op_l == "anonymouslinkremoved" { activity_id = 13; activity_name = "Unshare" }
+          else if op_l == "fileaccessed" || op_l == "fileaccessedextended" { activity_id = 14; activity_name = "Open" }
+          else if op_l == "filesyncuploadedfull" || op_l == "filesyncdownloadedpartial" { activity_id = 15; activity_name = "Sync" }
 
           fname = string(p.SourceFileName) ?? ""
           if fname == "" { fname = string(p.ObjectId) ?? "" }
           if fname == "" { fname = "unknown" }
           file_obj = { "name": fname, "type_id": 1 }
           fpath = string(p.ObjectId) ?? ""
-          if fpath != "" { file_obj = set!(file_obj, ["path"], fpath) }
+          if fpath != "" { file_obj.path = fpath }
           fext = string(p.SourceFileExtension) ?? ""
-          if fext != "" { file_obj = set!(file_obj, ["ext"], fext) }
+          if fext != "" { file_obj.ext = fext }
           item_type = downcase(string(p.ItemType) ?? "")
-          if item_type == "folder" { file_obj = set!(file_obj, ["type_id"], 2) }
+          if item_type == "folder" { file_obj.type_id = 2 }
 
           ocsf.class_uid = 6006
           ocsf.class_name = "File Hosting Activity"
@@ -324,7 +324,7 @@ parser_vrl: |
               tval = string(to_.ID) ?? ""
               ttype = to_int(to_.Type) ?? -1
               if tval != "" && tval != gname {
-                  if ttype == 5 || match(tval, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
+                  if ttype == 5 || (contains(tval, "@") && match(tval, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')) {
                       if member_id == "" { member_id = tval }
                   } else if tidx == 1 && fallback_member_id == "" {
                       fallback_member_id = tval
@@ -333,9 +333,10 @@ parser_vrl: |
           }
           if member_id == "" { member_id = fallback_member_id }
           if member_id != "" {
-              member_user = { "name": downcase(member_id) }
-              if match(member_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
-                  member_user = set!(member_user, ["email_addr"], downcase(member_id))
+              member_id_lc = downcase(member_id)
+              member_user = { "name": member_id_lc }
+              if contains(member_id, "@") && match(member_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
+                  member_user.email_addr = member_id_lc
               }
               ocsf.user = member_user
           }
@@ -369,8 +370,8 @@ parser_vrl: |
 
       # ---- source endpoint ----
       src_ep = {}
-      if src_ip != "" { src_ep = set!(src_ep, ["ip"], downcase(src_ip)) }
-      if src_port > 0 { src_ep = set!(src_ep, ["port"], src_port) }
+      if src_ip != "" { src_ep.ip = downcase(src_ip) }
+      if src_port > 0 { src_ep.port = src_port }
       if length(src_ep) == 0 { src_ep = { "hostname": "unknown" } }
       ocsf.src_endpoint = src_ep
 
@@ -414,11 +415,11 @@ parser_vrl: |
       user_type_raw = to_string(p.UserType) ?? ""
       user_type = user_type_raw
       if user_type_raw == "0" { user_type = "Regular" }
-      if user_type_raw == "2" { user_type = "Admin" }
-      if user_type_raw == "3" { user_type = "DcAdmin" }
-      if user_type_raw == "4" { user_type = "System" }
-      if user_type_raw == "5" { user_type = "Application" }
-      if user_type_raw == "6" { user_type = "ServicePrincipal" }
+      else if user_type_raw == "2" { user_type = "Admin" }
+      else if user_type_raw == "3" { user_type = "DcAdmin" }
+      else if user_type_raw == "4" { user_type = "System" }
+      else if user_type_raw == "5" { user_type = "Application" }
+      else if user_type_raw == "6" { user_type = "ServicePrincipal" }
 
       cand = {
           "workload": workload,
@@ -448,18 +449,15 @@ parser_vrl: |
           "object_id": string(p.ObjectId) ?? "",
           "target_id": target_id
       }
-      unmapped = {}
-      for_each(cand) -> |k, v| {
-          if v != "" { unmapped = set!(unmapped, [k], v) }
-      }
+      unmapped = compact(cand, null: false, array: false, object: false, string: true)
       scl = to_int(p.SCL) ?? -100
-      if scl != -100 { unmapped = set!(unmapped, ["scl"], scl) }
-      if exists(p.ModifiedProperties) { unmapped = set!(unmapped, ["modified_properties"], encode_json(p.ModifiedProperties)) }
-      if exists(p.ExtendedProperties) { unmapped = set!(unmapped, ["extended_properties"], encode_json(p.ExtendedProperties)) }
-      if exists(p.PolicyDetails) { unmapped = set!(unmapped, ["policy_details"], encode_json(p.PolicyDetails)) }
-      if exists(p.SensitiveInfoDetections) { unmapped = set!(unmapped, ["sensitive_info"], encode_json(p.SensitiveInfoDetections)) }
-      if exists(p.ExchangeMetaData) { unmapped = set!(unmapped, ["exchange_metadata"], encode_json(p.ExchangeMetaData)) }
-      if exists(p.Folders) { unmapped = set!(unmapped, ["folders"], encode_json(p.Folders)) }
+      if scl != -100 { unmapped.scl = scl }
+      if exists(p.ModifiedProperties) { unmapped.modified_properties = encode_json(p.ModifiedProperties) }
+      if exists(p.ExtendedProperties) { unmapped.extended_properties = encode_json(p.ExtendedProperties) }
+      if exists(p.PolicyDetails) { unmapped.policy_details = encode_json(p.PolicyDetails) }
+      if exists(p.SensitiveInfoDetections) { unmapped.sensitive_info = encode_json(p.SensitiveInfoDetections) }
+      if exists(p.ExchangeMetaData) { unmapped.exchange_metadata = encode_json(p.ExchangeMetaData) }
+      if exists(p.Folders) { unmapped.folders = encode_json(p.Folders) }
       if length(unmapped) > 0 { ocsf.unmapped = unmapped }
 
       . = ocsf

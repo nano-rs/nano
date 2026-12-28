@@ -10,7 +10,7 @@ use crate::mitre::types::{
     MitreSyncState, MitreTactic, MitreTechnique, MitreTechniqueAlias, TacticCoverage,
     TechniqueCoverage, TelemetryReadinessSnapshot,
 };
-use crate::rule_repository::extract_source_types;
+use crate::npl_parser::extract_source_types;
 use sqlx::pool::PoolConnection;
 use sqlx::{Connection, PgConnection, PgPool, Postgres};
 use std::collections::{HashMap, HashSet};
@@ -626,6 +626,69 @@ impl MitreRepository {
         Ok(configured)
     }
 
+    /// [`Self::get_coverage`] without the per-technique detail: the same
+    /// tactic counts and summary for the same filters, and an empty
+    /// `techniques`. Counted in SQL, so it neither loads the technique catalog
+    /// nor parses rule queries (NAN-6182).
+    pub async fn get_coverage_summary(
+        &self,
+        severity_filter: Option<&[String]>,
+        mode_filter: Option<&[String]>,
+    ) -> Result<MitreCoverageResponse, sqlx::Error> {
+        let (rule_filter, bind_values) = coverage_rule_filter(severity_filter, mode_filter);
+        let mapped = format!(
+            "WITH mapped AS (
+                SELECT r.id AS rule_id, unnest(r.mitre_techniques) AS technique_id
+                FROM detection_rules r
+                WHERE {rule_filter}
+            ), technique AS (
+                SELECT t.id, t.id IN (SELECT technique_id FROM mapped) AS covered
+                FROM mitre_techniques t
+                WHERE t.deprecated = false
+            )"
+        );
+        let tactics_sql = format!(
+            "{mapped}
+            SELECT tactic.id, tactic.name, tactic.short_name,
+                   COUNT(DISTINCT technique.id)::int,
+                   COUNT(DISTINCT technique.id) FILTER (WHERE technique.covered)::int
+            FROM mitre_tactics tactic
+            LEFT JOIN mitre_technique_tactics tt ON tt.tactic_id = tactic.id
+            LEFT JOIN technique ON technique.id = tt.technique_id
+            GROUP BY tactic.id, tactic.name, tactic.short_name
+            ORDER BY tactic.id"
+        );
+        let totals_sql = format!(
+            "{mapped}
+            SELECT (SELECT COUNT(*) FROM technique)::int,
+                   (SELECT COUNT(*) FROM technique WHERE covered)::int,
+                   (SELECT COUNT(DISTINCT rule_id) FROM mapped)::int"
+        );
+        let mut tactics = sqlx::query_as::<_, (String, String, String, i32, i32)>(sqlx::AssertSqlSafe(tactics_sql.as_str()));
+        let mut totals = sqlx::query_as::<_, (i32, i32, i32)>(sqlx::AssertSqlSafe(totals_sql.as_str()));
+        for value in &bind_values {
+            tactics = tactics.bind(value);
+            totals = totals.bind(value);
+        }
+        let tactics = tactics.fetch_all(&self.pool).await?;
+        let (total_techniques, covered_techniques, total_rules_with_mitre) = totals.fetch_one(&self.pool).await?;
+
+        Ok(MitreCoverageResponse {
+            tactics: tactics
+                .into_iter()
+                .map(|(tactic_id, tactic_name, short_name, total_techniques, covered_techniques)| TacticCoverage {
+                    tactic_id,
+                    tactic_name,
+                    short_name,
+                    total_techniques,
+                    covered_techniques,
+                })
+                .collect(),
+            techniques: Vec::new(),
+            summary: coverage_summary(total_techniques, covered_techniques, total_rules_with_mitre),
+        })
+    }
+
     /// Get MITRE coverage data - techniques with their covering rules
     /// Optionally filter by severity and mode
     pub async fn get_coverage(
@@ -640,37 +703,7 @@ impl MitreRepository {
         // Get all techniques with their tactic associations
         let techniques = self.get_techniques().await?;
 
-        // Build the base rule filter query
-        let mut rule_conditions = vec!["r.archived = false".to_string()];
-        let mut bind_values: Vec<String> = vec![];
-
-        if let Some(severities) = severity_filter {
-            if !severities.is_empty() {
-                let placeholders: Vec<String> = severities
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format!("${}", i + 1))
-                    .collect();
-                rule_conditions.push(format!("r.severity IN ({})", placeholders.join(", ")));
-                bind_values.extend(severities.iter().cloned());
-            }
-        }
-
-        // Use explicit mode filter when provided, otherwise default to alerting/live
-        if let Some(modes) = mode_filter {
-            if !modes.is_empty() {
-                let start_idx = bind_values.len() + 1;
-                let placeholders: Vec<String> = modes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format!("${}", start_idx + i))
-                    .collect();
-                rule_conditions.push(format!("r.mode IN ({})", placeholders.join(", ")));
-                bind_values.extend(modes.iter().cloned());
-            }
-        } else {
-            rule_conditions.push("r.mode IN ('alerting', 'live')".to_string());
-        }
+        let (rule_filter, bind_values) = coverage_rule_filter(severity_filter, mode_filter);
 
         // Query detection rules with MITRE mappings.
         //
@@ -689,9 +722,8 @@ impl MitreRepository {
                 r.query,
                 unnest(r.mitre_techniques) as technique_id
             FROM detection_rules r
-            WHERE {} AND r.mitre_techniques IS NOT NULL AND array_length(r.mitre_techniques, 1) > 0
-            "#,
-            rule_conditions.join(" AND ")
+            WHERE {rule_filter} AND r.mitre_techniques IS NOT NULL AND array_length(r.mitre_techniques, 1) > 0
+            "#
         );
 
         // Execute dynamic query with bind parameters
@@ -781,19 +813,11 @@ impl MitreRepository {
         // Calculate overall summary
         let (total_techniques, covered_techniques) =
             count_coverage_units(technique_coverages.iter());
-        let coverage_percentage = if total_techniques > 0 {
-            (covered_techniques as f64 / total_techniques as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        let summary = CoverageSummary {
-            coverage_unit: CoverageUnit::Technique,
+        let summary = coverage_summary(
             total_techniques,
             covered_techniques,
-            coverage_percentage,
-            total_rules_with_mitre: unique_rules_with_mitre.len() as i32,
-        };
+            unique_rules_with_mitre.len() as i32,
+        );
 
         Ok(MitreCoverageResponse {
             tactics: tactic_coverages,
@@ -801,6 +825,64 @@ impl MitreRepository {
             summary,
         })
     }
+}
+
+fn coverage_summary(
+    total_techniques: i32,
+    covered_techniques: i32,
+    total_rules_with_mitre: i32,
+) -> CoverageSummary {
+    CoverageSummary {
+        coverage_unit: CoverageUnit::Technique,
+        total_techniques,
+        covered_techniques,
+        coverage_percentage: if total_techniques > 0 {
+            (covered_techniques as f64 / total_techniques as f64) * 100.0
+        } else {
+            0.0
+        },
+        total_rules_with_mitre,
+    }
+}
+
+/// The rules that count towards coverage: not archived, in the requested
+/// severities and modes (default: alerting and live). Returns the condition
+/// on `detection_rules r` and its bind values, numbered from `$1`.
+fn coverage_rule_filter(
+    severity_filter: Option<&[String]>,
+    mode_filter: Option<&[String]>,
+) -> (String, Vec<String>) {
+    let mut rule_conditions = vec!["r.archived = false".to_string()];
+    let mut bind_values: Vec<String> = vec![];
+
+    if let Some(severities) = severity_filter {
+        if !severities.is_empty() {
+            let placeholders: Vec<String> = severities
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("${}", i + 1))
+                .collect();
+            rule_conditions.push(format!("r.severity IN ({})", placeholders.join(", ")));
+            bind_values.extend(severities.iter().cloned());
+        }
+    }
+
+    // Use explicit mode filter when provided, otherwise default to alerting/live
+    if let Some(modes) = mode_filter {
+        if !modes.is_empty() {
+            let start_idx = bind_values.len() + 1;
+            let placeholders: Vec<String> = modes
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("${}", start_idx + i))
+                .collect();
+            rule_conditions.push(format!("r.mode IN ({})", placeholders.join(", ")));
+            bind_values.extend(modes.iter().cloned());
+        }
+    } else {
+        rule_conditions.push("r.mode IN ('alerting', 'live')".to_string());
+    }
+    (rule_conditions.join(" AND "), bind_values)
 }
 
 /// Count catalog techniques as independent coverage units. A parent does not
@@ -1454,6 +1536,10 @@ mod tests {
         assert_eq!(source.readiness, DataSourceReadiness::Unknown);
     }
 }
+
+#[cfg(test)]
+#[path = "coverage_summary_live_tests.rs"]
+mod coverage_summary_live_tests;
 
 #[cfg(test)]
 mod coverage_unit_tests {

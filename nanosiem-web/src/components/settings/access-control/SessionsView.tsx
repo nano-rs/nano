@@ -50,9 +50,9 @@ export function deviceFromUA(ua: string | undefined): string {
   else if (lower.includes('safari/') && !lower.includes('chrome')) browser = 'Safari';
   else if (lower.includes('firefox/')) browser = 'Firefox';
   else if (lower.includes('python') || lower.includes('curl') || lower.includes('go-http')) {
-    return `API · ${ua.split(/[\/ ]/)[0]}`;
+    return `API, ${ua.split(/[/ ]/)[0]}`;
   }
-  return browser ? `${os} · ${browser}` : os;
+  return browser ? `${os}, ${browser}` : os;
 }
 
 interface SessionRowMeta {
@@ -170,7 +170,7 @@ export function SessionsView() {
   return (
     <>
       <div className="flex-1 flex flex-col min-h-0">
-        <div className="shrink-0 px-5 pt-4 pb-2.5 flex items-center gap-2 flex-wrap">
+        <div className="shrink-0 px-6 pt-4 pb-2.5 flex items-center gap-2 flex-wrap">
           <div className="h-8 rounded-md border border-border bg-card flex items-center gap-2 px-2.5 w-[300px]">
             <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
             <input
@@ -180,7 +180,7 @@ export function SessionsView() {
               className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
             />
           </div>
-          <div className="text-[12.5px] text-muted-foreground ml-2">
+          <div className="text-[12px] text-muted-foreground ml-2">
             Revoking ends a session immediately.
           </div>
           <div className="flex-1" />
@@ -188,7 +188,7 @@ export function SessionsView() {
             <Button
               size="sm"
               variant="outline"
-              className="h-7 text-[11.5px] px-2.5 text-red-500 hover:text-red-500/90"
+              className="h-8 text-[12px] px-2.5 text-destructive hover:text-destructive/90"
               onClick={() => setRevokeAll(true)}
               disabled={rows.filter(r => !r.session.is_current).length === 0}
             >
@@ -197,7 +197,7 @@ export function SessionsView() {
           )}
         </div>
 
-        <div className="shrink-0 grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 px-3 py-1.5 border-y border-border bg-card/50 text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
+        <div className="shrink-0 grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 px-6 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
           <span>User / client</span>
           <span>Device</span>
           <span>IP</span>
@@ -227,8 +227,8 @@ export function SessionsView() {
                 data-testid="session-row"
                 data-session-id={session.id}
                 className={cn(
-                  'grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 items-center px-3 h-10 border-b border-border/60 transition-colors',
-                  session.is_current ? 'bg-primary/5' : 'hover:bg-foreground/[0.025]',
+                  'grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 items-center px-6 h-8 border-b border-border/60 transition-colors',
+                  session.is_current ? 'bg-muted/60' : 'hover:bg-card/50',
                 )}
               >
                 <div className="flex items-center gap-2 min-w-0">
@@ -241,11 +241,11 @@ export function SessionsView() {
                     {user?.name || user?.email || `user ${session.user_id.slice(0, 8)}`}
                   </span>
                   {session.is_current && (
-                    <span className="text-[9.5px] text-primary uppercase font-mono tracking-wider shrink-0">current</span>
+                    <span className="text-[11px] text-muted-foreground shrink-0">current</span>
                   )}
                 </div>
                 <div className="text-[11.5px] text-foreground/80 truncate">{deviceFromUA(session.user_agent)}</div>
-                <div className="font-mono text-[11px] text-muted-foreground truncate">{session.ip_address || '—'}</div>
+                <div className="font-mono text-[11px] text-muted-foreground truncate">{session.ip_address || '-'}</div>
                 <div className="font-mono text-[11px] text-muted-foreground">
                   {formatRelativeCompact(session.created_at)}
                 </div>
@@ -260,7 +260,7 @@ export function SessionsView() {
                       'text-[11px] text-right',
                       session.is_current
                         ? 'text-muted-foreground/40 cursor-not-allowed'
-                        : 'text-red-500 hover:underline',
+                        : 'text-destructive hover:underline',
                     )}
                   >
                     Revoke
@@ -273,12 +273,10 @@ export function SessionsView() {
           })}
         </div>
 
-        <div className="shrink-0 h-8 px-5 border-t border-border flex items-center font-mono text-[10.5px] text-muted-foreground tracking-wide">
+        <div className="shrink-0 h-8 px-6 border-t border-border flex items-center gap-4 text-[11px] tabular-nums text-muted-foreground">
           <span>{filtered.length} of {rows.length} sessions</span>
-          <span className="ml-auto">
-            {rows.filter(r => r.session.is_current).length} current ·{' '}
-            {rows.filter(r => !r.session.is_current).length} others
-          </span>
+          <span>{rows.filter(r => r.session.is_current).length} current</span>
+          <span>{rows.filter(r => !r.session.is_current).length} others</span>
         </div>
         {edition === 'enterprise' && getEnclaveSlug() !== null && (
           <MsspEnclaveSessionsSection canTerminate={canRevoke} />

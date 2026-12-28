@@ -4,7 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { Blocks, BookOpen, History, Stamp, Workflow } from 'lucide-react';
+import { Blocks, History, Stamp, Workflow } from 'lucide-react';
 import type { NavReadouts } from './use-nav-readouts';
 import {
   bucketHourly12,
@@ -37,6 +37,8 @@ const mock = vi.hoisted(() => ({
   resolvedTheme: 'catppuccin-mocha',
   setTheme: vi.fn(),
   isDemoUser: false,
+  pivtOpen: false,
+  pivtMode: 'hidden' as 'hidden' | 'docked' | 'floating',
 }));
 
 vi.mock('next-themes', () => ({
@@ -70,7 +72,14 @@ vi.mock('@/hooks/use-capabilities', () => ({
 }));
 vi.mock('@/enterprise/contexts/NotebookContext', () => ({ useNotebookOptional: () => null }));
 vi.mock('@/enterprise/hooks/use-pivt-state', () => ({
-  usePivtState: () => ({ mode: 'hidden', isOpen: false, toggle: vi.fn(), open: vi.fn(), close: vi.fn(), setMode: vi.fn() }),
+  usePivtState: () => ({
+    mode: mock.pivtMode,
+    open: mock.pivtOpen,
+    setOpen: vi.fn(),
+    toggle: vi.fn(),
+    close: vi.fn(),
+    setMode: vi.fn(),
+  }),
 }));
 vi.mock('@/enterprise/pages/Automation/automation-nav', () => ({
   AUTOMATION_SECTION_ICON: Workflow,
@@ -153,7 +162,6 @@ beforeEach(() => {
   mock.automationItems = [
     { name: 'Runs', href: '/automation/runs', icon: History },
     { name: 'Flows', href: '/automation/flows', icon: Workflow },
-    { name: 'Playbooks', href: '/playbooks', icon: BookOpen },
     { name: 'Approvals', href: '/automation/approvals', icon: Stamp },
     { name: 'Capabilities', href: '/automation/capabilities', icon: Blocks },
   ];
@@ -164,6 +172,8 @@ beforeEach(() => {
   mock.navReadoutCalls = [];
   mock.resolvedTheme = 'catppuccin-mocha';
   mock.setTheme.mockReset();
+  mock.pivtOpen = false;
+  mock.pivtMode = 'hidden';
   mock.isDemoUser = false;
 });
 
@@ -185,7 +195,7 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
 
     // Respond section items
     expect(within(nav).getByRole('link', { name: 'Alerts' })).toBeTruthy();
-    expect(within(nav).getByRole('button', { name: 'Cases' })).toBeTruthy();
+    expect(within(nav).getByRole('link', { name: 'Cases' })).toBeTruthy();
     expect(within(nav).getByRole('button', { name: 'Automation (beta)' })).toBeTruthy();
     expect(within(nav).getByRole('button', { name: 'Hunts (beta)' })).toBeTruthy();
     expect(within(nav).getByRole('link', { name: 'Notebooks' })).toBeTruthy();
@@ -203,24 +213,17 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     expect(within(nav).getByRole('link', { name: 'Settings' })).toBeTruthy();
 
     // Open each group one at a time and verify every real sub-header exists
-    fireEvent.click(within(nav).getByRole('button', { name: 'Cases' }));
-    expect(within(screen.getByTestId('nav-cases-items')).getAllByRole('link').map((l) => l.textContent)).toEqual([
-      'Investigate',
-      'Case search',
-    ]);
-
     fireEvent.click(within(nav).getByRole('button', { name: 'Automation (beta)' }));
-    // Single-open accordion closes Cases when Automation opens
-    expect(screen.queryByTestId('nav-cases-items')).toBeNull();
     expect(within(screen.getByTestId('nav-automation-items')).getAllByRole('link').map((l) => l.textContent)).toEqual([
       'Runs',
       'Flows',
-      'Playbooks',
       'Approvals',
       'Capabilities',
     ]);
 
     fireEvent.click(within(nav).getByRole('button', { name: 'Rules' }));
+    // Single-open accordion closes Automation when Rules opens
+    expect(screen.queryByTestId('nav-automation-items')).toBeNull();
     expect(within(screen.getByTestId('nav-rules-items')).getAllByRole('link').map((l) => l.textContent)).toEqual([
       'All Rules',
       'Rule Editor',
@@ -228,7 +231,7 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
       'Lookup Tables',
       'IOC Lists',
       'MITRE Coverage',
-      'AI Tuning',
+      'pivt Tuning',
       'Rule ideas',
     ]);
 
@@ -268,8 +271,8 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     expect(trace.className).toContain('is-visible');
     expect(trace.style.getPropertyValue('--trace-y')).toBe('98px');
 
-    // Hover index 6 (AI Tuning) -> 14 + 6 * 28 = 182px
-    const aiTuningLink = screen.getByRole('link', { name: /^AI Tuning/ });
+    // Hover index 6 (pivt Tuning) -> 14 + 6 * 28 = 182px
+    const aiTuningLink = screen.getByRole('link', { name: /^pivt Tuning/ });
     fireEvent.mouseEnter(aiTuningLink);
     expect(trace.style.getPropertyValue('--trace-y')).toBe('182px');
 
@@ -304,8 +307,8 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     mock.pendingApprovals = '3';
     renderShell('/rules/tuning');
 
-    // Open Rules group shows "5 to review" on AI Tuning and no parent sum
-    expect(screen.getByRole('link', { name: 'AI Tuning, 5 to review' })).toBeTruthy();
+    // Open Rules group shows "5 to review" on pivt Tuning and no parent sum
+    expect(screen.getByRole('link', { name: 'pivt Tuning, 5 to review' })).toBeTruthy();
     expect(screen.queryByTestId('nav-rules-warn-sum')).toBeNull();
     // MITRE coverage accessible chart label
     expect(screen.getByRole('img', { name: '2 of 3 tactics covered' })).toBeTruthy();
@@ -485,32 +488,30 @@ describe('use-nav-readouts pure helpers', () => {
     expect(settingsRailSrc).not.toMatch(/import\s+['"][^'"]*left-nav\.css['"]/);
   });
 
-  test.each(['/playbooks', '/playbooks/new', '/playbooks/repositories', '/automation/playbooks'])(
-    'route %s opens and highlights Automation → Playbooks instead of Cases',
+  test.each(['/automation/runs', '/automation/flows', '/automation/approvals', '/automation/capabilities'])(
+    'route %s opens and highlights Automation instead of Cases',
     (path) => {
       renderShell(path);
-      // Automation group is auto-opened and Playbooks link carries aria-current="page".
       const autoItems = screen.getByTestId('nav-automation-items');
-      const pbLink = within(autoItems).getByRole('link', { name: 'Playbooks' });
-      expect(pbLink.getAttribute('aria-current')).toBe('page');
-      // Cases group is closed and does not own Playbooks.
+      const active = within(autoItems).getAllByRole('link').find((l) => l.getAttribute('aria-current') === 'page');
+      expect(active).toBeTruthy();
       expect(screen.queryByTestId('nav-cases-items')).toBeNull();
     },
   );
 
-  test('collapsed Automation flyout uses isAutomationItemActive so /automation/playbooks lights Playbooks', () => {
+  test('collapsed Automation flyout lights Flows when on /automation/flows', () => {
     localStorage.setItem('nanosiem-sidebar-collapsed', 'true');
-    renderShell('/automation/playbooks');
+    renderShell('/automation/flows');
     const trigger = screen.getByTestId('nav-automation').firstElementChild as HTMLElement;
     fireEvent.mouseEnter(trigger);
-    const pbItem = screen.getByRole('menuitem', { name: 'Playbooks' });
-    expect(pbItem.getAttribute('aria-current')).toBe('page');
+    const flowsItem = screen.getByRole('menuitem', { name: 'Flows' });
+    expect(flowsItem.getAttribute('aria-current')).toBe('page');
   });
 
   test('passes automationNav.soarEnabled (not automationItems.length > 0) to useNavReadouts', () => {
-    mock.automationItems = [{ name: 'Playbooks', href: '/playbooks', icon: BookOpen }];
+    mock.automationItems = [{ name: 'Flows', href: '/automation/flows', icon: Workflow }];
     mock.soarEnabled = false;
-    renderShell('/playbooks');
+    renderShell('/automation/flows');
     expect(mock.navReadoutCalls.at(-1)?.automationEnabled).toBe(false);
   });
 
@@ -524,4 +525,40 @@ describe('use-nav-readouts pure helpers', () => {
       expect(baselinesLink.getAttribute('aria-current')).toBe('page');
     },
   );
+
+  test('auto-collapses sidebar when pivt opens and restores when pivt closes (nanosiem-smart-sidebar)', async () => {
+    localStorage.setItem('nanosiem-smart-sidebar', 'true');
+    const view = renderShell('/search');
+    expect(screen.getByRole('button', { name: /collapse navigation/i })).toBeTruthy();
+
+    mock.pivtOpen = true;
+    mock.pivtMode = 'docked';
+    view.rerender(
+      <MemoryRouter initialEntries={['/search']}>
+        <AppLayout>
+          <Routes>
+            <Route path="*" element={<LocationProbe />} />
+          </Routes>
+        </AppLayout>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /expand navigation/i })).toBeTruthy();
+    });
+
+    mock.pivtOpen = false;
+    mock.pivtMode = 'hidden';
+    view.rerender(
+      <MemoryRouter initialEntries={['/search']}>
+        <AppLayout>
+          <Routes>
+            <Route path="*" element={<LocationProbe />} />
+          </Routes>
+        </AppLayout>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /collapse navigation/i })).toBeTruthy();
+    });
+  });
 });

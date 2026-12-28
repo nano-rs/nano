@@ -60,7 +60,7 @@ const VALID_TABS = new Set<string>(TABS.map((t) => t.id));
 function TabFallback() {
   return (
     <div className="flex items-center justify-center py-16">
-      <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+      <LoadingIcon variant="stripes" className="w-5 h-5 text-muted-foreground" />
     </div>
   );
 }
@@ -199,7 +199,7 @@ export function ObservabilityConsole() {
           canViewAlerts ? (
             <AlertsTab {...tabProps} />
           ) : (
-            <div className="rounded-lg border border-border bg-card px-4 py-8 text-center text-[12.5px] text-fg-3">
+            <div className="py-8 text-center text-[12.5px] text-fg-3">
               You need <span className="font-mono text-fg-2">alerts:view</span> permission to view monitor alerts.
             </div>
           )
@@ -210,7 +210,7 @@ export function ObservabilityConsole() {
   }
 
   return (
-    <div className="px-4 py-3 w-full">
+    <div className="w-full px-6 pt-5 pb-6">
       {/* Page header: title + 1-line description + time range. Global TopBar owns the breadcrumb. */}
       <PageHeader
         className="mb-2.5"

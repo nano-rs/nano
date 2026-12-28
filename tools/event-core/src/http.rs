@@ -23,6 +23,8 @@ use bytes::Bytes;
 use chrono::DateTime;
 use reqwest::Client;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tokio::time::Duration as TokioDuration;
 use tracing::warn;
 
@@ -179,6 +181,14 @@ impl Transport {
             Transport::OtlpHttp { .. } => "otlp-http",
             Transport::OtlpClickHouse { .. } => "otlp-clickhouse",
         }
+    }
+
+    /// Whether this transport requires each HTTP POST to contain events of a
+    /// single `source_type` (`Transport::Vector` sends `X-Source-Type` per
+    /// request and binds ingest tokens per source). `Hec` and `Tenzir` carry
+    /// `source_type` in-band per record so mixed batches ship in a single POST.
+    pub fn requires_per_source_batching(&self) -> bool {
+        matches!(self, Transport::Vector { .. })
     }
 
     /// Fast pre-send wire-byte estimate for pacing the very first batch before
@@ -969,15 +979,276 @@ async fn send_ndjson_group_with_retry_bytes(
     .await
 }
 
+// ---------------------------------------------------------------------------
+// Per-source batch accumulator (prevents 16x HTTP POST fragmentation)
+// ---------------------------------------------------------------------------
+
+/// A homogeneous (or in-band mixed) batch popped from [`SourceBatcher`], ready
+/// to ship as a single HTTP POST.
+#[derive(Debug)]
+pub struct ReadyBatch<M = ()> {
+    /// Set to `Some(source_type)` when grouping per source (`Transport::Vector`),
+    /// or `None` when accumulating mixed-source batches (`Hec`/`Tenzir`).
+    pub source_type: Option<String>,
+    pub events: Vec<Event>,
+    /// Caller metadata attached to events inside this exact batch (e.g.
+    /// backfill needle `(slot, NeedleRecord)` pairs bound to the `aws_cloudtrail`
+    /// POST that carries those needles).
+    pub meta: Vec<M>,
+}
+
+struct AccumulatorBucket<M> {
+    events: Vec<Event>,
+    meta: Vec<M>,
+    created_at: Instant,
+    sim_utc_day: Option<i64>,
+}
+
+/// Accumulates events into full `batch_size` per-`source_type` HTTP batches so
+/// multi-source workloads (e.g. 16-source `--realistic-baselines` or
+/// `--payload-profile enterprise`) emit full `--batch-size` POSTs per source
+/// instead of fragmenting every mixed batch into 16 tiny 20–170 event POSTs.
+///
+/// For in-band transports (`Transport::Hec`, `Transport::Tenzir`), pass
+/// `group_by_source = false` (or use [`Self::for_transport`]) so mixed-source
+/// events ship together in single full-size HTTP POSTs.
+pub struct SourceBatcher<M = ()> {
+    batch_size: usize,
+    group_by_source: bool,
+    buckets: HashMap<String, AccumulatorBucket<M>>,
+    /// Deterministic insertion order for `drain_expired` / `drain_all`.
+    order: Vec<String>,
+    pending_events: usize,
+}
+
+impl<M> SourceBatcher<M> {
+    /// Create a batch accumulator targeting `batch_size` events per flushed batch.
+    pub fn new(batch_size: usize, group_by_source: bool) -> Self {
+        Self {
+            batch_size: batch_size.max(1),
+            group_by_source,
+            buckets: HashMap::new(),
+            order: Vec::new(),
+            pending_events: 0,
+        }
+    }
+
+    /// Create a batch accumulator configured automatically for `transport`:
+    /// groups per `source_type` on `Transport::Vector`, and keeps mixed batches
+    /// together on `Transport::Hec` / `Transport::Tenzir`.
+    pub fn for_transport(batch_size: usize, transport: &Transport) -> Self {
+        Self::new(batch_size, transport.requires_per_source_batching())
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    pub fn pending_events(&self) -> usize {
+        self.pending_events
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending_events == 0
+    }
+
+    /// Push one event (and optional associated metadata). Returns a full
+    /// `batch_size` [`ReadyBatch`] immediately when that source's bucket fills.
+    pub fn push(&mut self, event: Event, meta: Option<M>, now: Instant) -> Option<ReadyBatch<M>> {
+        let key = if self.group_by_source {
+            event.source_type.clone()
+        } else {
+            String::new()
+        };
+        self.push_inner(key, event, meta, None, now)
+    }
+
+    /// Push one event belonging to simulated UTC day `sim_utc_day` (used by
+    /// chronological backfill). Whenever any buffered bucket holds events from
+    /// a different simulated UTC day, **every** such bucket across all sources
+    /// is flushed first so low-weight sources never smear earlier UTC days into
+    /// later backfill segments and no HTTP POST crosses a UTC day boundary.
+    pub fn push_with_sim_day(
+        &mut self,
+        event: Event,
+        meta: Option<M>,
+        sim_utc_day: i64,
+        now: Instant,
+    ) -> Vec<ReadyBatch<M>> {
+        let key = if self.group_by_source {
+            event.source_type.clone()
+        } else {
+            String::new()
+        };
+        let mut flushed = self.drain_other_sim_days(sim_utc_day);
+        if let Some(batch) = self.push_inner(key, event, meta, Some(sim_utc_day), now) {
+            flushed.push(batch);
+        }
+        flushed
+    }
+
+    /// Flush every non-empty bucket whose `sim_utc_day` differs from
+    /// `current_sim_utc_day` (preserving deterministic insertion order).
+    pub fn drain_other_sim_days(&mut self, current_sim_utc_day: i64) -> Vec<ReadyBatch<M>> {
+        let stale_keys: Vec<String> = self
+            .order
+            .iter()
+            .filter(|k| {
+                self.buckets.get(*k).is_some_and(|b| {
+                    !b.events.is_empty()
+                        && b.sim_utc_day.is_some_and(|d| d != current_sim_utc_day)
+                })
+            })
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(stale_keys.len());
+        for key in stale_keys {
+            if let Some(batch) = self.take_bucket(&key) {
+                out.push(batch);
+            }
+        }
+        out
+    }
+
+    fn push_inner(
+        &mut self,
+        key: String,
+        event: Event,
+        meta: Option<M>,
+        sim_utc_day: Option<i64>,
+        now: Instant,
+    ) -> Option<ReadyBatch<M>> {
+        if !self.buckets.contains_key(&key) {
+            self.order.push(key.clone());
+            self.buckets.insert(
+                key.clone(),
+                AccumulatorBucket {
+                    events: Vec::with_capacity(self.batch_size),
+                    meta: Vec::new(),
+                    created_at: now,
+                    sim_utc_day,
+                },
+            );
+        }
+        let bucket = self
+            .buckets
+            .get_mut(&key)
+            .expect("bucket inserted above");
+        bucket.events.push(event);
+        if let Some(m) = meta {
+            bucket.meta.push(m);
+        }
+        self.pending_events += 1;
+        if bucket.events.len() >= self.batch_size {
+            self.take_bucket(&key)
+        } else {
+            None
+        }
+    }
+
+    /// Earliest wall-clock instant at which any currently buffered bucket will
+    /// reach `max_age` (or `None` when no events are buffered or addition overflows).
+    pub fn next_expiry(&self, max_age: Duration) -> Option<Instant> {
+        self.buckets
+            .values()
+            .filter(|b| !b.events.is_empty())
+            .filter_map(|b| b.created_at.checked_add(max_age))
+            .min()
+    }
+
+    /// Flush every non-empty bucket whose oldest buffered event has waited at
+    /// least `max_age`, preventing low-weight sources from stalling under low EPS.
+    pub fn drain_expired(&mut self, now: Instant, max_age: Duration) -> Vec<ReadyBatch<M>> {
+        let expired_keys: Vec<String> = self
+            .order
+            .iter()
+            .filter(|k| {
+                self.buckets
+                    .get(*k)
+                    .is_some_and(|b| !b.events.is_empty() && now.saturating_duration_since(b.created_at) >= max_age)
+            })
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(expired_keys.len());
+        for key in expired_keys {
+            if let Some(batch) = self.take_bucket(&key) {
+                out.push(batch);
+            }
+        }
+        out
+    }
+
+    /// Flush every remaining partial bucket cleanly (end-of-blast or shutdown).
+    pub fn drain_all(&mut self) -> Vec<ReadyBatch<M>> {
+        let keys = std::mem::take(&mut self.order);
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(bucket) = self.buckets.remove(&key) {
+                if !bucket.events.is_empty() {
+                    self.pending_events = self.pending_events.saturating_sub(bucket.events.len());
+                    out.push(ReadyBatch {
+                        source_type: if self.group_by_source { Some(key) } else { None },
+                        events: bucket.events,
+                        meta: bucket.meta,
+                    });
+                }
+            }
+        }
+        self.buckets.clear();
+        self.pending_events = 0;
+        out
+    }
+
+    fn take_bucket(&mut self, key: &str) -> Option<ReadyBatch<M>> {
+        let bucket = self.buckets.remove(key)?;
+        self.order.retain(|k| k != key);
+        self.pending_events = self.pending_events.saturating_sub(bucket.events.len());
+        if bucket.events.is_empty() {
+            return None;
+        }
+        Some(ReadyBatch {
+            source_type: if self.group_by_source {
+                Some(key.to_string())
+            } else {
+                None
+            },
+            events: bucket.events,
+            meta: bucket.meta,
+        })
+    }
+}
+
 async fn send_batch_vector_with_retry_bytes(
     client: &Client,
     transport: &Transport,
     events: &[Event],
     max_retries: u32,
 ) -> BatchSendOutcome {
+    let Some(first) = events.first() else {
+        return BatchSendOutcome {
+            wire_bytes_ok: 0,
+            wire_bytes_failed: 0,
+            result: Ok(()),
+        };
+    };
+    // Fast path: when events were pre-accumulated per `source_type` (the common
+    // path via `SourceBatcher`), skip HashMap regrouping and emit one single
+    // HTTP POST directly.
+    let first_source = first.source_type.as_str();
+    if events.iter().all(|e| e.source_type == first_source) {
+        let refs: Vec<&Event> = events.iter().collect();
+        return send_ndjson_group_with_retry_bytes(
+            client,
+            transport,
+            first_source,
+            &refs,
+            max_retries,
+        )
+        .await;
+    }
+
     let mut order: Vec<&str> = Vec::new();
-    let mut grouped: std::collections::HashMap<&str, Vec<&Event>> =
-        std::collections::HashMap::new();
+    let mut grouped: HashMap<&str, Vec<&Event>> = HashMap::new();
     for event in events {
         grouped
             .entry(event.source_type.as_str())
@@ -1622,6 +1893,189 @@ mod tests {
         assert_eq!(out_tz.wire_bytes_ok, expected_tenzir_bytes);
         assert_eq!(out_tz.wire_bytes_failed, 0);
         assert_eq!(tz_bodies.lock().unwrap()[0].len() as u64, expected_tenzir_bytes);
+    }
+
+    #[test]
+    fn source_batcher_emits_full_per_source_batches_and_drains_tails_cleanly() {
+        let sources = [
+            "cloudflare",
+            "windows_sysmon",
+            "crowdstrike_falcon",
+            "fortinet",
+            "aws_cloudtrail",
+            "windows_event",
+            "okta",
+            "azure_signin",
+            "kubernetes_audit",
+            "linux_sysmon",
+            "aws_vpc_flow",
+            "cisco_umbrella",
+            "github_audit",
+            "conduit_proxy",
+            "aws_s3_access",
+            "linux_auditd",
+        ];
+        let batch_size = 50;
+        let total_events = 1_627;
+        let mut batcher: SourceBatcher<usize> = SourceBatcher::new(batch_size, true);
+        let t0 = Instant::now();
+
+        let mut full_batches = Vec::new();
+        for i in 0..total_events {
+            let src = sources[i % sources.len()];
+            let ev = fake_event(src, &format!(r#"{{"seq":{i}}}"#), "2026-12-27T12:00:00Z");
+            if let Some(ready) = batcher.push(ev, Some(i), t0) {
+                full_batches.push(ready);
+            }
+        }
+
+        // Every intermediate flush must be exact `batch_size` and 100% homogeneous
+        assert!(!full_batches.is_empty());
+        for b in &full_batches {
+            assert_eq!(b.events.len(), batch_size);
+            assert_eq!(b.meta.len(), batch_size);
+            let src = b.source_type.as_deref().expect("grouped mode sets source_type");
+            assert!(b.events.iter().all(|e| e.source_type == src));
+        }
+
+        // Remaining partial tails drain cleanly with zero dropped events
+        let tails = batcher.drain_all();
+        assert!(batcher.is_empty());
+        assert_eq!(batcher.pending_events(), 0);
+        assert_eq!(tails.len(), sources.len());
+        for b in &tails {
+            assert!(b.events.len() < batch_size && !b.events.is_empty());
+            let src = b.source_type.as_deref().unwrap();
+            assert!(b.events.iter().all(|e| e.source_type == src));
+        }
+
+        let delivered: usize = full_batches
+            .iter()
+            .chain(tails.iter())
+            .map(|b| b.events.len())
+            .sum();
+        assert_eq!(delivered, total_events, "zero events may be dropped");
+    }
+
+    #[test]
+    fn source_batcher_drains_expired_low_rate_buckets_without_dropping() {
+        let mut batcher: SourceBatcher<()> = SourceBatcher::new(100, true);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(3);
+        let t2 = t0 + Duration::from_secs(6);
+
+        assert!(batcher.next_expiry(Duration::from_secs(5)).is_none());
+        assert!(batcher
+            .push(fake_event("okta", r#"{"a":1}"#, "2026-12-27T12:00:00Z"), None, t0)
+            .is_none());
+        assert!(batcher
+            .push(fake_event("fortinet", "k=v", "2026-12-27T12:00:03Z"), None, t1)
+            .is_none());
+        assert_eq!(
+            batcher.next_expiry(Duration::from_secs(5)),
+            Some(t0 + Duration::from_secs(5))
+        );
+
+        // At t2 = t0 + 6s with max_age = 5s: `okta` (age 6s) expires, `fortinet` (age 3s) stays buffered.
+        let expired = batcher.drain_expired(t2, Duration::from_secs(5));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].source_type.as_deref(), Some("okta"));
+        assert_eq!(expired[0].events.len(), 1);
+        assert_eq!(batcher.pending_events(), 1);
+        assert_eq!(
+            batcher.next_expiry(Duration::from_secs(5)),
+            Some(t1 + Duration::from_secs(5))
+        );
+
+        let rest = batcher.drain_all();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].source_type.as_deref(), Some("fortinet"));
+        assert!(batcher.is_empty());
+    }
+
+    #[test]
+    fn source_batcher_sim_day_flushes_at_utc_day_boundary_and_mixed_mode_groups_together() {
+        let mut day_batcher: SourceBatcher<u32> = SourceBatcher::new(100, true);
+        let t0 = Instant::now();
+        let day_a = 20_800;
+        let day_b = 20_801;
+
+        // Buffer two distinct sources on day_a, then push a THIRD source on day_b:
+        // ALL day_a buckets across every source must flush immediately so low-weight
+        // sources never bleed earlier UTC days into later segments.
+        assert!(day_batcher
+            .push_with_sim_day(
+                fake_event("aws_cloudtrail", r#"{"d":"a"}"#, "2026-12-10T23:59:59Z"),
+                Some(1),
+                day_a,
+                t0,
+            )
+            .is_empty());
+        assert!(day_batcher
+            .push_with_sim_day(
+                fake_event("okta", r#"{"d":"a"}"#, "2026-12-10T23:59:59Z"),
+                None,
+                day_a,
+                t0,
+            )
+            .is_empty());
+        let flushed = day_batcher.push_with_sim_day(
+            fake_event("fortinet", "d=b", "2026-12-11T00:00:00Z"),
+            Some(2),
+            day_b,
+            t0,
+        );
+        assert_eq!(flushed.len(), 2, "both day_a sources must flush on day_b transition");
+        assert_eq!(flushed[0].source_type.as_deref(), Some("aws_cloudtrail"));
+        assert_eq!(flushed[0].meta, vec![1]);
+        assert_eq!(flushed[1].source_type.as_deref(), Some("okta"));
+
+        // A catch-up needle from day_a arriving while day_b is buffered must flush
+        // day_b first, then itself flush when the next day_b event arrives — zero
+        // cross-day mixing in any single batch.
+        let flushed_b = day_batcher.push_with_sim_day(
+            fake_event("aws_cloudtrail", r#"{"needle":"catchup"}"#, "2026-12-10T00:00:00Z"),
+            Some(99),
+            day_a,
+            t0,
+        );
+        assert_eq!(flushed_b.len(), 1);
+        assert_eq!(flushed_b[0].source_type.as_deref(), Some("fortinet"));
+        assert_eq!(flushed_b[0].meta, vec![2]);
+
+        let flushed_catchup = day_batcher.push_with_sim_day(
+            fake_event("windows_sysmon", r#"{"d":"b2"}"#, "2026-12-11T00:00:01Z"),
+            None,
+            day_b,
+            t0,
+        );
+        assert_eq!(flushed_catchup.len(), 1);
+        assert_eq!(flushed_catchup[0].source_type.as_deref(), Some("aws_cloudtrail"));
+        assert_eq!(flushed_catchup[0].meta, vec![99]);
+
+        let rem = day_batcher.drain_all();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].source_type.as_deref(), Some("windows_sysmon"));
+
+        // In-band mode (HEC/Tenzir): mixed sources pack into a single full batch
+        let hec = Transport::new_hec("http://localhost:8088".into(), None);
+        let mut mixed: SourceBatcher<()> = SourceBatcher::for_transport(3, &hec);
+        assert!(mixed
+            .push(fake_event("okta", r#"{"a":1}"#, "2026-12-27T12:00:00Z"), None, t0)
+            .is_none());
+        assert!(mixed
+            .push(fake_event("fortinet", "k=v", "2026-12-27T12:00:00Z"), None, t0)
+            .is_none());
+        let ready = mixed
+            .push(
+                fake_event("crowdstrike_falcon", r#"{"c":3}"#, "2026-12-27T12:00:00Z"),
+                None,
+                t0,
+            )
+            .expect("3rd event fills mixed batch");
+        assert!(ready.source_type.is_none());
+        assert_eq!(ready.events.len(), 3);
+        assert!(mixed.is_empty());
     }
 }
 

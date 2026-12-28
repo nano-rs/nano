@@ -639,7 +639,12 @@ def restore_persona_ai(nano: Nano, snapshot: PersonaAiSnapshot | None) -> None:
         assert model == snapshot.model, "persona model was not restored"
         agents = expect(nano.api.get("/api/settings/agent-models"), 200)
         actual = {item["agent_id"]: item for item in agents}
-        assert actual == snapshot.agents, "persona agent bindings were not restored"
+        changed = {
+            agent: {k: (was.get(k), actual.get(agent, {}).get(k)) for k in was if was.get(k) != actual.get(agent, {}).get(k)}
+            for agent, was in snapshot.agents.items()
+            if was != actual.get(agent)
+        }
+        assert actual == snapshot.agents, f"persona agent bindings were not restored: {changed}"
         database = _database_ai_snapshot(snapshot.target_model_id)
         assert database == snapshot.database, "provider credential or master AI state was not restored"
 

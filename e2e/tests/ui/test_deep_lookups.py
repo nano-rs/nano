@@ -3,7 +3,7 @@
 tests/ui/test_lookups_ui.py covers delete-refused-while-used and Replace data.
 This walks the rest of the life of a table, as a throwaway persona:
 
-- create by CSV upload (Create > Upload a file > save table): the rows API
+- create by CSV upload (Create > Upload a file > Save table): the rows API
   returns exactly the CSV;
 - add a row in the grid: it persists (rows API); a cell edit is
   `test_lookup_cell_edit_updates_in_place`;
@@ -74,7 +74,7 @@ def test_lookup_upload_edit_search_and_rule(
             page.fill(uilib.field({"placeholder": "untitled_lookup_table"}, table))
             if page.count({"placeholder": "e.g. ip, user, hash"}):
                 page.fill(uilib.field({"placeholder": "e.g. ip, user, hash"}, "account"))
-            page.click({"role": "button", "name": "save table", "exact": True})
+            page.click({"role": "button", "name": "Save table", "exact": True})
             page.wait_text("Lookup table created", exact=False, timeout_ms=60_000)
             page.wait_url(rf"/rules/lookup-tables/{table}")
             rows = _rows(client, table)

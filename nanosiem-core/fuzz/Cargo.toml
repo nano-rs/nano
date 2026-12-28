@@ -21,6 +21,9 @@ tokio = { version = "1", features = ["rt"] }
 [dependencies.nanosiem-core]
 path = ".."
 
+[dependencies.nanosiem-parsers]
+path = "../../nanosiem-parsers"
+
 # nPL Parser Fuzzer - feeds random strings to parse_query()
 # Catches: panics, infinite loops, stack overflows in parser
 [[bin]]

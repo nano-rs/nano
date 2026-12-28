@@ -5,7 +5,7 @@
 //!
 //! All `From` impls that involve only `nanosiem-core` types live here.
 //! `From` impls for enterprise-tier error types
-//! (e.g. `nanosiem_enterprise::CaseServiceError`) live in `nanosiem-enterprise`
+//! (e.g. `nanosiem_enterprise::MelodError`) live in `nanosiem-enterprise`
 //! to satisfy the orphan rule — the enterprise crate references both
 //! `ApiError` (from this crate, on which it depends) and the enterprise error
 //! type, so the impl is legal there.
@@ -137,13 +137,10 @@ pub const DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS: u64 = 5;
 /// NAN-5877: the code for an AI feature called while AI is not set up.
 pub const AI_NOT_CONFIGURED: &str = "AI_NOT_CONFIGURED";
 
-/// Machine-readable 403 code returned when a hosted tenant in included-only AI mode
-/// attempts to use an AI feature outside Search query building and `nano/etch`.
-pub const BYO_AI_REQUIRED: &str = "byo_ai_required";
-
-/// User-facing 403 message returned for [`BYO_AI_REQUIRED`].
-pub const BYO_AI_REQUIRED_MESSAGE: &str =
-    "This AI feature requires your own AI provider key. Add a provider in Settings -> AI Providers. Included Nano AI covers Search query building and nano/etch.";
+/// Machine-readable 403 code and user-facing message returned when a hosted
+/// tenant in included-only AI mode attempts to use an AI feature outside Search
+/// query building and `nano/etch` (canonical constants in `nanosiem-core`).
+pub use nanosiem_core::ai_provider::{BYO_AI_REQUIRED, BYO_AI_REQUIRED_MESSAGE};
 
 impl ApiError {
     /// Retryable capacity backpressure 503 (see [`ApiError::Backpressure`]),
@@ -559,81 +556,81 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
-impl From<nanosiem_core::ParserServiceError> for ApiError {
-    fn from(err: nanosiem_core::ParserServiceError) -> Self {
+impl From<nanosiem_parsers::ParserServiceError> for ApiError {
+    fn from(err: nanosiem_parsers::ParserServiceError) -> Self {
         match &err {
-            nanosiem_core::ParserServiceError::RepositoryError(repo_err) => match repo_err {
-                nanosiem_core::parsers::ParserRepositoryError::NotFound(id) => {
+            nanosiem_parsers::ParserServiceError::RepositoryError(repo_err) => match repo_err {
+                nanosiem_parsers::parsers::ParserRepositoryError::NotFound(id) => {
                     ApiError::NotFound(format!("Parser not found: {}", id))
                 }
-                nanosiem_core::parsers::ParserRepositoryError::DuplicateName(name) => {
+                nanosiem_parsers::parsers::ParserRepositoryError::DuplicateName(name) => {
                     ApiError::ValidationError(format!("Parser name already exists: {}", name))
                 }
                 // NAN-2305: migration 283's unique index fired past the
                 // service-level check (concurrent write, or the ASCII/Unicode
                 // normalization gap). Same class as DuplicateName — the name
                 // is unusable, pick another — so the same 400.
-                nanosiem_core::parsers::ParserRepositoryError::GeneratedNameConflict(msg) => {
+                nanosiem_parsers::parsers::ParserRepositoryError::GeneratedNameConflict(msg) => {
                     ApiError::ValidationError(msg.clone())
                 }
-                nanosiem_core::parsers::ParserRepositoryError::DatabaseError(e) => {
+                nanosiem_parsers::parsers::ParserRepositoryError::DatabaseError(e) => {
                     tracing::error!(error = %e, "Parser repository database error");
                     ApiError::DatabaseError("A database error occurred".to_string())
                 }
             },
-            nanosiem_core::ParserServiceError::InvalidVrl(msg) => {
+            nanosiem_parsers::ParserServiceError::InvalidVrl(msg) => {
                 ApiError::ValidationError(format!("Invalid VRL code: {}", msg))
             }
-            nanosiem_core::ParserServiceError::InvalidSourceType(t) => {
+            nanosiem_parsers::ParserServiceError::InvalidSourceType(t) => {
                 ApiError::ValidationError(format!("Invalid source type: {}", t))
             }
             // NAN-2305: same class as `DuplicateName` above (the requested name
             // is unusable, pick another) so it gets the same 400 rather than
             // introducing a second status code for "rename and retry". The
             // message is already self-describing — no prefix.
-            nanosiem_core::ParserServiceError::NameCollision(msg) => {
+            nanosiem_parsers::ParserServiceError::NameCollision(msg) => {
                 ApiError::ValidationError(msg.clone())
             }
-            nanosiem_core::ParserServiceError::NotValidated => {
+            nanosiem_parsers::ParserServiceError::NotValidated => {
                 ApiError::ValidationError("Parser must be validated before enabling".to_string())
             }
-            nanosiem_core::ParserServiceError::VectorConfigError(e) => {
+            nanosiem_parsers::ParserServiceError::VectorConfigError(e) => {
                 ApiError::InternalError(format!("Vector config error: {}", e))
             }
-            nanosiem_core::ParserServiceError::VrlValidationFailed(msg) => {
+            nanosiem_parsers::ParserServiceError::VrlValidationFailed(msg) => {
                 ApiError::ValidationError(format!("VRL validation failed: {}", msg))
             }
             // NAN-5401: the save/deploy waited its full budget for a worker.
-            nanosiem_core::ParserServiceError::ValidationBusy(msg) => {
+            nanosiem_parsers::ParserServiceError::ValidationBusy(msg) => {
                 ApiError::ServiceUnavailable(msg.clone())
             }
-            nanosiem_core::ParserServiceError::VectorValidationFailed(msg) => {
+            nanosiem_parsers::ParserServiceError::VectorValidationFailed(msg) => {
                 ApiError::ValidationError(format!("Vector validation failed: {}", msg))
             }
-            nanosiem_core::ParserServiceError::DeploymentFailed(msg) => {
+            nanosiem_parsers::ParserServiceError::DeploymentFailed(msg) => {
                 ApiError::InternalError(format!("Deployment failed: {}", msg))
             }
-            nanosiem_core::ParserServiceError::ReloadFailed => {
+            nanosiem_parsers::ParserServiceError::ReloadFailed => {
                 ApiError::InternalError("Vector reload failed".to_string())
             }
-            nanosiem_core::ParserServiceError::RollbackFailed(msg) => {
+            nanosiem_parsers::ParserServiceError::RollbackFailed(msg) => {
                 ApiError::InternalError(format!("Rollback failed: {}", msg))
             }
         }
     }
 }
 
-impl From<nanosiem_core::LogSourceServiceError> for ApiError {
-    fn from(err: nanosiem_core::LogSourceServiceError) -> Self {
+impl From<nanosiem_parsers::LogSourceServiceError> for ApiError {
+    fn from(err: nanosiem_parsers::LogSourceServiceError) -> Self {
         match &err {
-            nanosiem_core::LogSourceServiceError::RepositoryError(repo_err) => match repo_err {
-                nanosiem_core::log_sources::LogSourceRepositoryError::NotFound(id) => {
+            nanosiem_parsers::LogSourceServiceError::RepositoryError(repo_err) => match repo_err {
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::NotFound(id) => {
                     ApiError::NotFound(format!("Log source not found: {}", id))
                 }
-                nanosiem_core::log_sources::LogSourceRepositoryError::DuplicateName(name) => {
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::DuplicateName(name) => {
                     ApiError::ValidationError(format!("Log source name already exists: {}", name))
                 }
-                nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(id) => {
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::StaleVersion(id) => {
                     ApiError::Conflict(format!(
                         "Log source {} was modified by another update. Please reload and try again.",
                         nanosiem_core::typeid::encode(
@@ -642,35 +639,35 @@ impl From<nanosiem_core::LogSourceServiceError> for ApiError {
                         )
                     ))
                 }
-                nanosiem_core::log_sources::LogSourceRepositoryError::DatabaseError(e) => {
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::DatabaseError(e) => {
                     tracing::error!(error = %e, "Log source repository database error");
                     ApiError::DatabaseError("A database error occurred".to_string())
                 }
-                nanosiem_core::log_sources::LogSourceRepositoryError::ClickHouseError(e) => {
+                nanosiem_parsers::log_sources::LogSourceRepositoryError::ClickHouseError(e) => {
                     tracing::error!(error = %e, "Log source repository storage error");
                     ApiError::DatabaseError("A storage error occurred".to_string())
                 }
             },
-            nanosiem_core::LogSourceServiceError::InvalidVrl(msg) => {
+            nanosiem_parsers::LogSourceServiceError::InvalidVrl(msg) => {
                 ApiError::ValidationError(format!("Invalid VRL code: {}", msg))
             }
             // NAN-5234: every parser-test worker is busy.
-            nanosiem_core::LogSourceServiceError::ParserTestBusy(msg) => {
+            nanosiem_parsers::LogSourceServiceError::ParserTestBusy(msg) => {
                 ApiError::TooManyRequests(msg.clone())
             }
             // NAN-5401: a save/publish/deploy waited its full budget for a
             // parser validation worker; retryable, never "invalid VRL".
-            nanosiem_core::LogSourceServiceError::ValidationBusy(msg) => {
+            nanosiem_parsers::LogSourceServiceError::ValidationBusy(msg) => {
                 ApiError::ServiceUnavailable(msg.clone())
             }
-            nanosiem_core::LogSourceServiceError::InvalidSourceType(t) => {
+            nanosiem_parsers::LogSourceServiceError::InvalidSourceType(t) => {
                 ApiError::ValidationError(format!("Invalid source type: {}", t))
             }
-            nanosiem_core::LogSourceServiceError::InvalidSourceConfig(msg) => {
+            nanosiem_parsers::LogSourceServiceError::InvalidSourceConfig(msg) => {
                 ApiError::ValidationError(format!("Invalid source config: {}", msg))
             }
             // NAN-5839: the message already names the value and the forms accepted.
-            nanosiem_core::LogSourceServiceError::InvalidTimezone(msg) => {
+            nanosiem_parsers::LogSourceServiceError::InvalidTimezone(msg) => {
                 ApiError::ValidationError(msg.clone())
             }
             // NAN-2158: a rejected `match_field` is an injection payload, not a
@@ -679,14 +676,14 @@ impl From<nanosiem_core::LogSourceServiceError> for ApiError {
             // NAN-2311: same class as the parser-side NameCollision — the
             // requested name is unusable, pick another. 400, not the 500 the
             // bare unique-violation used to produce.
-            nanosiem_core::LogSourceServiceError::NameCollision(msg) => {
+            nanosiem_parsers::LogSourceServiceError::NameCollision(msg) => {
                 ApiError::ValidationError(msg.clone())
             }
-            nanosiem_core::LogSourceServiceError::InvalidMatchField(msg) => {
+            nanosiem_parsers::LogSourceServiceError::InvalidMatchField(msg) => {
                 ApiError::ValidationError(format!("Invalid match_field: {}", msg))
             }
             // NAN-5789: a fetch source saved without its source configuration.
-            nanosiem_core::LogSourceServiceError::MissingSourceConfiguration { field, message } => {
+            nanosiem_parsers::LogSourceServiceError::MissingSourceConfiguration { field, message } => {
                 ApiError::BadRequestWithDetails {
                     code: "SOURCE_CONFIGURATION_REQUIRED",
                     message: message.clone(),
@@ -695,35 +692,35 @@ impl From<nanosiem_core::LogSourceServiceError> for ApiError {
                     }),
                 }
             }
-            nanosiem_core::LogSourceServiceError::NotValidated => ApiError::ValidationError(
+            nanosiem_parsers::LogSourceServiceError::NotValidated => ApiError::ValidationError(
                 "Log source must be validated before enabling".to_string(),
             ),
-            nanosiem_core::LogSourceServiceError::VectorConfigError(e) => {
+            nanosiem_parsers::LogSourceServiceError::VectorConfigError(e) => {
                 ApiError::InternalError(format!("Vector config error: {}", e))
             }
-            nanosiem_core::LogSourceServiceError::VrlValidationFailed(msg) => {
+            nanosiem_parsers::LogSourceServiceError::VrlValidationFailed(msg) => {
                 ApiError::ValidationError(format!("VRL validation failed: {}", msg))
             }
-            nanosiem_core::LogSourceServiceError::VectorValidationFailed(msg) => {
+            nanosiem_parsers::LogSourceServiceError::VectorValidationFailed(msg) => {
                 ApiError::ValidationError(format!("Vector validation failed: {}", msg))
             }
-            nanosiem_core::LogSourceServiceError::DeploymentFailed(msg) => {
+            nanosiem_parsers::LogSourceServiceError::DeploymentFailed(msg) => {
                 ApiError::InternalError(format!("Deployment failed: {}", msg))
             }
-            nanosiem_core::LogSourceServiceError::OcsfValidationFailed(msg) => {
+            nanosiem_parsers::LogSourceServiceError::OcsfValidationFailed(msg) => {
                 ApiError::ValidationError(format!("OCSF validation failed: {msg}"))
             }
-            nanosiem_core::LogSourceServiceError::ReloadFailed => {
+            nanosiem_parsers::LogSourceServiceError::ReloadFailed => {
                 ApiError::InternalError("Vector reload failed".to_string())
             }
-            nanosiem_core::LogSourceServiceError::RollbackFailed(msg) => {
+            nanosiem_parsers::LogSourceServiceError::RollbackFailed(msg) => {
                 ApiError::InternalError(format!("Rollback failed: {}", msg))
             }
-            nanosiem_core::LogSourceServiceError::VersionError(ver_err) => match ver_err {
-                nanosiem_core::log_sources::LogSourceVersionError::VersionNotFound(id) => {
+            nanosiem_parsers::LogSourceServiceError::VersionError(ver_err) => match ver_err {
+                nanosiem_parsers::log_sources::LogSourceVersionError::VersionNotFound(id) => {
                     ApiError::NotFound(format!("Version not found: {}", id))
                 }
-                nanosiem_core::log_sources::LogSourceVersionError::LogSourceNotFound(id) => {
+                nanosiem_parsers::log_sources::LogSourceVersionError::LogSourceNotFound(id) => {
                     ApiError::NotFound(format!("Log source not found: {}", id))
                 }
                 _ => ApiError::InternalError(format!("Version error: {}", ver_err)),
@@ -732,23 +729,23 @@ impl From<nanosiem_core::LogSourceServiceError> for ApiError {
     }
 }
 
-impl From<nanosiem_core::SourceConfigServiceError> for ApiError {
-    fn from(err: nanosiem_core::SourceConfigServiceError) -> Self {
+impl From<nanosiem_parsers::SourceConfigServiceError> for ApiError {
+    fn from(err: nanosiem_parsers::SourceConfigServiceError) -> Self {
         match &err {
-            nanosiem_core::SourceConfigServiceError::RepositoryError(repo_err) => match repo_err {
-                nanosiem_core::source_configs::SourceConfigRepositoryError::NotFound(id) => {
+            nanosiem_parsers::SourceConfigServiceError::RepositoryError(repo_err) => match repo_err {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::NotFound(id) => {
                     ApiError::NotFound(format!("Source configuration not found: {}", id))
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::AlreadyExists(name) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::AlreadyExists(name) => {
                     ApiError::ValidationError(format!(
                         "Source configuration name already exists: {}",
                         name
                     ))
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::Conflict(msg) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::Conflict(msg) => {
                     ApiError::Conflict(msg.clone())
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::StaleVersion(id) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::StaleVersion(id) => {
                     ApiError::Conflict(format!(
                         "Source configuration {} was modified by another update. Please reload and try again.",
                         nanosiem_core::typeid::encode(
@@ -757,56 +754,56 @@ impl From<nanosiem_core::SourceConfigServiceError> for ApiError {
                         )
                     ))
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::CredentialChanged(_) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::CredentialChanged(_) => {
                     ApiError::Conflict(
                         "Source configuration credentials changed concurrently; retry the update"
                             .to_string(),
                     )
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::RuleNotFound(id) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::RuleNotFound(id) => {
                     ApiError::NotFound(format!("Routing rule not found: {}", id))
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::InvalidConfig(msg) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::InvalidConfig(msg) => {
                     ApiError::ValidationError(format!("Invalid configuration: {}", msg))
                 }
-                nanosiem_core::source_configs::SourceConfigRepositoryError::DatabaseError(e) => {
+                nanosiem_parsers::source_configs::SourceConfigRepositoryError::DatabaseError(e) => {
                     tracing::error!(error = %e, "Source config repository database error");
                     ApiError::DatabaseError("A database error occurred".to_string())
                 }
             },
-            nanosiem_core::SourceConfigServiceError::NotFound(id) => {
+            nanosiem_parsers::SourceConfigServiceError::NotFound(id) => {
                 ApiError::NotFound(format!("Source configuration not found: {}", id))
             }
-            nanosiem_core::SourceConfigServiceError::InvalidConfig(msg) => {
+            nanosiem_parsers::SourceConfigServiceError::InvalidConfig(msg) => {
                 ApiError::ValidationError(format!("Invalid configuration: {}", msg))
             }
-            nanosiem_core::SourceConfigServiceError::Conflict(msg) => ApiError::Conflict(msg.clone()),
-            nanosiem_core::SourceConfigServiceError::DeploymentFailed(msg) => {
+            nanosiem_parsers::SourceConfigServiceError::Conflict(msg) => ApiError::Conflict(msg.clone()),
+            nanosiem_parsers::SourceConfigServiceError::DeploymentFailed(msg) => {
                 ApiError::InternalError(format!("Deployment failed: {}", msg))
             }
-            nanosiem_core::SourceConfigServiceError::CredentialError(msg) => {
+            nanosiem_parsers::SourceConfigServiceError::CredentialError(msg) => {
                 ApiError::ValidationError(format!("Credential error: {}", msg))
             }
-            nanosiem_core::SourceConfigServiceError::CredentialUseRequired => {
+            nanosiem_parsers::SourceConfigServiceError::CredentialUseRequired => {
                 ApiError::Forbidden("Missing permission: credentials:use".to_string())
             }
-            nanosiem_core::SourceConfigServiceError::CredentialRetargetRequired => {
+            nanosiem_parsers::SourceConfigServiceError::CredentialRetargetRequired => {
                 ApiError::Forbidden(
                     "Missing permission: credentials:edit (required to bind a stored credential to a source, or to change the connection host of a source that uses one)"
                         .to_string(),
                 )
             }
-            nanosiem_core::SourceConfigServiceError::DeployPermissionRequired => {
+            nanosiem_parsers::SourceConfigServiceError::DeployPermissionRequired => {
                 ApiError::Forbidden(
                     "Missing permission: source_configs:deploy (required to change the rendered configuration or routing rules of a deployed source)"
                         .to_string(),
                 )
             }
-            nanosiem_core::SourceConfigServiceError::IoError(e) => {
+            nanosiem_parsers::SourceConfigServiceError::IoError(e) => {
                 tracing::error!(error = %e, "Source config IO error");
                 ApiError::InternalError("An internal error occurred".to_string())
             }
-            nanosiem_core::SourceConfigServiceError::CredsBackendError(e) => {
+            nanosiem_parsers::SourceConfigServiceError::CredsBackendError(e) => {
                 tracing::error!(error = %e, "Source-config credentials backend error");
                 ApiError::InternalError("Credential storage error".to_string())
             }
@@ -1099,109 +1096,6 @@ impl From<nanosiem_core::ParserRepositoryError> for ApiError {
 }
 
 #[cfg(feature = "enterprise")]
-impl From<nanosiem_core::PlaybookRepositoryError> for ApiError {
-    fn from(err: nanosiem_core::PlaybookRepositoryError) -> Self {
-        use nanosiem_core::PlaybookRepositoryError;
-        match err {
-            PlaybookRepositoryError::RepositoryNotFound(id) => {
-                ApiError::NotFound(format!("Playbook repository not found: {}", id))
-            }
-            PlaybookRepositoryError::PlaybookNotFound { repo_id, path } => ApiError::NotFound(
-                format!("Repository playbook not found: {}/{}", repo_id, path),
-            ),
-            PlaybookRepositoryError::ImportNotFound(id) => {
-                ApiError::NotFound(format!("Import not found for playbook: {}", id))
-            }
-            PlaybookRepositoryError::RepositoryAlreadyExists(name) => {
-                ApiError::Conflict(format!("Playbook repository already exists: {}", name))
-            }
-            PlaybookRepositoryError::AlreadyImported { import_type } => {
-                ApiError::Conflict(format!("Playbook already imported as {}", import_type))
-            }
-            PlaybookRepositoryError::InvalidUrl(url) => {
-                ApiError::BadRequest(format!("Invalid repository URL: {}", url))
-            }
-            PlaybookRepositoryError::RepositoryNotAllowed(key) => {
-                ApiError::Forbidden(format!("Repository not in allowlist: {}", key))
-            }
-            PlaybookRepositoryError::Parse(msg) => {
-                ApiError::BadRequest(format!("Playbook parse error: {}", msg))
-            }
-            PlaybookRepositoryError::RateLimited(seconds) => ApiError::TooManyRequests(format!(
-                "GitHub rate limit exceeded. Retry after {} seconds",
-                seconds
-            )),
-            PlaybookRepositoryError::SyncInProgress(id) => {
-                ApiError::Conflict(format!("Sync already in progress for repository: {}", id))
-            }
-            PlaybookRepositoryError::RepositoryDisabled => {
-                ApiError::Forbidden("Playbook repository is disabled".to_string())
-            }
-            PlaybookRepositoryError::GitHubApi(msg) => {
-                ApiError::ServiceUnavailable(format!("GitHub API error: {}", msg))
-            }
-            // NAN-2119: already the canonical `Missing permission: <capability>`
-            // text, so a denied repository alias is byte-identical to a denied
-            // direct call.
-            PlaybookRepositoryError::Forbidden(msg) => ApiError::Forbidden(msg),
-            PlaybookRepositoryError::Database(e) => {
-                tracing::error!(error = %error_chain(&e), "Playbook repository database error");
-                ApiError::DatabaseError("A database error occurred".to_string())
-            }
-            other => {
-                tracing::error!(error = %other, "Playbook repository internal error");
-                ApiError::InternalError("An internal error occurred".to_string())
-            }
-        }
-    }
-}
-
-/// NAN-2238. `LeaseLost` maps to 409 rather than 403 on purpose: the runner WAS
-/// authorized, its work simply belongs to a generation that no longer exists.
-/// A 403 would read as "fix your credentials" and invite a retry loop; a 409
-/// tells the runner to stop.
-#[cfg(feature = "enterprise")]
-impl From<nanosiem_core::hunts::HuntError> for ApiError {
-    fn from(err: nanosiem_core::hunts::HuntError) -> Self {
-        use nanosiem_core::hunts::HuntError;
-        match err {
-            HuntError::NotFound(id) => ApiError::NotFound(format!("Hunt not found: {id}")),
-            HuntError::SweepNotFound(id) => ApiError::NotFound(format!("Sweep not found: {id}")),
-            HuntError::LeadNotFound(id) => ApiError::NotFound(format!("Lead not found: {id}")),
-            HuntError::RunnerNotFound(id) => ApiError::NotFound(format!("Runner not found: {id}")),
-            HuntError::RuleIdeaNotFound(id) => {
-                ApiError::NotFound(format!("Rule idea not found: {id}"))
-            }
-            HuntError::Validation(msg) => ApiError::BadRequest(msg),
-            HuntError::Forbidden(msg) => ApiError::Forbidden(msg),
-            HuntError::LeaseLost(msg) | HuntError::Conflict(msg) => ApiError::Conflict(msg),
-            HuntError::GateRefused { message, gate } => ApiError::ConflictWithDetails {
-                code: "ESCALATION_GATE_NOT_MET",
-                message,
-                details: serde_json::json!({ "gate": gate }),
-            },
-            // NAN-2266: the 5xx variants used to flow their raw detail —
-            // including sqlx's rendering of the database error — straight into
-            // the response body. The detail goes to the log (with the request
-            // id on the span); the client gets the same generic envelope every
-            // other database fault produces.
-            HuntError::Database(e) => {
-                tracing::error!(error = %error_chain(&e), "Hunt database error");
-                ApiError::DatabaseError("A database error occurred".to_string())
-            }
-            HuntError::LogStore(msg) => {
-                tracing::error!(error = %msg, "Hunt log-store error");
-                ApiError::InternalError("A log store error occurred".to_string())
-            }
-            HuntError::Internal(msg) => {
-                tracing::error!(error = %msg, "Hunt internal error");
-                ApiError::InternalError("An internal error occurred".to_string())
-            }
-        }
-    }
-}
-
-#[cfg(feature = "enterprise")]
 impl From<nanosiem_core::playbooks::PlaybookError> for ApiError {
     fn from(err: nanosiem_core::playbooks::PlaybookError) -> Self {
         use nanosiem_core::playbooks::PlaybookError;
@@ -1241,52 +1135,9 @@ impl From<nanosiem_core::playbooks::PlaybookError> for ApiError {
     }
 }
 
-#[cfg(feature = "enterprise")]
-impl From<nanosiem_core::db::repository::NotebookRepositoryError> for ApiError {
-    fn from(err: nanosiem_core::db::repository::NotebookRepositoryError) -> Self {
-        use nanosiem_core::db::repository::NotebookRepositoryError;
-        match err {
-            NotebookRepositoryError::NotFound(id) => {
-                ApiError::NotFound(format!("Notebook not found: {}", id))
-            }
-            NotebookRepositoryError::AccessDenied(id) => {
-                ApiError::Forbidden(format!("Access denied to notebook: {}", id))
-            }
-            NotebookRepositoryError::EntryNotFound(id) => {
-                ApiError::NotFound(format!("Entry not found: {}", id))
-            }
-            NotebookRepositoryError::ShareNotFound(id) => {
-                ApiError::NotFound(format!("Share not found: {}", id))
-            }
-            NotebookRepositoryError::ReferenceNotFound(id) => {
-                ApiError::NotFound(format!("Reference not found: {}", id))
-            }
-            NotebookRepositoryError::ReferenceAlreadyExists => {
-                ApiError::Conflict("Reference already exists".to_string())
-            }
-            NotebookRepositoryError::InvalidShareTarget => {
-                ApiError::ValidationError("Must specify either user or group, not both".to_string())
-            }
-            NotebookRepositoryError::CaseAlreadyHasNotebook(id) => {
-                ApiError::Conflict(format!("Case {} already has a notebook", id))
-            }
-            NotebookRepositoryError::NotebookAlreadyLinked => {
-                ApiError::Conflict("Notebook is already linked to a case".to_string())
-            }
-            NotebookRepositoryError::TabNotFound(id) => {
-                ApiError::NotFound(format!("Tab not found: {}", id))
-            }
-            NotebookRepositoryError::DatabaseError(e) => {
-                tracing::error!(error = %e, "Notebook database error");
-                ApiError::DatabaseError("A database error occurred".to_string())
-            }
-        }
-    }
-}
-
-impl From<nanosiem_core::RuleRepositoryError> for ApiError {
-    fn from(err: nanosiem_core::RuleRepositoryError) -> Self {
-        use nanosiem_core::RuleRepositoryError;
+impl From<nanosiem_rules::RuleRepositoryError> for ApiError {
+    fn from(err: nanosiem_rules::RuleRepositoryError) -> Self {
+        use nanosiem_rules::RuleRepositoryError;
         match err {
             RuleRepositoryError::RepositoryNotFound(id) => {
                 ApiError::NotFound(format!("Repository not found: {}", id))
@@ -1353,8 +1204,8 @@ mod tests {
 
     #[test]
     fn stale_log_source_version_maps_to_conflict() {
-        let error: ApiError = nanosiem_core::LogSourceServiceError::RepositoryError(
-            nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(Uuid::nil()),
+        let error: ApiError = nanosiem_parsers::LogSourceServiceError::RepositoryError(
+            nanosiem_parsers::log_sources::LogSourceRepositoryError::StaleVersion(Uuid::nil()),
         )
         .into();
 
@@ -1367,7 +1218,7 @@ mod tests {
     #[test]
     fn invalid_log_source_timezone_maps_to_validation_error() {
         let message = nanosiem_core::timezone::normalize_source_timezone("Mars/Olympus_Mons").unwrap_err();
-        let error: ApiError = nanosiem_core::LogSourceServiceError::InvalidTimezone(message).into();
+        let error: ApiError = nanosiem_parsers::LogSourceServiceError::InvalidTimezone(message).into();
 
         assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error.code(), "VALIDATION_ERROR");
@@ -1409,8 +1260,8 @@ mod tests {
 
     #[test]
     fn stale_source_configuration_version_maps_to_conflict() {
-        let error: ApiError = nanosiem_core::SourceConfigServiceError::RepositoryError(
-            nanosiem_core::source_configs::SourceConfigRepositoryError::StaleVersion(Uuid::nil()),
+        let error: ApiError = nanosiem_parsers::SourceConfigServiceError::RepositoryError(
+            nanosiem_parsers::source_configs::SourceConfigRepositoryError::StaleVersion(Uuid::nil()),
         )
         .into();
 
@@ -1420,7 +1271,7 @@ mod tests {
 
     #[test]
     fn credential_use_denial_maps_to_non_disclosing_forbidden() {
-        let error = ApiError::from(nanosiem_core::SourceConfigServiceError::CredentialUseRequired);
+        let error = ApiError::from(nanosiem_parsers::SourceConfigServiceError::CredentialUseRequired);
 
         assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
         assert_eq!(error.code(), "FORBIDDEN");
@@ -1428,54 +1279,6 @@ mod tests {
             error.to_string(),
             "Forbidden: Missing permission: credentials:use"
         );
-    }
-
-    // NAN-2266: the hunts 5xx variants used to flow their raw detail — sqlx's
-    // rendering of the database error, the ClickHouse exception text — into the
-    // response body. The detail belongs in the server log; the client gets the
-    // same generic envelope every other database fault produces.
-
-    #[test]
-    #[cfg(feature = "enterprise")]
-    fn hunt_database_errors_keep_the_driver_detail_out_of_the_body() {
-        let error = ApiError::from(nanosiem_core::hunts::HuntError::Database(
-            sqlx::Error::PoolTimedOut,
-        ));
-        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(error.code(), "DATABASE_ERROR");
-        assert_eq!(error.to_string(), "Database error: A database error occurred");
-    }
-
-    #[test]
-    #[cfg(feature = "enterprise")]
-    fn hunt_log_store_errors_keep_the_exception_text_out_of_the_body() {
-        let error = ApiError::from(nanosiem_core::hunts::HuntError::LogStore(
-            "Code: 47. DB::Exception: Unknown expression or function identifier `email_sender`"
-                .to_string(),
-        ));
-        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(error.code(), "INTERNAL_ERROR");
-        assert!(
-            !error.to_string().contains("email_sender"),
-            "the log-store exception leaked into the client-facing message: {error}"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "enterprise")]
-    fn hunt_lease_and_validation_outcomes_keep_their_specific_bodies() {
-        // The 4xx paths carry operator-facing detail on purpose; the NAN-2266
-        // genericisation must not have swallowed them.
-        let lease = ApiError::from(nanosiem_core::hunts::HuntError::LeaseLost(
-            "sweep x was reassigned".to_string(),
-        ));
-        assert_eq!(lease.status_code(), StatusCode::CONFLICT);
-        assert!(lease.to_string().contains("sweep x was reassigned"));
-
-        let validation =
-            ApiError::from(nanosiem_core::hunts::HuntError::Validation("bad turns".to_string()));
-        assert_eq!(validation.status_code(), StatusCode::BAD_REQUEST);
-        assert!(validation.to_string().contains("bad turns"));
     }
 
     /// Render everything the given closure logs, so a test can assert on it.

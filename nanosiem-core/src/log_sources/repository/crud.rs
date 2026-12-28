@@ -32,14 +32,15 @@ impl LogSourceRepository {
                 id, name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values,
-                validated, validation_error, deployed, deployed_at, enabled,
+                validated, validation_error, deployed, deployed_at, first_deployed_at, enabled,
+                auto_heal_enabled,
                 lifecycle_status,
                 stale_alert_enabled, stale_threshold_minutes,
                 sampling_ratio, sampling_exclude_condition,
                 extension_vrl, extension_enabled,
                 source_parser_repository_id, source_parser_path, source_parser_linked,
                 dispatch_source_config_id,
-                created_at, updated_at
+                created_at, updated_at, pipeline_updated_at
             FROM log_sources
             WHERE 1=1
             "#,
@@ -119,15 +120,17 @@ impl LogSourceRepository {
                 ls.id, ls.name, ls.description, ls.namespace, ls.timezone, ls.source_type,
                 ls.parser_vrl, ls.output_fields, ls.category, ls.vendor, ls.product, ls.icon, ls.color,
                 ls.match_field, ls.match_pattern, ls.match_values,
-                ls.validated, ls.validation_error, ls.deployed, ls.deployed_at, ls.enabled,
+                ls.validated, ls.validation_error, ls.deployed, ls.deployed_at, ls.first_deployed_at, ls.enabled,
+                ls.auto_heal_enabled,
                 ls.lifecycle_status,
                 ls.stale_alert_enabled, ls.stale_threshold_minutes,
                 ls.sampling_ratio, ls.sampling_exclude_condition,
                 ls.extension_vrl, ls.extension_enabled,
+                ls.kind, ls.enrich_kind, ls.enrich_source, ls.target_table, ls.normalize_vrl,
                 ls.source_parser_repository_id, ls.source_parser_path, ls.source_parser_linked,
                 ls.dispatch_source_config_id,
                 sc.config_type AS dispatch_source_config_type,
-                ls.created_at, ls.updated_at
+                ls.created_at, ls.updated_at, ls.pipeline_updated_at
             FROM log_sources ls
             LEFT JOIN source_configurations sc ON sc.id = ls.dispatch_source_config_id
             ORDER BY ls.name ASC
@@ -147,7 +150,8 @@ impl LogSourceRepository {
                 id, name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values,
-                validated, validation_error, deployed, deployed_at, enabled,
+                validated, validation_error, deployed, deployed_at, first_deployed_at, enabled,
+                auto_heal_enabled,
                 lifecycle_status,
                 stale_alert_enabled, stale_threshold_minutes,
                 sampling_ratio, sampling_exclude_condition,
@@ -155,7 +159,7 @@ impl LogSourceRepository {
                 kind, enrich_kind, enrich_source, target_table, normalize_vrl,
                 source_parser_repository_id, source_parser_path, source_parser_linked,
                 dispatch_source_config_id,
-                created_at, updated_at
+                created_at, updated_at, pipeline_updated_at
             FROM log_sources
             WHERE enabled = true
             ORDER BY name ASC
@@ -175,14 +179,15 @@ impl LogSourceRepository {
                 id, name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values,
-                validated, validation_error, deployed, deployed_at, enabled,
+                validated, validation_error, deployed, deployed_at, first_deployed_at, enabled,
+                auto_heal_enabled,
                 lifecycle_status,
                 stale_alert_enabled, stale_threshold_minutes,
                 sampling_ratio, sampling_exclude_condition,
                 extension_vrl, extension_enabled,
                 source_parser_repository_id, source_parser_path, source_parser_linked,
                 dispatch_source_config_id,
-                created_at, updated_at
+                created_at, updated_at, pipeline_updated_at
             FROM log_sources
             WHERE deployed = true
             ORDER BY name ASC
@@ -204,7 +209,8 @@ impl LogSourceRepository {
                 ls.id, ls.name, ls.description, ls.namespace, ls.timezone, ls.source_type,
                 ls.parser_vrl, ls.output_fields, ls.category, ls.vendor, ls.product, ls.icon, ls.color,
                 ls.match_field, ls.match_pattern, ls.match_values,
-                ls.validated, ls.validation_error, ls.deployed, ls.deployed_at, ls.enabled,
+                ls.validated, ls.validation_error, ls.deployed, ls.deployed_at, ls.first_deployed_at, ls.enabled,
+                ls.auto_heal_enabled,
                 ls.lifecycle_status,
                 ls.stale_alert_enabled, ls.stale_threshold_minutes,
                 ls.sampling_ratio, ls.sampling_exclude_condition,
@@ -213,7 +219,7 @@ impl LogSourceRepository {
                 ls.source_parser_repository_id, ls.source_parser_path, ls.source_parser_linked,
                 ls.dispatch_source_config_id,
                 sc.config_type AS dispatch_source_config_type,
-                ls.created_at, ls.updated_at
+                ls.created_at, ls.updated_at, ls.pipeline_updated_at
             FROM log_sources ls
             LEFT JOIN source_configurations sc ON sc.id = ls.dispatch_source_config_id
             WHERE ls.id = $1
@@ -235,14 +241,15 @@ impl LogSourceRepository {
                 id, name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values,
-                validated, validation_error, deployed, deployed_at, enabled,
+                validated, validation_error, deployed, deployed_at, first_deployed_at, enabled,
+                auto_heal_enabled,
                 lifecycle_status,
                 stale_alert_enabled, stale_threshold_minutes,
                 sampling_ratio, sampling_exclude_condition,
                 extension_vrl, extension_enabled,
                 source_parser_repository_id, source_parser_path, source_parser_linked,
                 dispatch_source_config_id,
-                created_at, updated_at
+                created_at, updated_at, pipeline_updated_at
             FROM log_sources
             WHERE name = $1
             "#,
@@ -273,21 +280,22 @@ impl LogSourceRepository {
                 name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values, dispatch_source_config_id,
-                lifecycle_status, stale_threshold_minutes
+                lifecycle_status, stale_threshold_minutes, auto_heal_enabled
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                COALESCE($17, 'active'), $18)
+                COALESCE($17, 'active'), $18, COALESCE($19, true))
             RETURNING id, name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values,
-                validated, validation_error, deployed, deployed_at, enabled,
+                validated, validation_error, deployed, deployed_at, first_deployed_at, enabled,
+                auto_heal_enabled,
                 lifecycle_status,
                 stale_alert_enabled, stale_threshold_minutes,
                 sampling_ratio, sampling_exclude_condition,
                 extension_vrl, extension_enabled,
                 source_parser_repository_id, source_parser_path, source_parser_linked,
                 dispatch_source_config_id,
-                created_at, updated_at
+                created_at, updated_at, pipeline_updated_at
             "#,
         )
         .bind(&new.name)
@@ -314,6 +322,7 @@ impl LogSourceRepository {
             &new.source_type,
             new.match_values.as_deref(),
         ))
+        .bind(new.auto_heal_enabled)
         .fetch_one(&self.pool)
         .await?;
 
@@ -442,8 +451,97 @@ impl LogSourceRepository {
         let flags = deployed_reset_flags(update);
         let config_changed = flags.config_changed;
 
-        let row = sqlx::query(
-            r#"
+        let row = sqlx::query(UPDATE_LOG_SOURCE_SQL)
+            .bind(id)
+            .bind(&update.name)
+            .bind(&update.description)
+            .bind(&update.namespace)
+            .bind(&update.timezone)
+            .bind(&update.source_type)
+            .bind(&update.parser_vrl)
+            .bind(&update.output_fields)
+            .bind(&update.category)
+            .bind(&update.vendor)
+            .bind(&update.product)
+            .bind(&update.icon)
+            .bind(&update.color)
+            .bind(&update.match_field)
+            .bind(&update.match_pattern)
+            .bind(&update.match_values)
+            .bind(&update.enabled)
+            .bind(config_changed)
+            .bind(&update.stale_alert_enabled)
+            .bind(&update.stale_threshold_minutes)
+            .bind(&update.sampling_ratio)
+            .bind(&update.sampling_exclude_condition)
+            .bind(&update.extension_vrl)
+            .bind(&update.extension_enabled)
+            .bind(&update.dispatch_source_config_id)
+            .bind(&update.normalize_vrl)
+            .bind(update.expected_updated_at)
+            .bind(flags.draft_changed)
+            .bind(flags.output_fields_changed)
+            .bind(update.auto_heal_enabled)
+            .fetch_optional(&self.pool)
+            .await?;
+
+        match row {
+            Some(row) => Ok(row_to_log_source(&row)),
+            None => {
+                // The atomic UPDATE can miss because the row was deleted after
+                // the initial existence check or because expected_updated_at
+                // is stale. This probe only classifies the error; it cannot
+                // weaken the compare-and-swap that guarded the write.
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM log_sources WHERE id = $1)")
+                        .bind(id)
+                        .fetch_one(&self.pool)
+                        .await?;
+                if exists {
+                    Err(LogSourceRepositoryError::StaleVersion(id))
+                } else {
+                    Err(LogSourceRepositoryError::NotFound(id.to_string()))
+                }
+            }
+        }
+    }
+
+    /// NAN-5678: delete several log sources in one statement (atomic: all of
+    /// them or none). Returns the ids that existed and were deleted; an id
+    /// missing from the result was already gone.
+    pub async fn delete_many(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, LogSourceRepositoryError> {
+        let deleted: Vec<Uuid> = sqlx::query_scalar("DELETE FROM log_sources WHERE id = ANY($1) RETURNING id")
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(deleted)
+    }
+
+    /// Delete a log source
+    pub async fn delete(&self, id: Uuid) -> Result<(), LogSourceRepositoryError> {
+        let result = sqlx::query("DELETE FROM log_sources WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(LogSourceRepositoryError::NotFound(id.to_string()));
+        }
+
+        Ok(())
+    }
+}
+
+/// See [`LogSourceRepository::update`].
+///
+/// NAN-6239: `deployed_at` is NEVER modified here — PostgreSQL's
+/// `log_sources_pipeline_updated_at` trigger (migration 451) compares every
+/// pipeline column with `IS DISTINCT FROM` and advances `pipeline_updated_at`
+/// only when a pipeline-deployed column actually changes, so metadata-only
+/// updates (`auto_heal_enabled`, `stale_alert_*`, `description`, `icon`,
+/// `color`) and no-op full-object re-sends leave both `deployed_at` and
+/// `pipeline_updated_at` untouched.
+pub(crate) const UPDATE_LOG_SOURCE_SQL: &str = r#"
             UPDATE log_sources SET
                 name = COALESCE($2, name),
                 description = COALESCE($3, description),
@@ -494,7 +592,9 @@ impl LogSourceRepository {
                 -- NAN-1151: let upstream-update/apply refresh an enrichment
                 -- parser's mapping VRL (enrichment parsers carry normalize_vrl,
                 -- not parser_vrl).
-                normalize_vrl = COALESCE($26, normalize_vrl)
+                normalize_vrl = COALESCE($26, normalize_vrl),
+                -- NAN-6208: per-source Etch autonomous auto-heal toggle (true = Auto, false = Manual).
+                auto_heal_enabled = COALESCE($30, auto_heal_enabled)
                 -- NAN-1920: lifecycle_status is deliberately NOT set here — it is
                 -- server-controlled (create + deploy path only), never via this
                 -- generic update, so a client can't pre-flip a draft to bypass
@@ -504,7 +604,8 @@ impl LogSourceRepository {
             RETURNING id, name, description, namespace, timezone, source_type,
                 parser_vrl, output_fields, category, vendor, product, icon, color,
                 match_field, match_pattern, match_values,
-                validated, validation_error, deployed, deployed_at, enabled,
+                validated, validation_error, deployed, deployed_at, first_deployed_at, enabled,
+                auto_heal_enabled,
                 lifecycle_status,
                 stale_alert_enabled, stale_threshold_minutes,
                 sampling_ratio, sampling_exclude_condition,
@@ -512,84 +613,5 @@ impl LogSourceRepository {
                 kind, enrich_kind, enrich_source, target_table, normalize_vrl,
                 source_parser_repository_id, source_parser_path, source_parser_linked,
                 dispatch_source_config_id,
-                created_at, updated_at
-            "#,
-        )
-        .bind(id)
-        .bind(&update.name)
-        .bind(&update.description)
-        .bind(&update.namespace)
-        .bind(&update.timezone)
-        .bind(&update.source_type)
-        .bind(&update.parser_vrl)
-        .bind(&update.output_fields)
-        .bind(&update.category)
-        .bind(&update.vendor)
-        .bind(&update.product)
-        .bind(&update.icon)
-        .bind(&update.color)
-        .bind(&update.match_field)
-        .bind(&update.match_pattern)
-        .bind(&update.match_values)
-        .bind(&update.enabled)
-        .bind(config_changed)
-        .bind(&update.stale_alert_enabled)
-        .bind(&update.stale_threshold_minutes)
-        .bind(&update.sampling_ratio)
-        .bind(&update.sampling_exclude_condition)
-        .bind(&update.extension_vrl)
-        .bind(&update.extension_enabled)
-        .bind(&update.dispatch_source_config_id)
-        .bind(&update.normalize_vrl)
-        .bind(update.expected_updated_at)
-        .bind(flags.draft_changed)
-        .bind(flags.output_fields_changed)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(row_to_log_source(&row)),
-            None => {
-                // The atomic UPDATE can miss because the row was deleted after
-                // the initial existence check or because expected_updated_at
-                // is stale. This probe only classifies the error; it cannot
-                // weaken the compare-and-swap that guarded the write.
-                let exists: bool =
-                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM log_sources WHERE id = $1)")
-                        .bind(id)
-                        .fetch_one(&self.pool)
-                        .await?;
-                if exists {
-                    Err(LogSourceRepositoryError::StaleVersion(id))
-                } else {
-                    Err(LogSourceRepositoryError::NotFound(id.to_string()))
-                }
-            }
-        }
-    }
-
-    /// NAN-5678: delete several log sources in one statement (atomic: all of
-    /// them or none). Returns the ids that existed and were deleted; an id
-    /// missing from the result was already gone.
-    pub async fn delete_many(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, LogSourceRepositoryError> {
-        let deleted: Vec<Uuid> = sqlx::query_scalar("DELETE FROM log_sources WHERE id = ANY($1) RETURNING id")
-            .bind(ids)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(deleted)
-    }
-
-    /// Delete a log source
-    pub async fn delete(&self, id: Uuid) -> Result<(), LogSourceRepositoryError> {
-        let result = sqlx::query("DELETE FROM log_sources WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(LogSourceRepositoryError::NotFound(id.to_string()));
-        }
-
-        Ok(())
-    }
-}
+                created_at, updated_at, pipeline_updated_at
+            "#;

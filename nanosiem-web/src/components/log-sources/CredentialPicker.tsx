@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Key, Plus, CircleAlert, Lock, RotateCcw, Settings2 } from 'lucide-react';
+import { Plus, CircleAlert, Lock, RotateCcw, Settings2 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
@@ -84,18 +84,15 @@ export function CredentialPicker({ provider, value, onChange, disabled }: Creden
 
   return (
     <div className="space-y-1.5" data-testid="credential-picker">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-1.5">
-          <Key className="w-3 h-3 text-muted-foreground" />
-          <Label className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-            {PROVIDER_LABELS[provider]} Credentials
-          </Label>
-        </div>
+      <div className="flex items-center gap-3">
+        <Label className="text-[11.5px] text-muted-foreground">
+          {PROVIDER_LABELS[provider]} Credentials
+        </Label>
         {canCreate && !disabled && (
           <button
             type="button"
             onClick={() => setAdding(true)}
-            className="flex items-center gap-1 text-[10.5px] text-primary hover:underline"
+            className="flex items-center gap-1 text-[11px] text-primary hover:underline"
           >
             <Plus className="w-3 h-3" />
             Enter new
@@ -104,16 +101,16 @@ export function CredentialPicker({ provider, value, onChange, disabled }: Creden
       </div>
 
       {!canView ? (
-        <p className="text-[10.5px] text-muted-foreground">
-          {value ? <span className="font-mono">{value}</span> : 'No credential'} · you need credentials:view to change it.
+        <p className="text-[11px] text-muted-foreground">
+          {value ? <span className="font-mono">{value}</span> : 'No credential'}. You need credentials:view to change it.
         </p>
       ) : list.isLoading ? (
-        <div className="flex items-center gap-2 px-2.5 py-1.5 bg-muted/30 rounded-md">
+        <div className="flex items-center gap-2 py-1.5">
           <LoadingIcon className="w-3 h-3 text-muted-foreground" />
           <span className="text-[11px] text-muted-foreground">Loading credentials…</span>
         </div>
       ) : list.error ? (
-        <div className="flex items-center gap-2 px-2.5 py-1.5 bg-red-500/10 rounded-md text-red-400">
+        <div className="flex items-center gap-2 py-1.5 text-destructive">
           <CircleAlert className="w-3 h-3" />
           <span className="text-[11px]">{list.error instanceof Error ? list.error.message : 'Failed to load credentials'}</span>
         </div>
@@ -127,15 +124,15 @@ export function CredentialPicker({ provider, value, onChange, disabled }: Creden
             <SelectValue placeholder="Select credentials..." />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="_none" className="text-[12px] text-muted-foreground">
+            <SelectItem value="_none" className="text-muted-foreground">
               {NONE_OPTION_LABEL[provider]}
             </SelectItem>
             {credentials.map((cred) => (
-              <SelectItem key={cred.id} value={cred.id} className="text-[12px]">
+              <SelectItem key={cred.id} value={cred.id}>
                 <div className="flex items-center gap-2">
                   <span>{cred.name}</span>
                   {cred.region && (
-                    <span className="text-[10.5px] text-muted-foreground">({cred.region})</span>
+                    <span className="text-[11px] text-muted-foreground">({cred.region})</span>
                   )}
                 </div>
               </SelectItem>
@@ -145,28 +142,28 @@ export function CredentialPicker({ provider, value, onChange, disabled }: Creden
       )}
 
       {selectedCredential && (
-        <div className="flex items-center gap-2 h-7 px-2 rounded-md border border-border bg-card" data-testid="credential-picker-selected">
+        <div className="flex items-center gap-2 h-7" data-testid="credential-picker-selected">
           <Lock className="w-3 h-3 text-muted-foreground shrink-0" />
           <span className="font-mono text-[11px] text-muted-foreground truncate" aria-label="Secret hidden">
-            {selectedCredential.external_id ? 'role assumption' : '••••••••••••'} · v{selectedCredential.active_version}
+            {selectedCredential.external_id ? 'role assumption' : '••••••••••••'}
           </span>
-          <span className="flex-1" />
+          <span className="font-mono text-[11px] text-muted-foreground">v{selectedCredential.active_version}</span>
           {canRotate && (
-            <Button type="button" variant="ghost" size="sm" className="h-5 px-1.5 text-[10.5px] gap-1" onClick={() => setManaging('rotate')}>
+            <Button type="button" variant="ghost" size="sm" className="h-7 px-1.5 text-[11px] gap-1" onClick={() => setManaging('rotate')}>
               <RotateCcw className="w-3 h-3" /> Rotate
             </Button>
           )}
-          <Button type="button" variant="ghost" size="sm" className="h-5 px-1.5 text-[10.5px] gap-1" onClick={() => setManaging('inspect')}>
+          <Button type="button" variant="ghost" size="sm" className="h-7 px-1.5 text-[11px] gap-1" onClick={() => setManaging('inspect')}>
             <Settings2 className="w-3 h-3" /> Manage
           </Button>
         </div>
       )}
 
       {canView && !list.isLoading && credentials.length === 0 && !list.error && (
-        <p className="text-[10.5px] text-amber-600 dark:text-amber-400 leading-relaxed">
+        <p className="text-[11px] text-warning leading-relaxed">
           No {PROVIDER_LABELS[provider]} credentials stored.{' '}
           {canCreate && (
-            <button type="button" onClick={() => setAdding(true)} className="underline hover:text-amber-500 dark:hover:text-amber-300">
+            <button type="button" onClick={() => setAdding(true)} className="underline hover:text-warning">
               Enter one
             </button>
           )}

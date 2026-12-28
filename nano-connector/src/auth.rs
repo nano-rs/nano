@@ -18,6 +18,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod session;
+mod akamai_edgegrid;
+pub use akamai_edgegrid::{
+    AkamaiEdgeGridParams, DEFAULT_MAX_BODY as AKAMAI_EDGEGRID_DEFAULT_MAX_BODY,
+    edgegrid_authorization, edgegrid_content_hash, edgegrid_data_to_sign, edgegrid_signing_key,
+    edgegrid_timestamp,
+};
+use akamai_edgegrid::AkamaiEdgeGridAuth;
 mod duo;
 pub use duo::DuoHmacParams;
 use duo::DuoHmacAuth;
@@ -206,6 +213,7 @@ pub fn registry() -> Vec<AuthRegistration> {
             Ok::<_, AuthError>(HmacAuth { p, signatures: Default::default(), max_signatures: crate::spec::Limits::default().max_requests as usize })
         }),
         reg!("duo_hmac", "Duo v5 HMAC-SHA512 with JSON body and signed headers", DuoHmacParams, DuoHmacAuth::new),
+        reg!("akamai_edgegrid", "Akamai EdgeGrid v1 (EG1-HMAC-SHA256) request signature", AkamaiEdgeGridParams, AkamaiEdgeGridAuth::new),
         reg!("aws_sigv4", "AWS Signature Version 4", SigV4Params, SigV4Auth::new),
         reg!("mtls", "TLS client certificate (PEM cert + key credentials), optional bearer", MtlsParams, |p: MtlsParams| Ok::<_, AuthError>(MtlsAuth(p))),
     ]
@@ -1173,9 +1181,10 @@ mod tests {
     #[test]
     fn every_registered_plugin_has_a_schema_and_builds_from_its_example() {
         let names: Vec<_> = registry().iter().map(|r| r.name).collect();
-        assert_eq!(names.len(), 16, "{names:?}");
+        assert_eq!(names.len(), 17, "{names:?}");
         assert!(names.contains(&"json_body_credential"));
         assert!(names.contains(&"duo_hmac"));
+        assert!(names.contains(&"akamai_edgegrid"));
         assert!(names.contains(&"oauth2_json_credential"));
         assert!(build("bearer", &serde_json::json!({"credential": "T"}).as_object().unwrap().clone()).is_ok());
         assert!(build("bearer", &serde_json::json!({"credential": "T", "url": "x"}).as_object().unwrap().clone()).is_err());
@@ -1185,6 +1194,7 @@ mod tests {
             ("session_login", serde_json::json!({"login_url":"https://api.example.com/login","credential_fields":{"username":"USER","password":"PASSWORD"},"response":{"type":"json_token","pointer":"/token","header":"X-Session"}})),
             ("composite_token", serde_json::json!({"header":"X-Auth-Token","first_credential":"KEY","second_credential":"ID","separator":"/"})),
             ("duo_hmac", serde_json::json!({"integration_key_credential":"IKEY","secret_key_credential":"SKEY"})),
+            ("akamai_edgegrid", serde_json::json!({"client_token":"CLIENT_TOKEN","client_secret":"CLIENT_SECRET","access_token":"ACCESS_TOKEN"})),
             ("oauth2_json_credential", serde_json::json!({"oauth2":{"token_url":"https://api.example.com/token","client_id_credential":"CLIENT_ID","client_secret_credential":"CLIENT_SECRET"},"credential":"PIN","field_pointer":"/command/pin","selector_pointer":"/command/type","selector_value":"LOCK","format":"six_digit_pin"})),
             ("json_body_credential", serde_json::json!({"credential":"ROUTING_KEY","field":"routing_key"})),
         ] { assert!((registry().into_iter().find(|r| r.name == kind).unwrap().schema)().is_object()); build(kind, example.as_object().unwrap()).unwrap(); }

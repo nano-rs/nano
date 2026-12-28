@@ -20,6 +20,7 @@ import { formatUtcDateTimeFull, groupConsecutiveRepeats, parseAsUTC, streamEvent
 import { isPrevalenceSentinelField } from '@/lib/prevalence-sentinels';
 import { isIocField } from '@/lib/enrichment-fields';
 import { FieldName } from '@/components/ui/field-label';
+import { InputGroup } from '@/components/ui/input-group';
 import { isInternalBookkeepingField } from '@/lib/vendor-fields';
 import { useIsOcsfOptional } from '@/hooks/useSchemaFieldMap';
 import { expandEventLeaves } from '../event-flatten';
@@ -303,15 +304,14 @@ export function AssetStream({
             ))}
           </ChipRow>
         )}
-        <div className="relative">
-          <Filter className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground/70" />
+        <InputGroup icon={Filter} size="sm">
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter loaded events…"
-            className="w-full h-7 pl-7 pr-3 text-[11.5px] font-mono bg-muted/40 border border-border rounded-md placeholder:text-muted-foreground/60 focus:outline-none focus:border-primary/40 focus:bg-card"
+            className="w-full h-7 pr-3 text-[11.5px] font-mono bg-muted/40 border border-border rounded-md placeholder:text-muted-foreground/60 focus:outline-none focus:border-primary/40 focus:bg-card"
           />
-        </div>
+        </InputGroup>
       </div>
 
       {loading ? (

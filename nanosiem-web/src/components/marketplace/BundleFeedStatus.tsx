@@ -22,7 +22,7 @@ const STATE_LABEL: Record<string, string> = {
 function nextRefresh(p: BundleProvision): string {
   if (p.auto_update === false) return 'manual: import a bundle file (online updates off)';
   if (!p.next_check_at) return 'after the first scheduled check';
-  return `${formatUTCCompact(p.next_check_at)} · ${formatUntil(p.next_check_at)}`;
+  return `${formatUTCCompact(p.next_check_at)} (${formatUntil(p.next_check_at)})`;
 }
 
 export function BundleFeedStatus({ provision, className }: { provision: BundleProvision; className?: string }) {
@@ -33,18 +33,18 @@ export function BundleFeedStatus({ provision, className }: { provision: BundlePr
       <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-[12px]">
         <dt className="text-muted-foreground">Provided by</dt>
         <dd className="font-mono" data-testid="inventory-bundle">
-          nano · signed bundle · {p.feed_id}
+          nano signed bundle, {p.feed_id}
         </dd>
         <dt className="text-muted-foreground">Revision</dt>
-        <dd className="font-mono tabular-nums" data-testid="bundle-feed-revision">{p.revision ?? '—'}</dd>
+        <dd className="font-mono tabular-nums" data-testid="bundle-feed-revision">{p.revision ?? '-'}</dd>
         <dt className="text-muted-foreground">State</dt>
         <dd className="font-mono" data-testid="bundle-feed-state">
           {STATE_LABEL[p.state] ?? p.state}
-          {notStamping && ' · not stamping'}
+          {notStamping && ', not stamping'}
         </dd>
         <dt className="text-muted-foreground">Last update</dt>
         <dd className="font-mono" data-testid="bundle-feed-last-update" title={p.produced_at ?? undefined}>
-          {p.produced_at ? `${formatUTCCompact(p.produced_at)} · ${formatRelativeCompact(p.produced_at)}` : '—'}
+          {p.produced_at ? `${formatUTCCompact(p.produced_at)} (${formatRelativeCompact(p.produced_at)})` : '-'}
         </dd>
         {p.installed_at && (
           <>

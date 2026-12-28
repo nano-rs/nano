@@ -29,32 +29,33 @@ pub mod ai_provider_safety;
 // `nanosiem-core/src/airgap` directory outright (tools/sync-to-nano-mirror.sh).
 #[cfg(feature = "enterprise")]
 pub mod airgap;
+pub mod async_jobs;
 pub mod audit;
 pub mod auth;
 pub mod backup_status;
 pub mod baseline;
-pub mod behavior;
 pub(crate) mod config_safety;
 pub mod config_secrets;
 pub mod content_bundle;
 pub mod content_catalog_defaults;
+pub mod credentials;
 pub mod crypto;
 pub mod csv_safe;
 pub mod db;
 pub mod demo;
 pub mod deployment_posture;
 pub mod detection;
-pub mod detection_code_target;
 pub mod egress_proxy;
+#[doc(hidden)]
+pub mod engine_support;
 pub mod enrichment;
 pub mod entity_extraction;
 pub mod extensions;
 pub mod feeds;
 pub mod gdpr;
+pub mod github_client;
 pub mod health;
 pub mod http_body;
-#[cfg(feature = "enterprise")]
-pub mod hunts;
 pub mod identity;
 /// Named, revocable per-source ingest tokens (NAN-4907, ported from NAN-3770/3806).
 pub mod ingest_tokens;
@@ -79,23 +80,21 @@ pub mod mitre;
 pub mod models;
 pub mod namespace;
 pub mod nanostore_control_plane;
+pub mod node_identity;
+pub mod npl_parser;
 pub mod observability;
 pub mod onboarding;
 pub mod parser_repository;
-pub mod parsers;
 pub mod platform_enrichment;
-#[cfg(feature = "enterprise")]
-pub mod playbook_repository;
 #[cfg(feature = "enterprise")]
 pub mod playbooks;
 pub mod prevalence;
 pub mod principal_gate;
 pub mod process_supervision;
-pub mod query;
+pub use nanosiem_query::query;
 pub mod query_library;
 pub mod reports;
 pub mod risk;
-pub mod rule_repository;
 pub mod scheduler;
 pub mod schema;
 pub mod search;
@@ -107,7 +106,7 @@ pub mod siem_health;
 pub mod siem_migration;
 pub mod source_configs;
 pub mod source_onboarding;
-pub mod sql_hygiene;
+pub use nanosiem_query::sql_hygiene;
 #[cfg(test)]
 #[path = "sql_interpolation_lint_tests.rs"]
 mod sql_interpolation_lint_tests;
@@ -121,7 +120,7 @@ pub mod timezone;
 pub mod transient_outage;
 pub mod tuning;
 pub mod typeid;
-pub mod udm;
+pub use nanosiem_query::udm;
 pub mod udm_context;
 pub mod upload;
 pub mod vector_env;
@@ -223,25 +222,14 @@ pub use db::{
     TableNames,
 };
 pub use entity_extraction::{EntityExtractor, ExtractedEntity};
-// Cases & incidents repositories are enterprise-only (NAN-1298). Re-exported at
-// the crate root only when the `enterprise` feature is on; gated out of the open
-// edition alongside the modules themselves in db/repository.rs.
-#[cfg(feature = "enterprise")]
-pub use db::{
-    CaseRepository, CaseRepositoryError, IncidentRepository, IncidentRepositoryError,
-    NotebookRepository, NotebookRepositoryError,
-};
-pub use detection::{
-    calculate_next_run_phased, generate_node_id, DailyMatchCount, DetectionError, DetectionService,
-    DistributedDetectionScheduler, DistributedSchedulerConfig, HistoricalAnalysisResult,
-    MaterializedViewError, MaterializedViewGenerator, RiskError, RiskModifier, RiskResult,
-    RuleTestAdmission, RuleTestAdmissionError, RuleTestPermit, ScoreCalculator, SignalProcessor,
-    SignalProcessorConfig, TimeBucket,
-};
+pub use node_identity::generate_node_id;
+pub use detection::scheduler_config::DistributedSchedulerConfig;
+pub use detection::{DetectionError, RiskError, RiskModifier};
 pub use enrichment::{
     EnrichmentError, EnrichmentRepository, EnrichmentService, IpEnrichmentResult, LogEnrichment,
 };
 pub use feeds::Feed;
+pub use github_client::{GitHubClient, GitHubClientError};
 pub use gdpr::{
     AnonymizationError, AnonymizationPreview, AnonymizationRequest, AnonymizationService,
     AnonymizationStatus, IdentifierType,
@@ -265,9 +253,9 @@ pub use log_sources::{
     AiSuggestions, HealthStatus as LogSourceHealthStatus, HistoryPoint, IngestionTrend,
     ListParams as LogSourceListParams, LogSource, LogSourceCategory, LogSourceDeployment,
     LogSourceHealth, LogSourceHealthSummary, LogSourceRepository, LogSourceRepositoryError,
-    LogSourceService, LogSourceServiceError, LogSourceVersion, LogSourceVersionError,
-    LogSourceVersionRepository, LogSourceWithDraftStatus, NewLogSource, SourceType,
-    UpdateLogSource, WizardEntry, WizardProgressEvent, WizardSession, WizardStep,
+    LogSourceVersion, LogSourceVersionError, LogSourceVersionRepository, LogSourceWithDraftStatus,
+    NewLogSource, SourceType, UpdateLogSource, WizardEntry, WizardProgressEvent, WizardSession,
+    WizardStep,
 };
 pub use log_telemetry::{
     BucketSize as LogTelemetryBucketSize, HourlyPoint as LogTelemetryHourlyPoint,
@@ -293,28 +281,14 @@ pub use models::*;
 pub use parser_repository::{
     parse_parser_yaml, NewParserRepository as NewParserRepo, ParserImport, ParserImportPreview,
     ParserImportRequest, ParserImportType, ParserImportsRepository, ParserRepository as ParserRepo,
-    ParserRepositoryError, ParserRepositoryRepository as ParserRepoRepository,
-    ParserRepositoryService, ParserRepositoryServiceConfig, ParserYaml, ParserYamlError,
-    RepositoryParser, RepositoryParserFilter, RepositoryParsersRepository,
+    ParserRepositoryError, ParserRepositoryRepository as ParserRepoRepository, ParserYaml,
+    ParserYamlError, RepositoryParser, RepositoryParserFilter, RepositoryParsersRepository,
     SyncResult as ParserSyncResult, SyncStatus as ParserSyncStatus,
     UpdateParserRepository as UpdateParserRepo, UpstreamParserDiff,
 };
-pub use parsers::{
+pub use credentials::{
     AwsS3Credentials, CloudCredential, CloudProvider, CreateCloudCredential, CredentialRepository,
-    CredentialRepositoryError, DeploymentAction, DeploymentResult, DeploymentStatus,
-    GcpPubSubCredentials, KafkaCredentials, NewParser, Parser, ParserCategory, ParserDeployment,
-    ParserService, ParserServiceError, ParserTestResult, PublicationOutcome, SnapshotBundle,
-    UpdateCloudCredential, UpdateParser, ValidationResult, VectorConfigPublicationError,
-    VectorConfigPublisher, VrlValidationResult,
-};
-#[cfg(feature = "enterprise")]
-pub use playbook_repository::{
-    NewPlaybookRepository, PlaybookImport, PlaybookImportRequest, PlaybookImportResponse,
-    PlaybookImportType, PlaybookImportsRepository,
-    PlaybookRepoRepository as PlaybookRepositoryRepository, PlaybookRepository as PlaybookRepo,
-    PlaybookRepositoryError, PlaybookRepositoryService, PlaybookRepositoryServiceConfig,
-    PlaybookSyncResult, PlaybookSyncStatus, RepositoryPlaybook, RepositoryPlaybookFilter,
-    RepositoryPlaybooksRepository, UpdatePlaybookRepository,
+    CredentialRepositoryError, GcpPubSubCredentials, KafkaCredentials, UpdateCloudCredential,
 };
 #[cfg(feature = "enterprise")]
 pub use playbooks::{
@@ -345,15 +319,6 @@ pub use risk::{
     EntityRuleContribution, EntitySignalSummary, RiskAnalyticsOverview, RiskDecayConfig,
     RiskFilter, RiskLevel, RiskTimeWindow, TimeWindowedRiskScore,
 };
-pub use rule_repository::{
-    CoverageAnalysis, CoverageAnalyzer, CoverageFilter, CoverageResult,
-    FolderInfo, GitHubClient, GitHubClientError, ImportOutcome, ImportPreview, ImportRequest,
-    ImportType, NewRuleRepository, RepositoryRule, RepositoryRuleFilter, RepositoryRulesRepository,
-    RuleImport, RuleImportsRepository, RuleRepository, RuleRepositoryError,
-    RuleRepositoryRepository, RuleRepositoryService, RuleRepositoryServiceConfig,
-    SyncResult, SyncStatus, UpdateRuleRepository,
-    UpdatedRule,
-};
 pub use scheduler::{
     calculate_next_run, calculate_next_runs, describe_cron, merge_auth_headers,
     merge_auth_headers_for_url, AuthHeadersOriginChanged,
@@ -380,14 +345,8 @@ pub use settings::{
 pub use source_configs::{
     DeploymentResult as SourceConfigDeploymentResult, ListParams as SourceConfigListParams,
     MatchType, NewRoutingRule, NewSourceConfiguration, RoutingRule, SourceConfigDeployment,
-    SourceConfigRepository, SourceConfigRepositoryError, SourceConfigService,
-    SourceConfigServiceError, SourceConfigType, SourceConfiguration, SourceConfigurationWithRules,
-    UpdateRoutingRule, UpdateSourceConfiguration,
-};
-pub use tuning::{
-    AlertPattern, Baseline, ComparisonMetrics, Notification, NotificationType, PatternChange,
-    RuleMetrics, RuleVersion, SafetyCheck, SafetyValidation, StagingDeployment, TestResults,
-    ThresholdBreach, TuningLogEntry, TuningProposal, TuningStatus, VersionChangeReason,
+    SourceConfigRepository, SourceConfigRepositoryError, SourceConfigType, SourceConfiguration,
+    SourceConfigurationWithRules, UpdateRoutingRule, UpdateSourceConfiguration,
 };
 pub use upload::{
     ColumnInfo, ColumnType, FileFormat, FileParser, LookupMode, ParseError as UploadParseError,

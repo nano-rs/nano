@@ -15,7 +15,7 @@ and checks each against the live schema:
 
 The universe the names are judged against is read from the stack itself:
 `system.columns` of `ocsf_logs`, the JSON paths actually present in `event` and
-`unmapped`, plus the embedded OCSF contract (nanosiem-core) for valid nested
+`unmapped`, plus the embedded OCSF contract (`nanosiem-query`) for valid nested
 paths that have no data yet. UDM names come from `/api/udm/fields` (falling
 back to the web bundle's `udm-fields.ts`).
 
@@ -48,8 +48,13 @@ from typing import Any
 
 import httpx
 
-ROOT = Path(__file__).resolve().parents[2]
-CONTRACT = ROOT / "nanosiem-core" / "src" / "schema" / "ocsf_contracts" / "ocsf-1.9.0-contract.json.gz"
+from nano_e2e.schema import (
+    OCSF_CONTRACTS_DIR,
+    REPO_ROOT as ROOT,
+    is_source_checkout,
+    latest_ocsf_contract_path,
+)
+
 UDM_FIELDS_TS = ROOT / "nanosiem-web" / "src" / "lib" / "udm-fields.ts"
 
 # Physical columns of ocsf_logs that are UDM-era routing/bookkeeping, not OCSF
@@ -99,9 +104,16 @@ class OcsfContract:
         self.version = str(contract.get("version", ""))
 
     @classmethod
-    def load(cls, path: Path = CONTRACT) -> OcsfContract | None:
-        if not path.is_file():
-            return None
+    def load(cls, path: Path | None = None) -> OcsfContract | None:
+        if path is None:
+            try:
+                path = latest_ocsf_contract_path(OCSF_CONTRACTS_DIR)
+            except FileNotFoundError:
+                if is_source_checkout(ROOT):
+                    raise
+                return None
+        elif not path.is_file():
+            raise FileNotFoundError(f"OCSF contract not found: {path}")
         with gzip.open(path, "rt") as f:
             return cls(json.load(f))
 

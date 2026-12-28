@@ -6,6 +6,7 @@
 // flyout when collapsed; Hunts is a rail group since NAN-5844). Everything else in the rail stays unbadged, and with the hunts
 // capability off and automation disabled (the open-core shape) no badge renders.
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { Workflow, List } from 'lucide-react';
@@ -68,9 +69,9 @@ import { BETA_BADGE_DESCRIPTION } from '@/components/ui/beta-badge';
 
 function renderShell(path = '/') {
   return render(
-    <MemoryRouter initialEntries={[path]}>
+    <QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={[path]}>
       <AppLayout><div>page</div></AppLayout>
-    </MemoryRouter>,
+    </MemoryRouter></QueryClientProvider>,
   );
 }
 

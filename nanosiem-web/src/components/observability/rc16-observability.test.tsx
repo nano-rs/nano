@@ -239,7 +239,8 @@ describe('RC16 Observability UI fixes', () => {
     );
     expect(screen.getByText(/Evaluation window must be at least as long as the check interval/i)).toBeTruthy();
     expect((screen.getByRole('button', { name: /Save changes/i }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/2 min \(custom\)/)).toBeTruthy();
+    // Radix also renders a hidden native option inside the form.
+    expect(screen.getAllByText(/2 min \(custom\)/).length).toBeGreaterThan(0);
   });
 
   it('TracesTab preserves nanosecond cursor precision and renders error + Retry banner on fetch failure', async () => {

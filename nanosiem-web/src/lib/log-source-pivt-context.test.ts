@@ -48,3 +48,38 @@ test('NAN-2292: prompt identifies the source and directs PIVT to generate withou
   assert.match(prompt, /generate the complete VRL parser now/);
   assert.match(prompt, /do not ask the user/);
 });
+
+test('NAN-6201: prefers raw_data over message and skips already-indexed OCSF rows (including class_uid=0)', () => {
+  const samples = extractRecentParserSamples([
+    {
+      raw_data: '{"logName":"projects/p/logs/vpc","severity":"INFO"}',
+      message: 'parsed summary',
+      class_uid: 0,
+      'metadata.log_source': 'gcp_logging',
+    },
+    {
+      event: { raw_data: '{"nested":true}' },
+      message: 'ignored summary',
+      class_uid: 4001,
+      source_type: 'gcp_logging',
+    },
+    // Indexed class_uid=0 Base Event row without raw_data/message MUST be skipped (never stringified!).
+    {
+      class_uid: 0,
+      activity_id: 0,
+      'metadata.log_source': 'gcp_logging',
+      'unmapped.labels.env': 'prod',
+    },
+    // Indexed class_uid>0 row without raw_data/message MUST also be skipped.
+    {
+      class_uid: 6003,
+      source_type: 'gcp_logging',
+      'cloud.project_uid': 'demo',
+    },
+  ]);
+
+  assert.deepEqual(samples, [
+    '{"logName":"projects/p/logs/vpc","severity":"INFO"}',
+    '{"nested":true}',
+  ]);
+});

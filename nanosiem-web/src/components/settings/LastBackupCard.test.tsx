@@ -54,7 +54,7 @@ describe('LastBackupCard hosted CLI hiding (UI-018)', () => {
   it('shows the scripts/nano CLI setup command on self-hosted installs', async () => {
     renderCard();
     expect(await screen.findByText(/scripts\/nano backup-schedule --configure/)).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'docs' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Docs' })).toBeTruthy();
   });
 
   it('hides the scripts/nano CLI command on Cloudflare hosted enclaves', async () => {
@@ -66,7 +66,7 @@ describe('LastBackupCard hosted CLI hiding (UI-018)', () => {
     renderCard();
     expect(await screen.findByText(/Backups are managed by the nano platform/i)).toBeTruthy();
     expect(screen.queryByText(/scripts\/nano/)).toBeNull();
-    expect(screen.queryByRole('link', { name: 'docs' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Docs' })).toBeNull();
   });
 
   it('hides the scripts/nano CLI command on managed or hosted-operator installs', async () => {

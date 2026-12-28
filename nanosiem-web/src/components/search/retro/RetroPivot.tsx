@@ -150,7 +150,7 @@ export function RetroPivot({
             disabled={loadingMore}
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border bg-fg/[0.02] text-fg-2 hover:text-fg hover:border-border-2 font-mono text-[11px] transition-colors disabled:opacity-60"
           >
-            {loadingMore && <LoadingIcon className="w-[12px] h-[12px]" />}
+            {loadingMore && <LoadingIcon variant="sweep" className="w-[12px] h-[12px]" />}
             load more {isUser ? 'users' : 'assets'}
           </button>
         </div>

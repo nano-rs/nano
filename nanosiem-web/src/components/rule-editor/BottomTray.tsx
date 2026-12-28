@@ -20,7 +20,6 @@ import {
 } from 'lucide-react';
 import { Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { dailyBuckets, type DailyBucket } from './helpers';
-import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import type { ValidationState } from '@/components/editor/detection-linter';
@@ -102,7 +101,7 @@ export function BottomTray({
       {/* The header row holds several controls (tune settings popover, the
           collapsed real-time nudge), so it is a plain row with a separate
           toggle button — never a <button> wrapping other buttons. */}
-      <div className="w-full min-h-9 py-1.5 flex flex-wrap items-center px-4 gap-x-4 gap-y-1 text-[11.5px] font-mono hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] transition-colors">
+      <div className="w-full min-h-9 py-1.5 flex flex-wrap items-center px-4 gap-x-4 gap-y-1 text-[11.5px] hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] transition-colors">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -127,30 +126,28 @@ export function BottomTray({
           <span className={cn(valStatus === 'invalid' ? 'text-[var(--destructive)]' : 'text-foreground/80')}>
             {valStatus === 'valid' ? 'Valid' : valStatus === 'invalid' ? 'Invalid' : 'Unchecked'}
           </span>
-          {validation?.matchCount != null && (
-            <span className="text-muted-foreground">· {validation.matchCount.toLocaleString()} matches last run</span>
-          )}
         </span>
+        {validation?.matchCount != null && (
+          <span className="whitespace-nowrap text-muted-foreground">{validation.matchCount.toLocaleString()} matches last run</span>
+        )}
 
         {matchCount != null && (
           <>
-            <Separator orientation="vertical" className="h-4" />
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <span className="text-muted-foreground">Matches</span>
-              <span className="text-foreground font-semibold">{matchCount.toLocaleString()}</span>
+              <span className="font-medium tabular-nums text-foreground">{matchCount.toLocaleString()}</span>
             </span>
           </>
         )}
 
         {versionCount > 0 && (
           <>
-            <Separator orientation="vertical" className="h-4" />
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <Layers className="w-3 h-3 text-muted-foreground shrink-0" strokeWidth={1.75} />
               <span className="text-muted-foreground">
-                v{latestVersion}
-                {lastSavedLabel && <span className="text-muted-foreground/60"> · {lastSavedLabel}</span>}
+                <span className="font-mono">v{latestVersion}</span>
               </span>
+              {lastSavedLabel && <span className="text-muted-foreground">{lastSavedLabel}</span>}
             </span>
           </>
         )}
@@ -158,7 +155,6 @@ export function BottomTray({
 
         {showRealtimeNudge && !open && (
           <>
-            <Separator orientation="vertical" className="h-4" />
             <button
               type="button"
               onClick={() => onSwitchToRealtime?.()}
@@ -166,7 +162,7 @@ export function BottomTray({
               className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--primary)] hover:underline cursor-pointer"
             >
               <Zap className="w-3 h-3" strokeWidth={1.75} />
-              Eligible for real-time · Switch
+              Eligible for real-time. Switch
             </button>
           </>
         )}
@@ -215,7 +211,7 @@ function ValidateCard({
       : 'invalid'
     : 'unchecked';
   return (
-    <div className="rounded-lg border border-border bg-card p-3">
+    <div className="min-w-0 py-1">
       <div className="flex items-center gap-2 mb-2">
         {valStatus === 'valid' ? (
           <Check className="w-3.5 h-3.5 text-[var(--success)]" strokeWidth={1.75} />
@@ -224,40 +220,19 @@ function ValidateCard({
         ) : (
           <Circle className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.75} />
         )}
-        <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] font-semibold text-foreground/80">
+        <div className="text-[12.5px] font-semibold text-foreground">
           Validation
         </div>
-        {valStatus !== 'unchecked' && (
-          onOpenValidationDetails ? (
+        {valStatus !== 'unchecked' && onOpenValidationDetails && (
             <button
               type="button"
               onClick={onOpenValidationDetails}
               title={valStatus === 'invalid' ? 'Click to see why' : 'Validation details'}
-              className="ml-auto inline-flex items-center gap-1 px-1.5 h-5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] uppercase cursor-pointer hover:opacity-85 transition-opacity"
-              style={{
-                background:
-                  valStatus === 'valid'
-                    ? 'color-mix(in srgb, var(--success) 15%, transparent)'
-                    : 'color-mix(in srgb, var(--destructive) 15%, transparent)',
-                color: valStatus === 'valid' ? 'var(--success)' : 'var(--destructive)',
-              }}
+              className="rounded-sm text-[11px] font-medium capitalize hover:underline"
+              style={{ color: valStatus === 'valid' ? 'var(--success)' : 'var(--destructive)' }}
             >
               {valStatus}
             </button>
-          ) : (
-            <span
-              className="ml-auto inline-flex items-center gap-1 px-1.5 h-5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] uppercase"
-              style={{
-                background:
-                  valStatus === 'valid'
-                    ? 'color-mix(in srgb, var(--success) 15%, transparent)'
-                    : 'color-mix(in srgb, var(--destructive) 15%, transparent)',
-                color: valStatus === 'valid' ? 'var(--success)' : 'var(--destructive)',
-              }}
-            >
-              {valStatus}
-            </span>
-          )
         )}
       </div>
       <div className="space-y-1 text-[11.5px]">
@@ -272,26 +247,26 @@ function ValidateCard({
         {validation?.warning && (
           <div className="flex items-start gap-2">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--warning)] mt-1.5 shrink-0" />
-            <div className="flex-1 font-mono text-[var(--warning)]/90 leading-snug">{validation.warning}</div>
+            <div className="flex-1 text-warning leading-snug">{validation.warning}</div>
           </div>
         )}
         {validation?.info && (
           <div className="flex items-start gap-2">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--primary)] mt-1.5 shrink-0" />
-            <div className="flex-1 font-mono text-muted-foreground leading-snug">{validation.info}</div>
+            <div className="flex-1 text-muted-foreground leading-snug">{validation.info}</div>
           </div>
         )}
         {validation?.detectionMode && (
           <div className="flex items-start gap-2">
             <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground mt-1.5 shrink-0" />
-            <div className="flex-1 font-mono text-muted-foreground leading-snug">
+            <div className="flex-1 text-muted-foreground leading-snug">
               Runs as <span className="text-foreground">{validation.detectionMode}</span>
-              {validation.createsMaterializedView ? ' · sets up a real-time check in the database' : ''}
+              {validation.createsMaterializedView ? ', sets up a real-time check in the database' : ''}
             </div>
           </div>
         )}
         {showRealtimeNudge && (
-          <div className="mt-2 flex items-start gap-2 rounded-md border border-[color-mix(in_srgb,var(--primary)_35%,var(--border))] bg-[color-mix(in_srgb,var(--primary)_7%,transparent)] px-2.5 py-2">
+          <div className="mt-2 flex items-start gap-2 rounded-md bg-muted/50 px-2.5 py-2">
             <Zap className="w-3.5 h-3.5 text-[var(--primary)] mt-px shrink-0" strokeWidth={1.75} />
             <div className="flex-1 min-w-0">
               <div className="text-[11px] text-foreground/90 leading-snug">
@@ -301,7 +276,7 @@ function ValidateCard({
                 <button
                   type="button"
                   onClick={onSwitchToRealtime}
-                  className="mt-1.5 inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] font-mono font-semibold text-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_14%,transparent)] hover:bg-[color-mix(in_srgb,var(--primary)_22%,transparent)] transition-colors"
+                  className="mt-1.5 inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[11.5px] font-medium text-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_14%,transparent)] hover:bg-[color-mix(in_srgb,var(--primary)_22%,transparent)] transition-colors"
                 >
                   Switch to real-time
                 </button>
@@ -370,36 +345,36 @@ function ImpactCard({
   const quiet = last7dTotal === 0;
 
   return (
-    <div className="rounded-lg border border-border bg-card p-3 flex flex-col" data-testid="rule-impact-card">
+    <div className="flex min-w-0 flex-col py-1" data-testid="rule-impact-card">
       <div className="flex items-center gap-2 mb-2">
         <BarChart3 className="w-3.5 h-3.5 text-[var(--primary)]" strokeWidth={1.75} />
-        <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] font-semibold text-foreground/80">
+        <div className="text-[12.5px] font-semibold text-foreground">
           Impact &amp; <Term id="match-baseline">baseline</Term>
         </div>
-        <span className="ml-auto text-[10px] font-mono text-muted-foreground">last 7d</span>
+        <span className="text-[11px] text-muted-foreground">Last 7d</span>
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <div className="text-[9.5px] font-mono text-muted-foreground uppercase tracking-[0.08em]">Total matches</div>
-          <div className="text-[18px] font-mono font-semibold text-foreground">
-            {matchCount != null ? matchCount.toLocaleString() : '—'}
+          <div className="text-[11px] text-muted-foreground">Total matches</div>
+          <div className="text-[18px] font-semibold tabular-nums text-foreground">
+            {matchCount != null ? matchCount.toLocaleString() : '-'}
           </div>
-          <div className="text-[10px] font-mono text-muted-foreground">
+          <div className="text-[11px] text-muted-foreground">
             {matchCount === 0 ? 'never fired' : lastSavedLabel ? `last run ${lastSavedLabel}` : 'all-time'}
           </div>
         </div>
         <div>
-          <div className="text-[9.5px] font-mono text-muted-foreground uppercase tracking-[0.08em]">7d trend</div>
+          <div className="text-[11px] text-muted-foreground">7d trend</div>
           <div className="flex items-baseline gap-1.5">
-            <div className="text-[18px] font-mono font-semibold text-foreground">
+            <div className="text-[18px] font-semibold tabular-nums text-foreground">
               {last7dTotal.toLocaleString()}
             </div>
-            <div className="inline-flex items-center gap-0.5 text-[10px] font-mono" style={{ color: trendColor }}>
+            <div className="inline-flex items-center gap-0.5 text-[11px] tabular-nums" style={{ color: trendColor }}>
               <TrendIcon className="w-3 h-3" strokeWidth={1.75} />
               {trendLabel}
             </div>
           </div>
-          <div className="text-[10px] font-mono text-muted-foreground" data-testid="rule-impact-baseline">
+          <div className="text-[11px] text-muted-foreground" data-testid="rule-impact-baseline">
             baseline {prev7dTotal.toLocaleString()} prev 7d
           </div>
         </div>
@@ -408,9 +383,9 @@ function ImpactCard({
           drawn over it (it collided with the dashed baseline when the window
           was empty but the prior 7 days were not). */}
       {hasStats && quiet && (
-        <div className="mt-2 text-[10px] font-mono text-muted-foreground" data-testid="rule-impact-quiet">
+        <div className="mt-2 text-[11px] text-muted-foreground" data-testid="rule-impact-quiet">
           {prev7dTotal > 0
-            ? `no matches in the last 7d · 0 vs ${prev7dTotal.toLocaleString()} baseline`
+            ? `no matches in the last 7d; 0 vs ${prev7dTotal.toLocaleString()} baseline`
             : 'no matches in the last 7d'}
         </div>
       )}
@@ -463,7 +438,7 @@ function ImpactCard({
           </ResponsiveContainer>
         </div>
       ) : (
-        <div className="text-[10px] font-mono text-muted-foreground mt-2">no activity data yet</div>
+        <div className="text-[11px] text-muted-foreground mt-2">no activity data yet</div>
       )}
     </div>
   );

@@ -12,6 +12,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Gauge } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '@/contexts/AuthContext';
+import { TIER_STATUS_KEY } from '@/hooks/use-tier';
 
 function formatPercent(value: number): string {
   return `${value.toLocaleString('en-US')}%`;
@@ -21,7 +22,7 @@ export function CapacityWarningBanner() {
   const { hasPermission } = useAuth();
   const enabled = hasPermission('settings:system');
   const { data } = useQuery({
-    queryKey: ['tier', 'status', 'capacity-warning'],
+    queryKey: TIER_STATUS_KEY,
     queryFn: () => api.tier.getStatus(),
     enabled,
     staleTime: 10 * 60_000,
@@ -36,11 +37,11 @@ export function CapacityWarningBanner() {
     <div
       role="status"
       className={`mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12px] ${over
-        ? 'border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10'
+        ? 'border-warning/30 bg-warning/10'
         : 'border-border bg-muted/40'}`}
     >
       <div className="flex min-w-0 items-center gap-2.5">
-        <Gauge className={`h-4 w-4 shrink-0 ${over ? 'text-amber-600 dark:text-amber-400' : 'text-primary'}`} strokeWidth={1.5} />
+        <Gauge className={`h-4 w-4 shrink-0 ${over ? 'text-warning' : 'text-primary'}`} strokeWidth={1.5} />
         <span className="font-medium">
           <span className="font-mono">{formatPercent(warning.percent_used)}</span> of contracted capacity
         </span>

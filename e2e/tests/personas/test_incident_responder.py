@@ -56,6 +56,10 @@ def _notebook_entries(client: Nano, case_id: str) -> tuple[dict[str, Any], list[
     return notebook, entries
 
 
+def _wall_entries(client: Nano, case_id: str) -> list[dict[str, Any]]:
+    return expect(client.api.get(f"/api/cases/{case_id}/wall"), 200)
+
+
 def _start_flow(page: uilib.UiPage, flow_id: str) -> str:
     page.goto(f"/automation/flows/{flow_id}")
     editor = {"testid": "flow-editor"}
@@ -276,21 +280,22 @@ def test_incident_responder_journey(
             desc="case assigned to responder",
             ok=lambda case: case.get("assigned_to") == responder_me["id"],
         )
-        composer = {"role": "textbox", "name": uilib.rx("Ask the agent")}
-        page.fill(uilib.field(composer, f"@evidence {mark} confirmed by responder"))
+        composer = {"role": "textbox", "name": uilib.rx("Write to the case")}
+        note_text = f"Evidence {mark} confirmed by responder"
+        page.fill(uilib.field(composer, note_text))
         page.press_key(composer, "Enter")
-        _, entries = eventually(
-            lambda: _notebook_entries(responder.client, case_id),
+        entries = eventually(
+            lambda: _wall_entries(responder.client, case_id),
             timeout=30,
             interval=1,
-            desc="responder evidence entry",
-            ok=lambda pair: any(
-                mark in json.dumps(entry.get("content"), sort_keys=True)
-                and entry.get("source") != "shadow_investigation"
-                for entry in pair[1]
+            desc="responder wall note entry",
+            ok=lambda rows: any(
+                mark in str(entry.get("content") or "")
+                and entry.get("entry_type") == "comment"
+                for entry in rows
             ),
         )
-        page.wait_text(f"Evidence: {mark} confirmed by responder", exact=False)
+        page.wait_text(note_text, exact=False)
 
         # Adjacent least-privilege boundary: responders close cases but cannot
         # delete them. The destructive UI is absent and the same JWT gets 403.

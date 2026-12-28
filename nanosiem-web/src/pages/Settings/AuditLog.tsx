@@ -19,6 +19,7 @@ import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { auditFiltersFromSearch, auditFiltersToSearch, sameAuditUrlFilters } from '@/lib/audit-filters';
 import { auditActorLabel } from '@/lib/audit-feed';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 // Badge not used in redesign pass
 import {
@@ -57,27 +58,16 @@ import { cn } from '@/lib/utils';
 import { auditCsv } from '@/lib/audit-csv';
 import { ALL_FILTER, AUDIT_SEARCH_DEBOUNCE_MS, AUDIT_SOURCES, auditActionOptions } from '@/lib/audit-actions';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
 
 function getActionTone(action: string): string {
   if (action.includes('deleted') || action.includes('failed') || action.includes('removed')) {
-    return 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20';
+    return 'text-destructive';
   }
-  if (action.includes('created') || action.includes('imported')) {
-    return 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20';
+  if (action.includes('terminated') || action.includes('disabled')) {
+    return 'text-warning';
   }
-  if (action.includes('updated') || action.includes('terminated') || action.includes('toggled') || action.includes('disabled')) {
-    return 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20';
-  }
-  if (action.includes('deployed') || action.includes('enabled') || action.includes('synced')) {
-    return 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20';
-  }
-  if (action.includes('login') || action.includes('logout')) {
-    return 'bg-primary/10 text-primary border-primary/20';
-  }
-  if (action.includes('acknowledged') || action.includes('closed') || action.includes('assigned')) {
-    return 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20';
-  }
-  return 'bg-muted/40 text-muted-foreground border-border';
+  return 'text-foreground';
 }
 
 function formatAction(action: string): string {
@@ -347,7 +337,14 @@ export function AuditLogContent() {
   const offset = filters.offset || 0;
   const currentPage = Math.floor(offset / limit) + 1;
   const totalPages = Math.ceil(total / limit);
-  const hasActiveFilters = !!(filters.action || filters.source || filters.resource_type || filters.start_time || filters.end_time);
+  const hasActiveFilters = !!(
+    filters.action ||
+    filters.source ||
+    filters.resource_type ||
+    filters.start_time ||
+    filters.end_time ||
+    filters.exclude_routine
+  );
 
   if (loading && !loadedOnce) {
     return (
@@ -361,22 +358,21 @@ export function AuditLogContent() {
     <div className="space-y-4">
       {/* Toolbar */}
       <div className="flex items-center gap-2">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+        <InputGroup icon={Search} className="flex-1 max-w-sm">
           <Input
             placeholder="Search logs…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-7 pl-8 text-[12px] border-border bg-card"
+            className="h-7 text-[12px] border-border bg-card"
           />
-        </div>
+        </InputGroup>
         <Popover open={filterOpen} onOpenChange={setFilterOpen}>
           <PopoverTrigger asChild>
-            <Button variant="outline" size="sm" className={cn('h-7 text-[11.5px] px-2.5 gap-1.5 border-border', hasActiveFilters && 'border-primary text-primary')}>
+            <Button variant="outline" size="sm" className={cn('h-8 text-[12px] px-2.5 gap-1.5 border-border', hasActiveFilters && 'border-primary text-primary')}>
               <Filter className="w-3 h-3" />
               Filters
               {hasActiveFilters && (
-                <span className="font-mono text-[9px] bg-primary/15 text-primary px-1 rounded">Active</span>
+                <span className="font-mono text-[11px] bg-primary/15 text-primary px-1 rounded">Active</span>
               )}
             </Button>
           </PopoverTrigger>
@@ -393,7 +389,7 @@ export function AuditLogContent() {
                   </SelectTrigger>
                   <SelectContent>
                     {actionOptions.map((action) => (
-                      <SelectItem key={action.value} value={action.value} className="text-[12px]">
+                      <SelectItem key={action.value} value={action.value}>
                         {action.label}
                       </SelectItem>
                     ))}
@@ -411,7 +407,7 @@ export function AuditLogContent() {
                   </SelectTrigger>
                   <SelectContent>
                     {AUDIT_SOURCES.map((source) => (
-                      <SelectItem key={source.value} value={source.value} className="text-[12px]">
+                      <SelectItem key={source.value} value={source.value}>
                         {source.label}
                       </SelectItem>
                     ))}
@@ -462,10 +458,31 @@ export function AuditLogContent() {
                   className="h-8 text-[12px] border-border font-mono"
                 />
               </div>
+              <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                <Checkbox
+                  id="audit-exclude-routine"
+                  checked={Boolean(filters.exclude_routine)}
+                  onCheckedChange={(checked) =>
+                    setFilters((prev) => {
+                      const next: AuditLogQuery = { ...prev, offset: 0 };
+                      if (checked === true) next.exclude_routine = true;
+                      else delete next.exclude_routine;
+                      return next;
+                    })
+                  }
+                  className="mt-0.5 h-3.5 w-3.5"
+                />
+                <span className="text-[11.5px] leading-snug text-foreground">
+                  Hide routine access
+                  <span className="block text-[10.5px] text-muted-foreground">
+                    Omits successful API key auth and session refreshes from this view; compliance &ldquo;Export all&rdquo; still includes all rows.
+                  </span>
+                </span>
+              </label>
               <Button
                 variant="outline"
                 size="sm"
-                className="w-full h-7 text-[11.5px] px-2.5 border-border"
+                className="w-full h-8 text-[12px] px-2.5 border-border"
                 onClick={() => {
                   // Keep the free-text search; it has its own box.
                   setFilters(prev => (prev.q ? { limit: 50, offset: 0, q: prev.q } : { limit: 50, offset: 0 }));
@@ -481,7 +498,7 @@ export function AuditLogContent() {
           onClick={handleExport}
           variant="outline"
           size="sm"
-          className="h-7 text-[11.5px] px-2.5 gap-1.5 border-border ml-auto"
+          className="h-8 text-[12px] px-2.5 gap-1.5 border-border ml-auto"
         >
           <Download className="w-3 h-3" />
           Export CSV
@@ -491,50 +508,59 @@ export function AuditLogContent() {
           disabled={serverExporting}
           variant="outline"
           size="sm"
-          className="h-7 text-[11.5px] px-2.5 gap-1.5 border-border"
-          title="Export all matching audit rows, search included (up to 100,000)"
+          className="h-8 text-[12px] px-2.5 gap-1.5 border-border"
+          title={
+            filters.exclude_routine
+              ? 'Export always includes routine access events (active search, action, source, and time filters still apply; up to 100,000 rows)'
+              : 'Export all matching audit rows, search included (up to 100,000)'
+          }
+          data-testid="audit-export-all-btn"
         >
           {serverExporting ? <LoadingIcon className="w-3 h-3" /> : <Download className="w-3 h-3" />}
-          {serverExporting ? 'Exporting…' : 'Export all'}
+          {serverExporting
+            ? 'Exporting…'
+            : filters.exclude_routine
+              ? 'Export all (full trail)'
+              : 'Export all'}
         </Button>
         {serverExporting && (
-          <span role="status" className="font-mono text-[10.5px] text-muted-foreground">
+          <span role="status" className="font-mono text-[11px] text-muted-foreground">
             Exporting up to 100,000 matching rows…
           </span>
         )}
       </div>
 
       {degradedReason && (
-        <div role="status" className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-[12px] text-foreground">
+        <div role="status" className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-foreground">
           <span className="font-medium">Partial audit view.</span>{' '}
           The event database is not answering, so only the most important events are shown: sign-ins, <Term id="mfa">MFA</Term>, API keys and credentials.
-          <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">{degradedReason}</div>
+          <div className="mt-0.5 font-mono text-[11px] text-muted-foreground break-all">{degradedReason}</div>
         </div>
       )}
 
       {truncationWarnings.length > 0 && (
-        <div role="status" data-testid="audit-truncation-warning" className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-foreground">
+        <div role="status" data-testid="audit-truncation-warning" className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-foreground">
           <span className="font-medium">Audit scan capped.</span>{' '}
-          Showing partial results — narrow the time range or filters to inspect every event.
-          <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">
-            {truncationWarnings.join(' · ')}
+          Showing partial results. Narrow the time range or filters to inspect every event.
+          <div className="mt-0.5 font-mono text-[11px] text-muted-foreground break-all">
+            {truncationWarnings.join(', ')}
           </div>
         </div>
       )}
 
       {/* Table */}
-      <div className="rounded-lg border border-border overflow-hidden">
+      <div className="overflow-x-auto">
         <table className="w-full">
           <thead>
-            <tr className="border-b border-border bg-card/50">
+            <tr className="border-b border-border">
               {/* NAN-5329: one-line rows — timestamp never wraps, actor gets the width. */}
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-48 whitespace-nowrap">Timestamp</th>
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-56">Actor</th>
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24">Source</th>
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground">Action</th>
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground">Resource</th>
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-28">IP Address</th>
-              <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-12"></th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-48 whitespace-nowrap">Timestamp</th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-56">Actor</th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Source</th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Action</th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Resource</th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-28">IP Address</th>
+              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-12"></th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border/60">
@@ -548,32 +574,32 @@ export function AuditLogContent() {
               logs.map((log) => (
                 <tr
                   key={log.id}
-                  className="hover:bg-foreground/[0.025] cursor-pointer transition-colors"
+                  className="hover:bg-card/50 cursor-pointer transition-colors"
                   onClick={() => handleViewDetails(log)}
                 >
                   <td className="px-3 py-1 whitespace-nowrap">
-                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                       {formatUTC(log.timestamp)}
                     </span>
                   </td>
                   <td className="px-3 py-1">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <User className="w-3 h-3 text-muted-foreground shrink-0" />
-                      <span className="font-mono text-[10.5px] text-foreground truncate max-w-[200px]" title={auditActorLabel(log)}>
+                      <span className="font-mono text-[11px] text-foreground truncate max-w-[200px]" title={auditActorLabel(log)}>
                         {auditActorLabel(log)}
                       </span>
                     </div>
                   </td>
                   <td className="px-3 py-1 whitespace-nowrap">
                     {log.source && (
-                      <span className="font-mono text-[10px] text-muted-foreground uppercase tracking-wide">
+                      <span className="font-mono text-[11.5px] text-muted-foreground">
                         {log.source}
                       </span>
                     )}
                   </td>
                   <td className="px-3 py-1 whitespace-nowrap">
                     {log.action && (
-                      <span className={cn('font-mono text-[10px] font-semibold tracking-[0.08em] uppercase px-1.5 py-0.5 rounded border', getActionTone(log.action))}>
+                      <span className={cn('text-[11.5px] font-medium', getActionTone(log.action))}>
                         {formatAction(log.action)}
                       </span>
                     )}
@@ -583,9 +609,9 @@ export function AuditLogContent() {
                       <span className="text-[11px] text-muted-foreground">
                         {log.resource_type}
                         {log.resource_name ? (
-                          <span className="text-foreground ml-1 font-mono text-[10.5px]">{log.resource_name}</span>
+                          <span className="text-foreground ml-1 font-mono text-[11px]">{log.resource_name}</span>
                         ) : log.resource_id ? (
-                          <span className="text-muted-foreground ml-1 font-mono text-[10px]">
+                          <span className="text-muted-foreground ml-1 font-mono text-[11px]">
                             ({log.resource_id.slice(0, 8)}…)
                           </span>
                         ) : null}
@@ -596,15 +622,15 @@ export function AuditLogContent() {
                     {log.ip_address && (
                       <div className="flex items-center gap-1">
                         <Globe className="w-3 h-3 text-muted-foreground shrink-0" />
-                        <span className="font-mono text-[10.5px] text-muted-foreground">{log.ip_address}</span>
+                        <span className="font-mono text-[11px] text-muted-foreground">{log.ip_address}</span>
                       </div>
                     )}
                   </td>
                   <td className="px-3 py-1 whitespace-nowrap">
                     {log.success ? (
-                      <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <CircleCheck className="w-3.5 h-3.5 text-success" />
                     ) : (
-                      <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                      <XCircle className="w-3.5 h-3.5 text-destructive" />
                     )}
                   </td>
                 </tr>
@@ -615,8 +641,8 @@ export function AuditLogContent() {
 
         {/* Pagination */}
         {total > limit && (
-          <div className="flex items-center justify-between px-3 py-2 border-t border-border bg-card/30">
-            <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          <div className="flex items-center justify-between px-3 py-2 border-t border-border">
+            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
               {offset + 1}–{Math.min(offset + limit, total)} of {total}
             </span>
             <div className="flex items-center gap-1">
@@ -629,7 +655,7 @@ export function AuditLogContent() {
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </Button>
-              <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums px-2">
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums px-2">
                 {currentPage}/{totalPages}
               </span>
               <Button
@@ -676,13 +702,13 @@ export function AuditLogContent() {
                 <p className="flex items-center gap-1.5">
                   {selectedLog.success ? (
                     <>
-                      <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span className="text-[11px] text-emerald-700 dark:text-emerald-400">Success</span>
+                      <CircleCheck className="w-3.5 h-3.5 text-success" />
+                      <span className="text-[11px] text-success">Success</span>
                     </>
                   ) : (
                     <>
-                      <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                      <span className="text-[11px] text-red-600 dark:text-red-400">Failed</span>
+                      <XCircle className="w-3.5 h-3.5 text-destructive" />
+                      <span className="text-[11px] text-destructive">Failed</span>
                     </>
                   )}
                 </p>
@@ -697,7 +723,7 @@ export function AuditLogContent() {
                   <p className="font-mono text-[11px] text-foreground">
                     {selectedLog.api_key_name || selectedLog.api_key_id}
                     {selectedLog.api_key_name && selectedLog.api_key_id && (
-                      <span className="text-muted-foreground"> · {selectedLog.api_key_id}</span>
+                      <span className="ml-2 text-muted-foreground">{selectedLog.api_key_id}</span>
                     )}
                   </p>
                 </div>
@@ -705,14 +731,14 @@ export function AuditLogContent() {
               {selectedLog.source && (
                 <div>
                   <p className="text-[11px] text-muted-foreground mb-0.5">Source</p>
-                  <p className="font-mono text-[11px] text-foreground uppercase">{selectedLog.source}</p>
+                  <p className="font-mono text-[11.5px] text-foreground">{selectedLog.source}</p>
                 </div>
               )}
             </div>
             {selectedLog.action && (
               <div>
                 <p className="text-[11px] text-muted-foreground mb-1">Action</p>
-                <span className={cn('font-mono text-[10px] font-semibold tracking-[0.08em] uppercase px-1.5 py-0.5 rounded border', getActionTone(selectedLog.action))}>
+                <span className={cn('text-[11.5px] font-medium', getActionTone(selectedLog.action))}>
                   {formatAction(selectedLog.action)}
                 </span>
               </div>
@@ -726,7 +752,7 @@ export function AuditLogContent() {
                     <span className="font-mono ml-2">{selectedLog.resource_name}</span>
                   )}
                   {selectedLog.resource_id && (
-                    <span className="font-mono text-[10px] text-muted-foreground ml-2">
+                    <span className="font-mono text-[11px] text-muted-foreground ml-2">
                       {selectedLog.resource_id}
                     </span>
                   )}
@@ -755,7 +781,7 @@ export function AuditLogContent() {
             {selectedLog.details && Object.keys(selectedLog.details).length > 0 && (
               <div>
                 <p className="text-[11px] text-muted-foreground mb-1">Details</p>
-                <pre className="p-3 bg-muted/20 rounded-md border border-border font-mono text-[10.5px] text-foreground overflow-x-auto">
+                <pre className="rounded-md bg-muted/40 p-3 font-mono text-[11px] text-foreground overflow-x-auto">
                   {JSON.stringify(selectedLog.details, null, 2)}
                 </pre>
               </div>
@@ -771,7 +797,7 @@ export function AuditLogContent() {
 // Standalone page wrapper for backward compatibility
 export function AuditLogPage() {
   return (
-    <div className="px-6 py-5">
+    <div className="w-full px-6 pt-5 pb-6">
       <PageHeader
         className="mb-5"
         title={<Term id="audit-log">Audit Log</Term>}

@@ -329,7 +329,7 @@ export function RetroView({
 
       {!data && loading && (
         <div className="flex items-center justify-center py-12 text-[12px] font-mono text-fg-3">
-          <LoadingIcon className="w-4 h-4 mr-2" /> Running retro hunt…
+          <LoadingIcon variant="sweep" className="w-4 h-4 mr-2" /> Running retro hunt…
         </div>
       )}
 

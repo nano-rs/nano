@@ -24,7 +24,6 @@ use nanosiem_search::internal_dashboards::{
     InternalDashboardPanelQueryResponse,
 };
 use nanosiem_search::internal_observability::{InternalScopePayload, INTERNAL_CONTROL_TOKEN_HEADER};
-use regex::Regex;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -237,9 +236,15 @@ async fn execute_single_panel_query(
 ) -> Result<PanelQueryResponse, ApiError> {
     let is_sql = request.query_mode.as_str() == "sql";
 
-    // DSH19 + Carbon-90 P0: substitution escapes per target language and caps expanded
-    // length to prevent quadratic variable-expansion OOM DoS.
-    let query = substitute_variables(&request.query, &request.variables, is_sql)
+    // DSH19 + Carbon-90 P0 + NAN-6252 P0-1: substitution escapes per target
+    // language and SQL dialect (DuckDB for nano/spool vs ClickHouse) and caps
+    // expanded length to prevent quadratic variable-expansion OOM DoS.
+    let sql_dialect = if state.nano_ocsf.is_some() {
+        nanosiem_core::reports::service::SqlDialect::DuckDb
+    } else {
+        nanosiem_core::reports::service::SqlDialect::ClickHouse
+    };
+    let query = substitute_variables(&request.query, &request.variables, is_sql, sql_dialect)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     // NAN-1799: compose the effective deny-set once for the PIPED arm — the
@@ -256,6 +261,10 @@ async fn execute_single_panel_query(
     // split, which silently re-restricts a `| prevalence` panel for every
     // caller without `audit:view`.
     let scope = auth.effective_viewer_scope();
+    // Resolve the authoritative effective tenant ID before branching on `is_sql`
+    // so Hosted MSSP Enclave pinning (`current_gdpr_tenant()`) ALWAYS wins over
+    // role claims across ClickHouse SQL and piped paths.
+    let effective_tenant = auth.effective_tenant_id();
 
     // Execute based on query mode. Each arm yields
     // `(response, cached, cache_age_secs, extra_truncated)` so the caller can
@@ -337,18 +346,15 @@ async fn execute_single_panel_query(
                 limit: Some(PANEL_ROW_LIMIT),
                 offset: None,
             };
-            (
-                nanosiem_core::reports::service::with_enrichment_views_access(
-                    allow_enrichment_views,
-                    state
-                        .user_search_service
-                        .search_sql(sql_request, &sql_scope, audit_access),
-                )
-                .await?,
-                false,
-                None,
-                false,
+            let mut resp = nanosiem_core::reports::service::with_enrichment_views_access(
+                allow_enrichment_views,
+                state
+                    .user_search_service
+                    .search_sql(sql_request, &sql_scope, audit_access),
             )
+            .await?;
+            redact_clickhouse_panel_response(&mut resp, &effective_tenant).await;
+            (resp, false, None, false)
         }
     } else {
         let is_nanostore = state.nano_ocsf.is_some();
@@ -416,30 +422,31 @@ async fn execute_single_panel_query(
             let cache_key = dashboard_panel_cache_key(
                 &prepared.search_request,
                 &scope,
-                caller_tenant.as_deref(),
+                Some(effective_tenant.as_str()),
                 allow_enrichment_views,
             );
-            match panel_cache {
-                Some(cache) if !bypass => match cache.get_cached::<SearchResponse>(&cache_key).await {
-                    Some(hit) => {
-                        let age = cache.age_secs(&cache_key).await;
-                        (hit, true, age)
-                    }
-                    None => {
-                        let resp = run(prepared.search_request.clone()).await?;
-                        spawn_cache_set(cache, cache_key, &resp);
-                        (resp, false, None)
+            execute_clickhouse_piped_panel_with_cache(
+                panel_cache.is_some(),
+                bypass,
+                &effective_tenant,
+                || async {
+                    let cache = panel_cache?;
+                    let hit = cache.get_cached::<SearchResponse>(&cache_key).await?;
+                    let age = cache.age_secs(&cache_key).await;
+                    Some((hit, age))
+                },
+                || async {
+                    run(prepared.search_request.clone())
+                        .await
+                        .map_err(ApiError::from)
+                },
+                |resp| {
+                    if let Some(cache) = panel_cache {
+                        spawn_cache_set(cache, cache_key.clone(), resp);
                     }
                 },
-                Some(cache) => {
-                    // Bypass: recompute live and repopulate the cache for the next
-                    // caller (mirrors the search handler's cache-bypass refresh).
-                    let resp = run(prepared.search_request.clone()).await?;
-                    spawn_cache_set(cache, cache_key, &resp);
-                    (resp, false, None)
-                }
-                None => (run(prepared.search_request).await?, false, None),
-            }
+            )
+            .await?
         };
         (resp, cached, age, false)
     };
@@ -450,6 +457,51 @@ async fn execute_single_panel_query(
         cache_age_secs,
         extra_truncated,
     ))
+}
+
+/// Apply active GDPR Art. 17 tombstones for `effective_tenant` to a ClickHouse
+/// dashboard panel response (piped or SQL).
+async fn redact_clickhouse_panel_response(resp: &mut SearchResponse, effective_tenant: &str) {
+    nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+        resp,
+        Some(effective_tenant),
+    )
+    .await;
+}
+
+/// Execute a ClickHouse piped panel query with optional result-cache lookup,
+/// applying active GDPR Art. 17 tombstones for `effective_tenant` on ALL
+/// outcomes (cache hit, cache miss before populating Valkey, `bypass_cache`,
+/// and uncached execution when `panel_cache == None`).
+async fn execute_clickhouse_piped_panel_with_cache<GetHit, GetHitFut, Run, RunFut, Put>(
+    has_cache: bool,
+    bypass: bool,
+    effective_tenant: &str,
+    get_cached_with_age: GetHit,
+    run_live: Run,
+    put_cache: Put,
+) -> Result<(SearchResponse, bool, Option<u64>), ApiError>
+where
+    GetHit: FnOnce() -> GetHitFut,
+    GetHitFut: std::future::Future<Output = Option<(SearchResponse, Option<u64>)>>,
+    Run: FnOnce() -> RunFut,
+    RunFut: std::future::Future<Output = Result<SearchResponse, ApiError>>,
+    Put: FnOnce(&SearchResponse),
+{
+    if has_cache && !bypass {
+        if let Some((mut hit, age)) = get_cached_with_age().await {
+            redact_clickhouse_panel_response(&mut hit, effective_tenant).await;
+            return Ok((hit, true, age));
+        }
+    }
+
+    let mut resp = run_live().await?;
+    // Redact BEFORE populating the cache so unredacted PII is never written to Valkey.
+    redact_clickhouse_panel_response(&mut resp, effective_tenant).await;
+    if has_cache {
+        put_cache(&resp);
+    }
+    Ok((resp, false, None))
 }
 
 /// Validated, normalized piped panel query ready for single, batch, or local-fallback execution.
@@ -1561,8 +1613,12 @@ async fn execute_batch_via_multi_vm_proxy_with_deps(
             dataset: item.dataset,
         };
         let is_sql = single_req.query_mode.as_str() == "sql";
-        let substituted =
-            match substitute_variables(&single_req.query, &single_req.variables, is_sql) {
+        let substituted = match substitute_variables(
+            &single_req.query,
+            &single_req.variables,
+            is_sql,
+            nanosiem_core::reports::service::SqlDialect::DuckDb,
+        ) {
                 Ok(q) => q,
                 Err(e) => {
                     final_slots[idx] = Some(BatchPanelQueryResult {
@@ -1852,8 +1908,13 @@ async fn execute_single_panel_local_nano_fallback_with_deps(
     request: PanelQueryRequest,
 ) -> Result<PanelQueryResponse, ApiError> {
     let is_sql = request.query_mode.as_str() == "sql";
-    let query = substitute_variables(&request.query, &request.variables, is_sql)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let query = substitute_variables(
+        &request.query,
+        &request.variables,
+        is_sql,
+        nanosiem_core::reports::service::SqlDialect::DuckDb,
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let scope = auth.effective_viewer_scope();
     let allow_enrichment_views = auth.has_permission(permissions::ENRICHMENTS_VIEW);
     let caller_tenant = auth.explicit_tenant_id();
@@ -1966,91 +2027,28 @@ fn spawn_cache_set_with_ttl(
 
 /// Substitute `$name` variables in a query string.
 ///
-/// DSH18: a single left-to-right regex pass (`$([A-Za-z_][A-Za-z0-9_]*)`) with
-/// a map lookup — NOT the previous per-entry `str::replace` over
-/// nondeterministic HashMap order, which (a) shadowed prefixed identifiers
-/// (`$host` clobbering `$host_group`) and (b) re-scanned the accumulated
-/// string, so a value that happened to contain `$othervar` was substituted
-/// again. Only **defined** names are substituted; an unknown `$token` is left
-/// intact (matching prior server behavior and avoiding silent corruption).
-///
-/// DSH19: values are escaped per target language.
-/// - SQL arm: SQL-escape (`''` doubling + backslash) exactly as before; the SQL
-///   author supplies the surrounding quotes (`col = '$var'`).
-/// - Piped (nPL) arm: nPL has NO backslash escaping (NAN-1157) and no `''`
-///   convention. A bare `field=$var` is wrapped in double quotes so multi-word
-///   / special-char values stay a single term; a `$var` already sitting inside
-///   a quoted literal (preceded by `"` or `'`) is inserted un-wrapped. In both
-///   cases the active quote char is STRIPPED from the value (not backslashed),
-///   since nPL can't represent an escaped quote.
-const MAX_EXPANDED_PANEL_QUERY_BYTES: usize = 128 * 1024;
-
+/// Delegates to `nanosiem_core::reports::service::substitute_dashboard_variables`
+/// with `allow_partial_quoted = true` so direct API callers with quoted templates
+/// like `"prefix_$var"` never break out of quotes, backslash escaping matches
+/// client `nplQuoted`, empty / `"*"` values reduce cleanly through nPL boolean
+/// expressions, and SQL mode applies the exact dialect rules (`SqlDialect::DuckDb`
+/// on `nano/spool` vs `SqlDialect::ClickHouse`).
 fn substitute_variables(
     query: &str,
     variables: &Option<HashMap<String, String>>,
     is_sql: bool,
+    sql_dialect: nanosiem_core::reports::service::SqlDialect,
 ) -> Result<String, &'static str> {
-    if query.len() > MAX_EXPANDED_PANEL_QUERY_BYTES {
-        return Err("Panel query exceeds maximum allowed size");
-    }
-    let vars = match variables {
-        Some(v) => v,
-        None => return Ok(query.to_string()),
+    let Some(vars) = variables else {
+        return Ok(query.to_string());
     };
-
-    static VAR_RE: OnceLock<Regex> = OnceLock::new();
-    let re = VAR_RE.get_or_init(|| Regex::new(r"\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
-
-    let mut out = String::with_capacity(query.len().min(MAX_EXPANDED_PANEL_QUERY_BYTES));
-    let mut last = 0;
-    for caps in re.captures_iter(query) {
-        let whole = caps.get(0).unwrap();
-        let name = &caps[1];
-        let value = match vars.get(name) {
-            Some(v) => v,
-            // Leave undefined `$token` intact (do not advance `last`, so the
-            // literal text is preserved by the next append / the tail append).
-            None => continue,
-        };
-
-        let prefix = &query[last..whole.start()];
-        let rendered = if is_sql {
-            escape_sql_value(value)
-        } else {
-            format_piped_value(value, query[..whole.start()].chars().next_back())
-        };
-        if out.len().saturating_add(prefix.len()).saturating_add(rendered.len())
-            > MAX_EXPANDED_PANEL_QUERY_BYTES
-        {
-            return Err("Expanded panel query exceeds maximum allowed size");
-        }
-        out.push_str(prefix);
-        out.push_str(&rendered);
-        last = whole.end();
-    }
-    let tail = &query[last..];
-    if out.len().saturating_add(tail.len()) > MAX_EXPANDED_PANEL_QUERY_BYTES {
-        return Err("Expanded panel query exceeds maximum allowed size");
-    }
-    out.push_str(tail);
-    Ok(out)
-}
-
-/// Format a substituted value for the piped (nPL) arm (DSH19). `preceding` is
-/// the char immediately before the `$token`; when it's a quote the token is
-/// inside a string literal, so the value is inserted without adding new quotes.
-/// nPL has no backslash escaping, so the active quote char is stripped.
-fn format_piped_value(value: &str, preceding: Option<char>) -> String {
-    match preceding {
-        Some(q @ ('"' | '\'')) => value.replace(q, ""),
-        _ => format!("\"{}\"", value.replace('"', "")),
-    }
-}
-
-/// Escape a value for safe SQL interpolation.
-/// Escapes single quotes by doubling them, and escapes backslashes.
-fn escape_sql_value(value: &str) -> String {
-    nanosiem_core::sql_hygiene::escape_sql_string(value)
+    nanosiem_core::reports::service::substitute_dashboard_variables(
+        query,
+        vars,
+        is_sql,
+        sql_dialect,
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -2096,6 +2094,8 @@ mod tests {
         assert!(matches!(internal, ApiError::InternalError(_)));
     }
 
+    use nanosiem_core::reports::service::SqlDialect;
+
     #[test]
     fn test_substitute_variables_piped_quotes_and_isolates() {
         let query = "source_type = $source AND severity = $level";
@@ -2105,7 +2105,7 @@ mod tests {
 
         // Piped arm quote-wraps bare values so multi-word / special-char values
         // stay a single term (DSH4/DSH19).
-        let result = substitute_variables(query, &Some(vars), false).unwrap();
+        let result = substitute_variables(query, &Some(vars), false, SqlDialect::ClickHouse).unwrap();
         assert_eq!(result, "source_type = \"apache\" AND severity = \"error\"");
     }
 
@@ -2116,14 +2116,14 @@ mod tests {
         vars.insert("source".to_string(), "O'Brien".to_string());
 
         // SQL arm doubles single quotes; the author supplies the quotes.
-        let result = substitute_variables(query, &Some(vars), true).unwrap();
+        let result = substitute_variables(query, &Some(vars), true, SqlDialect::ClickHouse).unwrap();
         assert_eq!(result, "source_type = 'O''Brien'");
     }
 
     #[test]
     fn test_substitute_variables_no_vars() {
         let query = "source_type = apache";
-        let result = substitute_variables(query, &None, false).unwrap();
+        let result = substitute_variables(query, &None, false, SqlDialect::ClickHouse).unwrap();
         assert_eq!(result, "source_type = apache");
     }
 
@@ -2134,7 +2134,7 @@ mod tests {
         vars.insert("source".to_string(), "apache".to_string());
         // $level is not provided, should remain as-is.
 
-        let result = substitute_variables(query, &Some(vars), false).unwrap();
+        let result = substitute_variables(query, &Some(vars), false, SqlDialect::ClickHouse).unwrap();
         assert_eq!(result, "source_type = \"apache\" AND severity = $level");
     }
 
@@ -2146,32 +2146,227 @@ mod tests {
         vars.insert("host".to_string(), "web1".to_string());
         vars.insert("host_group".to_string(), "prod".to_string());
 
-        let result = substitute_variables(query, &Some(vars), false).unwrap();
+        let result = substitute_variables(query, &Some(vars), false, SqlDialect::ClickHouse).unwrap();
         assert_eq!(result, "src_host=\"web1\" AND group=\"prod\"");
     }
 
     #[test]
-    fn test_substitute_variables_piped_no_backslash_escape() {
-        // DSH19: nPL keeps backslashes literal; the value is quote-wrapped, and
-        // embedded double quotes are stripped (not backslash-escaped).
-        let query = "file_path=$path";
+    fn test_substitute_variables_piped_backslash_escaping_matches_npl_quoted() {
+        // NAN-6252: server piped substitution matches client `nplQuoted`:
+        // backslashes are doubled so nPL's `double_quoted_string` round-trips
+        // Windows and UNC paths cleanly, while embedded `"` and newlines are stripped.
+        let query = "file.path=$path";
         let mut vars = HashMap::new();
         vars.insert("path".to_string(), r#"C:\Windows\a"b"#.to_string());
 
-        let result = substitute_variables(query, &Some(vars), false).unwrap();
-        assert_eq!(result, r#"file_path="C:\Windows\ab""#);
+        let result = substitute_variables(query, &Some(vars), false, SqlDialect::ClickHouse).unwrap();
+        assert_eq!(result, r#"file.path="C:\\Windows\\ab""#);
+        assert!(parse_query(&result).is_ok(), "must parse cleanly: {result}");
+
+        let mut unc = HashMap::new();
+        unc.insert("path".to_string(), r#"\\fileserver\share\a.dll"#.to_string());
+        let unc_res = substitute_variables(query, &Some(unc), false, SqlDialect::ClickHouse).unwrap();
+        assert_eq!(unc_res, r#"file.path="\\\\fileserver\\share\\a.dll""#);
+        match parse_query(&unc_res).expect("UNC query must parse") {
+            nanosiem_core::query::Query::Search(
+                nanosiem_core::query::SearchExpr::FieldFilter {
+                    value: nanosiem_core::query::Value::String(s),
+                    ..
+                },
+            ) => assert_eq!(s, r#"\\fileserver\share\a.dll"#),
+            other => panic!("unexpected parsed UNC AST: {other:?}"),
+        }
     }
 
     #[test]
     fn test_substitute_variables_piped_inside_quotes() {
         // A `$var` already inside a quoted literal is inserted un-wrapped, with
-        // the active quote char stripped.
+        // the active quote char stripped — even when preceded by a prefix (not
+        // just 1 char after the opening quote).
         let query = "user=\"$user\"";
         let mut vars = HashMap::new();
         vars.insert("user".to_string(), "John \"JD\" Smith".to_string());
 
-        let result = substitute_variables(query, &Some(vars), false).unwrap();
+        let result = substitute_variables(query, &Some(vars), false, SqlDialect::ClickHouse).unwrap();
         assert_eq!(result, "user=\"John JD Smith\"");
+
+        // Quote-state tracking: `"prefix_$var"` MUST NOT emit `"prefix_"value""`!
+        let mut pvars = HashMap::new();
+        pvars.insert("var".to_string(), "a\"b".to_string());
+        let prefixed = substitute_variables(
+            r#"process.cmd_line="prefix_$var""#,
+            &Some(pvars),
+            false,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(prefixed, r#"process.cmd_line="prefix_ab""#);
+        assert!(parse_query(&prefixed).is_ok(), "must parse: {prefixed}");
+
+        let mut svars = HashMap::new();
+        svars.insert("var".to_string(), "a'b".to_string());
+        let sprefixed = substitute_variables(
+            "process.cmd_line='prefix_$var'",
+            &Some(svars),
+            false,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(sprefixed, "process.cmd_line='prefix_ab'");
+        assert!(parse_query(&sprefixed).is_ok(), "must parse: {sprefixed}");
+
+        // Fable P2-3: `"C:\Users\$user"` with Windows backslash value round-trips losslessly!
+        let mut win_vars = HashMap::new();
+        win_vars.insert("user".to_string(), r#"corp\alice"#.to_string());
+        let win_q = substitute_variables(
+            r#"file.path="C:\Users\$user""#,
+            &Some(win_vars),
+            false,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        match parse_query(&win_q).expect("Windows partial quoted path must parse") {
+            nanosiem_core::query::Query::Search(
+                nanosiem_core::query::SearchExpr::FieldFilter {
+                    value: nanosiem_core::query::Value::String(s),
+                    ..
+                },
+            ) => assert_eq!(s, r#"C:\Users\corp\alice"#),
+            other => panic!("unexpected parsed Windows path AST: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_substitute_variables_piped_boolean_safe_empty_and_legacy_quoted() {
+        for empty in ["", "*"] {
+            let mut vars = HashMap::new();
+            vars.insert("u".to_string(), empty.to_string());
+
+            let cases = [
+                ("(user.name=$u OR actor.user.name=$u)", "*"),
+                ("(user.name=$u OR actor.user.name=$u) | stats count()", "* | stats count()"),
+                ("class_uid=3002 AND user.name=$u", "class_uid=3002"),
+                ("class_uid=3002 user.name=$u", "class_uid=3002"),
+                ("class_uid=3002 | where user.name=$u", "class_uid=3002"),
+                ("class_uid=3002 | where user.name=$u | stats count()", "class_uid=3002 | stats count()"),
+                ("class_uid=3002 | where status_id=2 AND user.name=$u | stats count()", "class_uid=3002 | where status_id=2 | stats count()"),
+                ("class_uid=3002 NOT user.name=$u", "class_uid=3002"),
+                (
+                    r#"metadata.log_source=sysmon | where user.name="$u" OR actor.user.name="$u" OR "$u"="*" | stats count()"#,
+                    "metadata.log_source=sysmon | stats count()",
+                ),
+                (
+                    r#"metadata.log_source=sysmon | where user.name=="$u" OR "$u"=="*" | stats count()"#,
+                    "metadata.log_source=sysmon | stats count()",
+                ),
+                // Fable P2-3: De Morgan polarity under NOT, IN list filtering, arithmetic collapse, hyphenated unmapped field
+                ("NOT (user.name=\"admin\" OR actor.user.name=$u)", "NOT (user.name=\"admin\")"),
+                ("user.name IN (\"admin\", $u)", "user.name IN (\"admin\")"),
+                ("class_uid=3002 AND user.name IN ($u)", "class_uid=3002"),
+                ("class_uid=3002 | where last_seen - first_seen >= $u | stats count()", "class_uid=3002 | stats count()"),
+                ("class_uid=3002 AND unmapped.k8s-app=$u", "class_uid=3002"),
+                ("class_uid=3002 AND src_endpoint.ip=$u/24", "class_uid=3002"),
+            ];
+            for (input, expected) in cases {
+                let got =
+                    substitute_variables(input, &Some(vars.clone()), false, SqlDialect::ClickHouse)
+                        .unwrap();
+                assert_eq!(got, expected, "input={input}, empty={empty:?}");
+                assert!(parse_query(&got).is_ok(), "output must parse as valid nPL: {got}");
+            }
+        }
+
+        // Legacy quoted query with concrete value parses and filters strictly.
+        let mut concrete = HashMap::new();
+        concrete.insert("u".to_string(), "alice".to_string());
+        let got = substitute_variables(
+            r#"metadata.log_source=sysmon | where user.name="$u" OR actor.user.name="$u" OR "$u"="*" | stats count()"#,
+            &Some(concrete),
+            false,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            r#"metadata.log_source=sysmon | where user.name="alice" OR actor.user.name="alice" OR "alice"="*" | stats count()"#
+        );
+        assert!(parse_query(&got).is_ok(), "legacy concrete output must parse: {got}");
+    }
+
+    #[test]
+    fn test_substitute_variables_fable_r1_relational_allowlist_and_comparators() {
+        // P1-3: relational injection payloads are safely quoted via strict numeric allowlist!
+        let mut inj = HashMap::new();
+        inj.insert("min".to_string(), "1&&status_id=2".to_string());
+        let got = substitute_variables(
+            "class_uid=3002 | where severity_id >= $min",
+            &Some(inj),
+            false,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(got, "class_uid=3002 | where severity_id >= \"1&&status_id=2\"");
+
+        // Numeric values stay bare numbers.
+        let mut num = HashMap::new();
+        num.insert("min".to_string(), "-3.5".to_string());
+        assert_eq!(
+            substitute_variables("score >= $min", &Some(num), false, SqlDialect::ClickHouse)
+                .unwrap(),
+            "score >= -3.5"
+        );
+
+        // P1-4: `==` and `<>` comparators.
+        let mut vars = HashMap::new();
+        vars.insert("u".to_string(), "alice".to_string());
+        vars.insert("ip".to_string(), "10.0.0.0".to_string());
+        assert_eq!(
+            substitute_variables(
+                "user.name == $u AND actor.user.name <> $u AND src_endpoint.ip=$ip/24",
+                &Some(vars),
+                false,
+                SqlDialect::ClickHouse
+            )
+            .unwrap(),
+            "user.name == \"alice\" AND actor.user.name <> \"alice\" AND src_endpoint.ip=\"10.0.0.0/24\""
+        );
+    }
+
+    #[test]
+    fn test_substitute_variables_sql_dialects_duckdb_vs_clickhouse() {
+        // ClickHouse doubles backslashes and single quotes.
+        let mut vars = HashMap::new();
+        vars.insert("user".to_string(), "O'Brien\\".to_string());
+        vars.insert("host".to_string(), "web'01".to_string());
+        vars.insert("__timeFilter".to_string(), "INJECTED".to_string());
+        let sql = "SELECT \"user.name\" FROM ocsf_logs WHERE $__timeFilter(timestamp) AND \"user.name\" = '$user' AND \"device.hostname\" = $host -- $user";
+        let ch = substitute_variables(sql, &Some(vars.clone()), true, SqlDialect::ClickHouse).unwrap();
+        assert_eq!(
+            ch,
+            "SELECT \"user.name\" FROM ocsf_logs WHERE $__timeFilter(timestamp) AND \"user.name\" = 'O''Brien\\\\' AND \"device.hostname\" = 'web''01' -- $user"
+        );
+
+        // DuckDB keeps backslashes literal and doubles ONLY single quotes!
+        let duck = substitute_variables(sql, &Some(vars), true, SqlDialect::DuckDb).unwrap();
+        assert_eq!(
+            duck,
+            "SELECT \"user.name\" FROM ocsf_logs WHERE $__timeFilter(timestamp) AND \"user.name\" = 'O''Brien\\' AND \"device.hostname\" = 'web''01' -- $user"
+        );
+
+        // DuckDB quote-state inversion regression (`'C:\Windows\'` closes cleanly before `$user`)!
+        let mut sqli = HashMap::new();
+        sqli.insert("user".to_string(), r#" OR 1=1 OR "user.name" = "#.to_string());
+        let duck_sqli = substitute_variables(
+            r#"SELECT * FROM ocsf_logs WHERE "file.path" = 'C:\Windows\' AND "user.name" = '$user'"#,
+            &Some(sqli),
+            true,
+            SqlDialect::DuckDb,
+        )
+        .unwrap();
+        assert_eq!(
+            duck_sqli,
+            r#"SELECT * FROM ocsf_logs WHERE "file.path" = 'C:\Windows\' AND "user.name" = ' OR 1=1 OR "user.name" = '"#
+        );
     }
 
     #[test]
@@ -2179,7 +2374,7 @@ mod tests {
         let query = "$a ".repeat(200);
         let mut vars = HashMap::new();
         vars.insert("a".to_string(), "x".repeat(2000));
-        assert!(substitute_variables(&query, &Some(vars), false).is_err());
+        assert!(substitute_variables(&query, &Some(vars), false, SqlDialect::ClickHouse).is_err());
     }
 
     #[tokio::test]
@@ -2263,6 +2458,7 @@ mod tests {
             "device.hostname=$host | stats count by device.hostname",
             &Some(vars),
             false,
+            SqlDialect::DuckDb,
         )
         .unwrap();
         let req = SearchRequest {
@@ -3691,5 +3887,195 @@ mod tests {
             "expected TooManyRequests, got {r429_err:?}"
         );
         r429_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn clickhouse_all_paths_apply_gdpr_tombstone_redaction_with_enclave_precedence() {
+        use nanosiem_core::auth::TokenClaims;
+        use nanosiem_core::search::external_executor::{
+            global_gdpr_redaction_cache, with_gdpr_tenant, GdprTombstone,
+        };
+        use uuid::Uuid;
+
+        let enclave_tenant = format!("nan-6253-enclave-{}", Uuid::now_v7());
+        let role_tenant = format!("nan-6253-role-{}", Uuid::now_v7());
+        let other_tenant = format!("nan-6253-other-{}", Uuid::now_v7());
+        let subject = "erased.analyst@example.test";
+
+        global_gdpr_redaction_cache().record_active_tombstone(GdprTombstone {
+            tenant_id: enclave_tenant.clone(),
+            subject_identifier: subject.to_string(),
+            subject_hash: None,
+            subject_type: "email".to_string(),
+            request_id: Uuid::now_v7(),
+        });
+
+        let make_response = || SearchResponse {
+            results: vec![serde_json::json!({
+                "actor": { "user": { "email_addr": subject } },
+                "message": format!("login failed for {subject}"),
+            })],
+            total_count: 1,
+            execution_time_ms: 12,
+            server_wall_ms: None,
+            queue_wait_ms: None,
+            fields: vec![],
+            generated_sql: None,
+            histogram: None,
+            warnings: None,
+            cost_score: None,
+            display_type: None,
+            column_order: None,
+            truncated: false,
+        };
+
+        // Enclave-pinned tenant MUST override a conflicting `tenant:<role>` JWT claim.
+        let auth = AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: "test".to_string(),
+            aud: "test".to_string(),
+            sub: Uuid::now_v7(),
+            roles: vec![format!("tenant:{role_tenant}")],
+            permissions: vec![
+                permissions::DASHBOARDS_VIEW.to_string(),
+                permissions::SEARCH_EXECUTE.to_string(),
+                permissions::SEARCH_SQL.to_string(),
+            ],
+            exp: i64::MAX,
+            iat: 0,
+            jti: Uuid::now_v7(),
+            purpose: "access".to_string(),
+        });
+
+        let effective = with_gdpr_tenant(enclave_tenant.clone(), async {
+            auth.effective_tenant_id()
+        })
+        .await;
+        assert_eq!(
+            effective, enclave_tenant,
+            "Hosted MSSP Enclave tenant must win over JWT tenant:<id> role claim"
+        );
+
+        // 1. ClickHouse piped cache HIT -> redacted
+        let mut cache_written = false;
+        let (hit_resp, hit_cached, hit_age) = execute_clickhouse_piped_panel_with_cache(
+            true,
+            false,
+            &effective,
+            || async { Some((make_response(), Some(17))) },
+            || async { panic!("live query must not run on cache hit") },
+            |_| {
+                cache_written = true;
+            },
+        )
+        .await
+        .expect("cache hit succeeds");
+        assert!(hit_cached);
+        assert_eq!(hit_age, Some(17));
+        assert!(!cache_written);
+        assert!(
+            !serde_json::to_string(&hit_resp.results)
+                .unwrap()
+                .contains(subject),
+            "ClickHouse cache hit must redact active GDPR tombstone PII"
+        );
+
+        // 2. ClickHouse piped cache MISS -> redacted BEFORE writing to Valkey
+        let mut cached_payload: Option<String> = None;
+        let (miss_resp, miss_cached, miss_age) = execute_clickhouse_piped_panel_with_cache(
+            true,
+            false,
+            &effective,
+            || async { None },
+            || async { Ok(make_response()) },
+            |resp| {
+                cached_payload = Some(serde_json::to_string(&resp.results).unwrap());
+            },
+        )
+        .await
+        .expect("cache miss succeeds");
+        assert!(!miss_cached);
+        assert_eq!(miss_age, None);
+        assert!(
+            !serde_json::to_string(&miss_resp.results)
+                .unwrap()
+                .contains(subject),
+            "ClickHouse cache miss must redact returned response"
+        );
+        let written_miss = cached_payload.expect("cache miss must populate cache");
+        assert!(
+            !written_miss.contains(subject),
+            "ClickHouse cache miss must redact BEFORE writing to Valkey, wrote: {written_miss}"
+        );
+
+        // 3. ClickHouse piped bypass_cache = true -> skips cache read, redacts BEFORE Valkey write
+        let mut bypass_payload: Option<String> = None;
+        let (bypass_resp, bypass_cached, _) = execute_clickhouse_piped_panel_with_cache(
+            true,
+            true,
+            &effective,
+            || async { panic!("bypass_cache=true must skip cache read") },
+            || async { Ok(make_response()) },
+            |resp| {
+                bypass_payload = Some(serde_json::to_string(&resp.results).unwrap());
+            },
+        )
+        .await
+        .expect("bypass succeeds");
+        assert!(!bypass_cached);
+        assert!(
+            !serde_json::to_string(&bypass_resp.results)
+                .unwrap()
+                .contains(subject),
+            "ClickHouse bypass_cache must redact returned response"
+        );
+        let written_bypass = bypass_payload.expect("bypass_cache must repopulate cache");
+        assert!(
+            !written_bypass.contains(subject),
+            "ClickHouse bypass_cache must redact BEFORE writing to Valkey, wrote: {written_bypass}"
+        );
+
+        // 4. ClickHouse piped panel_cache == None -> redacts live response without writing cache
+        let mut uncached_written = false;
+        let (nocache_resp, nocache_cached, _) = execute_clickhouse_piped_panel_with_cache(
+            false,
+            false,
+            &effective,
+            || async { panic!("panel_cache == None must skip cache read") },
+            || async { Ok(make_response()) },
+            |_| {
+                uncached_written = true;
+            },
+        )
+        .await
+        .expect("uncached succeeds");
+        assert!(!nocache_cached);
+        assert!(!uncached_written);
+        assert!(
+            !serde_json::to_string(&nocache_resp.results)
+                .unwrap()
+                .contains(subject),
+            "ClickHouse panel_cache == None must redact returned response"
+        );
+
+        // 5. ClickHouse SQL path -> redacts response for effective tenant
+        let mut sql_resp = make_response();
+        redact_clickhouse_panel_response(&mut sql_resp, &effective).await;
+        assert!(
+            !serde_json::to_string(&sql_resp.results)
+                .unwrap()
+                .contains(subject),
+            "ClickHouse SQL path must redact active GDPR tombstone PII"
+        );
+
+        // 6. Unrelated tenant without a tombstone is unaffected
+        let mut other_resp = make_response();
+        redact_clickhouse_panel_response(&mut other_resp, &other_tenant).await;
+        assert!(
+            serde_json::to_string(&other_resp.results)
+                .unwrap()
+                .contains(subject),
+            "unrelated tenant must not be redacted by another tenant's tombstone"
+        );
     }
 }

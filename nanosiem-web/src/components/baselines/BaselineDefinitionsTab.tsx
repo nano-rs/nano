@@ -27,6 +27,12 @@ import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import {
+  InspectorCard,
+  InspectorFactGrid,
+  InspectorField,
+  MasterDetailLayout,
+} from '@/components/ui/inspector-card';
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -216,144 +222,15 @@ function DefinitionSummaryCard({
       : null;
 
   return (
-    <aside
-      aria-label={`Baseline details for ${item.name}`}
+    <InspectorCard
+      title={item.name}
+      ariaLabel={`Baseline details for ${item.name}`}
+      onClose={onClose}
+      closeLabel="Close baseline details"
+      closeTestId="definition-inspector-close"
       data-testid="definition-inspector-card"
-      className="w-full shrink-0 rounded-lg border border-border bg-card/70 p-4 lg:w-[310px] xl:w-[340px]"
-    >
-      {/* Header */}
-      <div className="flex items-start justify-between gap-2 border-b border-border/60 pb-3">
-        <h2 className="min-w-0 text-[15px] font-semibold leading-snug text-foreground">
-          {item.name}
-        </h2>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close baseline details"
-          data-testid="definition-inspector-close"
-          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-        </button>
-      </div>
-
-      {/* Short description */}
-      {item.description && (
-        <p className="mt-3 text-[12px] leading-relaxed text-muted-foreground">
-          {item.description}
-        </p>
-      )}
-
-      {/* Key-value facts */}
-      <dl className="mt-4 grid grid-cols-[96px_1fr] items-center gap-y-2.5 text-[12px]">
-        <dt className="text-muted-foreground">Slug</dt>
-        <dd className="min-w-0 break-all font-mono text-[11.5px] text-foreground">{item.slug}</dd>
-
-        <dt className="text-muted-foreground">Source</dt>
-        <dd className="text-foreground">
-          {sourceDisplayLabel(item.origin)}
-          {item.origin === 'channel' && item.channelId ? (
-            <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
-              {item.channelId}
-            </span>
-          ) : null}
-        </dd>
-
-        <dt className="text-muted-foreground">Family</dt>
-        <dd className="text-foreground">{familyLabel(item.family)}</dd>
-
-        <dt className="text-muted-foreground">Detection</dt>
-        <dd className="text-foreground">{detectionDisplayLabel(item.mode)}</dd>
-
-        <dt className="text-muted-foreground">Delivery</dt>
-        <dd>
-          <DeliveryToggle
-            item={item}
-            disabled={pending}
-            onChangeShadow={(shadow) => onPatch(item.slug, { shadow })}
-          />
-        </dd>
-
-        <dt className="text-muted-foreground">Enabled</dt>
-        <dd className="flex items-center gap-2">
-          <EnabledSwitch
-            item={item}
-            disabled={pending}
-            testId={`inspector-enable-switch-${item.slug}`}
-            onToggle={(enabled) => onPatch(item.slug, { enabled })}
-          />
-          <span className="text-[12px] text-muted-foreground">
-            {item.enabled ? 'On' : 'Off'}
-          </span>
-        </dd>
-
-        {item.privileged && (
-          <>
-            <dt className="text-muted-foreground">Lane</dt>
-            <dd className="text-foreground">Privileged</dd>
-          </>
-        )}
-
-        {relHealth && relHealth.ruledTotal > 0 && (
-          <>
-            <dt className="text-muted-foreground">30d precision</dt>
-            <dd className="flex flex-wrap items-center gap-2">
-              <span
-                data-testid={`definition-precision-${item.slug}`}
-                className={cn(
-                  'font-mono text-[11.5px] tabular-nums',
-                  relHealth.noisy
-                    ? 'font-medium text-amber-600 dark:text-amber-400'
-                    : 'text-foreground',
-                )}
-              >
-                {relHealth.confirmed}/{relHealth.ruledTotal} ({precisionPct ?? 0}%)
-              </span>
-              {relHealth.noisy && (
-                <span
-                  data-testid={`definition-noisy-${item.slug}`}
-                  className="text-[11px] text-amber-600 dark:text-amber-400"
-                >
-                  noisy
-                </span>
-              )}
-              {(relHealth.recommendedShadowDemotion ?? relHealth.noisy) && !item.shadow && (
-                <button
-                  type="button"
-                  disabled={pending}
-                  data-testid={`definition-move-shadow-${item.slug}`}
-                  onClick={() => onPatch(item.slug, { shadow: true })}
-                  className="text-[11.5px] font-medium text-foreground underline underline-offset-2 hover:text-primary disabled:opacity-50"
-                >
-                  Move to shadow
-                </button>
-              )}
-            </dd>
-          </>
-        )}
-
-        {item.spec && (
-          <>
-            <dt className="text-muted-foreground">Match</dt>
-            <dd className="min-w-0 break-all font-mono text-[11.5px] text-foreground">
-              class_uid {item.spec.match.class_uids.join(', ')}
-            </dd>
-          </>
-        )}
-
-        {specPair && (
-          <>
-            <dt className="self-start text-muted-foreground">Pair</dt>
-            <dd className="min-w-0 break-all font-mono text-[11.5px] text-foreground">
-              {specPair}
-            </dd>
-          </>
-        )}
-      </dl>
-
-      {/* Actions footer */}
-      <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
-        {item.origin === 'custom' ? (
+      footer={
+        item.origin === 'custom' ? (
           <>
             <Button
               type="button"
@@ -404,9 +281,120 @@ function DefinitionSummaryCard({
               Full spec
             </Button>
           </>
-        )}
-      </div>
-    </aside>
+        )
+      }
+    >
+      {/* Short description */}
+      {item.description && (
+        <p className="mb-3.5 text-[12px] leading-relaxed text-muted-foreground">
+          {item.description}
+        </p>
+      )}
+
+      {/* Key-value facts */}
+      <InspectorFactGrid className="gap-y-2.5">
+        <InspectorField label="Slug" mono breakAll value={item.slug} />
+        <InspectorField
+          label="Source"
+          value={
+            <>
+              {sourceDisplayLabel(item.origin)}
+              {item.origin === 'channel' && item.channelId ? (
+                <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                  {item.channelId}
+                </span>
+              ) : null}
+            </>
+          }
+        />
+        <InspectorField label="Family" value={familyLabel(item.family)} />
+        <InspectorField label="Detection" value={detectionDisplayLabel(item.mode)} />
+        <InspectorField
+          label="Delivery"
+          align="center"
+          value={
+            <DeliveryToggle
+              item={item}
+              disabled={pending}
+              onChangeShadow={(shadow) => onPatch(item.slug, { shadow })}
+            />
+          }
+        />
+        <InspectorField
+          label="Enabled"
+          align="center"
+          valueClassName="flex items-center gap-2"
+          value={
+            <>
+              <EnabledSwitch
+                item={item}
+                disabled={pending}
+                testId={`inspector-enable-switch-${item.slug}`}
+                onToggle={(enabled) => onPatch(item.slug, { enabled })}
+              />
+              <span className="text-[12px] text-muted-foreground">
+                {item.enabled ? 'On' : 'Off'}
+              </span>
+            </>
+          }
+        />
+        <InspectorField hidden={!item.privileged} label="Lane" value="Privileged" />
+        <InspectorField
+          hidden={!relHealth || relHealth.ruledTotal <= 0}
+          label="30d precision"
+          valueClassName="flex flex-wrap items-center gap-2"
+          value={
+            relHealth ? (
+              <>
+                <span
+                  data-testid={`definition-precision-${item.slug}`}
+                  className={cn(
+                    'font-mono text-[11.5px] tabular-nums',
+                    relHealth.noisy ? 'font-medium text-warning' : 'text-foreground',
+                  )}
+                >
+                  {relHealth.confirmed}/{relHealth.ruledTotal} ({precisionPct ?? 0}%)
+                </span>
+                {relHealth.noisy && (
+                  <span
+                    data-testid={`definition-noisy-${item.slug}`}
+                    className="text-[11px] text-warning"
+                  >
+                    noisy
+                  </span>
+                )}
+                {(relHealth.recommendedShadowDemotion ?? relHealth.noisy) && !item.shadow && (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    data-testid={`definition-move-shadow-${item.slug}`}
+                    onClick={() => onPatch(item.slug, { shadow: true })}
+                    className="text-[11.5px] font-medium text-foreground underline underline-offset-2 hover:text-primary disabled:opacity-50"
+                  >
+                    Move to shadow
+                  </button>
+                )}
+              </>
+            ) : null
+          }
+        />
+        <InspectorField
+          hidden={!item.spec}
+          label="Match"
+          mono
+          breakAll
+          value={item.spec ? `class_uid ${item.spec.match.class_uids.join(', ')}` : null}
+        />
+        <InspectorField
+          hidden={!specPair}
+          label="Pair"
+          mono
+          breakAll
+          align="start"
+          value={specPair}
+        />
+      </InspectorFactGrid>
+    </InspectorCard>
   );
 }
 
@@ -915,6 +903,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
   const channelStatus = data?.channelStatus;
   const channelName = channelStatus?.channelId ?? 'baselines.main';
 
+  const filteredSlugs = useMemo(() => filteredItems.map((it) => it.slug), [filteredItems]);
   const selectedRelHealth = selectedItem
     ? (relationHealthMap.get(selectedItem.slug) ??
       relationHealthMap.get(`custom.${selectedItem.slug}`) ??
@@ -962,7 +951,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
             </SelectTrigger>
             <SelectContent>
               {SOURCE_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value} className="text-[12px]">
+                <SelectItem key={opt.value} value={opt.value}>
                   {opt.label}
                 </SelectItem>
               ))}
@@ -979,7 +968,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
             </SelectTrigger>
             <SelectContent>
               {FAMILY_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value} className="text-[12px]">
+                <SelectItem key={opt.value} value={opt.value}>
                   {opt.label}
                 </SelectItem>
               ))}
@@ -999,7 +988,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
             </SelectTrigger>
             <SelectContent>
               {STATE_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value} className="text-[12px]">
+                <SelectItem key={opt.value} value={opt.value}>
                   {opt.label}
                 </SelectItem>
               ))}
@@ -1017,7 +1006,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
             className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground disabled:opacity-50"
           >
             {syncMutation.isPending ? (
-              <LoadingIcon className="h-3.5 w-3.5" />
+              <LoadingIcon variant="sweep" className="h-3.5 w-3.5" />
             ) : (
               <CloudDownload className="h-3.5 w-3.5" strokeWidth={1.5} />
             )}
@@ -1078,7 +1067,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
                   title={syncResult.pushErrors.join('\n')}
                   aria-expanded={showPushWarnings}
                   onClick={() => setShowPushWarnings((v) => !v)}
-                  className="text-amber-600 underline underline-offset-2 dark:text-amber-400"
+                  className="text-warning underline underline-offset-2"
                 >
                   {syncResult.pushErrors.length} push warning
                   {syncResult.pushErrors.length === 1 ? '' : 's'}
@@ -1095,7 +1084,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
             </button>
           </div>
           {showPushWarnings && syncResult.pushErrors.length > 0 && (
-            <ul className="space-y-0.5 border-t border-border/60 pt-1.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
+            <ul className="space-y-0.5 border-t border-border/60 pt-1.5 font-mono text-[11px] text-warning">
               {syncResult.pushErrors.map((err, idx) => (
                 <li key={idx}>{err}</li>
               ))}
@@ -1122,11 +1111,31 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
       )}
 
       {/* Main split: open 5-column table + inline right-hand inspector card */}
-      <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
-        <div className="min-w-0 flex-1">
+      <MasterDetailLayout
+        itemIds={filteredSlugs}
+        selectedId={selectedSlug}
+        onSelectId={setSelectedSlug}
+        onCloseInspector={() => setSelectedSlug(null)}
+        keyboardEnabled={detailSheetItem === null && !formOpen && deleteTarget === null}
+        inspector={
+          selectedItem ? (
+            <DefinitionSummaryCard
+              item={selectedItem}
+              relHealth={selectedRelHealth}
+              pending={Boolean(pendingSlugs[selectedItem.slug])}
+              onClose={() => setSelectedSlug(null)}
+              onPatch={handlePatch}
+              onEdit={openEditForm}
+              onDelete={setDeleteTarget}
+              onCloneAsCustom={openCloneForm}
+              onOpenFullSpec={(item) => setDetailSheetSlug(item.slug)}
+            />
+          ) : null
+        }
+      >
           {definitionsQuery.isLoading ? (
             <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-muted-foreground">
-              <LoadingIcon className="h-4 w-4" />
+              <LoadingIcon variant="sweep" className="h-4 w-4" />
               Loading baseline definitions...
             </div>
           ) : definitionsQuery.isError ? (
@@ -1260,7 +1269,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
                               className={cn(
                                 'inline-flex items-center gap-1.5',
                                 isNoisyLive
-                                  ? 'text-amber-600 dark:text-amber-400'
+                                  ? 'text-warning'
                                   : !item.shadow && item.enabled
                                     ? 'text-foreground/80'
                                     : 'text-muted-foreground',
@@ -1273,7 +1282,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
                             >
                               {isNoisyLive && (
                                 <span
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
                                   aria-hidden="true"
                                 />
                               )}
@@ -1309,7 +1318,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
                 <span data-testid="definitions-channel-status">
                   {channelStatus?.lastError ? (
                     <span
-                      className="text-amber-600 dark:text-amber-400"
+                      className="text-warning"
                       title={channelStatus.lastError}
                     >
                       Sync error on {channelName}
@@ -1331,23 +1340,7 @@ export function BaselineDefinitionsTab({ onStateChange }: BaselineDefinitionsTab
               </div>
             </>
           )}
-        </div>
-
-        {/* Inline right-hand summary inspector card */}
-        {selectedItem && (
-          <DefinitionSummaryCard
-            item={selectedItem}
-            relHealth={selectedRelHealth}
-            pending={Boolean(pendingSlugs[selectedItem.slug])}
-            onClose={() => setSelectedSlug(null)}
-            onPatch={handlePatch}
-            onEdit={openEditForm}
-            onDelete={setDeleteTarget}
-            onCloneAsCustom={openCloneForm}
-            onOpenFullSpec={(item) => setDetailSheetSlug(item.slug)}
-          />
-        )}
-      </div>
+      </MasterDetailLayout>
 
       {/* Read-only inspect DetailSheet for built-in & pack definitions */}
       <DefinitionInspectSheet

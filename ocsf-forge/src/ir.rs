@@ -8,6 +8,20 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+/// Maximum allowed byte length for `DiscriminatorNormalize` delimiters.
+pub const MAX_DISCRIMINATOR_DELIMITER_LEN: usize = 64;
+
+/// Maximum number of routing branches permitted in a single [`OcsfParserIr`]
+/// (matches API & VRL O(1) route-table cap).
+pub const MAX_FORGE_IR_BRANCHES: usize = 256;
+
+/// Shared linear-time regex patterns for [`DiscriminatorNormalize::UrlPath`] (reused verbatim by
+/// `vrl_compiler.rs` so Rust and VRL normalization are guaranteed 100% identical).
+pub(crate) const URL_SCHEME_AUTHORITY_REGEX: &str = r"(?i)^https?://[^/]+";
+pub(crate) const URL_ID_SEGMENT_REGEX: &str =
+    r"/(?:[0-9]+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(/|$)";
 
 /// Maximum allowed character/byte length for regex patterns embedded in IR.
 const MAX_REGEX_PATTERN_LEN: usize = 1024;
@@ -307,6 +321,12 @@ pub enum BranchMatch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         field_path: Option<Vec<String>>,
     },
+    /// Suffix match (e.g. GCP `logName` ending with `"/nat_flows"` or `.json`).
+    EndsWith {
+        suffix: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_path: Option<Vec<String>>,
+    },
     /// Linear-time regular expression match (e.g. Cisco ASA `%ASA-\d-11300\d`).
     RegexMatch {
         pattern: String,
@@ -322,21 +342,175 @@ impl BranchMatch {
             Self::Equals { field_path, .. }
             | Self::EqualsAny { field_path, .. }
             | Self::StartsWith { field_path, .. }
+            | Self::EndsWith { field_path, .. }
             | Self::RegexMatch { field_path, .. } => field_path.as_deref(),
         }
     }
 
     /// Evaluate this condition against a candidate string value (used by linter & synthesizer).
     pub fn matches_value(&self, candidate: &str) -> bool {
+        self.matches_value_normalized(candidate, None)
+    }
+
+    /// Evaluate this condition against an already-normalized discriminator `candidate` string,
+    /// normalizing un-overridden `Equals` / `EqualsAny` literals with `norm.apply_to_match_literal`
+    /// identically to `vrl_compiler.rs` so Rust-side matching and compiled VRL routing never diverge
+    /// and non-idempotent `AfterDelimiter` rules never double-strip already-normalized literals.
+    pub fn matches_value_normalized(
+        &self,
+        candidate: &str,
+        norm: Option<&DiscriminatorNormalize>,
+    ) -> bool {
+        let apply_eq = |lit: &str| -> bool {
+            if self.field_path().is_none() {
+                match norm {
+                    Some(n) => n.apply_to_match_literal(lit) == candidate,
+                    None => lit == candidate,
+                }
+            } else {
+                lit == candidate
+            }
+        };
         match self {
-            Self::Equals { value, .. } => candidate == value,
-            Self::EqualsAny { values, .. } => values.iter().any(|v| v == candidate),
+            Self::Equals { value, .. } => apply_eq(value),
+            Self::EqualsAny { values, .. } => values.iter().any(|v| apply_eq(v)),
             Self::StartsWith { prefix, .. } => candidate.starts_with(prefix.as_str()),
+            Self::EndsWith { suffix, .. } => candidate.ends_with(suffix.as_str()),
             Self::RegexMatch { pattern, .. } => regex::RegexBuilder::new(pattern)
                 .size_limit(1 << 20)
                 .dfa_size_limit(1 << 20)
                 .build()
                 .is_ok_and(|re| re.is_match(candidate)),
+        }
+    }
+}
+
+/// O(1) discriminator value normalization applied before route-table lookup so tenant/project/
+/// account/host prefixes never fragment `_disc_routes` across environments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiscriminatorNormalize {
+    /// Take substring after delimiter (e.g., GCP `projects/<id>/logs/<log>` with delimiter `"/logs/"`).
+    AfterDelimiter { delimiter: String },
+    /// Extract `<service>:<resource_prefix>` from AWS ARNs (`arn:<part>:<svc>:<region>:<acct>:<res>`).
+    AwsArnResource,
+    /// Strip scheme/host/query from URLs, normalizing numeric/UUID path segments to `{id}`.
+    UrlPath,
+    /// Take last non-empty segment after delimiter (e.g. `"/"` or `":"`).
+    LastSegment { delimiter: String },
+}
+
+impl DiscriminatorNormalize {
+    /// Apply this normalization deterministically to a raw discriminator string.
+    /// Semantics are kept 100% identical to the VRL emitted by `vrl_compiler.rs`.
+    pub fn apply(&self, raw: &str) -> String {
+        match self {
+            Self::AfterDelimiter { delimiter } => {
+                if delimiter.is_empty() {
+                    return raw.to_string();
+                }
+                match raw.split_once(delimiter.as_str()) {
+                    Some((_, rest)) if !rest.is_empty() => rest.to_string(),
+                    _ => raw.to_string(),
+                }
+            }
+            Self::AwsArnResource => {
+                let parts: Vec<&str> = raw.splitn(6, ':').collect();
+                if parts.len() == 6
+                    && parts[0] == "arn"
+                    && !parts[2].is_empty()
+                    && !parts[5].is_empty()
+                {
+                    let svc = parts[2];
+                    let res = parts[5];
+                    let prefix = res.split(&['/', ':'][..]).next().unwrap_or(res);
+                    if !prefix.is_empty() {
+                        format!("{svc}:{prefix}")
+                    } else {
+                        format!("{svc}:{res}")
+                    }
+                } else {
+                    raw.to_string()
+                }
+            }
+            Self::UrlPath => {
+                static URL_SCHEME_RE: OnceLock<regex::Regex> = OnceLock::new();
+                static URL_ID_RE: OnceLock<regex::Regex> = OnceLock::new();
+                let scheme_re = URL_SCHEME_RE.get_or_init(|| {
+                    regex::Regex::new(URL_SCHEME_AUTHORITY_REGEX).expect("valid static URL scheme regex")
+                });
+                if !scheme_re.is_match(raw) && !raw.starts_with('/') {
+                    return raw.to_string();
+                }
+                let no_frag = raw.split_once('#').map_or(raw, |(h, _)| h);
+                let no_query = no_frag.split_once('?').map_or(no_frag, |(h, _)| h);
+                let mut path = if scheme_re.is_match(no_query) {
+                    let stripped = scheme_re.replace(no_query, "");
+                    if stripped.is_empty() {
+                        "/".to_string()
+                    } else {
+                        stripped.into_owned()
+                    }
+                } else {
+                    no_query.to_string()
+                };
+                let id_re = URL_ID_RE.get_or_init(|| {
+                    regex::Regex::new(URL_ID_SEGMENT_REGEX).expect("valid static URL id segment regex")
+                });
+                let pass1 = id_re.replace_all(&path, "/{id}$1");
+                path = id_re.replace_all(&pass1, "/{id}$1").into_owned();
+                path
+            }
+            Self::LastSegment { delimiter } => {
+                if delimiter.is_empty() {
+                    return raw.to_string();
+                }
+                let trimmed = raw.trim_end_matches(delimiter.as_str());
+                if trimmed.is_empty() {
+                    return raw.to_string();
+                }
+                // Scan left-to-right identically to VRL's `split(_dn_trim, delim)[-1]` so
+                // overlapping multi-char delimiters (e.g. `"org:::login"` with `"::"`, `"a---b"`
+                // with `"--"`, `"xababaY"` with `"aba"`) produce 100% identical outputs.
+                let mut last = trimmed;
+                for seg in trimmed.split(delimiter.as_str()) {
+                    last = seg;
+                }
+                if !last.is_empty() {
+                    last.to_string()
+                } else {
+                    raw.to_string()
+                }
+            }
+        }
+    }
+
+    /// Normalize a branch match literal (from `match_values`, `Equals`, or `EqualsAny`) safely
+    /// without double-stripping non-idempotent [`Self::AfterDelimiter`] keys that already hold
+    /// normalized values containing the delimiter (e.g. `"auth/login"` with `delimiter = "/"`).
+    ///
+    /// - Idempotent variants (`AwsArnResource`, `UrlPath`, `LastSegment`) always apply `self.apply`.
+    /// - `AfterDelimiter { delimiter }` strips ONLY when `lit` still carries a known unnormalized
+    ///   prefix (e.g., GCP `^(?:projects|organizations|folders|billingAccounts)/[^/]+/logs/.+`
+    ///   when `delimiter == "/logs/"`); otherwise preserves `lit` verbatim.
+    pub fn apply_to_match_literal(&self, lit: &str) -> String {
+        match self {
+            Self::AwsArnResource | Self::UrlPath | Self::LastSegment { .. } => self.apply(lit),
+            Self::AfterDelimiter { delimiter } => {
+                if delimiter == "/logs/" {
+                    static GCP_PREFIX_RE: OnceLock<regex::Regex> = OnceLock::new();
+                    let re = GCP_PREFIX_RE.get_or_init(|| {
+                        regex::Regex::new(
+                            r"^(?:projects|organizations|folders|billingAccounts)/[^/]+/logs/.+",
+                        )
+                        .expect("valid static GCP logName prefix regex")
+                    });
+                    if re.is_match(lit) {
+                        return self.apply(lit);
+                    }
+                }
+                lit.to_string()
+            }
         }
     }
 }
@@ -382,6 +556,9 @@ pub struct RouterSpec {
     /// Path in parsed object `p` used to select branch (e.g. `["event_id"]`), or `None` for single-class.
     #[serde(default)]
     pub discriminator_path: Option<Vec<String>>,
+    /// Optional O(1) discriminator normalizer applied before route-table lookup (e.g. GCP `/logs/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discriminator_normalize: Option<DiscriminatorNormalize>,
     pub branches: Vec<BranchSpec>,
 }
 
@@ -524,6 +701,10 @@ impl OcsfParserIr {
             }
         }
 
+        if let Some(norm) = &self.router.discriminator_normalize {
+            validate_discriminator_normalize(norm, "router.discriminator_normalize", &mut errors);
+        }
+
         if self.router.branches.is_empty() {
             errors.push("router.branches must not be empty".to_string());
         }
@@ -592,31 +773,46 @@ impl OcsfParserIr {
 /// Extract all exact discriminator match values declared directly on `branch`
 /// (`match_values` plus un-overridden `BranchMatch::Equals` / `BranchMatch::EqualsAny`).
 pub(crate) fn branch_exact_discriminator_values(branch: &BranchSpec) -> Vec<String> {
+    branch_exact_discriminator_values_normalized(branch, None)
+}
+
+/// Extract exact discriminator match values on `branch`, normalizing each value with `norm`
+/// when present so `claimed_values` deduplication aligns with VRL `_disc_routes` keys.
+pub(crate) fn branch_exact_discriminator_values_normalized(
+    branch: &BranchSpec,
+    norm: Option<&DiscriminatorNormalize>,
+) -> Vec<String> {
     let mut vals = Vec::new();
     let mut seen = BTreeSet::new();
-    for v in &branch.match_values {
-        if !v.is_empty() && seen.insert(v.clone()) {
-            vals.push(v.clone());
+    let mut push_val = |raw: &str| {
+        if raw.is_empty() {
+            return;
         }
+        let eff = match norm {
+            Some(n) => n.apply_to_match_literal(raw),
+            None => raw.to_string(),
+        };
+        if !eff.is_empty() && seen.insert(eff.clone()) {
+            vals.push(eff);
+        }
+    };
+    for v in &branch.match_values {
+        push_val(v);
     }
     for cond in &branch.match_conditions {
         if cond.field_path().is_some() {
             continue;
         }
         match cond {
-            BranchMatch::Equals { value, .. } => {
-                if !value.is_empty() && seen.insert(value.clone()) {
-                    vals.push(value.clone());
-                }
-            }
+            BranchMatch::Equals { value, .. } => push_val(value),
             BranchMatch::EqualsAny { values, .. } => {
                 for v in values {
-                    if !v.is_empty() && seen.insert(v.clone()) {
-                        vals.push(v.clone());
-                    }
+                    push_val(v);
                 }
             }
-            BranchMatch::StartsWith { .. } | BranchMatch::RegexMatch { .. } => {}
+            BranchMatch::StartsWith { .. }
+            | BranchMatch::EndsWith { .. }
+            | BranchMatch::RegexMatch { .. } => {}
         }
     }
     vals
@@ -624,7 +820,7 @@ pub(crate) fn branch_exact_discriminator_values(branch: &BranchSpec) -> Vec<Stri
 
 /// Whether `branch` uses ONLY exact discriminator matching (no `field_path` overrides, no
 /// `StartsWith`, and no `RegexMatch`) so multiple branches with identical bodies can be compacted.
-fn is_pure_exact_discriminator_branch(branch: &BranchSpec) -> bool {
+pub(crate) fn is_pure_exact_discriminator_branch(branch: &BranchSpec) -> bool {
     branch.has_match_criteria()
         && branch.match_conditions.iter().all(|c| {
             c.field_path().is_none()
@@ -634,14 +830,21 @@ fn is_pure_exact_discriminator_branch(branch: &BranchSpec) -> bool {
 
 /// Strip any exact discriminator values already present in `claimed` from `branch`.
 /// Returns `true` if `branch` still has at least one remaining match criterion.
-fn strip_claimed_discriminator_values(
+pub(crate) fn strip_claimed_discriminator_values(
     branch: &mut BranchSpec,
     claimed: &BTreeSet<String>,
+    norm: Option<&DiscriminatorNormalize>,
 ) -> bool {
     if claimed.is_empty() {
         return branch.has_match_criteria();
     }
-    branch.match_values.retain(|v| !claimed.contains(v));
+    let is_claimed = |raw: &str| -> bool {
+        match norm {
+            Some(n) => claimed.contains(&n.apply_to_match_literal(raw)),
+            None => claimed.contains(raw),
+        }
+    };
+    branch.match_values.retain(|v| !is_claimed(v));
 
     let mut kept_conditions = Vec::with_capacity(branch.match_conditions.len());
     for cond in branch.match_conditions.drain(..) {
@@ -651,7 +854,7 @@ fn strip_claimed_discriminator_values(
         }
         match cond {
             BranchMatch::Equals { value, field_path } => {
-                if !claimed.contains(&value) {
+                if !is_claimed(&value) {
                     kept_conditions.push(BranchMatch::Equals { value, field_path });
                 }
             }
@@ -659,7 +862,7 @@ fn strip_claimed_discriminator_values(
                 mut values,
                 field_path,
             } => {
-                values.retain(|v| !claimed.contains(v));
+                values.retain(|v| !is_claimed(v));
                 if values.len() == 1 {
                     kept_conditions.push(BranchMatch::Equals {
                         value: values.remove(0),
@@ -669,8 +872,10 @@ fn strip_claimed_discriminator_values(
                     kept_conditions.push(BranchMatch::EqualsAny { values, field_path });
                 }
             }
-            BranchMatch::StartsWith { .. } | BranchMatch::RegexMatch { .. } => {
-                if !claimed.iter().any(|v| cond.matches_value(v)) {
+            BranchMatch::StartsWith { .. }
+            | BranchMatch::EndsWith { .. }
+            | BranchMatch::RegexMatch { .. } => {
+                if !claimed.iter().any(|v| cond.matches_value_normalized(v, norm)) {
                     kept_conditions.push(cond);
                 }
             }
@@ -716,7 +921,7 @@ fn normalize_branch_internals(branch: &mut BranchSpec) {
     }
 }
 
-fn ensure_unique_branch_name(name: &mut String, used_names: &mut BTreeSet<String>, fallback_idx: usize) {
+pub(crate) fn ensure_unique_branch_name(name: &mut String, used_names: &mut BTreeSet<String>, fallback_idx: usize) {
     if name.trim().is_empty() {
         *name = format!("branch_{fallback_idx}");
     }
@@ -827,6 +1032,9 @@ pub fn merge_sharded_irs(shards: &[OcsfParserIr]) -> Result<OcsfParserIr> {
     let discriminator_path = shards
         .iter()
         .find_map(|s| s.router.discriminator_path.clone());
+    let discriminator_normalize = shards
+        .iter()
+        .find_map(|s| s.router.discriminator_normalize.clone());
 
     let mut explicit_branches: Vec<BranchSpec> = Vec::new();
     let mut fallback_base: Option<BranchSpec> = None;
@@ -850,10 +1058,17 @@ pub fn merge_sharded_irs(shards: &[OcsfParserIr]) -> Result<OcsfParserIr> {
                 continue;
             }
 
-            if !strip_claimed_discriminator_values(&mut branch, &claimed_values) {
+            if !strip_claimed_discriminator_values(
+                &mut branch,
+                &claimed_values,
+                discriminator_normalize.as_ref(),
+            ) {
                 continue;
             }
-            for v in branch_exact_discriminator_values(&branch) {
+            for v in branch_exact_discriminator_values_normalized(
+                &branch,
+                discriminator_normalize.as_ref(),
+            ) {
                 claimed_values.insert(v);
             }
 
@@ -861,8 +1076,14 @@ pub fn merge_sharded_irs(shards: &[OcsfParserIr]) -> Result<OcsfParserIr> {
                 .iter_mut()
                 .find(|eb| can_compact_explicit_branches(eb, &branch))
             {
-                let mut merged_vals = branch_exact_discriminator_values(existing);
-                merged_vals.extend(branch_exact_discriminator_values(&branch));
+                let mut merged_vals = branch_exact_discriminator_values_normalized(
+                    existing,
+                    discriminator_normalize.as_ref(),
+                );
+                merged_vals.extend(branch_exact_discriminator_values_normalized(
+                    &branch,
+                    discriminator_normalize.as_ref(),
+                ));
                 merged_vals.sort();
                 merged_vals.dedup();
                 existing.match_values = merged_vals.clone();
@@ -945,6 +1166,7 @@ pub fn merge_sharded_irs(shards: &[OcsfParserIr]) -> Result<OcsfParserIr> {
         },
         router: RouterSpec {
             discriminator_path,
+            discriminator_normalize,
             branches: final_branches,
         },
         golden_samples,
@@ -971,6 +1193,12 @@ pub fn merge_delta_rules_into_prior_ir(
 ) -> Result<OcsfParserIr> {
     let mut merged = prior_ir.clone();
 
+    let effective_norm: Option<DiscriminatorNormalize> = if merged.router.discriminator_path.is_none() {
+        delta_ir.router.discriminator_normalize.clone()
+    } else {
+        merged.router.discriminator_normalize.clone()
+    };
+
     // Partition prior branches into existing explicit rules (untouched!) and fallback/default rules.
     let mut prior_explicit: Vec<BranchSpec> = Vec::new();
     let mut prior_defaults: Vec<BranchSpec> = Vec::new();
@@ -980,7 +1208,7 @@ pub fn merge_delta_rules_into_prior_ir(
     for branch in merged.router.branches.drain(..) {
         used_names.insert(branch.name.clone());
         if branch.has_match_criteria() {
-            for v in branch_exact_discriminator_values(&branch) {
+            for v in branch_exact_discriminator_values_normalized(&branch, effective_norm.as_ref()) {
                 claimed_values.insert(v);
             }
             prior_explicit.push(branch);
@@ -997,20 +1225,28 @@ pub fn merge_delta_rules_into_prior_ir(
         let mut delta_branch = orig_delta.clone();
         normalize_branch_internals(&mut delta_branch);
 
-        // Also strip values matched by any existing v1 StartsWith/RegexMatch condition.
+        // Also strip values matched by any existing v1 StartsWith/EndsWith/RegexMatch condition.
         let v1_pred_matches = |val: &str| -> bool {
+            let eff = effective_norm.as_ref().map(|n| n.apply_to_match_literal(val));
+            let cand = eff.as_deref().unwrap_or(val);
             prior_explicit.iter().any(|pb| {
                 pb.match_conditions
                     .iter()
                     .filter(|c| c.field_path().is_none())
-                    .any(|c| c.matches_value(val))
+                    .any(|c| c.matches_value_normalized(cand, effective_norm.as_ref()))
             })
         };
-        delta_branch
-            .match_values
-            .retain(|v| !claimed_values.contains(v) && !v1_pred_matches(v));
+        delta_branch.match_values.retain(|v| {
+            let eff = effective_norm.as_ref().map(|n| n.apply_to_match_literal(v));
+            let key = eff.as_deref().unwrap_or(v.as_str());
+            !claimed_values.contains(key) && !v1_pred_matches(v)
+        });
 
-        if !strip_claimed_discriminator_values(&mut delta_branch, &claimed_values) {
+        if !strip_claimed_discriminator_values(
+            &mut delta_branch,
+            &claimed_values,
+            effective_norm.as_ref(),
+        ) {
             continue;
         }
 
@@ -1050,7 +1286,17 @@ pub fn merge_delta_rules_into_prior_ir(
         }
         normalize_branch_internals(&mut delta_branch);
 
-        for v in branch_exact_discriminator_values(&delta_branch) {
+        if prior_explicit.len() + prior_defaults.len() >= MAX_FORGE_IR_BRANCHES {
+            tracing::warn!(
+                max_branches = MAX_FORGE_IR_BRANCHES,
+                dropped_branch = %delta_branch.name,
+                "delta merge reached MAX_FORGE_IR_BRANCHES cap; skipping additional delta branch"
+            );
+            break;
+        }
+
+        for v in branch_exact_discriminator_values_normalized(&delta_branch, effective_norm.as_ref())
+        {
             claimed_values.insert(v);
         }
 
@@ -1063,8 +1309,11 @@ pub fn merge_delta_rules_into_prior_ir(
     prior_explicit.extend(prior_defaults);
     merged.router.branches = prior_explicit;
 
+    // Only adopt `delta_ir`'s discriminator_path/normalizer when `prior_ir` had no discriminator
+    // yet; never mutate an existing v1 router's normalization semantics.
     if merged.router.discriminator_path.is_none() {
         merged.router.discriminator_path = delta_ir.router.discriminator_path.clone();
+        merged.router.discriminator_normalize = delta_ir.router.discriminator_normalize.clone();
     }
 
     // Union any new regex templates and golden samples.
@@ -1098,6 +1347,1092 @@ pub fn merge_delta_rules_into_prior_ir(
     }
 
     Ok(merged)
+}
+
+/// Summary telemetry emitted by [`merge_additive_ir_with_summary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdditiveMergeSummary {
+    pub branches_before: usize,
+    pub branches_after: usize,
+    pub branches_added: usize,
+    pub branches_updated: usize,
+    pub fields_added: usize,
+}
+
+/// Coalesce two [`TransformOp`] trees when a source field moved/renamed across schema versions
+/// (`new_op` first, `old_op` fallback) so BOTH historical v1 golden samples and newly drifted v2
+/// events evaluate cleanly while silent critical-field swaps remain observable on goldens.
+pub fn coalesce_transform_ops(new_op: &TransformOp, old_op: &TransformOp) -> Option<TransformOp> {
+    if new_op == old_op {
+        return Some(new_op.clone());
+    }
+    let is_path_or_coalesce = |op: &TransformOp| {
+        matches!(op, TransformOp::Path { .. } | TransformOp::Coalesce { .. })
+    };
+    match (new_op, old_op) {
+        (TransformOp::Path { segments: a }, TransformOp::Path { segments: b }) => {
+            Some(TransformOp::Coalesce {
+                paths: vec![a.clone(), b.clone()],
+            })
+        }
+        (TransformOp::Coalesce { paths: a }, TransformOp::Path { segments: b }) => {
+            let mut merged = a.clone();
+            if !merged.contains(b) {
+                merged.push(b.clone());
+            }
+            Some(TransformOp::Coalesce { paths: merged })
+        }
+        (TransformOp::Path { segments: a }, TransformOp::Coalesce { paths: b }) => {
+            let mut merged = vec![a.clone()];
+            for p in b {
+                if !merged.contains(p) {
+                    merged.push(p.clone());
+                }
+            }
+            Some(TransformOp::Coalesce { paths: merged })
+        }
+        (TransformOp::Coalesce { paths: a }, TransformOp::Coalesce { paths: b }) => {
+            let mut merged = a.clone();
+            for p in b {
+                if !merged.contains(p) {
+                    merged.push(p.clone());
+                }
+            }
+            Some(TransformOp::Coalesce { paths: merged })
+        }
+        (TransformOp::IpGuard { input: a }, TransformOp::IpGuard { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::IpGuard {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::IpGuard { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::IpGuard {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::IpGuard { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::IpGuard {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::HostnameGuard { input: a }, TransformOp::HostnameGuard { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::HostnameGuard {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::HostnameGuard { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::HostnameGuard {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::HostnameGuard { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::HostnameGuard {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToInt { input: a }, TransformOp::ToInt { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToInt {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::ToInt { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToInt {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToInt { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToInt {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToFloat { input: a }, TransformOp::ToFloat { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToFloat {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::ToFloat { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToFloat {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToFloat { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToFloat {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToBool { input: a }, TransformOp::ToBool { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToBool {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::ToBool { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToBool {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToBool { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToBool {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToString { input: a }, TransformOp::ToString { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToString {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::ToString { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToString {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::ToString { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToString {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::Lowercase { input: a }, TransformOp::Lowercase { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Lowercase {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::Lowercase { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Lowercase {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::Lowercase { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Lowercase {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::Uppercase { input: a }, TransformOp::Uppercase { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Uppercase {
+                input: Box::new(inner),
+            })
+        }
+        (a, TransformOp::Uppercase { input: b }) if is_path_or_coalesce(a) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Uppercase {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::Uppercase { input: a }, b) if is_path_or_coalesce(b) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Uppercase {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::Basename { input: a }, TransformOp::Basename { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::Basename {
+                input: Box::new(inner),
+            })
+        }
+        (TransformOp::WrapArray { input: a }, TransformOp::WrapArray { input: b }) => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::WrapArray {
+                input: Box::new(inner),
+            })
+        }
+        (
+            TransformOp::SplitHostPort { input: a, part: pa },
+            TransformOp::SplitHostPort { input: b, part: pb },
+        ) if pa == pb => coalesce_transform_ops(a, b).map(|inner| TransformOp::SplitHostPort {
+            input: Box::new(inner),
+            part: pa.clone(),
+        }),
+        (
+            TransformOp::SplitIndex {
+                input: a,
+                delim: da,
+                index: ia,
+            },
+            TransformOp::SplitIndex {
+                input: b,
+                delim: db,
+                index: ib,
+            },
+        ) if da == db && ia == ib => {
+            coalesce_transform_ops(a, b).map(|inner| TransformOp::SplitIndex {
+                input: Box::new(inner),
+                delim: da.clone(),
+                index: *ia,
+            })
+        }
+        (
+            TransformOp::KvHashExtract { input: a, algo: aa },
+            TransformOp::KvHashExtract { input: b, algo: ab },
+        ) if aa == ab => coalesce_transform_ops(a, b).map(|inner| TransformOp::KvHashExtract {
+            input: Box::new(inner),
+            algo: aa.clone(),
+        }),
+        (
+            TransformOp::HashEntryArray { input: a, algo: aa },
+            TransformOp::HashEntryArray { input: b, algo: ab },
+        ) if aa == ab => coalesce_transform_ops(a, b).map(|inner| TransformOp::HashEntryArray {
+            input: Box::new(inner),
+            algo: aa.clone(),
+        }),
+        (
+            TransformOp::ParseTimestamp {
+                input: a,
+                format_hint: ha,
+            },
+            TransformOp::ParseTimestamp {
+                input: b,
+                format_hint: hb,
+            },
+        ) => coalesce_transform_ops(a, b).map(|inner| TransformOp::ParseTimestamp {
+            input: Box::new(inner),
+            format_hint: ha.clone().or_else(|| hb.clone()),
+        }),
+        (
+            TransformOp::EnumMap {
+                input: a,
+                table: ta,
+                default: da,
+            },
+            TransformOp::EnumMap {
+                input: b,
+                table: tb,
+                default: db,
+            },
+        ) => {
+            let value_type_tag = |v: &Value| -> u8 {
+                match v {
+                    Value::Null => 0,
+                    Value::Bool(_) => 1,
+                    Value::Number(_) => 2,
+                    Value::String(_) => 3,
+                    Value::Array(_) => 4,
+                    Value::Object(_) => 5,
+                }
+            };
+            let prior_tag = tb
+                .values()
+                .chain(std::iter::once(db))
+                .find(|v| !v.is_null())
+                .map(value_type_tag);
+            let cand_compatible = match prior_tag {
+                Some(pt) => ta
+                    .values()
+                    .chain(std::iter::once(da))
+                    .filter(|v| !v.is_null())
+                    .all(|v| value_type_tag(v) == pt),
+                None => true,
+            };
+            if !cand_compatible {
+                return None;
+            }
+            coalesce_transform_ops(a, b).map(|inner| {
+                // Preserve prior entries on conflict (`or_insert_with`) and preserve prior default
+                // so historical v1 rows never silently change enum output.
+                let mut merged_table = tb.clone();
+                for (k, v) in ta {
+                    merged_table.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                let merged_default = if !db.is_null() { db.clone() } else { da.clone() };
+                TransformOp::EnumMap {
+                    input: Box::new(inner),
+                    table: merged_table,
+                    default: merged_default,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Additively merge `cand_branch` onto `base_branch` in place:
+/// - Every existing `target_path` in `base_branch.bindings` is preserved (coalescing
+///   `[new_path, old_path]` via [`coalesce_transform_ops`] when source paths changed so BOTH v1
+///   goldens and v2 drifted events succeed).
+/// - Every new `target_path` in `cand_branch.bindings` absent from `base_branch.bindings` is
+///   appended.
+/// - Unions `explicit_profiles`, `status` success/failure values, `activity` mapped cases,
+///   `time`, and `severity_source` without dropping prior behavior.
+///
+/// Returns the number of newly added distinct `target_path` bindings.
+pub fn merge_branch_bindings_coalesce(
+    base_branch: &mut BranchSpec,
+    cand_branch: &BranchSpec,
+) -> usize {
+    let mut fields_added = 0usize;
+
+    for cand_bind in &cand_branch.bindings {
+        let existing = base_branch
+            .bindings
+            .iter()
+            .position(|b| b.target_path == cand_bind.target_path);
+        match existing {
+            None => {
+                base_branch.bindings.push(cand_bind.clone());
+                fields_added += 1;
+            }
+            Some(idx) if base_branch.bindings[idx].transform != cand_bind.transform => {
+                if let Some(coalesced) = coalesce_transform_ops(
+                    &cand_bind.transform,
+                    &base_branch.bindings[idx].transform,
+                ) {
+                    base_branch.bindings[idx].transform = coalesced;
+                }
+                // Never blindly replace a prior `TransformOp::Constant` with a non-Constant
+                // transform (Fable R1 P2-1): historical v1 rows lacking the candidate's new field
+                // would regress to null/absent. Preserve the verified prior transform.
+            }
+            Some(_) => {}
+        }
+    }
+
+    match (&mut base_branch.activity, &cand_branch.activity) {
+        (
+            ActivityRule::Mapped {
+                source: old_src,
+                cases: old_cases,
+                ..
+            },
+            ActivityRule::Mapped {
+                source: new_src,
+                cases: new_cases,
+                ..
+            },
+        ) => {
+            if let Some(coalesced) = coalesce_transform_ops(new_src, old_src) {
+                *old_src = coalesced;
+            }
+            for (k, v) in new_cases {
+                old_cases.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        (ActivityRule::Constant { activity_id: 0, .. }, ActivityRule::Mapped { .. }) => {
+            base_branch.activity = cand_branch.activity.clone();
+        }
+        (
+            ActivityRule::Constant { activity_id: 0, .. },
+            ActivityRule::Constant { activity_id, .. },
+        ) if *activity_id != 0 => {
+            base_branch.activity = cand_branch.activity.clone();
+        }
+        _ => {}
+    }
+
+    match (&mut base_branch.time, &cand_branch.time) {
+        (None, Some(new_t)) => base_branch.time = Some(new_t.clone()),
+        (Some(old_t), Some(new_t)) if old_t != new_t => {
+            if let Some(coalesced) = coalesce_transform_ops(new_t, old_t) {
+                *old_t = coalesced;
+            }
+        }
+        _ => {}
+    }
+
+    match (&mut base_branch.status, &cand_branch.status) {
+        (None, Some(new_s)) => base_branch.status = Some(new_s.clone()),
+        (Some(old_s), Some(new_s)) => {
+            if let Some(coalesced) = coalesce_transform_ops(&new_s.source, &old_s.source) {
+                old_s.source = coalesced;
+            }
+            if new_s.emit_disposition {
+                old_s.emit_disposition = true;
+            }
+            for v in &new_s.failure_values {
+                if !old_s.failure_values.contains(v) {
+                    old_s.failure_values.push(v.clone());
+                }
+            }
+            for v in &new_s.success_values {
+                if !old_s.success_values.contains(v) {
+                    old_s.success_values.push(v.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    match (&mut base_branch.severity_source, &cand_branch.severity_source) {
+        (None, Some(new_sev)) => base_branch.severity_source = Some(new_sev.clone()),
+        (Some(old_sev), Some(new_sev)) if old_sev != new_sev => {
+            if let Some(coalesced) = coalesce_transform_ops(new_sev, old_sev) {
+                *old_sev = coalesced;
+            }
+        }
+        _ => {}
+    }
+
+    for prof in &cand_branch.explicit_profiles {
+        let trimmed = prof.trim();
+        if !trimmed.is_empty() && !base_branch.explicit_profiles.iter().any(|p| p == trimmed) {
+            base_branch.explicit_profiles.push(trimmed.to_string());
+        }
+    }
+
+    fields_added
+}
+
+fn extract_json_scalar_for_ir(val: &Value, path: &[String]) -> Option<String> {
+    let mut cur = val;
+    for seg in path {
+        cur = match cur {
+            Value::Object(map) => map.get(seg)?,
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                arr.get(idx)?
+            }
+            _ => return None,
+        };
+    }
+    match cur {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_discriminator_values_from_goldens(
+    goldens: &[GoldenSample],
+    disc_path: &[String],
+    norm: Option<&DiscriminatorNormalize>,
+    format: &DetectedFormat,
+) -> Vec<String> {
+    if goldens.is_empty() || disc_path.is_empty() {
+        return Vec::new();
+    }
+    let raw_lines: Vec<String> = goldens.iter().map(|g| g.raw.clone()).collect();
+    let parsed_objs = crate::profiler::extract_parsed_objects_for_samples(&raw_lines, Some(format));
+    let (_, unwrapped) = crate::profiler::unwrap_envelopes(&raw_lines);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let joined = disc_path.join(".");
+
+    for (idx, unw) in unwrapped.iter().enumerate() {
+        let raw_val = parsed_objs
+            .get(&idx)
+            .and_then(|obj| {
+                let v = Value::Object(obj.clone());
+                extract_json_scalar_for_ir(&v, disc_path)
+                    .or_else(|| obj.get(&joined).and_then(|x| extract_json_scalar_for_ir(x, &[])))
+            })
+            .or_else(|| {
+                let trimmed = unw.trim();
+                if trimmed.starts_with('{') {
+                    let v = serde_json::from_str::<Value>(trimmed).ok()?;
+                    extract_json_scalar_for_ir(&v, disc_path).or_else(|| {
+                        v.as_object()
+                            .and_then(|m| m.get(&joined))
+                            .and_then(|x| extract_json_scalar_for_ir(x, &[]))
+                    })
+                } else {
+                    None
+                }
+            });
+        if let Some(raw) = raw_val {
+            let eff = match norm {
+                Some(n) => n.apply(&raw),
+                None => raw,
+            };
+            if !eff.is_empty() && seen.insert(eff.clone()) {
+                out.push(eff);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_branch_match_literals(
+    branch: &mut BranchSpec,
+    norm: Option<&DiscriminatorNormalize>,
+) {
+    if let Some(n) = norm {
+        for v in &mut branch.match_values {
+            *v = n.apply_to_match_literal(v);
+        }
+        for cond in &mut branch.match_conditions {
+            if cond.field_path().is_some() {
+                continue;
+            }
+            match cond {
+                BranchMatch::Equals { value, .. } => {
+                    *value = n.apply_to_match_literal(value);
+                }
+                BranchMatch::EqualsAny { values, .. } => {
+                    for v in values.iter_mut() {
+                        *v = n.apply_to_match_literal(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    normalize_branch_internals(branch);
+}
+
+fn branch_overlaps_for_additive_merge(
+    prior_b: &BranchSpec,
+    cand_b: &BranchSpec,
+    norm: Option<&DiscriminatorNormalize>,
+    candidate_disc_compatible: bool,
+) -> bool {
+    if prior_b.class_uid != cand_b.class_uid && !(prior_b.class_uid == 0 && cand_b.class_uid > 0) {
+        return false;
+    }
+    if !prior_b.has_match_criteria() && !cand_b.has_match_criteria() {
+        return true;
+    }
+    if !prior_b.has_match_criteria() || !cand_b.has_match_criteria() {
+        return false;
+    }
+
+    let prior_has_field_override = prior_b
+        .match_conditions
+        .iter()
+        .any(|c| c.field_path().is_some());
+    let cand_has_field_override = cand_b
+        .match_conditions
+        .iter()
+        .any(|c| c.field_path().is_some());
+
+    let prior_vals: BTreeSet<String> =
+        branch_exact_discriminator_values_normalized(prior_b, norm)
+            .into_iter()
+            .collect();
+    let cand_vals: BTreeSet<String> =
+        branch_exact_discriminator_values_normalized(cand_b, norm)
+            .into_iter()
+            .collect();
+
+    // Never merge branches with incompatible routing kinds (e.g. `field_path: Some(...)` override
+    // vs un-overridden `match_values` or mismatched overrides) merely because their names collide
+    // (Fable R1 P1-5).
+    if prior_has_field_override || cand_has_field_override {
+        return prior_has_field_override
+            && cand_has_field_override
+            && !prior_b.match_conditions.is_empty()
+            && prior_b.match_conditions == cand_b.match_conditions
+            && prior_vals == cand_vals;
+    }
+
+    if !candidate_disc_compatible {
+        return false;
+    }
+
+    if !prior_vals.is_empty() && !cand_vals.is_empty() {
+        return !prior_vals.is_disjoint(&cand_vals);
+    }
+
+    // Predicate-prior <-> exact-candidate overlap: when prior branch uses an un-overridden
+    // predicate (`StartsWith`/`EndsWith`/`RegexMatch`) and candidate emits an exact value
+    // satisfied by that predicate (same `class_uid`), merge candidate's new bindings onto prior
+    // instead of letting step 3 strip and drop them (Fable R1 P1-5).
+    if !cand_vals.is_empty() {
+        let matched_by_prior_pred = cand_vals.iter().any(|cv| {
+            prior_b
+                .match_conditions
+                .iter()
+                .filter(|c| c.field_path().is_none())
+                .any(|c| c.matches_value_normalized(cv, norm))
+        });
+        if matched_by_prior_pred {
+            return true;
+        }
+    }
+
+    // Symmetric case: candidate uses an un-overridden predicate matching prior's exact values.
+    if !prior_vals.is_empty() {
+        let matched_by_cand_pred = prior_vals.iter().any(|pv| {
+            cand_b
+                .match_conditions
+                .iter()
+                .filter(|c| c.field_path().is_none())
+                .any(|c| c.matches_value_normalized(pv, norm))
+        });
+        if matched_by_cand_pred {
+            return true;
+        }
+    }
+
+    !prior_b.match_conditions.is_empty() && prior_b.match_conditions == cand_b.match_conditions
+}
+
+/// Guaranteed-by-construction deterministic additive IR merger (`NAN-6206`):
+///
+/// Merges `candidate_ir` onto verified `prior_ir` so it is mathematically impossible for any
+/// synthesis or drift-repair candidate (offline OR LLM, even under prompt truncation) to drop
+/// prior working branches or regress prior field bindings:
+/// - Handles single-branch v1 -> multi-branch v2 upgrade cleanly (anchoring v1 to discriminator
+///   values extracted from `prior_ir.golden_samples` when disjoint, or preserving v1 as the
+///   trailing default fallback branch).
+/// - Preserves `prior_ir.router.discriminator_normalize` whenever `prior_ir` already has a
+///   `discriminator_path`, honoring [`DiscriminatorNormalize::apply_to_match_literal`].
+/// - Preserves ALL existing `prior_ir` branches: matching branches additively merge bindings via
+///   [`merge_branch_bindings_coalesce`], unioning `explicit_profiles`, `status` values, and
+///   unclaimed `match_values`; omitted prior branches are kept verbatim.
+/// - Appends unseen `candidate_ir` explicit branches BEFORE trailing default branches (capped at
+///   [`MAX_FORGE_IR_BRANCHES`]).
+/// - Unions `framing.regex_templates` and `golden_samples`, runs `normalize_weak_model_transforms`,
+///   and statically validates the merged IR.
+pub fn merge_additive_ir_with_summary(
+    prior_ir: &OcsfParserIr,
+    candidate_ir: &OcsfParserIr,
+) -> Result<(OcsfParserIr, AdditiveMergeSummary)> {
+    let mut merged = prior_ir.clone();
+    let branches_before = prior_ir.router.branches.len();
+
+    // Preserve verified prior identity unless empty / placeholder.
+    let fill_if_empty = |dst: &mut String, src: &str| {
+        if (dst.trim().is_empty() || dst.trim().eq_ignore_ascii_case("unknown"))
+            && !src.trim().is_empty()
+        {
+            *dst = src.to_string();
+        }
+    };
+    fill_if_empty(&mut merged.parser_name, &candidate_ir.parser_name);
+    fill_if_empty(&mut merged.source_type, &candidate_ir.source_type);
+    fill_if_empty(&mut merged.vendor_name, &candidate_ir.vendor_name);
+    fill_if_empty(&mut merged.product_name, &candidate_ir.product_name);
+    fill_if_empty(&mut merged.ocsf_version, &candidate_ir.ocsf_version);
+
+    // Determine effective discriminator & normalizer (NEVER mutate an existing v1 router's
+    // discriminator_path or discriminator_normalize!).
+    let upgraded_from_single = prior_ir.router.discriminator_path.is_none()
+        && candidate_ir.router.discriminator_path.is_some();
+    let effective_disc_path = if upgraded_from_single {
+        candidate_ir.router.discriminator_path.clone()
+    } else {
+        prior_ir.router.discriminator_path.clone()
+    };
+    let effective_norm = if upgraded_from_single {
+        candidate_ir.router.discriminator_normalize.clone()
+    } else {
+        prior_ir.router.discriminator_normalize.clone()
+    };
+
+    let cand_norm_compatible = match (&effective_norm, &candidate_ir.router.discriminator_normalize)
+    {
+        (eff, cand) if eff == cand => true,
+        // Candidate omitted normalizer (raw literals) while prior defines one: `apply_to_match_literal`
+        // can deterministically transform candidate's raw literals into prior's normalized domain.
+        (Some(_), None) => true,
+        // Prior has no normalizer while candidate uses one, or two distinct normalizers:
+        // candidate literals live in a different domain and must not be merged onto prior's router
+        // (Fable R1 P2-2).
+        (None, Some(_)) | (Some(_), Some(_)) => false,
+        (None, None) => true,
+    };
+
+    let candidate_disc_compatible =
+        match (&effective_disc_path, &candidate_ir.router.discriminator_path) {
+            (Some(eff), Some(cand)) => eff == cand && cand_norm_compatible,
+            (None, None) => true,
+            // Candidate omitted discriminator_path (e.g. single-branch draft) — only match by default
+            // unless candidate branch carries explicit field_path overrides.
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+
+    // Partition prior branches into explicit branches and trailing default branches.
+    let mut prior_explicit: Vec<BranchSpec> = Vec::new();
+    let mut prior_defaults: Vec<BranchSpec> = Vec::new();
+    for branch in merged.router.branches.drain(..) {
+        if branch.has_match_criteria() {
+            prior_explicit.push(branch);
+        } else {
+            prior_defaults.push(branch);
+        }
+    }
+
+    // Single-branch v1 -> multi-branch v2 upgrade: anchor v1's unconditional branch to
+    // discriminator values extracted from `prior_ir.golden_samples` when available, otherwise
+    // keep v1's branch as the trailing default branch (`!has_match_criteria()`).
+    if upgraded_from_single && prior_explicit.is_empty() && prior_defaults.len() == 1 {
+        if let Some(ref disc_path) = effective_disc_path {
+            let extracted_vals = extract_discriminator_values_from_goldens(
+                &prior_ir.golden_samples,
+                disc_path,
+                effective_norm.as_ref(),
+                &prior_ir.framing.format,
+            );
+            if !extracted_vals.is_empty() {
+                let mut anchored = prior_defaults.remove(0);
+                anchored.match_values = extracted_vals.clone();
+                if extracted_vals.len() >= 2 {
+                    anchored.match_conditions = vec![BranchMatch::EqualsAny {
+                        values: extracted_vals,
+                        field_path: None,
+                    }];
+                } else {
+                    anchored.match_conditions.clear();
+                }
+                prior_explicit.push(anchored);
+            }
+        }
+    }
+
+    let mut claimed_values: BTreeSet<String> = BTreeSet::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    for b in &prior_explicit {
+        used_names.insert(b.name.clone());
+        for v in branch_exact_discriminator_values_normalized(b, effective_norm.as_ref()) {
+            claimed_values.insert(v);
+        }
+    }
+    for b in &prior_defaults {
+        used_names.insert(b.name.clone());
+    }
+
+    let mut fields_added = 0usize;
+    let mut branches_updated = 0usize;
+    let mut matched_cand_indices: BTreeSet<usize> = BTreeSet::new();
+
+    // 1. Additively merge matching candidate branches into existing prior explicit branches.
+    let prior_explicit_len = prior_explicit.len();
+    for prior_idx in 0..prior_explicit_len {
+        let before_snapshot = prior_explicit[prior_idx].clone();
+        let mut branch_fields_added = 0usize;
+
+        for (cand_idx, cand) in candidate_ir.router.branches.iter().enumerate() {
+            if !branch_overlaps_for_additive_merge(
+                &prior_explicit[prior_idx],
+                cand,
+                effective_norm.as_ref(),
+                candidate_disc_compatible,
+            ) {
+                continue;
+            }
+            if prior_explicit[prior_idx].class_uid == 0 && cand.class_uid > 0 {
+                // NAN-6222: Upgrading an existing Base Event (class_uid = 0) branch to a concrete
+                // OCSF class is strictly an improvement; promote its class & rule metadata before
+                // merging field bindings.
+                let pb = &mut prior_explicit[prior_idx];
+                pb.class_uid = cand.class_uid;
+                pb.class_name = cand.class_name.clone();
+                pb.category_uid = cand.category_uid;
+                pb.category_name = cand.category_name.clone();
+                pb.activity = cand.activity.clone();
+                if cand.time.is_some() {
+                    pb.time = cand.time.clone();
+                }
+                if cand.status.is_some() {
+                    pb.status = cand.status.clone();
+                }
+                if cand.severity_source.is_some() {
+                    pb.severity_source = cand.severity_source.clone();
+                }
+                for prof in &cand.explicit_profiles {
+                    if !pb.explicit_profiles.contains(prof) {
+                        pb.explicit_profiles.push(prof.clone());
+                    }
+                }
+            }
+            branch_fields_added +=
+                merge_branch_bindings_coalesce(&mut prior_explicit[prior_idx], cand);
+
+            // Union any NEW unclaimed exact discriminator values from `cand` onto pure-exact
+            // prior branches without ever stealing discriminator values claimed by another prior
+            // branch or broadening predicate/field-override rules.
+            let is_pure_prior = is_pure_exact_discriminator_branch(&prior_explicit[prior_idx]);
+            if candidate_disc_compatible && is_pure_prior {
+                matched_cand_indices.insert(cand_idx);
+                let cand_vals =
+                    branch_exact_discriminator_values_normalized(cand, effective_norm.as_ref());
+                let mut added_any_val = false;
+                for val in cand_vals {
+                    if claimed_values.contains(&val) {
+                        continue;
+                    }
+                    let matched_by_other_prior_pred =
+                        prior_explicit.iter().enumerate().any(|(other_idx, pb)| {
+                            other_idx != prior_idx
+                                && pb
+                                    .match_conditions
+                                    .iter()
+                                    .filter(|c| c.field_path().is_none())
+                                    .any(|c| {
+                                        c.matches_value_normalized(&val, effective_norm.as_ref())
+                                    })
+                        });
+                    if matched_by_other_prior_pred {
+                        continue;
+                    }
+                    prior_explicit[prior_idx].match_values.push(val.clone());
+                    claimed_values.insert(val);
+                    added_any_val = true;
+                }
+                if added_any_val {
+                    normalize_branch_match_literals(
+                        &mut prior_explicit[prior_idx],
+                        effective_norm.as_ref(),
+                    );
+                }
+            } else {
+                // On predicate / field-override prior branches, only mark `cand_idx` fully
+                // consumed if every exact value on `cand` is already covered by `prior_explicit[prior_idx]`.
+                // Any leftover unseen values on `cand` will proceed to step 3 (after stripping
+                // predicate-matched values) so unseen event types are never silently dropped.
+                let cand_vals =
+                    branch_exact_discriminator_values_normalized(cand, effective_norm.as_ref());
+                let all_covered = cand_vals.is_empty()
+                    || cand_vals.iter().all(|cv| {
+                        claimed_values.contains(cv)
+                            || prior_explicit[prior_idx]
+                                .match_conditions
+                                .iter()
+                                .filter(|c| c.field_path().is_none())
+                                .any(|c| c.matches_value_normalized(cv, effective_norm.as_ref()))
+                    });
+                if all_covered {
+                    matched_cand_indices.insert(cand_idx);
+                }
+            }
+        }
+
+        fields_added += branch_fields_added;
+        if prior_explicit[prior_idx] != before_snapshot {
+            branches_updated += 1;
+        }
+    }
+
+    // 2. Additively merge matching candidate default branches into existing prior default branches.
+    for prior_def in &mut prior_defaults {
+        let before_snapshot = prior_def.clone();
+        for (cand_idx, cand) in candidate_ir.router.branches.iter().enumerate() {
+            if matched_cand_indices.contains(&cand_idx) || cand.has_match_criteria() {
+                continue;
+            }
+            if cand.class_uid == prior_def.class_uid
+                || (prior_def.class_uid == 0 && cand.class_uid > 0)
+            {
+                if prior_def.class_uid == 0 && cand.class_uid > 0 {
+                    prior_def.class_uid = cand.class_uid;
+                    prior_def.class_name = cand.class_name.clone();
+                    prior_def.category_uid = cand.category_uid;
+                    prior_def.category_name = cand.category_name.clone();
+                    prior_def.activity = cand.activity.clone();
+                    if cand.time.is_some() {
+                        prior_def.time = cand.time.clone();
+                    }
+                    if cand.status.is_some() {
+                        prior_def.status = cand.status.clone();
+                    }
+                    if cand.severity_source.is_some() {
+                        prior_def.severity_source = cand.severity_source.clone();
+                    }
+                    for prof in &cand.explicit_profiles {
+                        if !prior_def.explicit_profiles.contains(prof) {
+                            prior_def.explicit_profiles.push(prof.clone());
+                        }
+                    }
+                }
+                fields_added += merge_branch_bindings_coalesce(prior_def, cand);
+                matched_cand_indices.insert(cand_idx);
+            }
+        }
+        if *prior_def != before_snapshot {
+            branches_updated += 1;
+        }
+    }
+
+    // 3. Append unseen explicit branches from `candidate_ir` BEFORE trailing default branches.
+    let mut branches_added = 0usize;
+    let newly_added_start = prior_explicit.len();
+    for (cand_idx, orig_cand) in candidate_ir.router.branches.iter().enumerate() {
+        if matched_cand_indices.contains(&cand_idx) || !orig_cand.has_match_criteria() {
+            continue;
+        }
+        let has_field_override_only = !orig_cand.match_conditions.is_empty()
+            && orig_cand.match_values.is_empty()
+            && orig_cand
+                .match_conditions
+                .iter()
+                .all(|c| c.field_path().is_some());
+        if !candidate_disc_compatible && !has_field_override_only {
+            continue;
+        }
+
+        let mut new_branch = orig_cand.clone();
+        normalize_branch_match_literals(&mut new_branch, effective_norm.as_ref());
+
+        // Strip any values already claimed by prior or earlier-appended branches, OR matched by
+        // any prior branch's StartsWith/EndsWith/RegexMatch predicate.
+        let pred_matches = |val: &str| -> bool {
+            let eff = effective_norm
+                .as_ref()
+                .map(|n| n.apply_to_match_literal(val));
+            let cand_v = eff.as_deref().unwrap_or(val);
+            prior_explicit.iter().any(|pb| {
+                pb.match_conditions
+                    .iter()
+                    .filter(|c| c.field_path().is_none())
+                    .any(|c| c.matches_value_normalized(cand_v, effective_norm.as_ref()))
+            })
+        };
+        new_branch.match_values.retain(|v| {
+            let eff = effective_norm
+                .as_ref()
+                .map(|n| n.apply_to_match_literal(v));
+            let key = eff.as_deref().unwrap_or(v.as_str());
+            !claimed_values.contains(key) && !pred_matches(v)
+        });
+
+        if !strip_claimed_discriminator_values(
+            &mut new_branch,
+            &claimed_values,
+            effective_norm.as_ref(),
+        ) {
+            continue;
+        }
+
+        let mut pred_filtered = Vec::with_capacity(new_branch.match_conditions.len());
+        for cond in new_branch.match_conditions.drain(..) {
+            if cond.field_path().is_some() {
+                pred_filtered.push(cond);
+                continue;
+            }
+            match cond {
+                BranchMatch::Equals { value, field_path } => {
+                    if !pred_matches(&value) {
+                        pred_filtered.push(BranchMatch::Equals { value, field_path });
+                    }
+                }
+                BranchMatch::EqualsAny {
+                    mut values,
+                    field_path,
+                } => {
+                    values.retain(|v| !pred_matches(v));
+                    if values.len() == 1 {
+                        pred_filtered.push(BranchMatch::Equals {
+                            value: values.remove(0),
+                            field_path,
+                        });
+                    } else if !values.is_empty() {
+                        pred_filtered.push(BranchMatch::EqualsAny { values, field_path });
+                    }
+                }
+                other => pred_filtered.push(other),
+            }
+        }
+        new_branch.match_conditions = pred_filtered;
+        if !new_branch.has_match_criteria() {
+            continue;
+        }
+        normalize_branch_match_literals(&mut new_branch, effective_norm.as_ref());
+
+        // Enforce MAX_FORGE_IR_BRANCHES cap (compact into a newly-added compatible branch if full).
+        if prior_explicit.len() + prior_defaults.len() >= MAX_FORGE_IR_BRANCHES {
+            if let Some(target) = prior_explicit[newly_added_start..]
+                .iter_mut()
+                .find(|eb| can_compact_explicit_branches(eb, &new_branch))
+            {
+                let mut merged_vals = branch_exact_discriminator_values_normalized(
+                    target,
+                    effective_norm.as_ref(),
+                );
+                let new_vals = branch_exact_discriminator_values_normalized(
+                    &new_branch,
+                    effective_norm.as_ref(),
+                );
+                for v in &new_vals {
+                    claimed_values.insert(v.clone());
+                }
+                merged_vals.extend(new_vals);
+                merged_vals.sort();
+                merged_vals.dedup();
+                target.match_values = merged_vals.clone();
+                if merged_vals.len() >= 2 {
+                    target.match_conditions = vec![BranchMatch::EqualsAny {
+                        values: merged_vals,
+                        field_path: None,
+                    }];
+                } else {
+                    target.match_conditions.clear();
+                }
+                fields_added += merge_branch_bindings_coalesce(target, &new_branch);
+                continue;
+            }
+            tracing::warn!(
+                max_branches = MAX_FORGE_IR_BRANCHES,
+                skipped_branch = %new_branch.name,
+                "additive IR merge reached MAX_FORGE_IR_BRANCHES cap; skipping additional new branch"
+            );
+            continue;
+        }
+
+        for v in branch_exact_discriminator_values_normalized(&new_branch, effective_norm.as_ref())
+        {
+            claimed_values.insert(v);
+        }
+
+        let idx = prior_explicit.len();
+        ensure_unique_branch_name(&mut new_branch.name, &mut used_names, idx);
+        fields_added += new_branch.bindings.len();
+        branches_added += 1;
+        prior_explicit.push(new_branch);
+    }
+
+    // Reassemble: prior explicit -> newly appended explicit -> prior trailing defaults.
+    prior_explicit.extend(prior_defaults);
+    if prior_explicit.is_empty() {
+        bail!("additive IR merge produced zero router branches");
+    }
+
+    merged.router.discriminator_path = effective_disc_path;
+    merged.router.discriminator_normalize = effective_norm;
+    merged.router.branches = prior_explicit;
+
+    // Union framing.regex_templates (deduplicated, preserving prior templates first).
+    let mut seen_regex: BTreeSet<(String, String)> = merged
+        .framing
+        .regex_templates
+        .iter()
+        .map(|r| (r.name.clone(), r.pattern.clone()))
+        .collect();
+    for rule in &candidate_ir.framing.regex_templates {
+        if seen_regex.insert((rule.name.clone(), rule.pattern.clone())) {
+            merged.framing.regex_templates.push(rule.clone());
+        }
+    }
+
+    // Union golden_samples (deduplicated by `raw`, stripping empties, preserving prior goldens
+    // first, and enforcing MAX_EMBEDDED_GOLDEN_CAP / MAX_EMBEDDED_GOLDEN_TOTAL_BYTES per Fable R1 P1-2).
+    merged.golden_samples.retain(|g| !g.raw.trim().is_empty());
+    let mut seen_goldens: BTreeSet<String> =
+        merged.golden_samples.iter().map(|g| g.raw.clone()).collect();
+    for g in &candidate_ir.golden_samples {
+        if !g.raw.trim().is_empty() && seen_goldens.insert(g.raw.clone()) {
+            merged.golden_samples.push(g.clone());
+        }
+    }
+    let total_golden_bytes: usize = merged.golden_samples.iter().map(|g| g.raw.len()).sum();
+    if merged.golden_samples.len() > crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_CAP
+        || total_golden_bytes > crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_TOTAL_BYTES
+    {
+        merged.golden_samples = crate::vrl_compiler::bound_goldens_by_count_and_bytes(
+            merged.golden_samples,
+            crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_CAP,
+            crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_TOTAL_BYTES,
+        );
+    }
+
+    merged.normalize_weak_model_transforms();
+    if let Err(errs) = merged.validate_static() {
+        bail!(
+            "additively merged OcsfParserIr failed static validation: {}",
+            errs.join("; ")
+        );
+    }
+
+    let summary = AdditiveMergeSummary {
+        branches_before,
+        branches_after: merged.router.branches.len(),
+        branches_added,
+        branches_updated,
+        fields_added,
+    };
+
+    Ok((merged, summary))
+}
+
+/// Convenience wrapper around [`merge_additive_ir_with_summary`] returning only the merged IR.
+pub fn merge_additive_ir(
+    prior_ir: &OcsfParserIr,
+    candidate_ir: &OcsfParserIr,
+) -> Result<OcsfParserIr> {
+    merge_additive_ir_with_summary(prior_ir, candidate_ir).map(|(ir, _)| ir)
 }
 
 fn insert_framing_defs(defs: &mut serde_json::Map<String, Value>) {
@@ -1518,6 +2853,16 @@ fn insert_router_defs(defs: &mut serde_json::Map<String, Value>) {
                 {
                     "type": "object",
                     "additionalProperties": false,
+                    "required": ["kind", "suffix"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "ends_with" },
+                        "suffix": { "type": "string", "minLength": 1 },
+                        "field_path": opt_field_path_schema.clone()
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
                     "required": ["kind", "pattern"],
                     "properties": {
                         "kind": { "type": "string", "const": "regex_match" },
@@ -1562,6 +2907,47 @@ fn insert_router_defs(defs: &mut serde_json::Map<String, Value>) {
         }),
     );
     defs.insert(
+        "DiscriminatorNormalize".to_string(),
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "delimiter"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "after_delimiter" },
+                        "delimiter": { "type": "string", "minLength": 1, "maxLength": MAX_DISCRIMINATOR_DELIMITER_LEN }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "aws_arn_resource" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "url_path" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "delimiter"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "last_segment" },
+                        "delimiter": { "type": "string", "minLength": 1, "maxLength": MAX_DISCRIMINATOR_DELIMITER_LEN }
+                    }
+                }
+            ]
+        }),
+    );
+    defs.insert(
         "RouterSpec".to_string(),
         json!({
             "type": "object",
@@ -1575,6 +2961,12 @@ fn insert_router_defs(defs: &mut serde_json::Map<String, Value>) {
                             "minItems": 1,
                             "items": { "type": "string", "minLength": 1 }
                         },
+                        { "type": "null" }
+                    ]
+                },
+                "discriminator_normalize": {
+                    "oneOf": [
+                        { "$ref": "#/$defs/DiscriminatorNormalize" },
                         { "type": "null" }
                     ]
                 },
@@ -1669,10 +3061,94 @@ fn validate_branch_match(cond: &BranchMatch, ctx: &str, errors: &mut Vec<String>
                 errors.push(format!("{ctx}.prefix must not be empty"));
             }
         }
+        BranchMatch::EndsWith { suffix, .. } => {
+            if suffix.is_empty() {
+                errors.push(format!("{ctx}.suffix must not be empty"));
+            }
+        }
         BranchMatch::RegexMatch { pattern, .. } => {
             validate_regex_pattern(pattern, RegexGroupReq::None, ctx, errors);
         }
     }
+}
+
+fn validate_discriminator_normalize(
+    norm: &DiscriminatorNormalize,
+    ctx: &str,
+    errors: &mut Vec<String>,
+) {
+    match norm {
+        DiscriminatorNormalize::AfterDelimiter { delimiter }
+        | DiscriminatorNormalize::LastSegment { delimiter } => {
+            if delimiter.is_empty() {
+                errors.push(format!("{ctx}.delimiter must not be empty"));
+            } else if delimiter.len() > MAX_DISCRIMINATOR_DELIMITER_LEN {
+                errors.push(format!(
+                    "{ctx}.delimiter exceeds max length {MAX_DISCRIMINATOR_DELIMITER_LEN}"
+                ));
+            } else if delimiter.chars().any(char::is_control) {
+                errors.push(format!(
+                    "{ctx}.delimiter must not contain control characters"
+                ));
+            }
+        }
+        DiscriminatorNormalize::AwsArnResource | DiscriminatorNormalize::UrlPath => {}
+    }
+}
+
+enum AstCaptureGroup {
+    Unnamed(usize),
+    Named(String),
+}
+
+/// Walk a `regex_syntax::ast::Ast` in exact left-to-right capture index order, recording the
+/// byte offset of every unnamed capturing group and the name of every named capturing group.
+/// Using the real AST handles POSIX classes (`[[:alpha:](]`), nested character classes
+/// (`[[a-z](]`), `(?x)` comments (`(?x) # (note)\n(...)`), inline flags (`(?i)`, `(?i:...)`),
+/// and arbitrary backslash escapes without brittle byte scanning (`NAN-6226`).
+fn collect_ast_capture_groups(pattern: &str) -> Option<Vec<AstCaptureGroup>> {
+    use regex_syntax::ast::{Ast, GroupKind};
+
+    fn walk(ast: &Ast, out: &mut Vec<AstCaptureGroup>) {
+        match ast {
+            Ast::Group(g) => {
+                match &g.kind {
+                    GroupKind::CaptureIndex(_) => {
+                        out.push(AstCaptureGroup::Unnamed(g.span.start.offset));
+                    }
+                    GroupKind::CaptureName { name, .. } => {
+                        out.push(AstCaptureGroup::Named(name.name.clone()));
+                    }
+                    GroupKind::NonCapturing(_) => {}
+                }
+                walk(&g.ast, out);
+            }
+            Ast::Alternation(a) => {
+                for sub in &a.asts {
+                    walk(sub, out);
+                }
+            }
+            Ast::Concat(c) => {
+                for sub in &c.asts {
+                    walk(sub, out);
+                }
+            }
+            Ast::Repetition(r) => walk(&r.ast, out),
+            Ast::Empty(_)
+            | Ast::Flags(_)
+            | Ast::Literal(_)
+            | Ast::Dot(_)
+            | Ast::Assertion(_)
+            | Ast::ClassUnicode(_)
+            | Ast::ClassPerl(_)
+            | Ast::ClassBracketed(_) => {}
+        }
+    }
+
+    let ast = regex_syntax::ast::parse::Parser::new().parse(pattern).ok()?;
+    let mut groups = Vec::new();
+    walk(&ast, &mut groups);
+    Some(groups)
 }
 
 /// Weak-model regex auto-fixer: if `pattern` has a single unnamed capture group `(...)` and does
@@ -1690,54 +3166,31 @@ pub fn auto_fix_regex_extract_pattern(pattern: &str, group: &str) -> Option<Stri
         return None;
     }
 
-    let named_p = format!("(?P<{group}>");
-    let named_std = format!("(?<{group}>");
-    if pattern.contains(&named_p) || pattern.contains(&named_std) {
+    let groups = collect_ast_capture_groups(pattern)?;
+    if groups
+        .iter()
+        .any(|g| matches!(g, AstCaptureGroup::Named(n) if n == group))
+    {
         return None;
     }
 
-    let bytes = pattern.as_bytes();
-    let mut unnamed_positions: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    let mut in_char_class = false;
-    let mut char_class_start = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if in_char_class {
-            if b == b']'
-                && i > char_class_start + 1
-                && !(i == char_class_start + 2 && bytes.get(char_class_start + 1) == Some(&b'^'))
-            {
-                in_char_class = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'[' {
-            in_char_class = true;
-            char_class_start = i;
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            if bytes.get(i + 1) != Some(&b'?') {
-                unnamed_positions.push(i);
-            }
-        }
-        i += 1;
-    }
-
+    let unnamed_positions: Vec<usize> = groups
+        .iter()
+        .filter_map(|g| match g {
+            AstCaptureGroup::Unnamed(pos) => Some(*pos),
+            AstCaptureGroup::Named(_) => None,
+        })
+        .collect();
     if unnamed_positions.len() != 1 {
         return None;
     }
 
     let pos = unnamed_positions[0];
-    let mut rewritten = String::with_capacity(pattern.len() + group.len() + 4);
+    if pattern.as_bytes().get(pos) != Some(&b'(') {
+        return None;
+    }
+    let named_p = format!("(?P<{group}>");
+    let mut rewritten = String::with_capacity(pattern.len() + named_p.len());
     rewritten.push_str(&pattern[..pos]);
     rewritten.push_str(&named_p);
     rewritten.push_str(&pattern[pos + 1..]);
@@ -1751,6 +3204,81 @@ pub fn auto_fix_regex_extract_pattern(pattern: &str, group: &str) -> Option<Stri
     Some(rewritten)
 }
 
+/// Weak-model positional regex capture group fixer (`NAN-6226`):
+/// When an LLM (e.g. DeepSeek V4.1 Flash) emits a positional capture reference like `"1"`, `"2"`,
+/// `"$1"`, or `"\\1"` in `TransformOp::RegexExtract { pattern, group }`, locate the 1-based
+/// capturing group in `pattern` via `regex_syntax::ast`:
+/// - If that capturing group is already named (`(?P<name>...)` / `(?<name>...)`), rewrite `group`
+///   to `name` and keep `pattern`.
+/// - If that capturing group is unnamed (`(...)`), rewrite its opening `(` to `(?P<cap_N>` (using
+///   a collision-free valid identifier `[A-Za-z_][A-Za-z0-9_]*`), validate with `regex_syntax`,
+///   and return `Some((rewritten_pattern, new_group_name))`.
+/// Returns `None` if `group` is not a positive 1-based positional reference, out of range, or invalid.
+pub fn auto_fix_regex_extract_positional_group(
+    pattern: &str,
+    group: &str,
+) -> Option<(String, String)> {
+    let trimmed = group.trim();
+    let digits = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('\\'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = digits.parse().ok()?;
+    if idx == 0 || pattern.is_empty() {
+        return None;
+    }
+
+    let groups = collect_ast_capture_groups(pattern)?;
+    let existing_names: BTreeSet<&str> = groups
+        .iter()
+        .filter_map(|g| match g {
+            AstCaptureGroup::Named(n) => Some(n.as_str()),
+            AstCaptureGroup::Unnamed(_) => None,
+        })
+        .collect();
+
+    match groups.get(idx - 1)? {
+        AstCaptureGroup::Named(existing) => {
+            if !existing.is_empty()
+                && existing
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !existing.as_bytes()[0].is_ascii_digit()
+            {
+                Some((pattern.to_string(), existing.clone()))
+            } else {
+                None
+            }
+        }
+        &AstCaptureGroup::Unnamed(pos) => {
+            if pattern.as_bytes().get(pos) != Some(&b'(') {
+                return None;
+            }
+            let mut name = format!("cap_{idx}");
+            let mut suffix = 1usize;
+            while existing_names.contains(name.as_str()) {
+                name = format!("cap_{idx}_{suffix}");
+                suffix += 1;
+            }
+            let named_p = format!("(?P<{name}>");
+            let mut rewritten = String::with_capacity(pattern.len() + named_p.len());
+            rewritten.push_str(&pattern[..pos]);
+            rewritten.push_str(&named_p);
+            rewritten.push_str(&pattern[pos + 1..]);
+            if rewritten.len() > MAX_REGEX_PATTERN_LEN {
+                return None;
+            }
+            if regex_syntax::Parser::new().parse(&rewritten).is_err() {
+                return None;
+            }
+            Some((rewritten, name))
+        }
+    }
+}
+
 fn normalize_transform_weak_model(op: &mut TransformOp) {
     match op {
         TransformOp::RegexExtract {
@@ -1758,7 +3286,12 @@ fn normalize_transform_weak_model(op: &mut TransformOp) {
             pattern,
             group,
         } => {
-            if let Some(fixed) = auto_fix_regex_extract_pattern(pattern, group) {
+            if let Some((fixed_pat, fixed_group)) =
+                auto_fix_regex_extract_positional_group(pattern, group)
+            {
+                *pattern = fixed_pat;
+                *group = fixed_group;
+            } else if let Some(fixed) = auto_fix_regex_extract_pattern(pattern, group) {
                 *pattern = fixed;
             }
             normalize_transform_weak_model(input);
@@ -2092,6 +3625,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -2655,6 +4189,7 @@ mod tests {
                 },
                 router: RouterSpec {
                     discriminator_path: Some(vec!["event_kind".to_string()]),
+                    discriminator_normalize: None,
                     branches,
                 },
                 golden_samples: Vec::new(),
@@ -3075,5 +4610,485 @@ mod tests {
                 "expected scalar primitive rejection, got: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn nan_6206_merge_additive_ir_preserves_dropped_branches_coalesces_fields_and_upgrades_single_to_multi() {
+        let net_spec = TestClassSpec {
+            uid: 4001,
+            class_name: "Network Activity",
+            category_uid: 4,
+            category_name: "Network Activity",
+            activity_id: 6,
+            activity_name: "Traffic",
+            target: "src_endpoint.ip",
+            src_key: "src_ip",
+        };
+        let auth_spec = TestClassSpec {
+            uid: 3002,
+            class_name: "Authentication",
+            category_uid: 3,
+            category_name: "Identity & Access Management",
+            activity_id: 1,
+            activity_name: "Logon",
+            target: "user.name",
+            src_key: "user",
+        };
+
+        // 1. Candidate drops 2 of 3 prior branches, renames a field on the 1 kept branch, adds
+        //    a new field + new status value + new profile + new unseen branch, and tries to
+        //    mutate discriminator_normalize -> ALL prior branches preserved, renamed field
+        //    coalesced [new, old], normalizer preserved, new branch appended!
+        let mut prior = minimal_valid_ir();
+        prior.ocsf_version = "1.10.0".to_string();
+        prior.router.discriminator_path = Some(vec!["logName".to_string()]);
+        prior.router.discriminator_normalize = Some(DiscriminatorNormalize::AfterDelimiter {
+            delimiter: "/logs/".to_string(),
+        });
+        prior.router.branches = vec![
+            make_disc_branch(
+                "nat_branch",
+                "compute.googleapis.com%2Fnat_flows",
+                &net_spec,
+                vec![FieldBinding {
+                    target_path: "src_endpoint.ip".to_string(),
+                    transform: TransformOp::IpGuard {
+                        input: Box::new(TransformOp::Path {
+                            segments: vec!["src_ip".to_string()],
+                        }),
+                    },
+                    omit_if_empty: true,
+                }],
+                vec!["cloud".to_string()],
+            ),
+            make_disc_branch(
+                "dropped_by_llm_1",
+                "compute.googleapis.com%2Fvpc_flows",
+                &net_spec,
+                Vec::new(),
+                Vec::new(),
+            ),
+            make_disc_branch(
+                "dropped_by_llm_2",
+                "cloudaudit.googleapis.com%2Fdata_access",
+                &auth_spec,
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+
+        let mut cand = minimal_valid_ir();
+        cand.ocsf_version = "1.10.0".to_string();
+        cand.router.discriminator_path = Some(vec!["logName".to_string()]);
+        // Attempt to drop discriminator_normalize (MUST be ignored!)
+        cand.router.discriminator_normalize = None;
+        cand.router.branches = vec![
+            make_disc_branch(
+                "nat_branch",
+                "projects/foo/logs/compute.googleapis.com%2Fnat_flows",
+                &net_spec,
+                vec![
+                    FieldBinding {
+                        target_path: "src_endpoint.ip".to_string(),
+                        transform: TransformOp::IpGuard {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["network".to_string(), "src_ip".to_string()],
+                            }),
+                        },
+                        omit_if_empty: true,
+                    },
+                    FieldBinding {
+                        target_path: "traffic.bytes_in".to_string(),
+                        transform: TransformOp::ToInt {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["bytes_in".to_string()],
+                            }),
+                        },
+                        omit_if_empty: true,
+                    },
+                ],
+                vec!["security_control".to_string()],
+            ),
+            make_disc_branch(
+                "new_firewall",
+                "projects/beta/logs/compute.googleapis.com%2Ffirewall",
+                &net_spec,
+                vec![FieldBinding {
+                    target_path: "dst_endpoint.ip".to_string(),
+                    transform: TransformOp::IpGuard {
+                        input: Box::new(TransformOp::Path {
+                            segments: vec!["dst_ip".to_string()],
+                        }),
+                    },
+                    omit_if_empty: true,
+                }],
+                Vec::new(),
+            ),
+        ];
+
+        let (merged, summary) =
+            merge_additive_ir_with_summary(&prior, &cand).expect("additive merge");
+        assert_eq!(summary.branches_before, 3);
+        assert_eq!(summary.branches_after, 4);
+        assert_eq!(summary.branches_added, 1);
+        assert_eq!(summary.branches_updated, 1);
+        assert_eq!(summary.fields_added, 2); // 1 on updated nat_branch + 1 on new_firewall
+        assert_eq!(
+            merged.router.discriminator_normalize,
+            prior.router.discriminator_normalize
+        );
+        // Existing nat_branch coalesced [new, old] and preserved both profiles!
+        let nat = &merged.router.branches[0];
+        let src_bind = nat
+            .bindings
+            .iter()
+            .find(|b| b.target_path == "src_endpoint.ip")
+            .expect("src_endpoint.ip preserved");
+        assert_eq!(
+            src_bind.transform,
+            TransformOp::IpGuard {
+                input: Box::new(TransformOp::Coalesce {
+                    paths: vec![
+                        vec!["network".to_string(), "src_ip".to_string()],
+                        vec!["src_ip".to_string()],
+                    ],
+                }),
+            }
+        );
+        assert!(nat.bindings.iter().any(|b| b.target_path == "traffic.bytes_in"));
+        assert!(nat.explicit_profiles.contains(&"cloud".to_string()));
+        assert!(nat.explicit_profiles.contains(&"security_control".to_string()));
+        // Dropped branches preserved verbatim!
+        assert_eq!(merged.router.branches[1], prior.router.branches[1]);
+        assert_eq!(merged.router.branches[2], prior.router.branches[2]);
+        // New branch normalized via apply_to_match_literal (no `projects/beta/logs/` leak!)
+        assert_eq!(
+            merged.router.branches[3].match_values,
+            vec!["compute.googleapis.com%2Ffirewall".to_string()]
+        );
+
+        // 2. Single-branch v1 -> Multi-branch v2 upgrade anchors v1 to golden discriminator value.
+        let mut single_v1 = minimal_valid_ir();
+        single_v1.router.discriminator_path = None;
+        single_v1.router.branches[0].match_values.clear();
+        single_v1.router.branches[0].match_conditions.clear();
+        single_v1.golden_samples = vec![GoldenSample {
+            raw: r#"{"eventName":"ConsoleLogin","ts":"2026-12-26T00:00:00Z"}"#.to_string(),
+            expect_class_uid: 4002,
+            expect_activity_id: Some(3),
+        }];
+        let mut multi_v2 = minimal_valid_ir();
+        multi_v2.router.discriminator_path = Some(vec!["eventName".to_string()]);
+        multi_v2.router.branches = vec![make_disc_branch(
+            "assume_role",
+            "AssumeRole",
+            &auth_spec,
+            Vec::new(),
+            Vec::new(),
+        )];
+        let (upgraded, up_sum) =
+            merge_additive_ir_with_summary(&single_v1, &multi_v2).expect("v1 -> v2 upgrade");
+        assert_eq!(
+            upgraded.router.discriminator_path,
+            Some(vec!["eventName".to_string()])
+        );
+        assert_eq!(up_sum.branches_before, 1);
+        assert_eq!(up_sum.branches_after, 2);
+        assert_eq!(upgraded.router.branches[0].match_values, vec!["ConsoleLogin"]);
+        assert_eq!(upgraded.router.branches[1].match_values, vec!["AssumeRole"]);
+    }
+
+    #[test]
+    fn fable_r1_p1_2_p1_5_p2_1_p2_2_additive_merge_regressions() {
+        // 1. P1-2: Golden caps enforced on repeated additive merges (<= 256 count & <= 256 KiB total bytes, no empties).
+        let mut prior = minimal_valid_ir();
+        prior.router.discriminator_path = Some(vec!["event_type".to_string()]);
+        prior.router.branches[0].match_values = vec!["ev_a".to_string()];
+        prior.golden_samples = (0..180)
+            .map(|i| GoldenSample {
+                raw: format!(r#"{{"event_type":"ev_a","i":{i},"pad":"{}"}}"#, "x".repeat(1600)),
+                expect_class_uid: 4002,
+                expect_activity_id: Some(3),
+            })
+            .collect();
+        prior.golden_samples.push(GoldenSample {
+            raw: "   ".to_string(),
+            expect_class_uid: 4002,
+            expect_activity_id: None,
+        });
+        let mut cand = prior.clone();
+        cand.golden_samples = (0..200)
+            .map(|i| GoldenSample {
+                raw: format!(r#"{{"event_type":"ev_a","j":{i},"pad":"{}"}}"#, "y".repeat(2000)),
+                expect_class_uid: 4002,
+                expect_activity_id: Some(3),
+            })
+            .collect();
+        let merged_caps = merge_additive_ir(&prior, &cand).expect("bounded golden merge");
+        let merged_bytes: usize = merged_caps.golden_samples.iter().map(|g| g.raw.len()).sum();
+        assert!(
+            merged_caps.golden_samples.len() <= crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_CAP,
+            "golden count must stay <= 256, got {}",
+            merged_caps.golden_samples.len()
+        );
+        assert!(
+            merged_bytes <= crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_TOTAL_BYTES,
+            "golden total bytes must stay <= 256 KiB, got {merged_bytes}"
+        );
+        assert!(merged_caps.golden_samples.iter().all(|g| !g.raw.trim().is_empty()));
+
+        // 2. P1-5 (a): Predicate-prior (`StartsWith("audit_")`) + exact-candidate (`["audit_login", "brand_new"]`)
+        //    merges new binding onto prior predicate branch AND preserves `"brand_new"` as its own branch.
+        let mut pred_prior = minimal_valid_ir();
+        pred_prior.router.discriminator_path = Some(vec!["event_type".to_string()]);
+        pred_prior.router.branches[0].name = "audit_prefix".to_string();
+        pred_prior.router.branches[0].match_values.clear();
+        pred_prior.router.branches[0].match_conditions = vec![BranchMatch::StartsWith {
+            prefix: "audit_".to_string(),
+            field_path: None,
+        }];
+        let mut pred_cand = pred_prior.clone();
+        pred_cand.router.branches[0].name = "audit_exact".to_string();
+        pred_cand.router.branches[0].match_conditions.clear();
+        pred_cand.router.branches[0].match_values =
+            vec!["audit_login".to_string(), "brand_new".to_string()];
+        pred_cand.router.branches[0].bindings.push(FieldBinding {
+            target_path: "http_request.user_agent".to_string(),
+            transform: TransformOp::Path {
+                segments: vec!["ua".to_string()],
+            },
+            omit_if_empty: true,
+        });
+        let pred_merged = merge_additive_ir(&pred_prior, &pred_cand).expect("predicate overlap merge");
+        assert_eq!(pred_merged.router.branches.len(), 2);
+        assert!(
+            pred_merged.router.branches[0]
+                .bindings
+                .iter()
+                .any(|b| b.target_path == "http_request.user_agent"),
+            "P1-5: candidate binding must merge onto matching prior predicate branch"
+        );
+        assert_eq!(
+            pred_merged.router.branches[1].match_values,
+            vec!["brand_new".to_string()],
+            "P1-5: unseen sibling value on candidate must still be appended as a new branch"
+        );
+
+        // 3. P1-5 (b): Name collision with `field_path: Some(...)` override MUST NOT merge into exact prior branch;
+        //    instead renames candidate deterministically while preserving its `field_path` condition.
+        let mut fp_prior = minimal_valid_ir();
+        fp_prior.router.discriminator_path = Some(vec!["event_type".to_string()]);
+        fp_prior.router.branches[0].name = "auth".to_string();
+        fp_prior.router.branches[0].match_values = vec!["login".to_string()];
+        fp_prior.router.branches[0].match_conditions.clear();
+        let mut fp_cand = fp_prior.clone();
+        fp_cand.router.branches[0].name = "auth".to_string();
+        fp_cand.router.branches[0].match_values.clear();
+        fp_cand.router.branches[0].match_conditions = vec![BranchMatch::Equals {
+            value: "prod".to_string(),
+            field_path: Some(vec!["env".to_string()]),
+        }];
+        let fp_merged = merge_additive_ir(&fp_prior, &fp_cand).expect("field_path name collision");
+        assert_eq!(fp_merged.router.branches.len(), 2);
+        assert_eq!(fp_merged.router.branches[0].name, "auth");
+        assert_eq!(fp_merged.router.branches[0].match_values, vec!["login"]);
+        assert_eq!(fp_merged.router.branches[1].name, "auth_2");
+        assert_eq!(
+            fp_merged.router.branches[1].match_conditions,
+            vec![BranchMatch::Equals {
+                value: "prod".to_string(),
+                field_path: Some(vec!["env".to_string()]),
+            }]
+        );
+
+        // 4. P2-1: EnumMap coalescing preserves prior entries on conflict, preserves prior default,
+        //    rejects type-mismatched tables, and merge_branch_bindings_coalesce preserves prior Constant.
+        let mut prior_tbl = BTreeMap::new();
+        prior_tbl.insert("allow".to_string(), serde_json::json!(1));
+        prior_tbl.insert("deny".to_string(), serde_json::json!(2));
+        let mut cand_tbl_conflict = BTreeMap::new();
+        cand_tbl_conflict.insert("allow".to_string(), serde_json::json!(99));
+        cand_tbl_conflict.insert("drop".to_string(), serde_json::json!(2));
+        let old_enum = TransformOp::EnumMap {
+            input: Box::new(TransformOp::Path {
+                segments: vec!["act".to_string()],
+            }),
+            table: prior_tbl.clone(),
+            default: serde_json::json!(0),
+        };
+        let new_enum = TransformOp::EnumMap {
+            input: Box::new(TransformOp::Path {
+                segments: vec!["action".to_string()],
+            }),
+            table: cand_tbl_conflict,
+            default: serde_json::json!(99),
+        };
+        let coalesced_enum = coalesce_transform_ops(&new_enum, &old_enum).expect("compatible enum coalesce");
+        match coalesced_enum {
+            TransformOp::EnumMap { table, default, .. } => {
+                assert_eq!(table.get("allow"), Some(&serde_json::json!(1)), "prior entry must win on conflict");
+                assert_eq!(table.get("drop"), Some(&serde_json::json!(2)), "new entry must be added");
+                assert_eq!(default, serde_json::json!(0), "prior default must be preserved");
+            }
+            other => panic!("expected EnumMap, got {other:?}"),
+        }
+        let mut cand_tbl_mismatch = BTreeMap::new();
+        cand_tbl_mismatch.insert("allow".to_string(), serde_json::json!("Allowed"));
+        let mismatch_enum = TransformOp::EnumMap {
+            input: Box::new(TransformOp::Path {
+                segments: vec!["action".to_string()],
+            }),
+            table: cand_tbl_mismatch,
+            default: serde_json::Value::Null,
+        };
+        assert!(
+            coalesce_transform_ops(&mismatch_enum, &old_enum).is_none(),
+            "P2-1: type-mismatched EnumMap must refuse coalescing"
+        );
+
+        let mut base_const = minimal_valid_ir().router.branches.remove(0);
+        base_const.bindings.push(FieldBinding {
+            target_path: "app_name".to_string(),
+            transform: TransformOp::Constant {
+                value: serde_json::json!("legacy_app"),
+            },
+            omit_if_empty: false,
+        });
+        let mut cand_path = base_const.clone();
+        cand_path.bindings.last_mut().unwrap().transform = TransformOp::Path {
+            segments: vec!["new_app_field".to_string()],
+        };
+        merge_branch_bindings_coalesce(&mut base_const, &cand_path);
+        assert_eq!(
+            base_const.bindings.last().unwrap().transform,
+            TransformOp::Constant {
+                value: serde_json::json!("legacy_app"),
+            },
+            "P2-1: prior Constant binding must never be overwritten by candidate Path"
+        );
+
+        // 5. P2-2: Incompatible discriminator_normalize (`None` vs `Some(AfterDelimiter)`) refuses cross-domain merge.
+        let mut norm_prior = minimal_valid_ir();
+        norm_prior.router.discriminator_path = Some(vec!["logName".to_string()]);
+        norm_prior.router.discriminator_normalize = None;
+        norm_prior.router.branches[0].match_values = vec!["projects/alpha/logs/nat".to_string()];
+        let mut norm_cand = norm_prior.clone();
+        norm_cand.router.discriminator_normalize = Some(DiscriminatorNormalize::AfterDelimiter {
+            delimiter: "/logs/".to_string(),
+        });
+        norm_cand.router.branches[0].name = "firewall".to_string();
+        norm_cand.router.branches[0].match_values = vec!["firewall".to_string()];
+        let norm_merged = merge_additive_ir(&norm_prior, &norm_cand).expect("normalizer mismatch safe");
+        assert_eq!(
+            norm_merged.router.branches.len(),
+            1,
+            "P2-2: candidate with incompatible discriminator_normalize must not inject mismatched literals onto un-normalized prior router"
+        );
+        assert_eq!(
+            norm_merged.router.branches[0].match_values,
+            vec!["projects/alpha/logs/nat".to_string()]
+        );
+    }
+
+    #[test]
+    fn nan6226_positional_numeric_regex_capture_group_auto_fixes_and_compiles_to_vrl() {
+        let mut ir = minimal_valid_ir();
+        ir.router.branches[0].bindings.push(FieldBinding {
+            target_path: "api.operation".to_string(),
+            transform: TransformOp::RegexExtract {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["msg".to_string()],
+                }),
+                pattern: r"op=([A-Za-z0-9._-]+)\s+code=(\d+)".to_string(),
+                group: "1".to_string(),
+            },
+            omit_if_empty: true,
+        });
+        ir.router.branches[0].bindings.push(FieldBinding {
+            target_path: "status_code".to_string(),
+            transform: TransformOp::RegexExtract {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["msg".to_string()],
+                }),
+                pattern: r"op=(?:[A-Za-z0-9._-]+)\s+code=(\d+)".to_string(),
+                group: "$1".to_string(),
+            },
+            omit_if_empty: true,
+        });
+        ir.router.branches[0].bindings.push(FieldBinding {
+            target_path: "http_request.user_agent".to_string(),
+            transform: TransformOp::RegexExtract {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["msg".to_string()],
+                }),
+                pattern: r"ua=(?P<ua_val>\S+)".to_string(),
+                group: "1".to_string(),
+            },
+            omit_if_empty: true,
+        });
+
+        // Must survive merge_additive_ir & static validation cleanly (kestrel DeepSeek V4.1 Flash fix).
+        let prior = minimal_valid_ir();
+        let merged = merge_additive_ir(&prior, &ir)
+            .expect("positional regex capture group '1' must auto-fix before static validation");
+        merged
+            .validate_static()
+            .expect("merged IR with rewritten capture groups must pass validate_static");
+
+        let contract = crate::contract::OcsfContract::global();
+        let vrl = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&merged, contract)
+            .expect("compile IR with auto-fixed positional regex capture group");
+        let compiled = crate::verifier::compile_vrl_safe(&vrl).expect("VRL compiles cleanly");
+        let sample = r#"{"msg":"op=deploy.start code=201 ua=curl/8.5"}"#;
+        let out = crate::verifier::execute_vrl_on_sample(&compiled.program, sample)
+            .expect("exec VRL");
+        assert_eq!(out["api"]["operation"], serde_json::json!("deploy.start"));
+        assert_eq!(out["status_code"], serde_json::json!("201"));
+        assert_eq!(out["http_request"]["user_agent"], serde_json::json!("curl/8.5"));
+
+        // P2-4 AST edge cases: POSIX classes, nested classes, (?x) comments, escaped parens,
+        // inline flags, cap_1 collision, group 0, and out-of-range indices.
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"[(](foo)", "1"),
+            Some((r"[(](?P<cap_1>foo)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"[[:alpha:](]+(\w+)", "1"),
+            Some((r"[[:alpha:](]+(?P<cap_1>\w+)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"[[a-z](]+(\w+)", "1"),
+            Some((r"[[a-z](]+(?P<cap_1>\w+)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group("(?x) # (note)\n(\\w+)", "1"),
+            Some(("(?x) # (note)\n(?P<cap_1>\\w+)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"\((foo)", "1"),
+            Some((r"\((?P<cap_1>foo)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"\\(foo)", "1"),
+            Some((r"\\(?P<cap_1>foo)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"(?i)(foo)", "1"),
+            Some((r"(?i)(?P<cap_1>foo)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"(?i:bar)(foo)", "1"),
+            Some((r"(?i:bar)(?P<cap_1>foo)".to_string(), "cap_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_positional_group(r"(foo)(?P<cap_1>bar)", "1"),
+            Some((r"(?P<cap_1_1>foo)(?P<cap_1>bar)".to_string(), "cap_1_1".to_string()))
+        );
+        assert_eq!(
+            auto_fix_regex_extract_pattern(r"[[:alpha:](]+(\w+)", "tok"),
+            Some(r"[[:alpha:](]+(?P<tok>\w+)".to_string())
+        );
+        assert_eq!(auto_fix_regex_extract_positional_group(r"(foo)", "0"), None);
+        assert_eq!(auto_fix_regex_extract_positional_group(r"(foo)", "2"), None);
     }
 }

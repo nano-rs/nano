@@ -3,8 +3,10 @@
 import { useEffect, useState } from 'react';
 import { flattened } from '@/lib/pipeline-event-fields';
 import { ClipboardPaste, History, RefreshCw } from 'lucide-react';
+import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { InfoTip } from '@/components/ui/info-tip';
 import type {
   PipelineLaneInput,
@@ -21,6 +23,8 @@ import { cn } from '@/lib/utils';
 import { DEFAULT_RECENT_EVENTS, MAX_RECENT_EVENTS } from '@/lib/api/pipelines';
 import { PREVIEW_SCOPE_DETAILS, PREVIEW_SCOPE_NOTE } from '@/lib/pipeline-model';
 import { Term } from '@/components/ui/term';
+
+const VIEW_LABELS = { in: 'In', out: 'Out', diff: 'Diff' } as const;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -48,7 +52,7 @@ function inputSummary(input: unknown): string {
 /** NAN-3452: one muted line about preview scope; the detail lives behind the icon. */
 function PreviewScopeNote({ extra }: { extra?: string }) {
   return (
-    <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
+    <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
       <span className="min-w-0 truncate" title={extra}>
         {PREVIEW_SCOPE_NOTE}
         {extra && ` ${extra}`}
@@ -90,7 +94,7 @@ function SampleSources({
   const limit = Number(count);
   const validCount =
     Number.isInteger(limit) && limit >= 1 && limit <= MAX_RECENT_EVENTS;
-  const size = primary ? 'h-7 text-[11.5px]' : 'h-6 px-2 text-[10.5px]';
+  const size = primary ? 'h-7 text-[11.5px]' : 'h-7 px-2 text-[11px]';
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-1.5">
@@ -103,10 +107,11 @@ function SampleSources({
               title={recentDisabled ? 'Reading stored events requires search:execute' : undefined}
               onClick={() => onLoadRecent(limit)}
             >
-              <History
-                className={cn('h-3.5 w-3.5', loading && 'animate-pulse')}
-                strokeWidth={1.5}
-              />
+              {loading ? (
+                <LoadingIcon variant="parse" className="h-3.5 w-3.5" />
+              ) : (
+                <History className="h-3.5 w-3.5" strokeWidth={1.5} />
+              )}
               {loading ? 'Loading…' : 'Load recent events'}
             </Button>
             <Input
@@ -115,7 +120,7 @@ function SampleSources({
               title={`Newest stored events to load (1–${MAX_RECENT_EVENTS})`}
               min={1}
               max={MAX_RECENT_EVENTS}
-              className={cn('w-14 font-mono', primary ? 'h-7 text-[11.5px]' : 'h-6 text-[10.5px]')}
+              className={cn('w-14 font-mono', primary ? 'h-7 text-[11.5px]' : 'h-7 text-[11px]')}
               value={count}
               disabled={disabled || recentDisabled || loading}
               onChange={(event) => onCountChange(event.target.value)}
@@ -139,7 +144,7 @@ function SampleSources({
         )}
       </div>
       {onLoadRecent && !validCount && (
-        <p role="alert" className="text-[10.5px] text-destructive">
+        <p role="alert" className="text-[11px] text-destructive">
           Load 1–{MAX_RECENT_EVENTS} recent events.
         </p>
       )}
@@ -167,13 +172,13 @@ function SampleSources({
             onChange={(event) => setText(event.target.value)}
           />
           <div className="flex items-center gap-1.5">
-            <Button type="submit" className="h-6 px-2 text-[10.5px]" disabled={!text.trim()}>
+            <Button type="submit" className="h-7 px-2 text-[11px]" disabled={!text.trim()}>
               Use as input
             </Button>
             <Button
               type="button"
               variant="ghost"
-              className="h-6 px-2 text-[10.5px]"
+              className="h-7 px-2 text-[11px]"
               onClick={() => {
                 setPasting(false);
                 setPasteError(null);
@@ -181,12 +186,12 @@ function SampleSources({
             >
               Cancel
             </Button>
-            <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-              one event per line · or a JSON array · max {MAX_RECENT_EVENTS}
+            <span className="ml-auto text-[11px] text-muted-foreground">
+              One event per line, or a JSON array. Max {MAX_RECENT_EVENTS}.
             </span>
           </div>
           {pasteError && (
-            <p role="alert" className="text-[10.5px] text-destructive">
+            <p role="alert" className="text-[11px] text-destructive">
               {pasteError}
             </p>
           )}
@@ -211,12 +216,12 @@ function FieldDiff({
     (path) => path.toLowerCase().includes(search.toLowerCase())
   );
   return (
-    <table className="w-full table-fixed text-left font-mono text-[10.5px]">
+    <table className="w-full table-fixed text-left font-mono text-[11px]">
       <thead className="sticky top-0 bg-panel text-muted-foreground">
         <tr className="h-7 border-b border-border">
           <th className="w-[30%] px-2 font-medium">Field</th>
-          <th className="w-[35%] px-2 font-medium">IN</th>
-          <th className="w-[35%] px-2 font-medium">OUT</th>
+          <th className="w-[35%] px-2 font-medium">In</th>
+          <th className="w-[35%] px-2 font-medium">Out</th>
         </tr>
       </thead>
       <tbody>
@@ -255,8 +260,8 @@ function FieldDiff({
                 {path.slice(2)}
                 <span className="sr-only"> {state}</span>
               </td>
-              <td className="break-all px-2 py-1">{before.get(path) ?? '—'}</td>
-              <td className="break-all px-2 py-1">{after.get(path) ?? '—'}</td>
+              <td className="break-all px-2 py-1">{before.get(path) ?? '-'}</td>
+              <td className="break-all px-2 py-1">{after.get(path) ?? '-'}</td>
             </tr>
           );
         })}
@@ -264,6 +269,9 @@ function FieldDiff({
     </table>
   );
 }
+
+/** Radix Select has no empty item value; stands for "use the recorded input". */
+const AS_RECORDED = '__as_recorded__';
 
 /**
  * NAN-3625: which input the sample events arrived on, for "Input is" routes.
@@ -283,23 +291,26 @@ function PreviewInputSelect({
 }) {
   const listed = new Set(laneInputs.map((input) => input.id));
   const options = [
-    ...laneInputs.map((input) => ({ id: input.id, label: `${input.label} · ${input.id}` })),
+    ...laneInputs.map((input) => ({ id: input.id, label: `${input.label} (${input.id})` })),
     ...routedInputs.filter((id) => !listed.has(id)).map((id) => ({ id, label: id })),
   ];
   return (
     <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
       <span className="shrink-0">Preview as input</span>
-      <select
-        aria-label="Preview as input"
-        className="h-7 min-w-0 flex-1 rounded-md border border-border bg-input px-2 font-mono text-[11px]"
-        value={value ?? ''}
-        onChange={(event) => onChange(event.target.value || null)}
+      <Select
+        value={options.some((option) => option.id === value) ? value! : AS_RECORDED}
+        onValueChange={(next) => onChange(next === AS_RECORDED ? null : next)}
       >
-        <option value="">As recorded (stored events only)</option>
-        {options.map((option) => (
-          <option key={option.id} value={option.id}>{option.label}</option>
-        ))}
-      </select>
+        <SelectTrigger aria-label="Preview as input" className="h-7 min-w-0 flex-1 px-2 text-[11.5px]">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={AS_RECORDED}>As recorded (stored events only)</SelectItem>
+          {options.map((option) => (
+            <SelectItem key={option.id} value={option.id}>{option.label}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </label>
   );
 }
@@ -368,7 +379,7 @@ export function PipelinePreviewPanel({
   const [traceMode, setTraceMode] = useState<'final' | 'selected'>('final');
   if (!canPreview)
     return (
-      <div className="p-3">
+      <div className="px-6 py-3">
         <PipelineNotice title="Edit permission required">
           Draft preview runs pipeline code and requires log_sources:edit.
           Your role can read the configuration.
@@ -407,21 +418,21 @@ export function PipelinePreviewPanel({
     <div className="flex h-full min-h-0 flex-col">
       {/* NAN-3452: notices scroll inside this block so they never push the
           panel past the editor's height. */}
-      <div className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto border-b border-border p-3">
+      <div className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto border-b border-border px-6 py-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-[10.5px] text-muted-foreground">
-            Computed draft · edit {preview?.revision ?? revision}
-            {preview?.stale && ` · current draft edit ${revision}`}
+          <span className="text-[11px] text-muted-foreground">
+            Computed draft edit {preview?.revision ?? revision}
+            {preview?.stale && ` (current draft edit ${revision})`}
           </span>
-          <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+          <span className="text-[11px] text-muted-foreground">
             {sample
-              ? `${sample.name} · ${sample.events.length} inputs`
+              ? `${sample.name}, ${sample.events.length} inputs`
               : 'No input sample selected'}
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-muted-foreground">
-            {sample ? 'Browser-only input · never saved' : 'Load recent events, tap live input, or paste a sample'}
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground">
+            {sample ? 'Browser-only input, never saved' : 'Load recent events, tap live input, or paste a sample'}
           </span>
           <Button
             variant="outline"
@@ -473,7 +484,7 @@ export function PipelinePreviewPanel({
         )}
         {available && <PreviewScopeNote extra={unavailableReason} />}
         {available && degraded && (
-          <p className="text-[10.5px] text-warning">
+          <p className="text-[11px] text-warning">
             Preview worker runs without resource limits on this host (development isolation).
           </p>
         )}
@@ -483,7 +494,7 @@ export function PipelinePreviewPanel({
           </PipelineNotice>
         )}
         {preview?.warnings?.map((warning, index) => (
-          <p key={index} className="text-[10.5px] text-warning">{warning}</p>
+          <p key={index} className="text-[11px] text-warning">{warning}</p>
         ))}
         {preview?.stale && (
           <PipelineNotice title="Preview out of date" tone="warning">
@@ -492,9 +503,9 @@ export function PipelinePreviewPanel({
           </PipelineNotice>
         )}
         {preview && (
-          <div className="flex flex-wrap gap-3 font-mono text-[10.5px] text-muted-foreground" data-testid="preview-summary">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] tabular-nums text-muted-foreground" data-testid="preview-summary">
             <span>
-              {preview.summary.inputEvents} IN → {preview.summary.outputEvents} OUT
+              {preview.summary.inputEvents} in → {preview.summary.outputEvents} out
             </span>
             {preview.summary.droppedEvents > 0 && <span>{preview.summary.droppedEvents} dropped</span>}
             {preview.summary.errorEvents > 0 && <span className="text-destructive">{preview.summary.errorEvents} errors</span>}
@@ -510,9 +521,9 @@ export function PipelinePreviewPanel({
         <div className="min-h-0 flex-1 overflow-auto">
           {sample?.events.length ? (
             <>
-              <div className="border-b border-border px-3 py-2 font-mono text-[10.5px] text-muted-foreground">
+              <div className="border-b border-border px-6 py-2 text-[11.5px] text-muted-foreground">
                 {sample.origin === 'tap' ? 'Live tap input' : sample.origin === 'recent' ? 'Recent stored events' : 'Pasted input'}{' '}
-                · {sample.events.length} events · output has not been computed
+                ({sample.events.length} events). Output has not been computed.
               </div>
               <div
                 className="max-h-[160px] overflow-auto border-b border-border"
@@ -526,7 +537,7 @@ export function PipelinePreviewPanel({
                     aria-selected={index === Math.min(inputIndex, sample.events.length - 1)}
                     onClick={() => setInputIndex(index)}
                     className={cn(
-                      'flex h-6 w-full items-center gap-2 border-b border-border px-3 text-left font-mono text-[10.5px]',
+                      'flex h-6 w-full items-center gap-2 border-b border-border/60 px-6 text-left font-mono text-[11px]',
                       index === Math.min(inputIndex, sample.events.length - 1)
                         ? 'bg-primary/10'
                         : 'hover:bg-accent'
@@ -535,7 +546,7 @@ export function PipelinePreviewPanel({
                     <span className="w-6 shrink-0 text-muted-foreground">{index + 1}</span>
                     <span className="min-w-0 flex-1 truncate">{inputSummary(event.input)}</span>
                     {event.capturedAt && (
-                      <span className="shrink-0 text-[10px] text-muted-foreground">{event.capturedAt}</span>
+                      <span className="shrink-0 text-[11px] text-muted-foreground">{event.capturedAt}</span>
                     )}
                   </button>
                 ))}
@@ -545,7 +556,7 @@ export function PipelinePreviewPanel({
               />
             </>
           ) : (
-            <div className="space-y-3 p-3" data-testid="pipeline-preview-empty">
+            <div className="space-y-3 px-6 py-3" data-testid="pipeline-preview-empty">
               <div className="space-y-1">
                 <p className="text-[12px] font-medium text-foreground">No <Term id="draft-preview">preview</Term> input yet</p>
                 <p className="text-[11.5px] text-muted-foreground">
@@ -585,7 +596,7 @@ export function PipelinePreviewPanel({
                   setOutputIndex(0);
                 }}
                 className={cn(
-                  'flex min-h-7 w-full items-center gap-2 border-b border-border px-3 text-left text-[11px]',
+                  'flex min-h-7 w-full items-center gap-2 border-b border-border/60 px-6 text-left text-[11px]',
                   event.inputId === selected?.inputId
                     ? 'bg-primary/10'
                     : 'hover:bg-accent'
@@ -595,72 +606,75 @@ export function PipelinePreviewPanel({
                   {event.inputId}
                 </span>
                 <PipelineStateBadge state={event.outcome} />
-                <span className="font-mono text-[10px] text-muted-foreground">
+                <span className="font-mono text-[11px] text-muted-foreground">
                   {event.outputs.length} out
                 </span>
               </button>
             ))}
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
+          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-5 py-1">
             {(['in', 'out', 'diff'] as const).map((mode) => (
               <Button
                 key={mode}
                 variant={view === mode ? 'secondary' : 'ghost'}
-                className="h-6 px-2 text-[10.5px]"
+                className="h-7 px-2 text-[11px]"
                 aria-pressed={view === mode}
                 onClick={() => setView(mode)}
               >
-                {mode.toUpperCase()}
+                {VIEW_LABELS[mode]}
               </Button>
             ))}
             {outputs.length > 1 && (
-              <select
-                aria-label="Output event"
-                className="ml-1 h-6 rounded-sm border border-border bg-input text-[10.5px]"
-                value={outputIndex}
-                onChange={(event) => setOutputIndex(Number(event.target.value))}
-              >
-                {outputs.map((_, index) => (
-                  <option key={index} value={index}>
-                    Output {index + 1}/{outputs.length}
-                  </option>
-                ))}
-              </select>
+              <Select value={String(outputIndex)} onValueChange={(next) => setOutputIndex(Number(next))}>
+                <SelectTrigger aria-label="Output event" className="ml-1 h-7 w-auto gap-1.5 px-2 text-[11px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {outputs.map((_, index) => (
+                    <SelectItem key={index} value={String(index)}>
+                      Output {index + 1}/{outputs.length}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             )}
             {selectedStepId && (
-              <select
-                aria-label="Preview stage"
-                className="h-6 max-w-40 rounded-sm border border-border bg-input text-[10.5px]"
+              <Select
                 value={traceMode}
-                onChange={(event) => {
-                  setTraceMode(event.target.value as 'final' | 'selected');
+                onValueChange={(next) => {
+                  setTraceMode(next as 'final' | 'selected');
                   setOutputIndex(0);
                 }}
               >
-                <option value="final">Final output</option>
-                <option value="selected">Selected step</option>
-              </select>
+                <SelectTrigger aria-label="Preview stage" className="h-7 w-auto max-w-40 gap-1.5 px-2 text-[11px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="final">Final output</SelectItem>
+                  <SelectItem value="selected">Selected step</SelectItem>
+                </SelectContent>
+              </Select>
             )}
             <Input
               aria-label="Search preview fields"
-              className="ml-auto h-6 w-32 text-[10.5px]"
+              className="ml-auto h-7 w-32 text-[11px]"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Find field…"
             />
           </div>
           {traceMode === 'selected' && selectedStepId && (
-            <div className="border-b border-border px-3 py-1 font-mono text-[10px] text-muted-foreground">
+            <div className="border-b border-border px-6 py-1 text-[11px] text-muted-foreground">
               {trace
                 ? stepInputAvailable
                   ? `Prefix before → prefix through step ${selectedStepId}`
-                  : `Input → after step ${selectedStepId} · per-step input unavailable`
-                : 'Final output · selected step trace unavailable'}
+                  : `Input → after step ${selectedStepId}. Per-step input unavailable.`
+                : 'Final output. Selected step trace unavailable.'}
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-auto">
             {selected && output === undefined && view !== 'in' ? (
-              <div className="p-3">
+              <div className="px-6 py-3">
                 <PipelineNotice
                   title={
                     selected.outcome === 'pending'
@@ -679,7 +693,7 @@ export function PipelinePreviewPanel({
               <JsonInspector value={view === 'in' ? input : output} />
             )}
           </div>
-          <div className="flex h-6 shrink-0 items-center gap-3 border-t border-border px-3 font-mono text-[10px] text-muted-foreground">
+          <div className="flex h-6 shrink-0 items-center gap-3 border-t border-border px-6 text-[11px] text-muted-foreground">
             <span>+ added</span>
             <span>~ changed</span>
             <span>− removed</span>

@@ -213,6 +213,7 @@ pub mod denied_source_audit;
 pub mod error;
 pub mod handlers;
 pub mod inflight;
+pub mod internal_cache;
 pub mod internal_dashboards;
 pub mod internal_observability;
 pub mod metric_catalog;
@@ -475,7 +476,7 @@ impl SearchState {
 
         // Wire AI Pipe agent for inline LLM classification (optional — graceful degradation).
         // AiPipeAgent satisfies extensions::AiClient via the adapter impl in
-        // nanosiem-enterprise/src/melod/ai_pipe_agent.rs. Open-core builds skip
+        // nanosiem-melod/src/melod/ai_pipe_agent.rs. Open-core builds skip
         // wiring; the search service's `Arc<dyn AiClient>` field stays None and
         // `| ai` pipes return rows tagged `ai_verdict = "SKIPPED"`.
         #[cfg(feature = "enterprise")]
@@ -2048,11 +2049,12 @@ pub fn create_router(
         // covered too.
         .pipe_default_cache_control()
         .with_state(state)
-        // Merge the prometheus metrics endpoint
-        .merge(search_metrics.metrics_router());
+        // Merge the prometheus metrics endpoint (including NanoStore peer-cache & disk-pressure metrics)
+        .merge(search_metrics.metrics_router_for_nano_ocsf(nano_ocsf_for_internal.clone()));
 
     if config.role.serves_search() {
         router
+            .merge(internal_cache::router(nano_ocsf_for_internal.clone()))
             .merge(internal_observability::router(nano_ocsf_for_internal.clone()))
             .merge(internal_dashboards::router(
                 nano_ocsf_for_internal,

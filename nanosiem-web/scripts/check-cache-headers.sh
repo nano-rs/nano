@@ -51,6 +51,28 @@ done
 asset=$(find /usr/share/nginx/html/assets -type f -name '*.js' | head -n 1)
 [ -n "$asset" ] || { echo 'No built JavaScript asset found' >&2; exit 1; }
 check "${asset#/usr/share/nginx/html}" 'public, max-age=31536000, immutable'
+# NAN-6183: the entry script goes out compressed, also through a proxy that adds
+# Via (CDNs, cloud load balancers), and plain to a client that cannot unzip it.
+entry=$(sed -n 's/.*<script[^>]*src="[^"]*\(\/assets\/[^"]*\.js\)".*/\1/p' "$scratch/index.html" | head -n 1)
+[ -n "$entry" ] || { echo 'No entry script in index.html' >&2; exit 1; }
+header() { awk -v name="$1:" 'tolower($1) == name {sub(/^[^:]*: */, ""); sub(/\r$/, ""); print}' "$scratch/headers"; }
+check_encoding() {
+    label=$1 expected=$2
+    shift 2
+    curl -fsS --max-time 10 -D "$scratch/headers" -o "$scratch/body" "$@" "$base$entry"
+    if [ "$(header content-encoding)" != "$expected" ] || [ "$(header vary)" != Accept-Encoding ]; then
+        echo "FAIL $entry ($label): Content-Encoding='$(header content-encoding)' Vary='$(header vary)' (expected '$expected', Accept-Encoding)" >&2
+        exit 1
+    fi
+    if [ "$expected" = gzip ]; then gunzip -c <"$scratch/body" >"$scratch/plain"; else cp "$scratch/body" "$scratch/plain"; fi
+    cmp "$scratch/plain" "/usr/share/nginx/html$entry"
+    echo "PASS $entry ($label): Content-Encoding: ${expected:-<absent>}, Vary: Accept-Encoding"
+}
+check_encoding 'gzip client' gzip -H 'Accept-Encoding: gzip'
+check_encoding 'gzip client behind a proxy' gzip -H 'Accept-Encoding: gzip' -H 'Via: 1.1 proxy'
+check_encoding 'plain client' ''
+# The MSSP edges rewrite index.html, so it must never have a compressed copy.
+[ ! -e /usr/share/nginx/html/index.html.gz ] || { echo 'FAIL index.html.gz must not exist' >&2; exit 1; }
 # A removed chunk must be a 404, never immutable HTML from the SPA fallback.
 check /assets/cache-check-missing.js '' 404
 etag=$(curl -sSI "$base/index.html" | awk 'tolower($1) == "etag:" {sub(/^[^:]*: */, ""); sub(/\r$/, ""); print}')

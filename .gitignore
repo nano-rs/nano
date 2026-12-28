@@ -69,6 +69,9 @@ deploy/k8s/**/.env
 
 # Runtime data (cloned enrichment repos, etc.)
 data/
+# Compiled into, or tested by, the vendored crate (NAN-6180).
+!/vendor/vrl/data/
+!/vendor/vrl/tests/data/
 
 # Build artifacts
 *.log

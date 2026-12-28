@@ -25,7 +25,7 @@ it('uses the app loader while inventory is pending', () => {
 it('separates nodes and pods, shows missing samples, and shares environment/health filters', async () => {
   mocks.get.mockResolvedValue({ hosts: [node, pod], total: 2, has_more: false });
   const { container } = view();
-  expect(await screen.findByText('1 hosts · no CPU samples in range')).toBeTruthy();
+  expect(await screen.findByText('1 host with no CPU samples in range')).toBeTruthy();
   expect(container.querySelector('select:not([aria-hidden="true"])')).toBeNull();
   expect(screen.queryByText('api-abc')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Degraded' }));
@@ -37,6 +37,6 @@ it('separates nodes and pods, shows missing samples, and shares environment/heal
   expect(await screen.findByText('api-abc')).toBeTruthy();
   expect(screen.getByText('0.000')).toBeTruthy();
   expect(screen.getByText('10.0 MiB')).toBeTruthy();
-  expect(screen.getByText('Running · Degraded')).toBeTruthy();
+  expect(screen.getByText('Running, degraded')).toBeTruthy();
   expect(mocks.get.mock.lastCall?.[1]).toMatchObject({ env: 'production', status: 'warn' });
 });

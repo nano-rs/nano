@@ -6,7 +6,7 @@
 //! that is synced.
 
 use nanosiem_core::content_catalog_defaults::is_allowed_repository;
-use nanosiem_core::rule_repository::GitHubClient;
+use nanosiem_core::github_client::GitHubClient;
 use nanosiem_core::schema::{canonical_github_url, github_owner_repo, github_repo_path};
 
 #[test]

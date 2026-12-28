@@ -86,7 +86,7 @@ export function SettingsLayout({ children }: SettingsLayoutProps) {
     <BreadcrumbProvider>
       <ScrollContainerProvider value={scrollRef}>
           <div
-            className="h-screen text-foreground flex flex-col overflow-hidden"
+            className="relative h-screen text-foreground flex flex-col overflow-hidden"
             style={{ background: 'var(--background)' }}
           >
             <EnclaveContextBanner />

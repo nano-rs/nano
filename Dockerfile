@@ -50,8 +50,12 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 # -----------------------------------------------------------------------------
-# Stage 2: Builder - Cook dependencies, then compile source
+# Stage 2a: API/Jobs Builder - Cook dependencies, then compile `nanosiem-api` bins
 # -----------------------------------------------------------------------------
+# NAN-6176: split from `builder-search` so building `api`/`jobs` never compiles
+# `nanosiem-search`, and building `search` never compiles `nanosiem-api` or
+# installs the Node wasm sandbox compiler. Stage name stays `builder` for
+# compatibility with existing Dockerfile layout checks.
 FROM chef AS builder
 
 ARG TARGETARCH
@@ -107,12 +111,13 @@ ENV AIRGAP_BUNDLE_PUBLIC_KEY_HEX=${AIRGAP_BUNDLE_PUBLIC_KEY_HEX}
 #
 # The three `nanosiem-api` binaries are built in one invocation (sharing graph
 # resolution and `libnanosiem_api`; thin LTO + `mold` per NAN-3450 keeps link
-# RSS bounded), followed by `nanosiem-search` in its own invocation so peak RSS
-# stays well inside 20-22 GiB release runners (CT 104 / ci-arm64). Workspace and
-# `vendor/*` path crates are cleaned from the persistent target mount before
-# building so stale or backdated-mtime artifacts can never survive across
-# commits, and compiled binaries are copied to `/out/` inside the same `RUN`
-# step so zero multi-GB `/app/target` data enters any image layer.
+# RSS bounded). `nanosiem-search` is compiled in its own dedicated stage
+# (`builder-search`) so API-only or Search-only builds compile only their own
+# crate graph. Workspace and `vendor/*` path crates are cleaned from the
+# persistent target mount before building so stale or backdated-mtime artifacts
+# can never survive across commits, and compiled binaries are copied to `/out/`
+# inside the same `RUN` step so zero multi-GB `/app/target` data enters any
+# image layer.
 #
 # NOTE: Local Docker Desktop with a small VM may still OOM during thin-LTO link
 # steps. If you hit "cannot allocate memory", either bump Docker Desktop's VM
@@ -156,15 +161,13 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-api,target=/us
         [ -n "$vpkg" ] && pkgs="$pkgs -p $vpkg"; \
     done; \
     cargo clean --release --offline $pkgs; \
-    rm -f /app/target/release/nanosiem-api /app/target/release/nanosiem-search /app/target/release/nanosiem-jobs /app/target/release/clickhouse_migrator; \
+    rm -f /app/target/release/nanosiem-api /app/target/release/nanosiem-jobs /app/target/release/clickhouse_migrator; \
     if [ "$EDITION" = "enterprise" ]; then \
-        cargo auditable build --release --locked --features enterprise -p nanosiem-api --bin nanosiem-api --bin nanosiem-jobs --bin clickhouse_migrator \
-        && cargo auditable build --release --locked --features enterprise -p nanosiem-search --bin nanosiem-search; \
+        cargo auditable build --release --locked --features enterprise -p nanosiem-api --bin nanosiem-api --bin nanosiem-jobs --bin clickhouse_migrator; \
     else \
-        cargo auditable build --release --locked -p nanosiem-api --bin nanosiem-api --bin nanosiem-jobs --bin clickhouse_migrator \
-        && cargo auditable build --release --locked -p nanosiem-search --bin nanosiem-search; \
+        cargo auditable build --release --locked -p nanosiem-api --bin nanosiem-api --bin nanosiem-jobs --bin clickhouse_migrator; \
     fi; \
-    cp /app/target/release/nanosiem-api /app/target/release/nanosiem-search /app/target/release/nanosiem-jobs /app/target/release/clickhouse_migrator /out/
+    cp /app/target/release/nanosiem-api /app/target/release/nanosiem-jobs /app/target/release/clickhouse_migrator /out/
 
 # NAN-5094: the wasm sandbox's save-time compiler (enterprise only). Pinned
 # Node plus the exact-pinned componentize-js worker go to /opt/nano-sandbox.
@@ -182,6 +185,72 @@ RUN mkdir -p /opt/nano-sandbox \
 # required, the fixture stays under scripts/tests, and release workflows leave
 # both at their fail-closed defaults. Keep this after compilation so guarded
 # and release-image proofs share the expensive Rust build layer.
+ARG NANO_NON_RELEASE_BUILD=0
+ARG NANO_LAB_UPGRADE_MIGRATION_FIXTURE=0
+RUN case "$NANO_NON_RELEASE_BUILD:$NANO_LAB_UPGRADE_MIGRATION_FIXTURE" in \
+      0:0) ;; \
+      1:1) \
+        cp scripts/tests/fixtures/upgrade/clickhouse/999999999lab_upgrade_probe.sql \
+          clickhouse/999999999lab_upgrade_probe.sql \
+        && printf 'non-release migration fixture\n' > clickhouse/.nano-test-upgrade-migration ;; \
+      *) \
+        echo "NANO_LAB_UPGRADE_MIGRATION_FIXTURE=1 requires NANO_NON_RELEASE_BUILD=1; all other combinations are refused" >&2; \
+        exit 1 ;; \
+    esac
+
+# -----------------------------------------------------------------------------
+# Stage 2b: Search Builder - Dedicated `-p nanosiem-search` compilation stage
+# -----------------------------------------------------------------------------
+# NAN-6176: compiles ONLY `nanosiem-search` (no `nanosiem-api`/`nanosiem-jobs`
+# binaries, no Node wasm sandbox compiler) with its own edition-isolated cache
+# mount (`id=nano-target-${TARGETARCH}-${EDITION}-search`, NAN-2363).
+FROM chef AS builder-search
+
+ARG TARGETARCH
+ARG EDITION=enterprise
+RUN test "$EDITION" = "enterprise" || test "$EDITION" = "open" \
+    || (echo "Invalid EDITION='$EDITION' (expected 'enterprise' or 'open')" >&2 && exit 1)
+
+COPY .cargo ./.cargo
+COPY vendor ./vendor
+COPY --from=planner /app/recipe.json recipe.json
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-search,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-search,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-search,target=/app/target,sharing=locked \
+    if [ "$EDITION" = "enterprise" ]; then \
+        cargo chef cook --release --features enterprise -p nanosiem-search --recipe-path recipe.json; \
+    else \
+        cargo chef cook --release -p nanosiem-search --recipe-path recipe.json; \
+    fi
+
+ARG AIRGAP_BUNDLE_PUBLIC_KEY_HEX=""
+ENV AIRGAP_BUNDLE_PUBLIC_KEY_HEX=${AIRGAP_BUNDLE_PUBLIC_KEY_HEX}
+
+COPY . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-search,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-search,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-search,target=/app/target,sharing=locked \
+    set -eu; \
+    mkdir -p /out; \
+    cargo update --workspace --offline || cargo update --workspace; \
+    cargo fetch --locked; \
+    tree_out=$(cargo tree --workspace --depth 0 --prefix none --offline); \
+    pkgs=$(printf '%s\n' "$tree_out" | awk 'NF && !seen[$1]++ {printf " -p %s", $1}'); \
+    test -n "$pkgs" || { echo "error: failed to discover workspace packages" >&2; exit 1; }; \
+    for vm in vendor/*/Cargo.toml; do \
+        [ -f "$vm" ] || continue; \
+        vpkg=$(awk -F'"' '/^name[[:space:]]*=/ {print $2; exit}' "$vm"); \
+        [ -n "$vpkg" ] && pkgs="$pkgs -p $vpkg"; \
+    done; \
+    cargo clean --release --offline $pkgs; \
+    rm -f /app/target/release/nanosiem-search; \
+    if [ "$EDITION" = "enterprise" ]; then \
+        cargo auditable build --release --locked --features enterprise -p nanosiem-search --bin nanosiem-search; \
+    else \
+        cargo auditable build --release --locked -p nanosiem-search --bin nanosiem-search; \
+    fi; \
+    cp /app/target/release/nanosiem-search /out/
+
 ARG NANO_NON_RELEASE_BUILD=0
 ARG NANO_LAB_UPGRADE_MIGRATION_FIXTURE=0
 RUN case "$NANO_NON_RELEASE_BUILD:$NANO_LAB_UPGRADE_MIGRATION_FIXTURE" in \
@@ -324,13 +393,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy binary from builder
-COPY --from=builder /out/nanosiem-search /usr/local/bin/
+# Copy binary from dedicated search builder
+COPY --from=builder-search /out/nanosiem-search /usr/local/bin/
 
 # Copy ClickHouse schema (init.sql + numbered migrations) for runtime schema management.
 # PostgreSQL migrations are bundled into the binary by sqlx::migrate! at compile time,
 # so they don't need to be on disk at runtime.
-COPY --from=builder /app/clickhouse ./clickhouse
+COPY --from=builder-search /app/clickhouse ./clickhouse
 
 # Create non-root user with explicit UID for K8s runAsNonRoot validation
 RUN useradd -r -u 999 -s /bin/false nanosiem \
@@ -575,6 +644,9 @@ EXPOSE 18080 18081
 
 ENV RUST_LOG=info
 ENV NANO_PARSERS_DIR=/etc/nanosiem/parsers
+# Keep glibc arenas bounded to protect DuckDB/C++ RSS on search & single-VM pods; nano-spool's
+# thread-local `zstd_pool` reuses `ZSTD_CCtx`/`ZSTD_DCtx` per thread so zstd no longer contends on
+# glibc arenas (NAN-6232).
 ENV MALLOC_ARENA_MAX=2
 
 ENTRYPOINT ["/usr/local/bin/nano-spool"]

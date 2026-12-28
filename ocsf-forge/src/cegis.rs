@@ -6,15 +6,15 @@
 use crate::backend::{DeterministicBackend, SynthesisRequest, SynthesizerBackend};
 use crate::contract::OcsfContract;
 use crate::ir::{
-    merge_delta_rules_into_prior_ir, merge_sharded_irs, BranchMatch, BranchSpec, GoldenSample,
-    OcsfParserIr,
+    merge_additive_ir, merge_delta_rules_into_prior_ir, merge_sharded_irs, AdditiveMergeSummary,
+    BranchMatch, BranchSpec, GoldenSample, OcsfParserIr,
 };
 use crate::types::{
     ClassGroundingCard, Diagnostic, FeedProfile, FieldShapeProfile, ForgeArtifact,
     SubClusterProfile, TokenUsage, VerificationReport,
 };
 use crate::verifier::{
-    build_counterexample_diff, compile_vrl_safe, execute_vrl_on_sample,
+    build_counterexample_diff, compile_vrl_safe, compile_vrl_shared, execute_vrl_on_sample,
     failed_compile_verification_report, verify_compiled_parser_with_contract_and_outputs,
     verify_compiled_parser_with_contract_holdout_and_outputs,
     verify_parser_with_contract_and_outputs, verify_parser_with_contract_holdout_and_outputs,
@@ -126,6 +126,21 @@ pub struct DriftRepairResult {
     /// Non-envelope mapped OCSF leaf paths emitted by v1 that were dropped by v2.
     #[serde(default)]
     pub dropped_v1_fields: Vec<String>,
+    /// Number of router branches in the prior IR before additive evolution (`0` if prior had no IR).
+    #[serde(default)]
+    pub branches_before: usize,
+    /// Number of router branches in the merged v2 IR after evolution.
+    #[serde(default)]
+    pub branches_after: usize,
+    /// Number of newly added router branches.
+    #[serde(default)]
+    pub branches_added: usize,
+    /// Number of existing prior router branches additively updated.
+    #[serde(default)]
+    pub branches_updated: usize,
+    /// Number of newly added field bindings across updated and newly added branches.
+    #[serde(default)]
+    pub fields_added: usize,
 }
 
 /// Extracted metadata, VRL source, optional persisted IR, and golden regression samples from an existing `parser.yaml`.
@@ -263,6 +278,26 @@ impl ForgeEngine {
         let active_version = contract.version().to_string();
         let full_profile = crate::profiler::profile_samples(samples);
 
+        // Native already-OCSF payload detection (NAN-6222): when >= 80% of valid JSON samples
+        // already carry a valid OCSF envelope (class_uid > 0, category_uid > 0, type_uid > 0,
+        // time, metadata object), deterministically compile a native-OCSF pass-through normalizer
+        // instead of letting the LLM invent brittle hardcoded `_disc_routes`.
+        if crate::native_ocsf::detect_native_ocsf_samples(samples)
+            && initial_prior_ir.is_none_or(|pir| {
+                matches!(pir.framing.format, crate::types::DetectedFormat::NativeOcsf)
+            })
+        {
+            return self.forge_native_ocsf_passthrough(
+                samples,
+                &full_profile,
+                source_hint,
+                &active_version,
+                contract,
+                initial_prior_ir,
+                None,
+            );
+        }
+
         // B1/B14: Deterministic 80/20 holdout split for feeds with >= 10 samples so profiling
         // and synthesis never overfit to the held-out 20% slice. Small-sample (< 10) synthesis
         // remains 100% unchanged.
@@ -280,7 +315,9 @@ impl ForgeEngine {
             &train_samples
         };
 
-        if initial_prior_ir.is_none() && should_use_sharded_synthesis(synth_profile, &self.config) {
+        let can_shard_upgrade = initial_prior_ir
+            .is_none_or(|pir| pir.router.discriminator_path.is_none());
+        if can_shard_upgrade && should_use_sharded_synthesis(synth_profile, &self.config) {
             return self
                 .forge_sharded(
                     synth_profile,
@@ -291,6 +328,7 @@ impl ForgeEngine {
                     source_hint,
                     &active_version,
                     contract,
+                    initial_prior_ir,
                 )
                 .await;
         }
@@ -321,7 +359,8 @@ impl ForgeEngine {
             }
         };
 
-        // Attach deterministically sanitized, re-validated stratified golden samples (P0-09 Part A).
+        // Attach deterministically sanitized, re-validated, bounded stratified golden samples
+        // (preserving any `initial_prior_ir` goldens within 256-count / 256 KiB caps, P1-2).
         if !winner.parser_vrl.is_empty() {
             let stratified = if winner.sample_outputs.len() == samples.len() {
                 extract_stratified_golden_samples_from_outputs(
@@ -341,7 +380,16 @@ impl ForgeEngine {
                     contract,
                 )
             };
-            winner.ir.golden_samples = stratified;
+            let prior_goldens = initial_prior_ir
+                .map(|p| p.golden_samples.as_slice())
+                .unwrap_or(&[]);
+            winner.ir.golden_samples = finalize_bounded_golden_samples(
+                &winner.ir,
+                &winner.parser_vrl,
+                contract,
+                prior_goldens,
+                stratified,
+            );
         }
 
         let distinct_ocsf_paths_mapped =
@@ -349,6 +397,8 @@ impl ForgeEngine {
         normalize_forged_identity(&mut winner.ir, source_hint);
         let parser_yaml =
             crate::vrl_compiler::render_parser_yaml(&winner.ir, &winner.parser_vrl)?;
+        let additive_summary = initial_prior_ir
+            .map(|pir| compute_additive_evolution_summary(Some(pir), &winner.ir));
 
         Ok(ForgeArtifact {
             parser_name: winner.ir.parser_name.clone(),
@@ -364,6 +414,91 @@ impl ForgeEngine {
             token_usage: total_usage,
             shards_synthesized: 1,
             distinct_ocsf_paths_mapped,
+            additive_summary,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forge_native_ocsf_passthrough(
+        &self,
+        samples: &[String],
+        full_profile: &FeedProfile,
+        source_hint: Option<&str>,
+        active_version: &str,
+        contract: &OcsfContract,
+        initial_prior_ir: Option<&OcsfParserIr>,
+        override_parser_name: Option<&str>,
+    ) -> Result<ForgeArtifact> {
+        let mut ir =
+            crate::native_ocsf::build_native_ocsf_passthrough_ir(samples, source_hint, contract);
+        ir.ocsf_version = active_version.to_string();
+        if let Some(pir) = initial_prior_ir {
+            if !pir.parser_name.trim().is_empty() {
+                ir.parser_name = pir.parser_name.clone();
+            }
+            if !pir.source_type.trim().is_empty() {
+                ir.source_type = pir.source_type.clone();
+            }
+            if !pir.vendor_name.trim().is_empty() {
+                ir.vendor_name = pir.vendor_name.clone();
+            }
+            if !pir.product_name.trim().is_empty() {
+                ir.product_name = pir.product_name.clone();
+            }
+        }
+        if let Some(name) = override_parser_name.filter(|s| !s.trim().is_empty()) {
+            ir.parser_name = name.trim().to_string();
+        }
+        normalize_forged_identity(&mut ir, source_hint);
+        if let Some(name) = override_parser_name.filter(|s| !s.trim().is_empty()) {
+            ir.parser_name = name.trim().to_string();
+        }
+        let parser_vrl = self.compile_ir(&ir, contract)?;
+        let (verification, sample_outputs) = verify_parser_with_contract_and_outputs(
+            full_profile,
+            &ir,
+            &parser_vrl,
+            samples,
+            self.config.min_entity_coverage,
+            contract,
+        );
+        let stratified = if sample_outputs.len() == samples.len() {
+            extract_stratified_golden_samples_from_outputs(
+                full_profile,
+                samples,
+                &sample_outputs,
+                &ir,
+                &parser_vrl,
+                contract,
+            )
+        } else {
+            extract_stratified_golden_samples(full_profile, samples, &ir, &parser_vrl, contract)
+        };
+        let prior_goldens = initial_prior_ir
+            .map(|p| p.golden_samples.as_slice())
+            .unwrap_or(&[]);
+        ir.golden_samples =
+            finalize_bounded_golden_samples(&ir, &parser_vrl, contract, prior_goldens, stratified);
+        let distinct_ocsf_paths_mapped = count_distinct_ocsf_paths_mapped(&ir, &sample_outputs);
+        let parser_yaml = crate::vrl_compiler::render_parser_yaml(&ir, &parser_vrl)?;
+        let additive_summary =
+            initial_prior_ir.map(|pir| compute_additive_evolution_summary(Some(pir), &ir));
+
+        Ok(ForgeArtifact {
+            parser_name: ir.parser_name.clone(),
+            source_type: ir.source_type.clone(),
+            ocsf_version: active_version.to_string(),
+            ir,
+            parser_vrl,
+            parser_yaml,
+            verification,
+            rounds_used: 1,
+            backend_used: "deterministic-native-ocsf".to_string(),
+            profile: full_profile.clone(),
+            token_usage: TokenUsage::default(),
+            shards_synthesized: 1,
+            distinct_ocsf_paths_mapped,
+            additive_summary,
         })
     }
 
@@ -537,6 +672,7 @@ impl ForgeEngine {
         source_hint: Option<&str>,
         active_version: &str,
         contract: &OcsfContract,
+        initial_prior_ir: Option<&OcsfParserIr>,
     ) -> Result<ForgeArtifact> {
         let (
             mut merged_ir,
@@ -550,14 +686,28 @@ impl ForgeEngine {
             .await?;
         let shards_synthesized = shard_plans.len();
         let disc_path = synth_profile.discriminator_path.clone().unwrap_or_default();
+        let disc_norm = synth_profile.discriminator_normalize.clone();
 
         merged_ir.ocsf_version = active_version.to_string();
-        if source_hint.is_none() && self.custom_compiler.is_none() {
+        if source_hint.is_none() && initial_prior_ir.is_none() && self.custom_compiler.is_none() {
             ensure_unhinted_forged_identity(&mut merged_ir, full_profile);
         }
         crate::ir_normalize::normalize_ir_with_profile(&mut merged_ir, contract, source_hint, full_profile);
+        // Hard post-synthesis invariant on sharded path when upgrading an existing prior IR
+        // (fail-closed per Fable R1 P1-4: never silently discard `prior_ir`).
+        if let Some(pir) = initial_prior_ir {
+            let mut additively_merged = merge_additive_ir(pir, &merged_ir)?;
+            additively_merged.ocsf_version = active_version.to_string();
+            crate::ir_normalize::normalize_ir_with_profile(
+                &mut additively_merged,
+                contract,
+                source_hint,
+                full_profile,
+            );
+            merged_ir = additively_merged;
+        }
         let merged_vrl = self.compile_ir(&merged_ir, contract)?;
-        let (merged_compiled, merged_verif, merged_outputs) = match compile_vrl_safe(&merged_vrl) {
+        let (merged_compiled, mut merged_verif, merged_outputs) = match compile_vrl_shared(&merged_vrl) {
             Ok(c) => {
                 let (verif, outputs) = verify_compiled_parser_with_contract_holdout_and_outputs(
                     &c,
@@ -576,6 +726,15 @@ impl ForgeEngine {
                 Vec::new(),
             ),
         };
+        if let Some(pir) = initial_prior_ir {
+            crate::verifier::exempt_inherited_branches(
+                &mut merged_verif,
+                &merged_ir,
+                pir,
+                contract,
+                samples,
+            );
+        }
 
         let mut winner = CandidateAttempt {
             ir: merged_ir,
@@ -591,7 +750,7 @@ impl ForgeEngine {
             let failing_shard_diags = identify_failing_shards(
                 &shard_plans,
                 &shard_irs,
-                merged_compiled.as_ref(),
+                merged_compiled.as_deref(),
                 &winner.sample_outputs,
                 &winner.verification,
                 self.config.min_entity_coverage,
@@ -616,6 +775,7 @@ impl ForgeEngine {
                     let hint_owned = source_hint.map(ToOwned::to_owned);
                     let ver_owned = active_version.to_string();
                     let disc_path_owned = disc_path.clone();
+                    let disc_norm_owned = disc_norm.clone();
 
                     join_set.spawn(async move {
                         let _permit = permit_sem
@@ -648,6 +808,7 @@ impl ForgeEngine {
                             anchor_shard_ir_to_discriminator_values(
                                 &mut repaired_ir,
                                 &disc_path_owned,
+                                disc_norm_owned.as_ref(),
                                 &plan.disc_values,
                             );
                         }
@@ -692,32 +853,70 @@ impl ForgeEngine {
                 if any_shard_changed {
                     if let Ok(mut repaired_merged) = merge_sharded_irs(&shard_irs) {
                         repaired_merged.ocsf_version = active_version.to_string();
-                        if source_hint.is_none() && self.custom_compiler.is_none() {
+                        if source_hint.is_none()
+                            && initial_prior_ir.is_none()
+                            && self.custom_compiler.is_none()
+                        {
                             ensure_unhinted_forged_identity(&mut repaired_merged, full_profile);
                         }
                         crate::ir_normalize::normalize_ir_with_profile(&mut repaired_merged, contract, source_hint, full_profile);
-                        if let Ok(repaired_vrl) = self.compile_ir(&repaired_merged, contract) {
-                            let (repaired_verif, repaired_outputs) =
-                                verify_parser_with_contract_holdout_and_outputs(
-                                    full_profile,
-                                    &repaired_merged,
-                                    &repaired_vrl,
-                                    samples,
-                                    holdout_samples,
-                                    self.config.min_entity_coverage,
-                                    contract,
-                                );
-                            if candidate_rank(&repaired_verif) > candidate_rank(&winner.verification) {
-                                winner = CandidateAttempt {
-                                    ir: repaired_merged,
-                                    parser_vrl: repaired_vrl,
-                                    verification: repaired_verif,
-                                    sample_outputs: repaired_outputs,
-                                };
-                                if repair_backends.len() == 1 {
-                                    let rb = repair_backends.into_iter().next().unwrap_or_default();
-                                    if !rb.is_empty() && rb != backend_used {
-                                        backend_used = rb;
+                        let merge_ok = if let Some(pir) = initial_prior_ir {
+                            match merge_additive_ir(pir, &repaired_merged) {
+                                Ok(mut add_rep) => {
+                                    add_rep.ocsf_version = active_version.to_string();
+                                    crate::ir_normalize::normalize_ir_with_profile(
+                                        &mut add_rep,
+                                        contract,
+                                        source_hint,
+                                        full_profile,
+                                    );
+                                    repaired_merged = add_rep;
+                                    true
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %format!("{err:#}"),
+                                        "per-shard repair additive merge failed; keeping prior merged winner (fail-closed)"
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if merge_ok {
+                            if let Ok(repaired_vrl) = self.compile_ir(&repaired_merged, contract) {
+                                let (mut repaired_verif, repaired_outputs) =
+                                    verify_parser_with_contract_holdout_and_outputs(
+                                        full_profile,
+                                        &repaired_merged,
+                                        &repaired_vrl,
+                                        samples,
+                                        holdout_samples,
+                                        self.config.min_entity_coverage,
+                                        contract,
+                                    );
+                                if let Some(pir) = initial_prior_ir {
+                                    crate::verifier::exempt_inherited_branches(
+                                        &mut repaired_verif,
+                                        &repaired_merged,
+                                        pir,
+                                        contract,
+                                        samples,
+                                    );
+                                }
+                                if candidate_rank(&repaired_verif) > candidate_rank(&winner.verification) {
+                                    winner = CandidateAttempt {
+                                        ir: repaired_merged,
+                                        parser_vrl: repaired_vrl,
+                                        verification: repaired_verif,
+                                        sample_outputs: repaired_outputs,
+                                    };
+                                    if repair_backends.len() == 1 {
+                                        let rb = repair_backends.into_iter().next().unwrap_or_default();
+                                        if !rb.is_empty() && rb != backend_used {
+                                            backend_used = rb;
+                                        }
                                     }
                                 }
                             }
@@ -734,6 +933,7 @@ impl ForgeEngine {
                 samples,
                 holdout_samples,
                 contract,
+                initial_prior_ir,
             ) {
                 winner = pruned;
             }
@@ -758,7 +958,16 @@ impl ForgeEngine {
                     contract,
                 )
             };
-            winner.ir.golden_samples = stratified;
+            let prior_goldens = initial_prior_ir
+                .map(|p| p.golden_samples.as_slice())
+                .unwrap_or(&[]);
+            winner.ir.golden_samples = finalize_bounded_golden_samples(
+                &winner.ir,
+                &winner.parser_vrl,
+                contract,
+                prior_goldens,
+                stratified,
+            );
         }
 
         let distinct_ocsf_paths_mapped =
@@ -766,6 +975,8 @@ impl ForgeEngine {
         normalize_forged_identity(&mut winner.ir, source_hint);
         let parser_yaml =
             crate::vrl_compiler::render_parser_yaml(&winner.ir, &winner.parser_vrl)?;
+        let additive_summary = initial_prior_ir
+            .map(|pir| compute_additive_evolution_summary(Some(pir), &winner.ir));
 
         Ok(ForgeArtifact {
             parser_name: winner.ir.parser_name.clone(),
@@ -781,6 +992,7 @@ impl ForgeEngine {
             token_usage: total_usage,
             shards_synthesized,
             distinct_ocsf_paths_mapped,
+            additive_summary,
         })
     }
 
@@ -804,6 +1016,7 @@ impl ForgeEngine {
         let batch_size = self.config.shard_batch_size.max(1);
         let concurrency = self.config.shard_concurrency.max(1);
         let disc_path = profile.discriminator_path.clone().unwrap_or_default();
+        let disc_norm = profile.discriminator_normalize.clone();
         let shard_plans = partition_profile_into_shards(profile, samples, batch_size);
         let num_shards = shard_plans.len();
         if num_shards == 0 {
@@ -820,6 +1033,7 @@ impl ForgeEngine {
             let hint_owned = source_hint.map(ToOwned::to_owned);
             let ver_owned = active_version.to_string();
             let disc_path_owned = disc_path.clone();
+            let disc_norm_owned = disc_norm.clone();
 
             join_set.spawn(async move {
                 let _permit = permit_sem
@@ -854,6 +1068,7 @@ impl ForgeEngine {
                     anchor_shard_ir_to_discriminator_values(
                         &mut shard_ir,
                         &disc_path_owned,
+                        disc_norm_owned.as_ref(),
                         &plan.disc_values,
                     );
                 }
@@ -944,6 +1159,23 @@ impl ForgeEngine {
         let mut offline_floor_cov: Option<f64> = None;
         let mut won_by_offline_seed = false;
 
+        // Structure-preserving LLM prompt compaction (NAN-6222): when any training sample is
+        // oversized (e.g. 15-40 KB GitHub webhook payloads with hypermedia `*_url` bloat),
+        // compact ONLY the profile handed to LLM synthesis prompts; NEVER mutate raw `samples`,
+        // `holdout_samples`, `verify_profile`, or golden samples used for VRL verification.
+        let llm_compacted_profile_owned: Option<FeedProfile> = if backend.is_llm_backend()
+            && synth_profile.raw_samples.iter().any(|s| s.len() > 2_500)
+        {
+            let compacted =
+                crate::backend::compact_samples_for_llm_prompt(&synth_profile.raw_samples);
+            (!compacted.is_empty()).then(|| crate::profiler::profile_samples(&compacted))
+        } else {
+            None
+        };
+        let llm_synth_profile: &FeedProfile = llm_compacted_profile_owned
+            .as_ref()
+            .unwrap_or(synth_profile);
+
         // Stand on the deterministic engine's shoulders: when running a real LLM backend with no
         // caller-supplied `prior_ir`, run the `$0` offline deterministic pass first (<1s, 0 tokens).
         // If offline classifies cleanly into a non-Base OCSF class (>= 30% coverage, G1-G3 OK),
@@ -993,7 +1225,7 @@ impl ForgeEngine {
                             seed_cov * 100.0
                         ),
                         suggestion: Some(format!(
-                            "KEEP all valid bindings in Prior Baseline IR and map remaining unmapped source fields: [{}]. If samples contain distinct security event families (e.g. Threat/IPS -> 2004, URL/Web -> 4002, Auth -> 3002 alongside Network -> 4001), split them into dedicated branches on a true event-type discriminator.",
+                            "KEEP all valid bindings in Prior Baseline IR and map remaining unmapped source fields: [{}]. If samples contain distinct security event families (e.g. genuine Threat/IPS/EDR security alerts -> 2004, URL/Web -> 4002, Auth -> 3002 alongside Network -> 4001), split them into dedicated branches on a true event-type discriminator. NEVER classify operational/container/infrastructure error logs (e.g. gcp_logging, GCEGuestAgent) as 2004 (use 6002/6003), and NEVER emit risk_score = 0 (omit risk_score unless > 0).",
                             unmapped_list
                         )),
                     }];
@@ -1044,7 +1276,11 @@ impl ForgeEngine {
                 .unwrap_or(grounding_cards);
 
             let req = SynthesisRequest {
-                profile: synth_profile,
+                profile: if backend.is_llm_backend() {
+                    llm_synth_profile
+                } else {
+                    synth_profile
+                },
                 source_hint,
                 grounding_cards: active_cards,
                 round,
@@ -1092,6 +1328,55 @@ impl ForgeEngine {
             // auto-fixes single unnamed RegexExtract groups, and flattens single-element
             // Object / ObjectArray trees into flat FieldBindings.
             crate::ir_normalize::normalize_ir_with_profile(&mut ir, contract, source_hint, verify_profile);
+
+            // HARD POST-SYNTHESIS INVARIANT (NAN-6206):
+            // Whenever evolving a verified `initial_prior_ir`, deterministically apply
+            // `merge_additive_ir` BEFORE static validation, VRL compilation, and 5-Gate
+            // verification so NO backend (offline OR LLM, even under prompt truncation at
+            // `backend.rs:1953-1961`) can ever drop prior branches or regress prior bindings.
+            if let Some(pir) = initial_prior_ir {
+                let custom_test_name = self
+                    .custom_compiler
+                    .is_some()
+                    .then(|| ir.parser_name.clone());
+                match merge_additive_ir(pir, &ir) {
+                    Ok(mut merged) => {
+                        merged.ocsf_version = active_version.to_string();
+                        if let Some(test_name) = custom_test_name {
+                            merged.parser_name = test_name;
+                        }
+                        crate::ir_normalize::normalize_ir_with_profile(
+                            &mut merged,
+                            contract,
+                            source_hint,
+                            verify_profile,
+                        );
+                        ir = merged;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %format!("{err:#}"),
+                            "post-synthesis additive IR merge failed; rejecting unmerged candidate (fail-closed)"
+                        );
+                        let diag = Diagnostic {
+                            gate: "gate0_ir_static".to_string(),
+                            code: "IR_ADDITIVE_MERGE_FAILED".to_string(),
+                            attribute_path: "$ir".to_string(),
+                            message: format!("Additive IR merge failed: {err:#}"),
+                            suggestion: Some(
+                                "Preserve all prior router branches and fix invalid candidate branch definitions."
+                                    .to_string(),
+                            ),
+                        };
+                        let verification =
+                            failed_pre_verify_report(samples.len(), vec![diag.clone()]);
+                        counterexample_diff = verification.counterexample_diff.clone();
+                        prior_diagnostics = vec![diag];
+                        prior_ir = Some(pir.clone());
+                        continue;
+                    }
+                }
+            }
 
             // Short-circuit deterministic backends when repair produced the exact same IR as the
             // previous round — re-compiling identical VRL wastes 3x CPU before the post-CEGIS
@@ -1163,7 +1448,7 @@ impl ForgeEngine {
             };
 
             // Full 5-Gate Verification Harness against active OCSF contract + 20% holdout verification
-            let (verification, sample_outputs) = verify_parser_with_contract_holdout_and_outputs(
+            let (mut verification, sample_outputs) = verify_parser_with_contract_holdout_and_outputs(
                 verify_profile,
                 &ir,
                 &parser_vrl,
@@ -1172,6 +1457,15 @@ impl ForgeEngine {
                 self.config.min_entity_coverage,
                 contract,
             );
+            if let Some(pir) = initial_prior_ir {
+                crate::verifier::exempt_inherited_branches(
+                    &mut verification,
+                    &ir,
+                    pir,
+                    contract,
+                    samples,
+                );
+            }
             let raw_attempt = CandidateAttempt {
                 ir,
                 parser_vrl,
@@ -1192,6 +1486,7 @@ impl ForgeEngine {
                     holdout_samples,
                     source_hint,
                     contract,
+                    initial_prior_ir,
                 )
             } else {
                 raw_attempt
@@ -1270,6 +1565,7 @@ impl ForgeEngine {
                     samples,
                     holdout_samples,
                     contract,
+                    initial_prior_ir,
                 ) {
                     best = Some(pruned);
                 }
@@ -1357,6 +1653,7 @@ impl ForgeEngine {
         holdout_samples: &[String],
         source_hint: Option<&str>,
         contract: &OcsfContract,
+        initial_prior_ir: Option<&OcsfParserIr>,
     ) -> CandidateAttempt {
         let mut aug_ir = raw.ir.clone();
         let mut added = 0usize;
@@ -1387,7 +1684,7 @@ impl ForgeEngine {
         let Ok(aug_vrl) = self.compile_ir(&aug_ir, contract) else {
             return raw;
         };
-        let (aug_verif, aug_outputs) = verify_parser_with_contract_holdout_and_outputs(
+        let (mut aug_verif, aug_outputs) = verify_parser_with_contract_holdout_and_outputs(
             verify_profile,
             &aug_ir,
             &aug_vrl,
@@ -1396,6 +1693,15 @@ impl ForgeEngine {
             self.config.min_entity_coverage,
             contract,
         );
+        if let Some(pir) = initial_prior_ir {
+            crate::verifier::exempt_inherited_branches(
+                &mut aug_verif,
+                &aug_ir,
+                pir,
+                contract,
+                samples,
+            );
+        }
         if candidate_rank(&aug_verif) > candidate_rank(&raw.verification) {
             CandidateAttempt {
                 ir: aug_ir,
@@ -1410,6 +1716,7 @@ impl ForgeEngine {
 
     /// Deterministically prune 100%-null optional bindings when `candidate` failed ONLY
     /// `SEM006_SILENT_NULL` on non-required OCSF attributes, then recompile and re-verify.
+    /// Never prunes any binding inherited from `initial_prior_ir`.
     fn try_prune_dead_optional_bindings(
         &self,
         candidate: &CandidateAttempt,
@@ -1417,6 +1724,7 @@ impl ForgeEngine {
         samples: &[String],
         holdout_samples: &[String],
         contract: &OcsfContract,
+        initial_prior_ir: Option<&OcsfParserIr>,
     ) -> Option<CandidateAttempt> {
         let verif = &candidate.verification;
         if verif.passed
@@ -1455,6 +1763,16 @@ impl ForgeEngine {
                 if !flagged {
                     return true;
                 }
+                // Additive invariant: never prune a binding inherited from `initial_prior_ir`.
+                if let Some(pir) = initial_prior_ir {
+                    let inherited_binding = pir.router.branches.iter().any(|pb| {
+                        (pb.name == branch.name || pb.class_uid == branch.class_uid)
+                            && pb.bindings.iter().any(|pbind| pbind.target_path == b.target_path)
+                    });
+                    if inherited_binding {
+                        return true;
+                    }
+                }
                 let canon = crate::vrl_compiler::canonicalize_target_path(
                     contract,
                     branch.class_uid,
@@ -1473,7 +1791,7 @@ impl ForgeEngine {
         }
 
         let pruned_vrl = self.compile_ir(&pruned_ir, contract).ok()?;
-        let (pruned_verif, pruned_outputs) = verify_parser_with_contract_holdout_and_outputs(
+        let (mut pruned_verif, pruned_outputs) = verify_parser_with_contract_holdout_and_outputs(
             profile,
             &pruned_ir,
             &pruned_vrl,
@@ -1482,6 +1800,15 @@ impl ForgeEngine {
             self.config.min_entity_coverage,
             contract,
         );
+        if let Some(pir) = initial_prior_ir {
+            crate::verifier::exempt_inherited_branches(
+                &mut pruned_verif,
+                &pruned_ir,
+                pir,
+                contract,
+                samples,
+            );
+        }
 
         if pruned_verif.passed || candidate_rank(&pruned_verif) > candidate_rank(verif) {
             Some(CandidateAttempt {
@@ -1530,7 +1857,7 @@ impl ForgeEngine {
             &artifact.ir,
             contract,
             samples,
-            |b| crate::verifier::routing_inherited(b, &artifact.ir, prior),
+            |b| crate::verifier::branch_originates_from_prior(b, &artifact.ir, prior),
         ) else {
             return;
         };
@@ -1574,7 +1901,17 @@ impl ForgeEngine {
     ) -> Result<DriftRepairResult> {
         let parsed = parse_parser_yaml(existing_yaml)?;
         let effective_prior_ir = prior_ir.or(parsed.ir.as_ref());
-        let golden = parsed.golden_samples;
+        // Union golden samples from `existing_yaml` (`samples:`) AND `effective_prior_ir.golden_samples`
+        // (deduplicated by `raw`, preserving YAML goldens first) so every historical golden is gated.
+        let mut golden = parsed.golden_samples;
+        if let Some(pir) = effective_prior_ir {
+            let mut seen_g: BTreeSet<String> = golden.iter().map(|g| g.raw.clone()).collect();
+            for g in &pir.golden_samples {
+                if !g.raw.trim().is_empty() && seen_g.insert(g.raw.clone()) {
+                    golden.push(g.clone());
+                }
+            }
+        }
         let golden_total = golden.len();
 
         // Guard against blind offline from-scratch synthesis replacing a hand-written built-in or
@@ -1628,6 +1965,7 @@ impl ForgeEngine {
                 },
                 router: crate::ir::RouterSpec {
                     discriminator_path: None,
+                    discriminator_normalize: None,
                     branches: Vec::new(),
                 },
                 golden_samples: golden,
@@ -1647,6 +1985,7 @@ impl ForgeEngine {
                     token_usage: crate::types::TokenUsage::default(),
                     shards_synthesized: 0,
                     distinct_ocsf_paths_mapped: 0,
+                    additive_summary: None,
                 },
                 golden_total,
                 golden_passed: 0,
@@ -1654,17 +1993,24 @@ impl ForgeEngine {
                 regression_errors,
                 v1_field_retention_ratio: 1.0,
                 dropped_v1_fields: Vec::new(),
+                branches_before: 0,
+                branches_after: 0,
+                branches_added: 0,
+                branches_updated: 0,
+                fields_added: 0,
             });
         }
 
-        // Collect v1's mapped non-envelope OCSF leaf paths AND critical identity/endpoint field
-        // values on every historical golden sample BEFORE synthesizing v2, so we enforce both the
-        // <= 10% field-coverage regression gate and critical field-value stability (no silent swaps).
+        // Deterministically build, compile, 5-Gate verify, and render a native-OCSF pass-through
+        // normalizer when >= 80% of valid JSON samples are already native OCSF events.
+        let _ = ();
         let mut v1_mapped_fields: BTreeSet<String> = BTreeSet::new();
         let mut v1_critical_values: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); golden_total];
         // Wave 6C (B5): every mapped leaf value v1 produced on each golden, not only the
         // critical identity paths, so a silent value change anywhere is caught.
         let mut v1_leaf_values: Vec<BTreeMap<String, Vec<String>>> = vec![BTreeMap::new(); golden_total];
+        let mut v1_drift_parsed_ok = 0usize;
+        let mut v1_drift_total = 0usize;
         if let Ok(v1_compiled) = compile_vrl_safe(&parsed.parser_vrl) {
             for (idx, g) in golden.iter().enumerate() {
                 if let Ok(v1_out) = execute_vrl_on_sample(&v1_compiled.program, &g.raw) {
@@ -1673,7 +2019,24 @@ impl ForgeEngine {
                     v1_leaf_values[idx] = collect_mapped_ocsf_leaf_values(&v1_out);
                 }
             }
+            for s in drifted_samples {
+                if s.trim().is_empty() {
+                    continue;
+                }
+                v1_drift_total += 1;
+                if let Ok(v1_out) = execute_vrl_on_sample(&v1_compiled.program, s) {
+                    let uid = extract_u32(&v1_out, "class_uid").unwrap_or(0);
+                    if uid > 0 && !crate::verifier::has_truthy_parse_fallback(&v1_out) {
+                        v1_drift_parsed_ok += 1;
+                    }
+                }
+            }
         }
+        let v1_drift_parsed_ratio = if v1_drift_total == 0 {
+            1.0
+        } else {
+            v1_drift_parsed_ok as f64 / v1_drift_total as f64
+        };
         if v1_mapped_fields.is_empty() {
             if let Some(pir) = effective_prior_ir {
                 for branch in &pir.router.branches {
@@ -1701,34 +2064,101 @@ impl ForgeEngine {
         }
 
         let contract = self.active_contract();
+        let active_version = contract.version().to_string();
 
-        // Incremental Delta Drift Repair: when `effective_prior_ir` already has >= 4 rules and `drifted_samples`
-        // introduces newly unseen discriminator values (not matched by any existing v1 rule), synthesize
-        // ONLY the unseen delta sub-clusters (sharded if > shard_batch_size) and deterministically merge
-        // them onto `effective_prior_ir` leaving all existing v1 rules 100% untouched. Fall back to full-IR repair
-        // whenever drift alters/renames fields on existing v1 rules (e.g. Feed #40).
-        let mut artifact = if let Some(pir) = effective_prior_ir {
-            if let Some((disc_path, unseen_samples)) = try_prepare_delta_drift_samples(
-                pir,
-                &parsed.parser_vrl,
-                drifted_samples,
+        // NAN-6222: When a degraded (< 80% parsed) existing non-NativeOcsf parser (e.g.
+        // `ops_platform_audit_ocsf` with hardcoded `_disc_routes`) is receiving native OCSF
+        // payloads, replace the broken hardcoded route table deterministically with the
+        // native-OCSF pass-through normalizer (bypassing `merge_additive_ir` preservation of the
+        // broken hardcoded routes while still gating all golden samples on `class_uid > 0` and
+        // valid OCSF contract compliance).
+        //
+        // P2-5: Gate on BOTH the combined (golden + drifted) corpus AND all existing goldens
+        // being native OCSF so a mixed non-OCSF + native-OCSF feed NEVER discards its non-OCSF
+        // golden branches and instead runs normal split-path additive repair.
+        let goldens_are_native_ocsf = golden.is_empty()
+            || golden
+                .iter()
+                .all(|g| crate::native_ocsf::is_native_ocsf_sample_str(&g.raw));
+        let is_native_ocsf_drift = goldens_are_native_ocsf
+            && crate::native_ocsf::detect_native_ocsf_samples(&combined);
+        let native_ocsf_upgrade = is_native_ocsf_drift
+            && effective_prior_ir.is_none_or(|pir| {
+                !matches!(pir.framing.format, crate::types::DetectedFormat::NativeOcsf)
+            })
+            && v1_drift_parsed_ratio < 0.80;
+
+        let prior_all_base = effective_prior_ir.is_some_and(|pir| {
+            !pir.router.branches.is_empty() && pir.router.branches.iter().all(|b| b.class_uid == 0)
+        });
+        let base_upgrade_diags: Vec<Diagnostic> = if prior_all_base {
+            vec![Diagnostic {
+                gate: "gate5_coverage".to_string(),
+                code: "STRUCTURED_APP_MAPPED_TO_BASE".to_string(),
+                attribute_path: "class_uid".to_string(),
+                message: "Existing parser routes events to Base Event (class_uid=0); upgrade to a concrete non-zero OCSF class.".to_string(),
+                suggestion: Some(
+                    "Do not map structured application/worker/container events to class_uid 0 (Base Event); choose the closest concrete OCSF class such as 6002 Application Lifecycle, 6003 API Activity, or 4002 HTTP Activity."
+                        .to_string(),
+                ),
+            }]
+        } else {
+            Vec::new()
+        };
+
+        // Split-Path Incremental Additive Evolution (NAN-6206):
+        // When `effective_prior_ir` has >= 1 branch and an explicit `discriminator_path`, partition
+        // incoming `drifted_samples` into:
+        //   1. `unseen_shape_samples` (matching NO explicit branch or hitting router fallback) ->
+        //      synthesized in shards of `shard_batch_size` and merged additively into `prior_ir`.
+        //   2. `drifted_existing_by_branch[b_i]` (matching an existing branch `b_i` that failed
+        //      OCSF or gained novel vendor fields) -> each affected branch synthesized in isolation
+        //      (tiny prompt, zero exposure of unrelated branches) and merged via `merge_additive_ir`.
+        // Mixed batches execute both paths seamlessly; single-branch (`discriminator_path == None`)
+        // upgrades fall through to `forge_with_prior_ir` with the hard post-synthesis invariant.
+        let mut artifact = if native_ocsf_upgrade {
+            let combined_profile = crate::profiler::profile_samples(&combined);
+            self.forge_native_ocsf_passthrough(
+                &combined,
+                &combined_profile,
+                parsed.source_type.as_deref(),
+                &active_version,
                 contract,
-            ) {
-                self.forge_incremental_delta_drift(
+                None,
+                Some(&parsed.name),
+            )?
+        } else if let Some(pir) = effective_prior_ir {
+            if !prior_all_base {
+                if let Some(partition) = partition_drift_samples_against_prior_ir(
                     pir,
-                    &disc_path,
-                    &unseen_samples,
-                    &combined,
-                    parsed.source_type.as_deref(),
+                    &parsed.parser_vrl,
+                    &golden,
+                    drifted_samples,
                     contract,
-                )
-                .await?
+                ) {
+                    self.forge_split_path_drift(
+                        pir,
+                        &partition,
+                        &combined,
+                        parsed.source_type.as_deref(),
+                        contract,
+                    )
+                    .await?
+                } else {
+                    self.forge_with_prior_ir(
+                        &combined,
+                        parsed.source_type.as_deref(),
+                        effective_prior_ir,
+                        &base_upgrade_diags,
+                    )
+                    .await?
+                }
             } else {
                 self.forge_with_prior_ir(
                     &combined,
                     parsed.source_type.as_deref(),
                     effective_prior_ir,
-                    &[],
+                    &base_upgrade_diags,
                 )
                 .await?
             }
@@ -1740,15 +2170,17 @@ impl ForgeEngine {
         // Round 3 #5: v1 branches kept unchanged were verified with v1; only new or changed
         // branches need drift-sample coverage. A new branch no drift sample reaches is shadowed
         // by an earlier one (dead code from the synthesizer): drop it and re-verify.
-        if let Some(pir) = effective_prior_ir {
-            crate::verifier::exempt_inherited_branches(
-                &mut artifact.verification,
-                &artifact.ir,
-                pir,
-                contract,
-                &combined,
-            );
-            self.prune_dead_synthesized_branches(&mut artifact, pir, &combined, contract);
+        if !native_ocsf_upgrade {
+            if let Some(pir) = effective_prior_ir {
+                crate::verifier::exempt_inherited_branches(
+                    &mut artifact.verification,
+                    &artifact.ir,
+                    pir,
+                    contract,
+                    &combined,
+                );
+                self.prune_dead_synthesized_branches(&mut artifact, pir, &combined, contract);
+            }
         }
 
         // HARD REGRESSION GATE over every historical golden sample + v1 field-coverage retention
@@ -1765,7 +2197,10 @@ impl ForgeEngine {
             );
         }
 
-        match compile_vrl_safe(&artifact.parser_vrl) {
+        let mut golden_upgraded_from_base = 0usize;
+        let mut upgraded_golden_indices: BTreeSet<usize> = BTreeSet::new();
+        let mut upgraded_goldens: Vec<GoldenSample> = Vec::new();
+        match compile_vrl_shared(&artifact.parser_vrl) {
             Err(compile_err) => {
                 regression_errors.push(format!(
                     "repaired v2 VRL failed safe compilation during golden regression gate: {compile_err}"
@@ -1783,51 +2218,86 @@ impl ForgeEngine {
                         Ok(out) => {
                             collect_mapped_ocsf_leaf_paths(&out, "", &mut v2_mapped_fields);
                             let actual_uid = extract_u32(&out, "class_uid");
-                            let class_ok = actual_uid == Some(g.expect_class_uid);
-                            let actual_activity = extract_u32(&out, "activity_id");
-                            let activity_ok = match g.expect_activity_id {
-                                Some(expected_act) => actual_activity == Some(expected_act),
-                                None => true,
-                            };
                             let validation = contract.validate_event(&out);
                             let contract_ok = validation.valid && validation.errors.is_empty();
+                            let golden_is_native_ocsf = native_ocsf_upgrade
+                                && serde_json::from_str::<JsonValue>(g.raw.trim())
+                                    .ok()
+                                    .and_then(|v| v.as_object().cloned())
+                                    .is_some_and(|obj| {
+                                        crate::native_ocsf::is_native_ocsf_json_object(&obj)
+                                    });
+                            let upgraded_from_base = g.expect_class_uid == 0
+                                && actual_uid.is_some_and(|u| u > 0)
+                                && contract_ok;
+                            let actual_activity = extract_u32(&out, "activity_id");
+                            if upgraded_from_base {
+                                golden_upgraded_from_base += 1;
+                                upgraded_golden_indices.insert(idx);
+                                if let Some(new_uid) = actual_uid {
+                                    upgraded_goldens.push(GoldenSample {
+                                        raw: g.raw.clone(),
+                                        expect_class_uid: new_uid,
+                                        expect_activity_id: actual_activity,
+                                    });
+                                }
+                            }
+                            let class_ok = if golden_is_native_ocsf {
+                                actual_uid.is_some_and(|u| u > 0)
+                            } else if upgraded_from_base {
+                                true
+                            } else {
+                                actual_uid == Some(g.expect_class_uid)
+                            };
+                            let activity_ok = if golden_is_native_ocsf || upgraded_from_base {
+                                true
+                            } else {
+                                match g.expect_activity_id {
+                                    Some(expected_act) => actual_activity == Some(expected_act),
+                                    None => true,
+                                }
+                            };
 
                             // Critical field-value stability check (e.g. src_endpoint.ip,
                             // dst_endpoint.ip, actor.user.name, user.name must not swap or drop).
-                            let v2_critical = extract_critical_golden_values(&out);
                             let mut value_diffs = Vec::new();
-                            if let Some(v1_vals) = v1_critical_values.get(idx) {
-                                for (path, expected_val) in v1_vals {
-                                    match v2_critical.get(path) {
-                                        Some(actual_val)
-                                            if actual_val.eq_ignore_ascii_case(expected_val) => {}
-                                        actual => {
-                                            value_diffs.push(format!(
-                                                "critical field `{path}` drifted: v1={expected_val:?}, v2={actual:?}"
-                                            ));
+                            if !golden_is_native_ocsf && !upgraded_from_base {
+                                let v2_critical = extract_critical_golden_values(&out);
+                                if let Some(v1_vals) = v1_critical_values.get(idx) {
+                                    for (path, expected_val) in v1_vals {
+                                        match v2_critical.get(path) {
+                                            Some(actual_val)
+                                                if actual_val.eq_ignore_ascii_case(expected_val) =>
+                                            {
+                                            }
+                                            actual => {
+                                                value_diffs.push(format!(
+                                                    "critical field `{path}` drifted: v1={expected_val:?}, v2={actual:?}"
+                                                ));
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            // Wave 6C (B5): any other mapped leaf whose v1 value is evidence from
-                            // the raw golden line must keep that value in v2 (a path v2 drops is
-                            // judged by the field-coverage gate below). A value v1 computed (a
-                            // parsed time, an enum, a constant) may change: the repair can fix it.
-                            if let Some(v1_vals) = v1_leaf_values.get(idx) {
-                                let v2_vals = collect_mapped_ocsf_leaf_values(&out);
-                                let raw_lc = g.raw.to_ascii_lowercase();
-                                for (path, before) in v1_vals {
-                                    if CRITICAL_GOLDEN_STABILITY_PATHS.contains(&path.as_str()) {
-                                        continue; // already compared above
-                                    }
-                                    if !golden_values_have_raw_evidence(&raw_lc, before) {
-                                        continue;
-                                    }
-                                    if let Some(after) = v2_vals.get(path) {
-                                        if before != after {
-                                            value_diffs.push(format!(
-                                                "field `{path}` changed: v1={before:?}, v2={after:?}"
-                                            ));
+                                // Wave 6C (B5): any other mapped leaf whose v1 value is evidence from
+                                // the raw golden line must keep that value in v2 (a path v2 drops is
+                                // judged by the field-coverage gate below). A value v1 computed (a
+                                // parsed time, an enum, a constant) may change: the repair can fix it.
+                                if let Some(v1_vals) = v1_leaf_values.get(idx) {
+                                    let v2_vals = collect_mapped_ocsf_leaf_values(&out);
+                                    let raw_lc = g.raw.to_ascii_lowercase();
+                                    for (path, before) in v1_vals {
+                                        if CRITICAL_GOLDEN_STABILITY_PATHS.contains(&path.as_str()) {
+                                            continue; // already compared above
+                                        }
+                                        if !golden_values_have_raw_evidence(&raw_lc, before) {
+                                            continue;
+                                        }
+                                        if let Some(after) = v2_vals.get(path) {
+                                            if before != after {
+                                                value_diffs.push(format!(
+                                                    "field `{path}` changed: v1={before:?}, v2={after:?}"
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -1899,8 +2369,14 @@ impl ForgeEngine {
                 .saturating_sub(dropped_v1_fields.len());
             retained as f64 / v1_mapped_fields.len() as f64
         };
+        let all_goldens_upgraded_from_base =
+            golden_total > 0 && golden_upgraded_from_base == golden_total;
+        let skip_v1_retention_gate = native_ocsf_upgrade || all_goldens_upgraded_from_base;
         let drop_ratio = 1.0 - v1_field_retention_ratio;
-        if !v1_mapped_fields.is_empty() && drop_ratio > MAX_V1_FIELD_DROP_RATIO + 1e-9 {
+        if !skip_v1_retention_gate
+            && !v1_mapped_fields.is_empty()
+            && drop_ratio > MAX_V1_FIELD_DROP_RATIO + 1e-9
+        {
             let preview: Vec<&str> = dropped_v1_fields
                 .iter()
                 .take(12)
@@ -1920,19 +2396,47 @@ impl ForgeEngine {
         }
 
         // Preserve historical golden samples alongside newly stratified drifted golden samples,
-        // sanitizing and re-validating every retained golden so legacy raw PII never persists.
-        merge_golden_samples(&mut artifact.ir.golden_samples, &golden);
-        artifact.ir.golden_samples = crate::vrl_compiler::sanitize_and_revalidate_golden_samples(
-            &artifact.ir.golden_samples,
-            Some(&artifact.ir),
+        // sanitizing, re-validating, and bounding to MAX_EMBEDDED_GOLDEN_CAP (256) / 256 KiB
+        // via branch-stratified selection (Fable R1 P1-2).
+        let mut existing_goldens = std::mem::take(&mut artifact.ir.golden_samples);
+        if !upgraded_goldens.is_empty() {
+            // Ensure every prior `expect_class_uid == 0` golden that cleanly upgraded to a
+            // concrete OCSF class (`class_uid > 0`) is preserved with its verified new class &
+            // activity expectation, even when stratified clustering picked a sibling sample first.
+            let mut seen_existing: BTreeSet<String> =
+                existing_goldens.iter().map(|g| g.raw.clone()).collect();
+            for ug in upgraded_goldens {
+                if seen_existing.insert(ug.raw.clone()) {
+                    existing_goldens.push(ug);
+                }
+            }
+        }
+        let retained_prior_goldens: Vec<GoldenSample> =
+            if native_ocsf_upgrade || all_goldens_upgraded_from_base {
+                Vec::new()
+            } else {
+                golden
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !upgraded_golden_indices.contains(idx))
+                    .map(|(_, g)| g.clone())
+                    .collect()
+            };
+        artifact.ir.golden_samples = finalize_bounded_golden_samples(
+            &artifact.ir,
             &artifact.parser_vrl,
             contract,
+            &retained_prior_goldens,
+            existing_goldens,
         );
         if let Ok(rendered) =
             crate::vrl_compiler::render_parser_yaml(&artifact.ir, &artifact.parser_vrl)
         {
             artifact.parser_yaml = rendered;
         }
+
+        let evolution_summary = compute_additive_evolution_summary(effective_prior_ir, &artifact.ir);
+        artifact.additive_summary = Some(evolution_summary.clone());
 
         let promotion_allowed = golden_passed == golden_total
             && artifact.verification.passed
@@ -1946,88 +2450,669 @@ impl ForgeEngine {
             regression_errors,
             v1_field_retention_ratio,
             dropped_v1_fields,
+            branches_before: evolution_summary.branches_before,
+            branches_after: evolution_summary.branches_after,
+            branches_added: evolution_summary.branches_added,
+            branches_updated: evolution_summary.branches_updated,
+            fields_added: evolution_summary.fields_added,
         })
     }
 
     /// Synthesize ONLY the newly unseen discriminator sub-clusters (sharded if `> shard_batch_size`)
-    /// and deterministically merge the delta rules onto `prior_ir` leaving v1 rules untouched.
-    async fn forge_incremental_delta_drift(
+    /// into a standalone delta IR anchored to its owned discriminator values.
+    async fn synthesize_unseen_delta_ir(
         &self,
         prior_ir: &OcsfParserIr,
         disc_path: &[String],
         unseen_samples: &[String],
-        combined_samples: &[String],
         source_hint: Option<&str>,
         contract: &OcsfContract,
-    ) -> Result<ForgeArtifact> {
+    ) -> Result<(OcsfParserIr, usize, usize, String, TokenUsage)> {
         let active_version = contract.version().to_string();
         let delta_profile = build_discriminator_partitioned_profile(
             unseen_samples,
             disc_path,
+            prior_ir.router.discriminator_normalize.as_ref(),
             Some(&prior_ir.framing.format),
         );
         let batch_size = self.config.shard_batch_size.max(1);
 
-        let (delta_ir, shards_synthesized, rounds_used, backend_used, total_usage) =
-            if delta_profile.sub_clusters.len() > batch_size {
-                let (ir, plans, _shard_irs, rounds, backend_label, usage) = self
-                    .synthesize_sharded_ir_only(
-                        &delta_profile,
-                        unseen_samples,
-                        source_hint,
-                        &active_version,
-                    )
-                    .await?;
-                (ir, plans.len(), rounds, backend_label, usage)
-            } else {
-                let grounding_cards = collect_top_grounding_cards(&delta_profile, contract);
-                let (winner_opt, last_err, rounds, backend_label, usage) = self
-                    .run_scope_with_escalation(
-                        &delta_profile,
-                        &delta_profile,
-                        &grounding_cards,
-                        unseen_samples,
-                        &[],
-                        source_hint,
-                        &active_version,
-                        contract,
-                        None,
-                        &[],
-                    )
-                    .await;
-                let mut ir = match winner_opt {
-                    Some(c) => c.ir,
-                    None => {
-                        return Err(last_err.unwrap_or_else(|| {
-                            anyhow!("delta drift synthesis failed across all CEGIS rounds")
-                        }));
-                    }
-                };
-                let delta_vals: Vec<String> = delta_profile
-                    .sub_clusters
-                    .iter()
-                    .filter_map(|c| c.discriminator_value.clone())
-                    .collect();
-                anchor_shard_ir_to_discriminator_values(&mut ir, disc_path, &delta_vals);
-                (ir, 1usize, rounds, backend_label, usage)
+        if delta_profile.sub_clusters.len() > batch_size {
+            let (ir, plans, _shard_irs, rounds, backend_label, usage) = self
+                .synthesize_sharded_ir_only(
+                    &delta_profile,
+                    unseen_samples,
+                    source_hint,
+                    &active_version,
+                )
+                .await?;
+            Ok((ir, plans.len(), rounds, backend_label, usage))
+        } else {
+            let grounding_cards = collect_top_grounding_cards(&delta_profile, contract);
+            let (winner_opt, last_err, rounds, backend_label, usage) = self
+                .run_scope_with_escalation(
+                    &delta_profile,
+                    &delta_profile,
+                    &grounding_cards,
+                    unseen_samples,
+                    &[],
+                    source_hint,
+                    &active_version,
+                    contract,
+                    None,
+                    &[],
+                )
+                .await;
+            let mut ir = match winner_opt {
+                Some(c) => c.ir,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        anyhow!("delta drift synthesis failed across all CEGIS rounds")
+                    }));
+                }
             };
+            let delta_vals: Vec<String> = delta_profile
+                .sub_clusters
+                .iter()
+                .filter_map(|c| c.discriminator_value.clone())
+                .collect();
+            anchor_shard_ir_to_discriminator_values(
+                &mut ir,
+                disc_path,
+                prior_ir.router.discriminator_normalize.as_ref(),
+                &delta_vals,
+            );
+            Ok((ir, 1usize, rounds, backend_label, usage))
+        }
+    }
 
-        let mut merged_ir = merge_delta_rules_into_prior_ir(prior_ir, &delta_ir)?;
-        merged_ir.ocsf_version = active_version.clone();
+    /// Synthesize ONLY a single affected existing branch `b_idx` in isolation (passing ONLY `b_i`
+    /// + `b_i`'s prior goldens + `branch_drift_samples`) so unrelated branches are never exposed
+    /// or risked, then anchor its routing and augment newly added vendor fields cleanly.
+    #[allow(clippy::too_many_arguments)]
+    async fn synthesize_single_existing_branch_evolution(
+        &self,
+        working_ir: &OcsfParserIr,
+        b_idx: usize,
+        disc_path: &[String],
+        prior_branch_goldens: &[String],
+        branch_drift_samples: &[String],
+        source_hint: Option<&str>,
+        contract: &OcsfContract,
+    ) -> Result<(OcsfParserIr, bool, usize, String, TokenUsage)> {
+        let active_version = contract.version().to_string();
+        let target_branch = working_ir.router.branches[b_idx].clone();
 
-        let parser_vrl = self.compile_ir(&merged_ir, contract)?;
+        // Focused single-branch prior IR (tiny prompt, zero exposure of unrelated branches).
+        let mut mini_prior_ir = working_ir.clone();
+        mini_prior_ir.router.branches = vec![target_branch.clone()];
+        let golden_set: BTreeSet<&str> = prior_branch_goldens.iter().map(String::as_str).collect();
+        mini_prior_ir
+            .golden_samples
+            .retain(|g| golden_set.contains(g.raw.as_str()));
+
+        let mut branch_combined = Vec::with_capacity(prior_branch_goldens.len() + branch_drift_samples.len());
+        let mut seen = BTreeSet::new();
+        for g in prior_branch_goldens {
+            if seen.insert(g.clone()) {
+                branch_combined.push(g.clone());
+            }
+        }
+        for s in branch_drift_samples {
+            if !s.trim().is_empty() && seen.insert(s.clone()) {
+                branch_combined.push(s.clone());
+            }
+        }
+
+        // Profile ONLY `branch_drift_samples` for synthesis so newly added vendor fields have 0%
+        // null rate, while verifying over `branch_combined` (prior goldens ∪ drift samples).
+        let synth_profile = build_discriminator_partitioned_profile(
+            branch_drift_samples,
+            disc_path,
+            working_ir.router.discriminator_normalize.as_ref(),
+            Some(&working_ir.framing.format),
+        );
+        let verify_profile = build_discriminator_partitioned_profile(
+            &branch_combined,
+            disc_path,
+            working_ir.router.discriminator_normalize.as_ref(),
+            Some(&working_ir.framing.format),
+        );
+
+        let mut grounding_cards = Vec::new();
+        if target_branch.class_uid != 0 {
+            let class_fields = collect_feed_fields_for_class(&synth_profile, target_branch.class_uid);
+            let card = if class_fields.is_empty() {
+                contract.grounding_card(target_branch.class_uid)
+            } else {
+                contract.grounding_card_for_profile(target_branch.class_uid, &class_fields)
+            };
+            if let Some(c) = card {
+                grounding_cards.push(c);
+            }
+        }
+        for card in collect_top_grounding_cards(&synth_profile, contract) {
+            if !grounding_cards.iter().any(|c| c.class_uid == card.class_uid) {
+                grounding_cards.push(card);
+            }
+        }
+
+        let branch_initial_diags: Vec<Diagnostic> = if target_branch.class_uid == 0 {
+            vec![Diagnostic {
+                gate: "gate5_coverage".to_string(),
+                code: "STRUCTURED_APP_MAPPED_TO_BASE".to_string(),
+                attribute_path: "class_uid".to_string(),
+                message: format!(
+                    "Existing branch {:?} routes structured events to Base Event (class_uid=0); upgrade this branch to a concrete non-zero OCSF class.",
+                    target_branch.name
+                ),
+                suggestion: Some(
+                    "Do not map structured application/worker/container/agent events to class_uid 0 (Base Event); choose the closest concrete OCSF class such as 6002 Application Lifecycle, 6003 API Activity, or 4002 HTTP Activity."
+                        .to_string(),
+                ),
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let (winner_opt, _last_err, rounds, backend_label, usage) = self
+            .run_scope_with_escalation(
+                &synth_profile,
+                &verify_profile,
+                &grounding_cards,
+                &branch_combined,
+                &[],
+                source_hint,
+                &active_version,
+                contract,
+                Some(&mini_prior_ir),
+                &branch_initial_diags,
+            )
+            .await;
+
+        let (mut branch_ir, mut branch_passed, attempt_branches_orig) = match winner_opt {
+            Some(attempt) => {
+                let orig_branches = attempt.ir.router.branches.clone();
+                let passed = attempt.verification.passed;
+                (attempt.ir, passed, Some(orig_branches))
+            }
+            None => (mini_prior_ir.clone(), false, None),
+        };
+
+        // Ensure the evolved branch IR remains strictly scoped to `target_branch` so a single-branch
+        // evolution can never inject stray branches or mutate another branch's routing.
+        // When `target_branch.class_uid == 0` (NAN-6226), prefer an upgraded concrete non-zero
+        // OCSF branch (`class_uid > 0`) instead of discarding the upgrade back to class 0!
+        branch_ir.router.discriminator_path = working_ir.router.discriminator_path.clone();
+        branch_ir.router.discriminator_normalize = working_ir.router.discriminator_normalize.clone();
+        let matched_branch = if target_branch.class_uid == 0 {
+            branch_ir
+                .router
+                .branches
+                .iter()
+                .find(|b| b.class_uid > 0 && b.name == target_branch.name)
+                .or_else(|| branch_ir.router.branches.iter().find(|b| b.class_uid > 0))
+                .or_else(|| {
+                    branch_ir
+                        .router
+                        .branches
+                        .iter()
+                        .find(|b| b.class_uid == 0 && b.name == target_branch.name)
+                })
+                .or_else(|| branch_ir.router.branches.first())
+                .cloned()
+        } else {
+            branch_ir
+                .router
+                .branches
+                .iter()
+                .find(|b| b.class_uid == target_branch.class_uid && b.name == target_branch.name)
+                .or_else(|| {
+                    branch_ir
+                        .router
+                        .branches
+                        .iter()
+                        .find(|b| b.class_uid == target_branch.class_uid)
+                })
+                .cloned()
+        };
+        let mut scoped_changed = false;
+        if let Some(matched) = matched_branch {
+            let mut scoped = matched;
+            scoped.name = target_branch.name.clone();
+            scoped.match_values = target_branch.match_values.clone();
+            scoped.match_conditions = target_branch.match_conditions.clone();
+            branch_ir.router.branches = vec![scoped];
+            scoped_changed = attempt_branches_orig.as_ref() != Some(&branch_ir.router.branches);
+        } else {
+            branch_ir = mini_prior_ir.clone();
+            branch_passed = false;
+        }
+
+        // NAN-6230 Fable R1 P1-2: If scoping rewrote branches/routing after the winning attempt,
+        // re-verify the exact scoped `branch_ir` over `branch_combined` so `branch_passed` is
+        // true iff the returned scoped `branch_ir` actually passes 5-Gate verification.
+        if branch_passed && scoped_changed {
+            branch_passed = self
+                .compile_ir(&branch_ir, contract)
+                .ok()
+                .map(|vrl| {
+                    let (mut verif, _) = verify_parser_with_contract_and_outputs(
+                        &verify_profile,
+                        &branch_ir,
+                        &vrl,
+                        &branch_combined,
+                        self.config.min_entity_coverage,
+                        contract,
+                    );
+                    crate::verifier::exempt_inherited_branches(
+                        &mut verif,
+                        &branch_ir,
+                        &mini_prior_ir,
+                        contract,
+                        &branch_combined,
+                    );
+                    verif.passed
+                })
+                .unwrap_or(false);
+        }
+
+        // Layer-2 contract auto-binding pass on `synth_profile`: catches newly added vendor fields
+        // on existing branches even when the synthesizer didn't emit a manual binding for them,
+        // accepting the augmentation ONLY when all 5 Gates pass on `branch_combined`.
+        let mut aug_ir = branch_ir.clone();
+        let aug_added = crate::contract_binder::augment_ir_with_contract_binder(
+            &mut aug_ir,
+            &synth_profile,
+            contract,
+        );
+        if aug_added > 0 {
+            for b in &mut aug_ir.router.branches {
+                crate::ir::rewrite_single_scalar_constant_arrays_branch(b);
+            }
+            crate::ir_normalize::normalize_ir_with_profile(
+                &mut aug_ir,
+                contract,
+                source_hint,
+                &verify_profile,
+            );
+            if let Ok(aug_merged) = merge_additive_ir(&mini_prior_ir, &aug_ir) {
+                if let Ok(aug_vrl) = self.compile_ir(&aug_merged, contract) {
+                    let (mut aug_verif, _) = verify_parser_with_contract_and_outputs(
+                        &verify_profile,
+                        &aug_merged,
+                        &aug_vrl,
+                        &branch_combined,
+                        self.config.min_entity_coverage,
+                        contract,
+                    );
+                    crate::verifier::exempt_inherited_branches(
+                        &mut aug_verif,
+                        &aug_merged,
+                        &mini_prior_ir,
+                        contract,
+                        &branch_combined,
+                    );
+                    if aug_verif.passed {
+                        branch_ir = aug_merged;
+                        branch_passed = true;
+                    }
+                }
+            }
+        }
+
+        Ok((branch_ir, branch_passed, rounds, backend_label, usage))
+    }
+
+    /// Execute Split-Path Incremental Additive Evolution over partitioned `unseen_shape_samples`
+    /// and/or `drifted_existing_by_branch`, merging deterministically onto `prior_ir` via
+    /// [`merge_additive_ir`] and verifying the unified parser over `combined_samples`.
+    async fn forge_split_path_drift(
+        &self,
+        prior_ir: &OcsfParserIr,
+        partition: &SplitDriftPartition,
+        combined_samples: &[String],
+        source_hint: Option<&str>,
+        contract: &OcsfContract,
+    ) -> Result<ForgeArtifact> {
+        self.forge_split_path_drift_with_branch_cap(
+            prior_ir,
+            partition,
+            combined_samples,
+            source_hint,
+            contract,
+            crate::ir::MAX_FORGE_IR_BRANCHES,
+        )
+        .await
+    }
+
+    async fn forge_split_path_drift_with_branch_cap(
+        &self,
+        prior_ir: &OcsfParserIr,
+        partition: &SplitDriftPartition,
+        combined_samples: &[String],
+        source_hint: Option<&str>,
+        contract: &OcsfContract,
+        max_ir_branches: usize,
+    ) -> Result<ForgeArtifact> {
+        let active_version = contract.version().to_string();
+        let mut working_ir = prior_ir.clone();
+        let mut total_shards = 0usize;
+        let mut max_rounds = 0usize;
+        let mut total_usage = TokenUsage::default();
+        let mut backend_labels: BTreeSet<String> = BTreeSet::new();
+
+        // Path B first: Drifted existing branches -> isolated per-branch synthesis + additive merge.
+        // Running Path B before Path A (and resolving by branch name) keeps branch indices stable
+        // even if `prior_ir` contains non-trailing default branches that Path A reorders.
+        for (&b_idx, branch_drift_samples) in &partition.drifted_existing_by_branch {
+            if branch_drift_samples.is_empty() {
+                continue;
+            }
+            let Some(orig_branch) = prior_ir.router.branches.get(b_idx) else {
+                continue;
+            };
+            let Some(current_idx) = working_ir
+                .router
+                .branches
+                .iter()
+                .position(|b| b.name == orig_branch.name && b.class_uid == orig_branch.class_uid)
+                .or_else(|| (b_idx < working_ir.router.branches.len()).then_some(b_idx))
+            else {
+                continue;
+            };
+            let prior_goldens = partition
+                .prior_goldens_by_branch
+                .get(&b_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            // NAN-6230: When a shared pure-exact Base Event (`class_uid == 0`) branch covers
+            // multiple discriminator values (e.g. `[postgres.log, stdout]`), split out each
+            // drifted discriminator value into its own isolated branch evolution so upgrading
+            // `stdout` -> `6002` NEVER breaks or mutates untouched sibling `postgres.log` goldens!
+            // Capacity (`max_ir_branches`) is checked per-value after resolving `remnant_idx` so
+            // replacing the final remnant value at net +0 branches succeeds even at the branch cap.
+            let disc_norm_cloned = working_ir.router.discriminator_normalize.clone();
+            let orig_exact_vals = crate::ir::branch_exact_discriminator_values_normalized(
+                orig_branch,
+                disc_norm_cloned.as_ref(),
+            );
+            let orig_exact_set: BTreeSet<String> = orig_exact_vals.iter().cloned().collect();
+            let can_split_shared_base = orig_branch.class_uid == 0
+                && crate::ir::is_pure_exact_discriminator_branch(orig_branch)
+                && orig_exact_set.len() > 1;
+
+            if can_split_shared_base {
+                let parsed_drift_objs = crate::profiler::extract_parsed_objects_for_samples(
+                    branch_drift_samples,
+                    Some(&working_ir.framing.format),
+                );
+                let (_, unwrapped_drift) = crate::profiler::unwrap_envelopes(branch_drift_samples);
+                let mut drifted_by_val: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (i, (raw, unw)) in branch_drift_samples
+                    .iter()
+                    .zip(unwrapped_drift.iter())
+                    .enumerate()
+                {
+                    let disc_val = parsed_drift_objs
+                        .get(&i)
+                        .and_then(|obj| extract_obj_discriminator_value(obj, &partition.disc_path))
+                        .or_else(|| extract_sample_discriminator_value(unw, &partition.disc_path))
+                        .map(|raw_v| match disc_norm_cloned.as_ref() {
+                            Some(n) => n.apply(&raw_v),
+                            None => raw_v,
+                        });
+                    if let Some(val) = disc_val.filter(|v| orig_exact_set.contains(v)) {
+                        drifted_by_val.entry(val).or_default().push(raw.clone());
+                    }
+                }
+
+                if !drifted_by_val.is_empty() {
+                    let parsed_gold_objs = crate::profiler::extract_parsed_objects_for_samples(
+                        prior_goldens,
+                        Some(&working_ir.framing.format),
+                    );
+                    let (_, unwrapped_gold) = crate::profiler::unwrap_envelopes(prior_goldens);
+                    let mut goldens_by_val: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for (i, (raw, unw)) in
+                        prior_goldens.iter().zip(unwrapped_gold.iter()).enumerate()
+                    {
+                        let disc_val = parsed_gold_objs
+                            .get(&i)
+                            .and_then(|obj| {
+                                extract_obj_discriminator_value(obj, &partition.disc_path)
+                            })
+                            .or_else(|| {
+                                extract_sample_discriminator_value(unw, &partition.disc_path)
+                            })
+                            .map(|raw_v| match disc_norm_cloned.as_ref() {
+                                Some(n) => n.apply(&raw_v),
+                                None => raw_v,
+                            });
+                        if let Some(val) = disc_val {
+                            goldens_by_val.entry(val).or_default().push(raw.clone());
+                        }
+                    }
+
+                    let mut handled_split = false;
+                    for (val, val_drift_samples) in drifted_by_val {
+                        let Some(remnant_idx) = working_ir.router.branches.iter().position(|b| {
+                            b.name == orig_branch.name
+                                && b.class_uid == 0
+                                && crate::ir::branch_exact_discriminator_values_normalized(
+                                    b,
+                                    disc_norm_cloned.as_ref(),
+                                )
+                                .iter()
+                                .any(|v| v == &val)
+                        }) else {
+                            continue;
+                        };
+                        let remnant_exact_count =
+                            crate::ir::branch_exact_discriminator_values_normalized(
+                                &working_ir.router.branches[remnant_idx],
+                                disc_norm_cloned.as_ref(),
+                            )
+                            .into_iter()
+                            .collect::<BTreeSet<_>>()
+                            .len();
+                        if remnant_exact_count > 1
+                            && working_ir.router.branches.len() >= max_ir_branches
+                        {
+                            tracing::warn!(
+                                branch = %orig_branch.name,
+                                discriminator_value = %val,
+                                remnant_exact_count,
+                                branch_count = working_ir.router.branches.len(),
+                                max_branches = max_ir_branches,
+                                "skipping shared-base drift split: IR reached branch cap while remnant still holds multiple values"
+                            );
+                            continue;
+                        }
+                        let mut used_names: BTreeSet<String> = working_ir
+                            .router
+                            .branches
+                            .iter()
+                            .map(|b| b.name.clone())
+                            .collect();
+                        let slug_tail: String = val
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&val)
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                            .take(32)
+                            .collect();
+                        let slug_clean = slug_tail.trim_matches('_');
+                        let slug_part = if slug_clean.is_empty() { "split" } else { slug_clean };
+                        let mut split_name = format!("{}_{}", orig_branch.name, slug_part);
+                        crate::ir::ensure_unique_branch_name(
+                            &mut split_name,
+                            &mut used_names,
+                            working_ir.router.branches.len(),
+                        );
+
+                        let mut scoped_base = orig_branch.clone();
+                        scoped_base.name = split_name;
+                        scoped_base.match_values = vec![val.clone()];
+                        scoped_base.match_conditions.clear();
+                        let mut split_working_ir = working_ir.clone();
+                        split_working_ir.router.branches[remnant_idx] = scoped_base;
+
+                        let val_goldens = goldens_by_val
+                            .get(&val)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let (branch_ir, branch_passed, b_rounds, b_backend, b_usage) = self
+                            .synthesize_single_existing_branch_evolution(
+                                &split_working_ir,
+                                remnant_idx,
+                                &partition.disc_path,
+                                val_goldens,
+                                &val_drift_samples,
+                                source_hint,
+                                contract,
+                            )
+                            .await?;
+                        total_shards = total_shards.saturating_add(1);
+                        max_rounds = max_rounds.max(b_rounds);
+                        total_usage.add_assign(&b_usage);
+                        if !b_backend.is_empty() {
+                            backend_labels.insert(b_backend);
+                        }
+                        handled_split = true;
+
+                        // NAN-6230 Fable R1 P1-2: Require `branch_passed` AND commit transactionally
+                        // on a cloned `candidate_working` only when `merge_additive_ir_with_summary`
+                        // actually adds or updates a branch so a failing split attempt leaves `val`
+                        // intact on its `class_uid == 0` remnant.
+                        let improved = branch_passed
+                            && branch_ir.router.branches.first().is_some_and(|b| {
+                                b.class_uid > 0 || b.bindings != orig_branch.bindings
+                            });
+                        if improved {
+                            let mut candidate_working = working_ir.clone();
+                            let claimed_val = BTreeSet::from([val.clone()]);
+                            let keep_remnant = crate::ir::strip_claimed_discriminator_values(
+                                &mut candidate_working.router.branches[remnant_idx],
+                                &claimed_val,
+                                disc_norm_cloned.as_ref(),
+                            );
+                            if !keep_remnant {
+                                candidate_working.router.branches.remove(remnant_idx);
+                            } else {
+                                crate::ir::normalize_branch_match_literals(
+                                    &mut candidate_working.router.branches[remnant_idx],
+                                    disc_norm_cloned.as_ref(),
+                                );
+                            }
+                            if candidate_working.router.branches.is_empty() {
+                                if !branch_ir.router.branches.is_empty() {
+                                    candidate_working.router.branches = branch_ir.router.branches;
+                                    working_ir = candidate_working;
+                                }
+                            } else {
+                                match crate::ir::merge_additive_ir_with_summary(
+                                    &candidate_working,
+                                    &branch_ir,
+                                ) {
+                                    Ok((merged, summary))
+                                        if summary.branches_added > 0
+                                            || summary.branches_updated > 0 =>
+                                    {
+                                        working_ir = merged;
+                                    }
+                                    Ok((_, summary)) => {
+                                        tracing::warn!(
+                                            branch = %orig_branch.name,
+                                            discriminator_value = %val,
+                                            branches_added = summary.branches_added,
+                                            branches_updated = summary.branches_updated,
+                                            "discarding shared-base split candidate with no branch change; keeping value on remnant"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            branch = %orig_branch.name,
+                                            discriminator_value = %val,
+                                            error = %err,
+                                            "discarding shared-base split candidate after merge failure; keeping value on remnant"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if handled_split {
+                        continue;
+                    }
+                }
+            }
+
+            let (branch_ir, _branch_passed, b_rounds, b_backend, b_usage) = self
+                .synthesize_single_existing_branch_evolution(
+                    &working_ir,
+                    current_idx,
+                    &partition.disc_path,
+                    prior_goldens,
+                    branch_drift_samples,
+                    source_hint,
+                    contract,
+                )
+                .await?;
+            working_ir = merge_additive_ir(&working_ir, &branch_ir)?;
+            total_shards = total_shards.saturating_add(1);
+            max_rounds = max_rounds.max(b_rounds);
+            total_usage.add_assign(&b_usage);
+            if !b_backend.is_empty() {
+                backend_labels.insert(b_backend);
+            }
+        }
+
+        // Path A second: Unseen discriminator shapes -> auto-sharded delta synthesis + additive merge.
+        if !partition.unseen_shape_samples.is_empty() {
+            let (delta_ir, delta_shards, delta_rounds, delta_backend, delta_usage) = self
+                .synthesize_unseen_delta_ir(
+                    &working_ir,
+                    &partition.disc_path,
+                    &partition.unseen_shape_samples,
+                    source_hint,
+                    contract,
+                )
+                .await?;
+            working_ir = merge_delta_rules_into_prior_ir(&working_ir, &delta_ir)?;
+            total_shards = total_shards.saturating_add(delta_shards);
+            max_rounds = max_rounds.max(delta_rounds);
+            total_usage.add_assign(&delta_usage);
+            if !delta_backend.is_empty() {
+                backend_labels.insert(delta_backend);
+            }
+        }
+
+        working_ir.ocsf_version = active_version.clone();
+        let parser_vrl = self.compile_ir(&working_ir, contract)?;
         let combined_profile = build_discriminator_partitioned_profile(
             combined_samples,
-            disc_path,
+            &partition.disc_path,
+            working_ir.router.discriminator_normalize.as_ref(),
             Some(&prior_ir.framing.format),
         );
-        let (verification, sample_outputs) = verify_parser_with_contract_and_outputs(
+        let (mut verification, sample_outputs) = verify_parser_with_contract_and_outputs(
             &combined_profile,
-            &merged_ir,
+            &working_ir,
             &parser_vrl,
             combined_samples,
             self.config.min_entity_coverage,
             contract,
+        );
+        crate::verifier::exempt_inherited_branches(
+            &mut verification,
+            &working_ir,
+            prior_ir,
+            contract,
+            combined_samples,
         );
 
         let stratified = if sample_outputs.len() == combined_samples.len() {
@@ -2035,7 +3120,7 @@ impl ForgeEngine {
                 &combined_profile,
                 combined_samples,
                 &sample_outputs,
-                &merged_ir,
+                &working_ir,
                 &parser_vrl,
                 contract,
             )
@@ -2043,32 +3128,78 @@ impl ForgeEngine {
             extract_stratified_golden_samples(
                 &combined_profile,
                 combined_samples,
-                &merged_ir,
+                &working_ir,
                 &parser_vrl,
                 contract,
             )
         };
-        merged_ir.golden_samples = stratified;
+        // P2-3 (`NAN-6226`): Drop stale prior goldens whose `expect_class_uid == 0` now parses
+        // to a concrete non-zero OCSF class (`class_uid > 0`) under the upgraded `working_ir`,
+        // so `stratified`'s upgraded `expect_class_uid > 0` golden wins deduplication instead of
+        // being discarded in favor of a stale `class_uid == 0` prior golden!
+        let compiled_working = compile_vrl_shared(&parser_vrl).ok();
+        let retained_prior_goldens: Vec<GoldenSample> = prior_ir
+            .golden_samples
+            .iter()
+            .filter(|g| {
+                if g.expect_class_uid != 0 {
+                    return true;
+                }
+                let upgraded_to_concrete = compiled_working.as_ref().is_some_and(|c| {
+                    execute_vrl_on_sample(&c.program, &g.raw)
+                        .ok()
+                        .is_some_and(|out| {
+                            let uid_ok = extract_u32(&out, "class_uid").is_some_and(|uid| uid > 0);
+                            if !uid_ok {
+                                return false;
+                            }
+                            let val = contract.validate_event(&out);
+                            val.valid && val.errors.is_empty()
+                        })
+                });
+                !upgraded_to_concrete
+            })
+            .cloned()
+            .collect();
+        working_ir.golden_samples = finalize_bounded_golden_samples(
+            &working_ir,
+            &parser_vrl,
+            contract,
+            &retained_prior_goldens,
+            stratified,
+        );
 
         let distinct_ocsf_paths_mapped =
-            count_distinct_ocsf_paths_mapped(&merged_ir, &sample_outputs);
-        normalize_forged_identity(&mut merged_ir, None);
-        let parser_yaml = crate::vrl_compiler::render_parser_yaml(&merged_ir, &parser_vrl)?;
+            count_distinct_ocsf_paths_mapped(&working_ir, &sample_outputs);
+        normalize_forged_identity(&mut working_ir, None);
+        let parser_yaml = crate::vrl_compiler::render_parser_yaml(&working_ir, &parser_vrl)?;
+        let backend_used = if backend_labels.len() == 1 {
+            backend_labels
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.backend.name().to_string())
+        } else if backend_labels.is_empty() {
+            self.backend.name().to_string()
+        } else {
+            backend_labels.into_iter().collect::<Vec<_>>().join("+")
+        };
+        let additive_summary = Some(compute_additive_evolution_summary(Some(prior_ir), &working_ir));
 
         Ok(ForgeArtifact {
-            parser_name: merged_ir.parser_name.clone(),
-            source_type: merged_ir.source_type.clone(),
+            parser_name: working_ir.parser_name.clone(),
+            source_type: working_ir.source_type.clone(),
             ocsf_version: active_version,
-            ir: merged_ir,
+            ir: working_ir,
             parser_vrl,
             parser_yaml,
             verification,
-            rounds_used,
+            rounds_used: max_rounds.max(1),
             backend_used,
             profile: combined_profile,
             token_usage: total_usage,
-            shards_synthesized,
+            shards_synthesized: total_shards.max(1),
             distinct_ocsf_paths_mapped,
+            additive_summary,
         })
     }
 }
@@ -2232,6 +3363,7 @@ fn partition_profile_into_shards(
             format: profile.format.clone(),
             total_samples: shard_samples.len(),
             discriminator_path: profile.discriminator_path.clone(),
+            discriminator_normalize: profile.discriminator_normalize.clone(),
             discriminator_mutual_info: profile.discriminator_mutual_info,
             sub_clusters: shard_clusters,
             unwrapped_samples: shard_unwrapped,
@@ -2342,12 +3474,14 @@ fn identify_failing_shards(
 fn anchor_shard_ir_to_discriminator_values(
     ir: &mut OcsfParserIr,
     disc_path: &[String],
+    disc_norm: Option<&crate::ir::DiscriminatorNormalize>,
     shard_disc_vals: &[String],
 ) {
     if disc_path.is_empty() || shard_disc_vals.is_empty() {
         return;
     }
     ir.router.discriminator_path = Some(disc_path.to_vec());
+    ir.router.discriminator_normalize = disc_norm.cloned();
 
     let has_other_bucket = shard_disc_vals.iter().any(|v| v == "__other__");
     let owned: BTreeSet<&str> = shard_disc_vals
@@ -2369,8 +3503,10 @@ fn anchor_shard_ir_to_discriminator_values(
 
         let mut matched_owned: BTreeSet<String> = BTreeSet::new();
         for v in &branch.match_values {
-            if owned.contains(v.as_str()) {
-                matched_owned.insert(v.clone());
+            let eff = disc_norm.map(|n| n.apply_to_match_literal(v));
+            let key = eff.as_deref().unwrap_or(v.as_str());
+            if owned.contains(key) {
+                matched_owned.insert(key.to_string());
             }
         }
 
@@ -2382,21 +3518,27 @@ fn anchor_shard_ir_to_discriminator_values(
             }
             match &cond {
                 BranchMatch::Equals { value, .. } => {
-                    if owned.contains(value.as_str()) {
-                        matched_owned.insert(value.clone());
+                    let eff = disc_norm.map(|n| n.apply_to_match_literal(value));
+                    let key = eff.as_deref().unwrap_or(value.as_str());
+                    if owned.contains(key) {
+                        matched_owned.insert(key.to_string());
                     }
                 }
                 BranchMatch::EqualsAny { values, .. } => {
                     for v in values {
-                        if owned.contains(v.as_str()) {
-                            matched_owned.insert(v.clone());
+                        let eff = disc_norm.map(|n| n.apply_to_match_literal(v));
+                        let key = eff.as_deref().unwrap_or(v.as_str());
+                        if owned.contains(key) {
+                            matched_owned.insert(key.to_string());
                         }
                     }
                 }
-                BranchMatch::StartsWith { .. } | BranchMatch::RegexMatch { .. } => {
-                    for val in shard_disc_vals {
+                BranchMatch::StartsWith { .. }
+                | BranchMatch::EndsWith { .. }
+                | BranchMatch::RegexMatch { .. } => {
+                    for &val in &owned {
                         if cond.matches_value(val) {
-                            matched_owned.insert(val.clone());
+                            matched_owned.insert(val.to_string());
                         }
                     }
                 }
@@ -2557,21 +3699,80 @@ fn extract_sample_discriminator_value(unwrapped: &str, disc_path: &[String]) -> 
     None
 }
 
-fn prior_ir_matches_discriminator_value(prior_ir: &OcsfParserIr, candidate: &str) -> bool {
-    for branch in &prior_ir.router.branches {
+/// Return the index of the first explicit branch in `prior_ir` matching either the already-normalized
+/// discriminator value `disc_val` OR a `field_path: Some(...)` override condition evaluated against
+/// `sample_obj` / `sample_unwrapped` (mirroring VRL compiler semantics, Fable R1 P1-6).
+fn find_matching_prior_branch_index_with_sample(
+    prior_ir: &OcsfParserIr,
+    disc_val: Option<&str>,
+    sample_obj: Option<&serde_json::Map<String, JsonValue>>,
+    sample_unwrapped: Option<&str>,
+) -> Option<usize> {
+    let norm = prior_ir.router.discriminator_normalize.as_ref();
+    let is_text_or_syslog = matches!(
+        prior_ir.framing.format,
+        crate::types::DetectedFormat::Syslog | crate::types::DetectedFormat::UnstructuredText
+    );
+    for (idx, branch) in prior_ir.router.branches.iter().enumerate() {
         if !branch.has_match_criteria() {
             continue;
         }
-        if branch.match_values.iter().any(|v| v == candidate) {
-            return true;
+        if let Some(candidate) = disc_val {
+            if branch.match_values.iter().any(|v| match norm {
+                Some(n) => n.apply_to_match_literal(v) == candidate,
+                None => v == candidate,
+            }) {
+                return Some(idx);
+            }
         }
         for cond in &branch.match_conditions {
-            if cond.field_path().is_none() && cond.matches_value(candidate) {
-                return true;
+            match cond.field_path() {
+                None => {
+                    if let Some(candidate) = disc_val {
+                        if cond.matches_value_normalized(candidate, norm) {
+                            return Some(idx);
+                        }
+                    }
+                }
+                Some(fp) => {
+                    if fp.len() == 1 && matches!(fp[0].as_str(), "_raw" | "raw_log") {
+                        if let Some(unw) = sample_unwrapped {
+                            if cond.matches_value(unw) {
+                                return Some(idx);
+                            }
+                        }
+                        continue;
+                    }
+                    let extracted = sample_obj
+                        .and_then(|obj| extract_obj_discriminator_value(obj, fp))
+                        .or_else(|| {
+                            sample_unwrapped.and_then(|u| extract_sample_discriminator_value(u, fp))
+                        });
+                    if let Some(ref val) = extracted {
+                        if cond.matches_value(val) {
+                            return Some(idx);
+                        }
+                    }
+                    if is_text_or_syslog
+                        && fp.len() == 1
+                        && fp[0] == "message"
+                        && matches!(cond, BranchMatch::RegexMatch { .. })
+                    {
+                        if let Some(unw) = sample_unwrapped {
+                            if cond.matches_value(unw) {
+                                return Some(idx);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    false
+    None
+}
+
+fn prior_ir_matches_discriminator_value(prior_ir: &OcsfParserIr, candidate: &str) -> bool {
+    find_matching_prior_branch_index_with_sample(prior_ir, Some(candidate), None, None).is_some()
 }
 
 fn extract_obj_discriminator_value(
@@ -2590,21 +3791,431 @@ fn extract_obj_discriminator_value(
         .and_then(|v| extract_json_scalar_at_path(v, &[]))
 }
 
-/// Detect whether `drifted_samples` qualify for Incremental Delta Drift Repair:
-/// - `prior_ir` already has `>= 4` rules and an explicit `discriminator_path`,
+struct SplitDriftPartition {
+    disc_path: Vec<String>,
+    /// Samples matching NO explicit branch in `prior_ir` OR hitting router fallback (`parse_fallback`).
+    unseen_shape_samples: Vec<String>,
+    /// Samples matching an existing explicit branch `b_idx` that failed OCSF/runtime checks or
+    /// introduced novel unmapped vendor fields not bound by `b_idx`.
+    drifted_existing_by_branch: BTreeMap<usize, Vec<String>>,
+    /// Historical golden raw samples grouped by their matched explicit branch index in `prior_ir`.
+    prior_goldens_by_branch: BTreeMap<usize, Vec<String>>,
+}
+
+fn collect_json_leaf_keys_recursive(
+    val: &JsonValue,
+    prefix: &str,
+    depth: usize,
+    skip_internal_root: bool,
+    out: &mut BTreeSet<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    match val {
+        JsonValue::Object(map) => {
+            for (k, v) in map {
+                if prefix.is_empty()
+                    && skip_internal_root
+                    && (k.starts_with('_') || k == "parse_fallback")
+                {
+                    continue;
+                }
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_json_leaf_keys_recursive(v, &next, depth + 1, false, out);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items.iter().take(4) {
+                collect_json_leaf_keys_recursive(item, prefix, depth + 1, false, out);
+            }
+        }
+        JsonValue::Null => {}
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if !prefix.is_empty() && !t.is_empty() && t != "-" {
+                out.insert(prefix.to_string());
+            }
+        }
+        JsonValue::Number(_) | JsonValue::Bool(_) => {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_string());
+            }
+        }
+    }
+}
+
+fn collect_unmapped_leaf_keys(out: &JsonValue) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if let Some(unmapped) = out.get("unmapped") {
+        collect_json_leaf_keys_recursive(unmapped, "", 0, true, &mut keys);
+    }
+    keys
+}
+
+fn collect_branch_bound_source_paths(branch: &BranchSpec, disc_path: &[String]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    if !disc_path.is_empty() {
+        paths.insert(disc_path.join("."));
+    }
+    let mut push_op = |op: &crate::ir::TransformOp| {
+        for segs in op.all_source_paths() {
+            if !segs.is_empty() {
+                paths.insert(segs.join("."));
+            }
+        }
+    };
+    for b in &branch.bindings {
+        push_op(&b.transform);
+    }
+    if let Some(t) = &branch.time {
+        push_op(t);
+    }
+    if let Some(s) = &branch.status {
+        push_op(&s.source);
+    }
+    if let Some(sev) = &branch.severity_source {
+        push_op(sev);
+    }
+    if let crate::ir::ActivityRule::Mapped { source, .. } = &branch.activity {
+        push_op(source);
+    }
+    paths
+}
+
+/// Split-Path Drift Partitioner (`NAN-6206`):
+/// Works for ANY `prior_ir` with `>= 1` branch and an explicit `discriminator_path` (removing the
+/// old `< 4` branch cliff!). Partitions `drifted_samples` into:
+/// - `unseen_shape_samples` (matching NO explicit branch in `prior_ir` OR hitting `parse_fallback`)
+/// - `drifted_existing_by_branch[b_idx]` (matching an existing branch `b_idx` that failed OCSF or
+///   received novel unmapped vendor fields).
+fn partition_drift_samples_against_prior_ir(
+    prior_ir: &OcsfParserIr,
+    v1_vrl: &str,
+    prior_goldens: &[GoldenSample],
+    drifted_samples: &[String],
+    contract: &OcsfContract,
+) -> Option<SplitDriftPartition> {
+    if prior_ir.router.branches.is_empty() {
+        return None;
+    }
+    let disc_path = prior_ir.router.discriminator_path.as_ref()?;
+    if disc_path.is_empty() || drifted_samples.is_empty() {
+        return None;
+    }
+    if !prior_ir
+        .router
+        .branches
+        .iter()
+        .any(BranchSpec::has_match_criteria)
+    {
+        return None;
+    }
+
+    let v1_compiled = if v1_vrl.trim().is_empty() {
+        None
+    } else {
+        compile_vrl_safe(v1_vrl).ok()
+    };
+
+    // Index historical goldens by matched branch index so we know each branch's prior baseline
+    // unmapped/source keys and can pass ONLY affected branch goldens into focused branch repair.
+    let mut prior_goldens_by_branch: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut golden_unmapped_by_branch: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let mut golden_raw_keys_by_branch: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    if !prior_goldens.is_empty() {
+        let g_raws: Vec<String> = prior_goldens.iter().map(|g| g.raw.clone()).collect();
+        let g_objs = crate::profiler::extract_parsed_objects_for_samples(
+            &g_raws,
+            Some(&prior_ir.framing.format),
+        );
+        let (_, g_unwrapped) = crate::profiler::unwrap_envelopes(&g_raws);
+        for (idx, (raw, unw)) in g_raws.iter().zip(g_unwrapped.iter()).enumerate() {
+            let disc_val = g_objs
+                .get(&idx)
+                .and_then(|obj| extract_obj_discriminator_value(obj, disc_path))
+                .or_else(|| extract_sample_discriminator_value(unw, disc_path))
+                .map(|r| match &prior_ir.router.discriminator_normalize {
+                    Some(norm) => norm.apply(&r),
+                    None => r,
+                });
+            let Some(b_idx) = find_matching_prior_branch_index_with_sample(
+                prior_ir,
+                disc_val.as_deref(),
+                g_objs.get(&idx),
+                Some(unw),
+            ) else {
+                continue;
+            };
+            prior_goldens_by_branch
+                .entry(b_idx)
+                .or_default()
+                .push(raw.clone());
+            if let Some(obj) = g_objs.get(&idx) {
+                let entry = golden_raw_keys_by_branch.entry(b_idx).or_default();
+                collect_json_leaf_keys_recursive(
+                    &JsonValue::Object(obj.clone()),
+                    "",
+                    0,
+                    false,
+                    entry,
+                );
+            }
+            if let Some(ref c) = v1_compiled {
+                if let Ok(out) = execute_vrl_on_sample(&c.program, raw) {
+                    golden_unmapped_by_branch
+                        .entry(b_idx)
+                        .or_default()
+                        .extend(collect_unmapped_leaf_keys(&out));
+                }
+            }
+        }
+    }
+
+    let bound_paths_by_branch: Vec<BTreeSet<String>> = prior_ir
+        .router
+        .branches
+        .iter()
+        .map(|b| collect_branch_bound_source_paths(b, disc_path))
+        .collect();
+
+    let parsed_objs = crate::profiler::extract_parsed_objects_for_samples(
+        drifted_samples,
+        Some(&prior_ir.framing.format),
+    );
+    let (_, unwrapped) = crate::profiler::unwrap_envelopes(drifted_samples);
+
+    let mut unseen_shape_samples = Vec::new();
+    let mut drifted_existing_by_branch: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+
+    for (idx, (raw, unw)) in drifted_samples.iter().zip(unwrapped.iter()).enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let disc_val = parsed_objs
+            .get(&idx)
+            .and_then(|obj| extract_obj_discriminator_value(obj, disc_path))
+            .or_else(|| extract_sample_discriminator_value(unw, disc_path))
+            .map(|r| match &prior_ir.router.discriminator_normalize {
+                Some(norm) => norm.apply(&r),
+                None => r,
+            });
+        let matched_branch = find_matching_prior_branch_index_with_sample(
+            prior_ir,
+            disc_val.as_deref(),
+            parsed_objs.get(&idx),
+            Some(unw),
+        );
+        if disc_val.is_none() && matched_branch.is_none() {
+            // Fable R1 P1-6: if a valid structured drift sample lacks `disc_path` (not a corrupt
+            // unparseable line), fall back to full `forge_with_prior_ir` so zero valid drift
+            // samples are silently dropped.
+            if parsed_objs.get(&idx).is_some_and(|m| !m.is_empty()) {
+                return None;
+            }
+            continue;
+        }
+
+        let v1_out = v1_compiled
+            .as_ref()
+            .and_then(|c| execute_vrl_on_sample(&c.program, raw).ok());
+        let hit_fallback = v1_out
+            .as_ref()
+            .is_some_and(crate::verifier::has_truthy_parse_fallback);
+
+        let Some(b_idx) = matched_branch else {
+            unseen_shape_samples.push(raw.clone());
+            continue;
+        };
+
+        let target_branch = &prior_ir.router.branches[b_idx];
+
+        let ocsf_failed = if v1_compiled.is_some() {
+            match &v1_out {
+                None => true,
+                Some(out) => {
+                    let uid = extract_u32(out, "class_uid").unwrap_or(0);
+                    let unexpected_base = target_branch.class_uid != 0 && uid == 0;
+                    let val_res = contract.validate_event(out);
+                    unexpected_base || !val_res.valid || !val_res.errors.is_empty()
+                }
+            }
+        } else {
+            false
+        };
+
+        let bound_paths = &bound_paths_by_branch[b_idx];
+        let sample_unmapped = v1_out
+            .as_ref()
+            .map(collect_unmapped_leaf_keys)
+            .unwrap_or_default();
+        let has_novel_unmapped = sample_unmapped.iter().any(|k| {
+            !bound_paths.contains(k)
+                && golden_unmapped_by_branch
+                    .get(&b_idx)
+                    .is_none_or(|gu| !gu.contains(k))
+        });
+
+        let has_novel_parsed = if !has_novel_unmapped {
+            parsed_objs.get(&idx).is_some_and(|obj| {
+                let mut sample_keys = BTreeSet::new();
+                collect_json_leaf_keys_recursive(
+                    &JsonValue::Object(obj.clone()),
+                    "",
+                    0,
+                    false,
+                    &mut sample_keys,
+                );
+                sample_keys.iter().any(|k| {
+                    !bound_paths.contains(k)
+                        && golden_raw_keys_by_branch
+                            .get(&b_idx)
+                            .is_some_and(|gk| !gk.contains(k))
+                })
+            })
+        } else {
+            false
+        };
+
+        // NAN-6226: Classify existing Base Event (`class_uid == 0`) branches (such as `stdout`,
+        // `GCEGuestAgent`, `postgres.log` in `gcp_logging_ocsf`) as `drifted_existing_by_branch`
+        // whenever structured payloads arrive on them, so split-path drift upgrades ONLY those
+        // `class_uid == 0` branches to concrete non-zero OCSF classes without ever touching or
+        // risking already-passing branches (`events 6003`, `nat_flows 4001`, `requests 4002`).
+        let degraded_base_branch = target_branch.class_uid == 0
+            && (parsed_objs.get(&idx).is_some_and(|m| !m.is_empty())
+                || crate::verifier::is_structured_app_worker_container_sample(raw));
+
+        if hit_fallback
+            || ocsf_failed
+            || degraded_base_branch
+            || has_novel_unmapped
+            || has_novel_parsed
+        {
+            drifted_existing_by_branch
+                .entry(b_idx)
+                .or_default()
+                .push(raw.clone());
+        }
+    }
+
+    if unseen_shape_samples.is_empty() && drifted_existing_by_branch.is_empty() {
+        return None;
+    }
+
+    Some(SplitDriftPartition {
+        disc_path: disc_path.clone(),
+        unseen_shape_samples,
+        drifted_existing_by_branch,
+        prior_goldens_by_branch,
+    })
+}
+
+/// Compute additive evolution metrics comparing an optional `prior_ir` against the final `final_ir`.
+fn compute_additive_evolution_summary(
+    prior_ir: Option<&OcsfParserIr>,
+    final_ir: &OcsfParserIr,
+) -> AdditiveMergeSummary {
+    let branches_after = final_ir.router.branches.len();
+    let Some(pir) = prior_ir else {
+        let total_bindings: usize = final_ir
+            .router
+            .branches
+            .iter()
+            .map(|b| b.bindings.len())
+            .sum();
+        return AdditiveMergeSummary {
+            branches_before: 0,
+            branches_after,
+            branches_added: branches_after,
+            branches_updated: 0,
+            fields_added: total_bindings,
+        };
+    };
+
+    let branches_before = pir.router.branches.len();
+    let norm = final_ir.router.discriminator_normalize.as_ref();
+    let mut matched_final_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut branches_updated = 0usize;
+    let mut fields_added = 0usize;
+
+    for pb in &pir.router.branches {
+        let p_vals: BTreeSet<String> =
+            crate::ir::branch_exact_discriminator_values_normalized(pb, norm)
+                .into_iter()
+                .collect();
+        let found = final_ir
+            .router
+            .branches
+            .iter()
+            .enumerate()
+            .find(|(idx, fb)| {
+                if matched_final_indices.contains(idx) || fb.class_uid != pb.class_uid {
+                    return false;
+                }
+                if fb.name == pb.name {
+                    return true;
+                }
+                if !p_vals.is_empty() {
+                    let f_vals: BTreeSet<String> =
+                        crate::ir::branch_exact_discriminator_values_normalized(fb, norm)
+                            .into_iter()
+                            .collect();
+                    if !p_vals.is_disjoint(&f_vals) {
+                        return true;
+                    }
+                }
+                !pb.has_match_criteria() && !fb.has_match_criteria()
+            });
+        if let Some((f_idx, fb)) = found {
+            matched_final_indices.insert(f_idx);
+            let prior_paths: BTreeSet<&str> =
+                pb.bindings.iter().map(|b| b.target_path.as_str()).collect();
+            let added_on_branch = fb
+                .bindings
+                .iter()
+                .filter(|b| !prior_paths.contains(b.target_path.as_str()))
+                .count();
+            fields_added += added_on_branch;
+            if fb != pb {
+                branches_updated += 1;
+            }
+        }
+    }
+
+    let mut branches_added = 0usize;
+    for (f_idx, fb) in final_ir.router.branches.iter().enumerate() {
+        if !matched_final_indices.contains(&f_idx) {
+            branches_added += 1;
+            fields_added += fb.bindings.len();
+        }
+    }
+
+    AdditiveMergeSummary {
+        branches_before,
+        branches_after,
+        branches_added,
+        branches_updated,
+        fields_added,
+    }
+}
+
+/// Detect whether `drifted_samples` qualify for pure-unseen Incremental Delta Drift Repair:
+/// - `prior_ir` already has `>= 1` branch and an explicit `discriminator_path` (no `< 4` cliff),
 /// - `drifted_samples` contain newly unseen discriminator values NOT matched by any v1 rule, AND
-/// - any already-seen discriminator samples in `drifted_samples` still pass v1 cleanly (so field
-///   renames on existing v1 rules fall back to full-IR repair!).
-///
-/// Reuses the profiler's full framing extraction (JSON, JsonOrKv, KV, XML, CSV, CEF, LEEF, Syslog)
-/// and skips individual malformed lines instead of aborting the entire delta repair.
+/// - any already-seen discriminator samples in `drifted_samples` still pass v1 cleanly.
+#[cfg_attr(not(test), allow(dead_code))]
 fn try_prepare_delta_drift_samples(
     prior_ir: &OcsfParserIr,
     v1_vrl: &str,
     drifted_samples: &[String],
     contract: &OcsfContract,
 ) -> Option<(Vec<String>, Vec<String>)> {
-    if prior_ir.router.branches.len() < 4 {
+    if prior_ir.router.branches.is_empty() {
         return None;
     }
     let disc_path = prior_ir.router.discriminator_path.as_ref()?;
@@ -2627,7 +4238,11 @@ fn try_prepare_delta_drift_samples(
         let disc_val = parsed_objs
             .get(&idx)
             .and_then(|obj| extract_obj_discriminator_value(obj, disc_path))
-            .or_else(|| extract_sample_discriminator_value(unw, disc_path));
+            .or_else(|| extract_sample_discriminator_value(unw, disc_path))
+            .map(|raw| match &prior_ir.router.discriminator_normalize {
+                Some(norm) => norm.apply(&raw),
+                None => raw,
+            });
         match disc_val {
             Some(val) if !prior_ir_matches_discriminator_value(prior_ir, &val) => {
                 unseen_samples.push(raw.clone());
@@ -2641,9 +4256,6 @@ fn try_prepare_delta_drift_samples(
         return None;
     }
 
-    // If any already-known discriminator samples are present in `drifted_samples`, verify that
-    // v1's existing parser still handles them cleanly (non-Base-Event + Gate 3 valid). Otherwise
-    // an existing v1 rule drifted (e.g. renamed field) and requires full-IR repair.
     if !seen_samples.is_empty() {
         let compiled = compile_vrl_safe(v1_vrl).ok()?;
         for sample in &seen_samples {
@@ -2667,10 +4279,12 @@ fn try_prepare_delta_drift_samples(
 fn build_discriminator_partitioned_profile(
     samples: &[String],
     disc_path: &[String],
+    disc_norm: Option<&crate::ir::DiscriminatorNormalize>,
     format_hint: Option<&crate::types::DetectedFormat>,
 ) -> FeedProfile {
     let mut base = crate::profiler::profile_samples(samples);
     if base.discriminator_path.as_deref() == Some(disc_path)
+        && base.discriminator_normalize.as_ref() == disc_norm
         && !base.sub_clusters.is_empty()
         && base
             .sub_clusters
@@ -2689,7 +4303,11 @@ fn build_discriminator_partitioned_profile(
         let disc_val = parsed_objs
             .get(&idx)
             .and_then(|obj| extract_obj_discriminator_value(obj, disc_path))
-            .or_else(|| extract_sample_discriminator_value(unw, disc_path));
+            .or_else(|| extract_sample_discriminator_value(unw, disc_path))
+            .map(|raw| match disc_norm {
+                Some(norm) => norm.apply(&raw),
+                None => raw,
+            });
         if let Some(val) = disc_val {
             groups.entry(val).or_default().push(idx);
         }
@@ -2720,6 +4338,7 @@ fn build_discriminator_partitioned_profile(
     }
 
     base.discriminator_path = Some(disc_path.to_vec());
+    base.discriminator_normalize = disc_norm.cloned();
     base.sub_clusters = sub_clusters;
     base
 }
@@ -3189,6 +4808,9 @@ fn extract_stratified_golden_samples_from_outputs(
     let mut raw_goldens = Vec::new();
     for idx in selected_indices {
         if let (Some(raw), Some(out)) = (samples.get(idx), outputs.get(idx)) {
+            if crate::verifier::has_truthy_parse_fallback(out) {
+                continue;
+            }
             if let Some(class_uid) = extract_u32(out, "class_uid") {
                 raw_goldens.push(GoldenSample {
                     raw: raw.clone(),
@@ -3215,7 +4837,7 @@ fn extract_stratified_golden_samples(
     parser_vrl: &str,
     contract: &OcsfContract,
 ) -> Vec<GoldenSample> {
-    let Ok(compiled) = compile_vrl_safe(parser_vrl) else {
+    let Ok(compiled) = compile_vrl_shared(parser_vrl) else {
         return Vec::new();
     };
 
@@ -3246,6 +4868,9 @@ fn extract_stratified_golden_samples(
     let mut raw_goldens = Vec::new();
     for raw in selected_raws {
         if let Ok(out) = execute_vrl_on_sample(&compiled.program, &raw) {
+            if crate::verifier::has_truthy_parse_fallback(&out) {
+                continue;
+            }
             if let Some(class_uid) = extract_u32(&out, "class_uid") {
                 raw_goldens.push(GoldenSample {
                     raw,
@@ -3264,14 +4889,50 @@ fn extract_stratified_golden_samples(
 }
 
 fn merge_golden_samples(target: &mut Vec<GoldenSample>, historical: &[GoldenSample]) {
-    let mut seen: BTreeSet<String> = historical.iter().map(|g| g.raw.clone()).collect();
-    let mut merged = historical.to_vec();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut merged = Vec::with_capacity(historical.len() + target.len());
+    for g in historical {
+        if !g.raw.trim().is_empty() && seen.insert(g.raw.clone()) {
+            merged.push(g.clone());
+        }
+    }
     for g in target.drain(..) {
-        if seen.insert(g.raw.clone()) {
+        if !g.raw.trim().is_empty() && seen.insert(g.raw.clone()) {
             merged.push(g);
         }
     }
     *target = merged;
+}
+
+/// Merge prior + newly stratified goldens, deterministically sanitize & revalidate (dropping empty
+/// strings and `parse_fallback` outputs), and bound to `MAX_EMBEDDED_GOLDEN_CAP` (256) and
+/// `MAX_EMBEDDED_GOLDEN_TOTAL_BYTES` (256 KiB) via branch-stratified round-robin selection
+/// (`Fable R1 P1-2`).
+fn finalize_bounded_golden_samples(
+    ir: &OcsfParserIr,
+    parser_vrl: &str,
+    contract: &OcsfContract,
+    prior_goldens: &[GoldenSample],
+    mut new_goldens: Vec<GoldenSample>,
+) -> Vec<GoldenSample> {
+    if !prior_goldens.is_empty() {
+        merge_golden_samples(&mut new_goldens, prior_goldens);
+    } else {
+        new_goldens.retain(|g| !g.raw.trim().is_empty());
+    }
+    let validated = crate::vrl_compiler::sanitize_and_revalidate_golden_samples(
+        &new_goldens,
+        Some(ir),
+        parser_vrl,
+        contract,
+    );
+    crate::vrl_compiler::stratify_goldens_by_ir_branch(
+        ir,
+        contract,
+        validated,
+        crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_CAP,
+        crate::vrl_compiler::MAX_EMBEDDED_GOLDEN_TOTAL_BYTES,
+    )
 }
 
 fn failed_pre_verify_report(samples_tested: usize, errors: Vec<Diagnostic>) -> VerificationReport {
@@ -3563,6 +5224,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: if empty_branches {
                     Vec::new()
                 } else {
@@ -4738,6 +6400,7 @@ samples:
         anchor_shard_ir_to_discriminator_values(
             &mut shard_ir,
             &["event_type".to_string()],
+            None,
             &owned,
         );
         assert_eq!(shard_ir.router.branches.len(), 1, "foreign regex branch must be dropped");
@@ -4751,6 +6414,53 @@ samples:
             ),
             "broad StartsWith must be rewritten to exact EqualsAny over owned values: {:?}",
             b0.match_conditions
+        );
+
+        // 1b. P1-1 + P2-2: Non-idempotent AfterDelimiter{"/"} preserves "auth/login" without double-stripping,
+        //     disc_norm=None clears LLM-hallucinated normalizer, and "__other__" is never matched by broad RegexMatch.
+        let mut slash_shard = shard_ir.clone();
+        slash_shard.router.discriminator_normalize =
+            Some(crate::ir::DiscriminatorNormalize::AfterDelimiter {
+                delimiter: "/".to_string(),
+            });
+        slash_shard.router.branches[0].match_values = vec!["auth/login".to_string()];
+        slash_shard.router.branches[0].match_conditions.clear();
+        let norm_slash = crate::ir::DiscriminatorNormalize::AfterDelimiter {
+            delimiter: "/".to_string(),
+        };
+        anchor_shard_ir_to_discriminator_values(
+            &mut slash_shard,
+            &["topic".to_string()],
+            Some(&norm_slash),
+            &["auth/login".to_string()],
+        );
+        assert_eq!(slash_shard.router.branches.len(), 1);
+        assert_eq!(
+            slash_shard.router.branches[0].match_values,
+            vec!["auth/login"],
+            "AfterDelimiter('/') must NOT double-strip already-normalized 'auth/login' to 'login'"
+        );
+
+        let mut hallucinated = slash_shard.clone();
+        hallucinated.router.branches[0].match_values.clear();
+        hallucinated.router.branches[0].match_conditions = vec![BranchMatch::RegexMatch {
+            pattern: ".*".to_string(),
+            field_path: None,
+        }];
+        anchor_shard_ir_to_discriminator_values(
+            &mut hallucinated,
+            &["topic".to_string()],
+            None,
+            &["real_evt".to_string(), "__other__".to_string()],
+        );
+        assert_eq!(
+            hallucinated.router.discriminator_normalize, None,
+            "disc_norm=None must clear any LLM-hallucinated shard normalizer"
+        );
+        assert_eq!(
+            hallucinated.router.branches[0].match_values,
+            vec!["real_evt"],
+            "sentinel '__other__' must never be absorbed into exact match_values"
         );
 
         // 2. Per-shard repair in forge_sharded ONLY re-invokes failing shard (never monolithic global call)
@@ -4855,6 +6565,7 @@ samples:
                     },
                     router: RouterSpec {
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         branches: vec![BranchSpec {
                             name: "net_flow".into(),
                             match_values: Vec::new(),
@@ -4969,6 +6680,7 @@ samples:
                     },
                     router: RouterSpec {
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         branches: vec![BranchSpec {
                             name: "net".into(),
                             match_values: Vec::new(),
@@ -5297,6 +7009,7 @@ samples:
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".to_string(),
                     match_values: Vec::new(),
@@ -5920,6 +7633,1484 @@ parser_vrl: |
         assert!(
             err_ws.to_string().contains("non-empty string `raw`"),
             "expected non-empty raw error, got: {err_ws}"
+        );
+    }
+
+    /// NAN-6180: verification, golden extraction, golden re-validation and branch coverage share
+    /// one compile per program. Compiling is most of a synthesis.
+    #[tokio::test]
+    async fn a_synthesis_compiles_no_program_twice() {
+        let samples: Vec<String> = (0..12)
+            .map(|i| {
+                let (kind, status) = [("login", "success"), ("api_call", "failure")][i % 2];
+                format!(
+                    r#"{{"ts":"2026-11-28T23:21:{:02}Z","event_kind":"{kind}","status":"{status}","username":"user{i}","src_ip":"198.51.100.{}","nan_6180":true}}"#,
+                    i + 10,
+                    i + 1
+                )
+            })
+            .collect();
+        crate::verifier::COMPILED_SOURCES.take();
+        ForgeEngine::offline(ForgeConfig::default())
+            .forge(&samples, Some("nan_6180_compiles"))
+            .await
+            .expect("offline forge");
+        let sources = crate::verifier::COMPILED_SOURCES.take();
+        let distinct: BTreeSet<&String> = sources.iter().collect();
+        assert!(!sources.is_empty());
+        assert_eq!(sources.len(), distinct.len(), "a program was compiled more than once");
+    }
+
+    #[tokio::test]
+    async fn fable_r1_p1_3_p1_4_p1_6_cegis_regressions() {
+        let contract = OcsfContract::global();
+
+        // 1. P1-3: UnstructuredText additive `framing.regex_templates` union + un-golden'd prior
+        //    branch with added binding survives `prune_dead_synthesized_branches` intact!
+        let mut prior_text_ir = OcsfParserIr {
+            parser_name: "text_p13_ocsf".to_string(),
+            source_type: "text_p13".to_string(),
+            vendor_name: "Acme".to_string(),
+            product_name: "TextLog".to_string(),
+            ocsf_version: contract.version().to_string(),
+            framing: crate::ir::FramingSpec {
+                envelope: crate::types::EnvelopeKind::None,
+                format: crate::types::DetectedFormat::UnstructuredText,
+                regex_templates: vec![crate::ir::NamedRegexRule {
+                    name: "tpl_v1".to_string(),
+                    pattern: r"^V1 (?P<kind>\w+) ip=(?P<ip>\S+)$".to_string(),
+                }],
+            },
+            router: crate::ir::RouterSpec {
+                discriminator_path: Some(vec!["kind".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![BranchSpec {
+                    name: "v1_login".to_string(),
+                    match_values: vec!["login".to_string()],
+                    match_conditions: Vec::new(),
+                    class_uid: 3002,
+                    class_name: "Authentication".to_string(),
+                    category_uid: 3,
+                    category_name: "Identity & Access Management".to_string(),
+                    activity: crate::ir::ActivityRule::Constant {
+                        activity_id: 1,
+                        activity_name: "Logon".to_string(),
+                    },
+                    time: None,
+                    status: None,
+                    severity_source: None,
+                    explicit_profiles: Vec::new(),
+                    bindings: vec![crate::ir::FieldBinding {
+                        target_path: "src_endpoint.ip".to_string(),
+                        transform: crate::ir::TransformOp::Path {
+                            segments: vec!["ip".to_string()],
+                        },
+                        omit_if_empty: true,
+                    }],
+                }],
+            },
+            golden_samples: Vec::new(),
+        };
+        let mut evolved_text_ir = prior_text_ir.clone();
+        evolved_text_ir
+            .framing
+            .regex_templates
+            .push(crate::ir::NamedRegexRule {
+                name: "tpl_v2".to_string(),
+                pattern: r"^V2 (?P<kind>\w+) ip=(?P<ip>\S+)$".to_string(),
+            });
+        evolved_text_ir.router.branches[0]
+            .bindings
+            .push(crate::ir::FieldBinding {
+                target_path: "user.name".to_string(),
+                transform: crate::ir::TransformOp::Path {
+                    segments: vec!["user".to_string()],
+                },
+                omit_if_empty: true,
+            });
+        evolved_text_ir.router.branches.push(BranchSpec {
+            name: "v2_net".to_string(),
+            match_values: vec!["net".to_string()],
+            match_conditions: Vec::new(),
+            class_uid: 4001,
+            class_name: "Network Activity".to_string(),
+            category_uid: 4,
+            category_name: "Network Activity".to_string(),
+            activity: crate::ir::ActivityRule::Constant {
+                activity_id: 1,
+                activity_name: "Open".to_string(),
+            },
+            time: None,
+            status: None,
+            severity_source: None,
+            explicit_profiles: Vec::new(),
+            bindings: vec![crate::ir::FieldBinding {
+                target_path: "src_endpoint.ip".to_string(),
+                transform: crate::ir::TransformOp::Path {
+                    segments: vec!["ip".to_string()],
+                },
+                omit_if_empty: true,
+            }],
+        });
+        // Add a genuinely dead brand-new branch to ensure pruning still drops ONLY non-prior dead branches.
+        evolved_text_ir.router.branches.push(BranchSpec {
+            name: "dead_new_branch".to_string(),
+            match_values: vec!["never_seen".to_string()],
+            match_conditions: Vec::new(),
+            class_uid: 4001,
+            class_name: "Network Activity".to_string(),
+            category_uid: 4,
+            category_name: "Network Activity".to_string(),
+            activity: crate::ir::ActivityRule::Constant {
+                activity_id: 1,
+                activity_name: "Open".to_string(),
+            },
+            time: None,
+            status: None,
+            severity_source: None,
+            explicit_profiles: Vec::new(),
+            bindings: Vec::new(),
+        });
+
+        let drift_only_v2 = vec!["V2 net ip=10.0.0.1".to_string()];
+        let vrl = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&evolved_text_ir, contract)
+            .expect("compile text v2");
+        let yaml = crate::vrl_compiler::render_parser_yaml(&evolved_text_ir, &vrl).expect("yaml");
+        let prof = crate::profiler::profile_samples(&drift_only_v2);
+        let (verif, _) = verify_parser_with_contract_and_outputs(
+            &prof,
+            &evolved_text_ir,
+            &vrl,
+            &drift_only_v2,
+            0.0,
+            contract,
+        );
+        let mut art = ForgeArtifact {
+            parser_name: evolved_text_ir.parser_name.clone(),
+            source_type: evolved_text_ir.source_type.clone(),
+            ocsf_version: contract.version().to_string(),
+            ir: evolved_text_ir,
+            parser_vrl: vrl,
+            parser_yaml: yaml,
+            verification: verif,
+            rounds_used: 1,
+            backend_used: "test".to_string(),
+            profile: prof,
+            token_usage: TokenUsage::default(),
+            shards_synthesized: 1,
+            distinct_ocsf_paths_mapped: 1,
+            additive_summary: None,
+        };
+        let engine = ForgeEngine::offline(ForgeConfig::default());
+        engine.prune_dead_synthesized_branches(&mut art, &prior_text_ir, &drift_only_v2, contract);
+        assert!(
+            art.ir.router.branches.iter().any(|b| b.name == "v1_login"),
+            "P1-3: prior branch with additive regex_templates + added binding MUST survive pruning"
+        );
+        assert!(
+            !art.ir.router.branches.iter().any(|b| b.name == "dead_new_branch"),
+            "P1-3: genuinely dead newly synthesized branch should still be pruned"
+        );
+
+        // 2. P1-4: Fail-closed when `merge_additive_ir` returns `Err` inside `run_cegis_rounds`
+        //    (never verifies or accepts an unmerged candidate!).
+        struct CorruptMergeBackend;
+        #[async_trait]
+        impl SynthesizerBackend for CorruptMergeBackend {
+            fn name(&self) -> &'static str {
+                "corrupt-merge-mock"
+            }
+            async fn synthesize(&self, req: &SynthesisRequest<'_>) -> Result<OcsfParserIr> {
+                let mut ir = DeterministicBackend.synthesize(req).await?;
+                // Inject an invalid regex template so `merge_additive_ir`'s `validate_static()` fails.
+                ir.framing.regex_templates.push(crate::ir::NamedRegexRule {
+                    name: "broken_re".to_string(),
+                    pattern: "[unclosed".to_string(),
+                });
+                Ok(ir)
+            }
+        }
+        prior_text_ir.framing.format = crate::types::DetectedFormat::Json;
+        prior_text_ir.framing.regex_templates.clear();
+        let corrupt_engine = ForgeEngine::with_backend(
+            ForgeConfig {
+                max_rounds: 1,
+                ..ForgeConfig::default()
+            },
+            Arc::new(CorruptMergeBackend),
+        );
+        let p14_samples = vec![
+            r#"{"ts":"2026-12-26T00:00:00Z","kind":"login","ip":"10.0.0.1","user":"alice"}"#.to_string(),
+        ];
+        let p14_res = corrupt_engine
+            .forge_with_prior_ir(&p14_samples, Some("p14_test"), Some(&prior_text_ir), &[])
+            .await;
+        assert!(
+            p14_res.is_err(),
+            "P1-4: failed merge_additive_ir MUST fail-closed instead of returning an unmerged candidate"
+        );
+
+        // 3. P1-6: `partition_drift_samples_against_prior_ir` matches `field_path: Some(...)`
+        //    conditions AND returns `None` when a valid structured sample lacks `disc_path`.
+        let mut fp_ir = prior_text_ir.clone();
+        fp_ir.router.branches.push(BranchSpec {
+            name: "env_override_branch".to_string(),
+            match_values: Vec::new(),
+            match_conditions: vec![BranchMatch::Equals {
+                value: "prod_special".to_string(),
+                field_path: Some(vec!["env".to_string()]),
+            }],
+            class_uid: 4001,
+            class_name: "Network Activity".to_string(),
+            category_uid: 4,
+            category_name: "Network Activity".to_string(),
+            activity: crate::ir::ActivityRule::Constant {
+                activity_id: 1,
+                activity_name: "Open".to_string(),
+            },
+            time: None,
+            status: None,
+            severity_source: None,
+            explicit_profiles: Vec::new(),
+            bindings: vec![crate::ir::FieldBinding {
+                target_path: "src_endpoint.ip".to_string(),
+                transform: crate::ir::TransformOp::Path {
+                    segments: vec!["ip".to_string()],
+                },
+                omit_if_empty: true,
+            }],
+        });
+        let fp_vrl = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&fp_ir, contract)
+            .expect("compile fp_ir");
+        let fp_drifted = vec![
+            r#"{"ts":"2026-12-26T00:00:01Z","env":"prod_special","ip":"10.0.0.2","new_vendor_field":"xyz"}"#.to_string(),
+        ];
+        let fp_part = partition_drift_samples_against_prior_ir(&fp_ir, &fp_vrl, &[], &fp_drifted, contract)
+            .expect("P1-6: field_path override sample must match branch index 1");
+        assert!(
+            fp_part.drifted_existing_by_branch.contains_key(&1),
+            "P1-6: sample matching field_path override must route to branch 1, got {:?}",
+            fp_part.drifted_existing_by_branch.keys().collect::<Vec<_>>()
+        );
+        let missing_disc_valid = vec![
+            r#"{"ts":"2026-12-26T00:00:02Z","other_key":"no_kind_here","ip":"10.0.0.3"}"#.to_string(),
+        ];
+        assert!(
+            partition_drift_samples_against_prior_ir(&fp_ir, &fp_vrl, &[], &missing_disc_valid, contract)
+                .is_none(),
+            "P1-6: valid structured drift sample lacking disc_path must fall back to full forge instead of being silently dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan6226_gcp_logging_split_path_upgrades_base_branch_and_preserves_golden_hostname() {
+        use crate::ir::{ActivityRule, DiscriminatorNormalize, FieldBinding, TransformOp};
+
+        let contract = OcsfContract::global();
+
+        // Exact gcp_logging_ocsf shape from kestrel:
+        // - passing `nat_flows` (4001)
+        // - passing `events` (6003) with `src_endpoint.hostname = "host-23e4c2.example.invalid"` on golden[1]
+        // - degraded `stdout` (0) Base Event branch receiving structured container/worker logs
+        let nat_golden = serde_json::json!({
+            "logName": "projects/nano-rs/logs/compute.googleapis.com%2Fnat_flows",
+            "timestamp": "2026-12-27T10:00:00Z",
+            "jsonPayload": {
+                "connection": {"src_ip": "192.0.2.10", "dest_ip": "198.51.100.20", "src_port": 51234, "dest_port": 443}
+            }
+        })
+        .to_string();
+        let events_golden = serde_json::json!({
+            "logName": "projects/nano-rs/logs/events",
+            "timestamp": "2026-12-27T10:01:00Z",
+            "resource": {"type": "k8s_cluster", "labels": {"cluster_name": "prod / bad hostname"}},
+            "jsonPayload": {
+                "reason": "RedirectService",
+                "message": "RedirectService updated ingress",
+                "reportingComponent": "ingress-controller",
+                "reportingInstance": "host-23e4c2.example.invalid",
+                "source": {"host": "host-23e4c2.example.invalid"}
+            }
+        })
+        .to_string();
+        let stdout_sample_1 = serde_json::json!({
+            "logName": "projects/nano-rs/logs/stdout",
+            "timestamp": "2026-12-27T10:02:00Z",
+            "resource": {"type": "k8s_container", "labels": {"container_name": "nano-api", "pod_name": "nano-api-0"}},
+            "jsonPayload": {"level": "INFO", "service": "nano-api", "msg": "worker cycle completed", "event_type": "startup"}
+        })
+        .to_string();
+        let stdout_sample_2 = serde_json::json!({
+            "logName": "projects/nano-rs/logs/stdout",
+            "timestamp": "2026-12-27T10:03:00Z",
+            "resource": {"type": "k8s_container", "labels": {"container_name": "nano-jobs", "pod_name": "nano-jobs-0"}},
+            "jsonPayload": {"level": "INFO", "service": "nano-jobs", "msg": "scheduler heartbeat", "event_type": "running"}
+        })
+        .to_string();
+
+        let prior_ir = OcsfParserIr {
+            parser_name: "gcp_logging_ocsf".to_string(),
+            source_type: "gcp_logging".to_string(),
+            vendor_name: "Google".to_string(),
+            product_name: "Cloud Logging".to_string(),
+            ocsf_version: contract.version().to_string(),
+            framing: crate::ir::FramingSpec {
+                envelope: crate::types::EnvelopeKind::None,
+                format: crate::types::DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: crate::ir::RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: Some(DiscriminatorNormalize::AfterDelimiter {
+                    delimiter: "/logs/".to_string(),
+                }),
+                branches: vec![
+                    BranchSpec {
+                        name: "nat_flows".to_string(),
+                        match_values: vec!["compute.googleapis.com%2Fnat_flows".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 4001,
+                        class_name: "Network Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 6,
+                            activity_name: "Traffic".to_string(),
+                        },
+                        time: Some(TransformOp::ParseTimestamp {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["timestamp".to_string()],
+                            }),
+                            format_hint: None,
+                        }),
+                        status: None,
+                        severity_source: None,
+                        explicit_profiles: Vec::new(),
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "src_ip".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "dst_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "connection".to_string(),
+                                            "dest_ip".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                    },
+                    BranchSpec {
+                        name: "events".to_string(),
+                        match_values: vec!["events".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 6003,
+                        class_name: "API Activity".to_string(),
+                        category_uid: 6,
+                        category_name: "Application Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 99,
+                            activity_name: "Other".to_string(),
+                        },
+                        time: Some(TransformOp::ParseTimestamp {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["timestamp".to_string()],
+                            }),
+                            format_hint: None,
+                        }),
+                        status: None,
+                        severity_source: None,
+                        explicit_profiles: Vec::new(),
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "api.operation".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec!["jsonPayload".to_string(), "reason".to_string()],
+                                },
+                                omit_if_empty: false,
+                            },
+                            FieldBinding {
+                                target_path: "src_endpoint.hostname".to_string(),
+                                transform: TransformOp::HostnameGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "jsonPayload".to_string(),
+                                            "source".to_string(),
+                                            "host".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "actor.app_name".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec![
+                                        "jsonPayload".to_string(),
+                                        "reportingComponent".to_string(),
+                                    ],
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                    },
+                    BranchSpec {
+                        name: "stdout".to_string(),
+                        match_values: vec!["stdout".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 0,
+                        class_name: "Base Event".to_string(),
+                        category_uid: 0,
+                        category_name: "Uncategorized".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 0,
+                            activity_name: "Unknown".to_string(),
+                        },
+                        time: Some(TransformOp::ParseTimestamp {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["timestamp".to_string()],
+                            }),
+                            format_hint: None,
+                        }),
+                        status: None,
+                        severity_source: None,
+                        explicit_profiles: Vec::new(),
+                        bindings: vec![FieldBinding {
+                            target_path: "message".to_string(),
+                            transform: TransformOp::Path {
+                                segments: vec!["jsonPayload".to_string(), "msg".to_string()],
+                            },
+                            omit_if_empty: true,
+                        }],
+                    },
+                ],
+            },
+            golden_samples: vec![
+                GoldenSample {
+                    raw: nat_golden.clone(),
+                    expect_class_uid: 4001,
+                    expect_activity_id: Some(6),
+                },
+                GoldenSample {
+                    raw: events_golden.clone(),
+                    expect_class_uid: 6003,
+                    expect_activity_id: Some(99),
+                },
+                GoldenSample {
+                    raw: stdout_sample_1.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+            ],
+        };
+
+        let prior_vrl = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&prior_ir, contract)
+            .expect("compile prior gcp_logging");
+        let prior_yaml = crate::vrl_compiler::render_parser_yaml(&prior_ir, &prior_vrl)
+            .expect("render prior gcp_logging yaml");
+
+        // 1. Verify partitioner routes ONLY `stdout` (branch 2, class_uid=0) into drifted_existing_by_branch
+        //    and NEVER touches passing `events` (branch 1) or `nat_flows` (branch 0).
+        let part = partition_drift_samples_against_prior_ir(
+            &prior_ir,
+            &prior_vrl,
+            &prior_ir.golden_samples,
+            &[stdout_sample_1.clone(), stdout_sample_2.clone()],
+            contract,
+        )
+        .expect("split-path partition must detect degraded class_uid=0 branch");
+        assert!(part.drifted_existing_by_branch.contains_key(&2));
+        assert!(!part.drifted_existing_by_branch.contains_key(&0));
+        assert!(!part.drifted_existing_by_branch.contains_key(&1));
+
+        // 2. Mock backend that upgrades `stdout` to 6002 Application Lifecycle.
+        struct UpgradeStdout6002Backend;
+        #[async_trait]
+        impl SynthesizerBackend for UpgradeStdout6002Backend {
+            fn name(&self) -> &'static str {
+                "upgrade-stdout-6002-mock"
+            }
+            async fn synthesize(&self, req: &SynthesisRequest<'_>) -> Result<OcsfParserIr> {
+                let mut ir = req.prior_ir.cloned().expect("mini prior ir");
+                let b = &mut ir.router.branches[0];
+                b.class_uid = 6002;
+                b.class_name = "Application Lifecycle".to_string();
+                b.category_uid = 6;
+                b.category_name = "Application Activity".to_string();
+                b.activity = ActivityRule::Constant {
+                    activity_id: 99,
+                    activity_name: "Other".to_string(),
+                };
+                b.bindings = vec![
+                    FieldBinding {
+                        target_path: "app.name".to_string(),
+                        transform: TransformOp::Path {
+                            segments: vec!["jsonPayload".to_string(), "service".to_string()],
+                        },
+                        omit_if_empty: false,
+                    },
+                    FieldBinding {
+                        target_path: "message".to_string(),
+                        transform: TransformOp::Path {
+                            segments: vec!["jsonPayload".to_string(), "msg".to_string()],
+                        },
+                        omit_if_empty: true,
+                    },
+                ];
+                Ok(ir)
+            }
+        }
+
+        let engine = ForgeEngine::with_backend(
+            ForgeConfig {
+                max_rounds: 2,
+                ..ForgeConfig::default()
+            },
+            Arc::new(UpgradeStdout6002Backend),
+        );
+        let repair = engine
+            .repair_on_drift_with_prior_ir(
+                &prior_yaml,
+                &[stdout_sample_1.clone(), stdout_sample_2.clone()],
+                Some(&prior_ir),
+            )
+            .await
+            .expect("split-path repair gcp_logging");
+
+        assert!(
+            repair.promotion_allowed,
+            "gcp_logging split-path repair MUST promote! regressions={:?}, verif_errors={:?}",
+            repair.regression_errors,
+            repair.artifact.verification.errors
+        );
+        let compiled = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile v2");
+        let ev_out = execute_vrl_on_sample(&compiled.program, &events_golden).expect("exec golden[1]");
+        assert_eq!(ev_out["class_uid"], serde_json::json!(6003));
+        assert_eq!(
+            ev_out["src_endpoint"]["hostname"],
+            serde_json::json!("host-23e4c2.example.invalid"),
+            "golden[1] src_endpoint.hostname MUST remain 100% intact!"
+        );
+        let stdout_out =
+            execute_vrl_on_sample(&compiled.program, &stdout_sample_2).expect("exec stdout");
+        assert_eq!(
+            stdout_out["class_uid"],
+            serde_json::json!(6002),
+            "stdout branch MUST upgrade from class_uid=0 -> 6002"
+        );
+        // P2-3: When the drift sample (`stdout_sample_1`) is identical to the prior `class_uid == 0`
+        // golden, the finalized embedded golden list MUST record `expect_class_uid == 6002` (not 0).
+        assert!(
+            repair
+                .artifact
+                .ir
+                .golden_samples
+                .iter()
+                .any(|g| g.expect_class_uid == 6002),
+            "upgraded stdout golden must retain expect_class_uid=6002, got {:?}",
+            repair
+                .artifact
+                .ir
+                .golden_samples
+                .iter()
+                .map(|g| g.expect_class_uid)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            repair
+                .artifact
+                .ir
+                .golden_samples
+                .iter()
+                .all(|g| g.expect_class_uid != 0),
+            "stale class_uid=0 prior golden must be replaced by upgraded 6002 golden"
+        );
+
+        // 3. Also verify HostnameGuard(Coalesce([bad_new, good_old])) and additive merge on `events`
+        //    NEVER drop `src_endpoint.hostname` to None even if candidate proposes an invalid hostname path!
+        let mut cand_bad_host = prior_ir.clone();
+        cand_bad_host.router.branches[1].bindings[1].transform = TransformOp::HostnameGuard {
+            input: Box::new(TransformOp::Path {
+                segments: vec![
+                    "resource".to_string(),
+                    "labels".to_string(),
+                    "cluster_name".to_string(),
+                ],
+            }),
+        };
+        let merged_ev = merge_additive_ir(&prior_ir, &cand_bad_host).expect("merge events");
+        let merged_ev_vrl =
+            crate::vrl_compiler::compile_ir_to_vrl_with_contract(&merged_ev, contract)
+                .expect("compile merged events");
+        let merged_compiled = compile_vrl_safe(&merged_ev_vrl).expect("compile merged");
+        let merged_ev_out =
+            execute_vrl_on_sample(&merged_compiled.program, &events_golden).expect("exec merged");
+        assert_eq!(
+            merged_ev_out["src_endpoint"]["hostname"],
+            serde_json::json!("host-23e4c2.example.invalid"),
+            "HostnameGuard over coalesced paths MUST preserve golden[1] src_endpoint.hostname"
+        );
+    }
+
+    /// NAN-6230: When a shared `class_uid == 0` branch covers multiple discriminator values
+    /// (e.g. `[postgres.log, stdout]`) and drift samples contain ONLY `stdout`, split-path drift
+    /// MUST split `stdout` into its own upgraded `6002` branch while leaving `postgres.log`
+    /// untouched on its `class_uid == 0` branch with `expect_class_uid: 0` intact, AND pass
+    /// full cold-replay 5-Gate + golden validation (`verify_parser_with_contract_and_compiled`).
+    #[tokio::test]
+    async fn nan6230_shared_base_branch_partial_drift_splits_upgraded_value_and_preserves_sibling_golden() {
+        use crate::ir::{FieldBinding, TransformOp};
+        let contract = OcsfContract::global();
+
+        let requests_golden = r#"{"httpRequest":{"protocol":"h2","remoteIp":"198.51.100.21","requestMethod":"GET","requestUrl":"https://api.example.invalid/health","serverIp":"192.0.2.18","status":200,"userAgent":"curl/8.0"},"insertId":"req-1","logName":"projects/demo-proj/logs/requests","resource":{"labels":{"project_id":"demo-proj","zone":"global"},"type":"http_load_balancer"},"severity":"INFO","timestamp":"2026-12-02T00:00:01.335Z"}"#.to_string();
+        let postgres_golden = r#"{"insertId":"pg-1","logName":"projects/demo-proj/logs/cloudsql.googleapis.com%2Fpostgres.log","resource":{"labels":{"database_id":"demo-proj:db-prod","project_id":"demo-proj","region":"us-central"},"type":"cloudsql_database"},"severity":"INFO","textPayload":"2026-12-07 13:16:25 UTC LOG: automatic vacuum complete","timestamp":"2026-12-07T13:16:25.180Z"}"#.to_string();
+        let stdout_golden = r#"{"insertId":"out-1","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stdout","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-f8twr","project_id":"demo-proj"},"type":"k8s_container"},"severity":"INFO","textPayload":"merging hourly uptime entries","timestamp":"2026-12-02T00:00:47.063Z"}"#.to_string();
+        let stdout_drift = r#"{"insertId":"out-2","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stdout","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-99zzq","project_id":"demo-proj"},"type":"k8s_container"},"severity":"INFO","textPayload":"worker tick ok","timestamp":"2026-12-07T14:39:22.000Z"}"#.to_string();
+
+        let ts = || {
+            Some(TransformOp::ParseTimestamp {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["timestamp".to_string()],
+                }),
+                format_hint: None,
+            })
+        };
+        let bind = |target: &str, segs: &[&str]| FieldBinding {
+            target_path: target.to_string(),
+            transform: TransformOp::Path {
+                segments: segs.iter().map(|s| (*s).to_string()).collect(),
+            },
+            omit_if_empty: true,
+        };
+
+        let prior_ir = OcsfParserIr {
+            parser_name: "gcp_logging_shared_ocsf".to_string(),
+            source_type: "gcp_logging_shared".to_string(),
+            vendor_name: "AutoOCSF".to_string(),
+            product_name: "gcp_logging_shared".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![
+                    BranchSpec {
+                        name: "branch_requests_4002".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/requests".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 4002,
+                        class_name: "HTTP Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 3,
+                            activity_name: "Get".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: vec![
+                            bind("http_request.http_method", &["httpRequest", "requestMethod"]),
+                            bind("http_request.url.url_string", &["httpRequest", "requestUrl"]),
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "remoteIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "dst_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "serverIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: Vec::new(),
+                    },
+                    // SHARED multi-value Base Event branch covering BOTH postgres.log AND stdout!
+                    BranchSpec {
+                        name: "branch_shared_base_0".to_string(),
+                        match_values: vec![
+                            "projects/demo-proj/logs/cloudsql.googleapis.com%2Fpostgres.log"
+                                .to_string(),
+                            "projects/demo-proj/logs/stdout".to_string(),
+                        ],
+                        match_conditions: Vec::new(),
+                        class_uid: 0,
+                        class_name: "Base Event".to_string(),
+                        category_uid: 0,
+                        category_name: "Uncategorized".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 0,
+                            activity_name: "Unknown".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: Vec::new(),
+                        explicit_profiles: Vec::new(),
+                    },
+                ],
+            },
+            golden_samples: vec![
+                GoldenSample {
+                    raw: requests_golden.clone(),
+                    expect_class_uid: 4002,
+                    expect_activity_id: Some(3),
+                },
+                GoldenSample {
+                    raw: postgres_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+                GoldenSample {
+                    raw: stdout_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+            ],
+        };
+
+        let prior_vrl =
+            crate::vrl_compiler::compile_ir_to_vrl_with_contract(&prior_ir, contract)
+                .expect("compile prior IR");
+        let prior_yaml =
+            crate::vrl_compiler::render_parser_yaml(&prior_ir, &prior_vrl).expect("render prior");
+
+        let engine = ForgeEngine::with_backend(
+            ForgeConfig {
+                max_rounds: 3,
+                ..ForgeConfig::default()
+            },
+            Arc::new(crate::backend::DeterministicBackend),
+        );
+        let repair = engine
+            .repair_on_drift_with_prior_ir(
+                &prior_yaml,
+                &[stdout_golden.clone(), stdout_drift.clone()],
+                Some(&prior_ir),
+            )
+            .await
+            .expect("shared-branch split drift repair");
+
+        assert!(
+            repair.promotion_allowed,
+            "shared-branch partial drift repair MUST promote cleanly! regressions={:?}, errors={:?}",
+            repair.regression_errors,
+            repair.artifact.verification.errors
+        );
+
+        // Verify cold replay over the finalized parser_yaml (&[] external samples).
+        let parsed_v2 = parse_parser_yaml(&repair.artifact.parser_yaml).expect("parse v2 yaml");
+        let v2_ir = parsed_v2.ir.as_ref().expect("v2 ir");
+        let cold_samples: Vec<String> = parsed_v2
+            .golden_samples
+            .iter()
+            .map(|g| g.raw.clone())
+            .collect();
+        let cold_profile = crate::profiler::profile_samples(&cold_samples);
+        let (cold_verif, cold_compiled) =
+            crate::verifier::verify_parser_with_contract_and_compiled(
+                &cold_profile,
+                v2_ir,
+                &parsed_v2.parser_vrl,
+                &cold_samples,
+                crate::verifier::DEFAULT_MIN_ENTITY_COVERAGE,
+                contract,
+                false,
+            );
+        assert!(
+            cold_verif.passed,
+            "repaired shared-branch parser MUST pass cold replay 5-Gate verification: {:?}",
+            cold_verif.errors
+        );
+
+        // Verify ALL embedded goldens pass exact expect_class_uid AND contract validation.
+        let compiled = cold_compiled.expect("compiled v2");
+        for (idx, g) in parsed_v2.golden_samples.iter().enumerate() {
+            let out = execute_vrl_on_sample(&compiled.program, &g.raw).expect("exec golden");
+            assert_eq!(
+                extract_u32(&out, "class_uid"),
+                Some(g.expect_class_uid),
+                "golden[{idx}] class_uid mismatch on cold replay"
+            );
+            let val = contract.validate_event(&out);
+            assert!(val.valid && val.errors.is_empty(), "golden[{idx}] contract failed: {:?}", val.errors);
+        }
+
+        // Verify postgres.log stayed untouched at class_uid=0 while stdout upgraded to class_uid=6002!
+        let pg_out = execute_vrl_on_sample(&compiled.program, &postgres_golden).expect("exec pg");
+        assert_eq!(pg_out["class_uid"], serde_json::json!(0));
+        let stdout_out =
+            execute_vrl_on_sample(&compiled.program, &stdout_drift).expect("exec stdout");
+        assert_eq!(stdout_out["class_uid"], serde_json::json!(6002));
+        assert!(
+            parsed_v2.golden_samples.iter().any(|g| g.raw.contains("postgres.log") && g.expect_class_uid == 0),
+            "untouched postgres.log sibling golden must stay expect_class_uid=0"
+        );
+        assert!(
+            parsed_v2.golden_samples.iter().any(|g| g.raw.contains("stdout") && g.expect_class_uid == 6002),
+            "upgraded stdout golden must have expect_class_uid=6002"
+        );
+    }
+
+    /// NAN-6230: When ALL match_values of a shared `class_uid == 0` branch (`[stdout, stderr]`)
+    /// upgrade cleanly to concrete OCSF `6002`, the emptied `class_uid == 0` remnant is removed,
+    /// all goldens update cleanly to `expect_class_uid == 6002`, and cold replay passes 100%.
+    #[tokio::test]
+    async fn nan6230_shared_base_branch_full_drift_upgrades_all_values_and_passes_cold_replay() {
+        use crate::ir::{FieldBinding, TransformOp};
+        let contract = OcsfContract::global();
+
+        let requests_golden = r#"{"httpRequest":{"protocol":"h2","remoteIp":"198.51.100.21","requestMethod":"GET","requestUrl":"https://api.example.invalid/health","serverIp":"192.0.2.18","status":200,"userAgent":"curl/8.0"},"insertId":"req-1","logName":"projects/demo-proj/logs/requests","resource":{"labels":{"project_id":"demo-proj","zone":"global"},"type":"http_load_balancer"},"severity":"INFO","timestamp":"2026-12-02T00:00:01.335Z"}"#.to_string();
+        let stdout_golden = r#"{"insertId":"out-1","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stdout","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-f8twr","project_id":"demo-proj"},"type":"k8s_container"},"severity":"INFO","textPayload":"merging hourly uptime entries","timestamp":"2026-12-02T00:00:47.063Z"}"#.to_string();
+        let stderr_golden = r#"{"insertId":"err-1","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stderr","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-f8twr","project_id":"demo-proj"},"type":"k8s_container"},"severity":"ERROR","textPayload":"upstream probe timeout","timestamp":"2026-12-02T00:01:47.063Z"}"#.to_string();
+        let stderr_drift = r#"{"insertId":"err-2","labels":{"k8s-pod/app":"status","k8s-pod/topology_kubernetes_io/zone":"us-central1-c"},"logName":"projects/demo-proj/logs/stderr","resource":{"labels":{"container_name":"gatus","location":"us-central1","pod_name":"status-756c6c44-99zzq","project_id":"demo-proj"},"type":"k8s_container"},"severity":"ERROR","textPayload":"retry backoff exceeded","timestamp":"2026-12-07T14:40:00.000Z"}"#.to_string();
+
+        let ts = || {
+            Some(TransformOp::ParseTimestamp {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["timestamp".to_string()],
+                }),
+                format_hint: None,
+            })
+        };
+        let bind = |target: &str, segs: &[&str]| FieldBinding {
+            target_path: target.to_string(),
+            transform: TransformOp::Path {
+                segments: segs.iter().map(|s| (*s).to_string()).collect(),
+            },
+            omit_if_empty: true,
+        };
+
+        let prior_ir = OcsfParserIr {
+            parser_name: "gcp_logging_shared_full_ocsf".to_string(),
+            source_type: "gcp_logging_shared_full".to_string(),
+            vendor_name: "AutoOCSF".to_string(),
+            product_name: "gcp_logging_shared_full".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![
+                    BranchSpec {
+                        name: "branch_requests_4002".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/requests".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 4002,
+                        class_name: "HTTP Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 3,
+                            activity_name: "Get".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: vec![
+                            bind("http_request.http_method", &["httpRequest", "requestMethod"]),
+                            bind("http_request.url.url_string", &["httpRequest", "requestUrl"]),
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "remoteIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "dst_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "serverIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: Vec::new(),
+                    },
+                    BranchSpec {
+                        name: "branch_shared_streams_0".to_string(),
+                        match_values: vec![
+                            "projects/demo-proj/logs/stdout".to_string(),
+                            "projects/demo-proj/logs/stderr".to_string(),
+                        ],
+                        match_conditions: Vec::new(),
+                        class_uid: 0,
+                        class_name: "Base Event".to_string(),
+                        category_uid: 0,
+                        category_name: "Uncategorized".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 0,
+                            activity_name: "Unknown".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: Vec::new(),
+                        explicit_profiles: Vec::new(),
+                    },
+                ],
+            },
+            golden_samples: vec![
+                GoldenSample {
+                    raw: requests_golden.clone(),
+                    expect_class_uid: 4002,
+                    expect_activity_id: Some(3),
+                },
+                GoldenSample {
+                    raw: stdout_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+                GoldenSample {
+                    raw: stderr_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+            ],
+        };
+
+        let prior_vrl =
+            crate::vrl_compiler::compile_ir_to_vrl_with_contract(&prior_ir, contract)
+                .expect("compile prior IR");
+        let prior_yaml =
+            crate::vrl_compiler::render_parser_yaml(&prior_ir, &prior_vrl).expect("render prior");
+
+        let engine = ForgeEngine::with_backend(
+            ForgeConfig {
+                max_rounds: 3,
+                ..ForgeConfig::default()
+            },
+            Arc::new(crate::backend::DeterministicBackend),
+        );
+        let repair = engine
+            .repair_on_drift_with_prior_ir(
+                &prior_yaml,
+                &[stdout_golden.clone(), stderr_drift.clone()],
+                Some(&prior_ir),
+            )
+            .await
+            .expect("shared-branch full drift repair");
+
+        assert!(
+            repair.promotion_allowed,
+            "shared-branch full drift repair MUST promote cleanly! regressions={:?}, errors={:?}",
+            repair.regression_errors,
+            repair.artifact.verification.errors
+        );
+
+        let parsed_v2 = parse_parser_yaml(&repair.artifact.parser_yaml).expect("parse v2 yaml");
+        let v2_ir = parsed_v2.ir.as_ref().expect("v2 ir");
+        assert!(
+            v2_ir.router.branches.iter().all(|b| b.class_uid != 0),
+            "emptied class_uid=0 remnant must be removed once all values upgrade: {:?}",
+            v2_ir.router.branches.iter().map(|b| (&b.name, b.class_uid)).collect::<Vec<_>>()
+        );
+        let cold_samples: Vec<String> = parsed_v2
+            .golden_samples
+            .iter()
+            .map(|g| g.raw.clone())
+            .collect();
+        let cold_profile = crate::profiler::profile_samples(&cold_samples);
+        let (cold_verif, cold_compiled) =
+            crate::verifier::verify_parser_with_contract_and_compiled(
+                &cold_profile,
+                v2_ir,
+                &parsed_v2.parser_vrl,
+                &cold_samples,
+                crate::verifier::DEFAULT_MIN_ENTITY_COVERAGE,
+                contract,
+                false,
+            );
+        assert!(
+            cold_verif.passed,
+            "full-upgraded shared-branch parser MUST pass cold replay 5-Gate verification: {:?}",
+            cold_verif.errors
+        );
+        let compiled = cold_compiled.expect("compiled v2");
+        for (idx, g) in parsed_v2.golden_samples.iter().enumerate() {
+            let out = execute_vrl_on_sample(&compiled.program, &g.raw).expect("exec golden");
+            assert_eq!(extract_u32(&out, "class_uid"), Some(g.expect_class_uid), "golden[{idx}]");
+            let val = contract.validate_event(&out);
+            assert!(val.valid && val.errors.is_empty(), "golden[{idx}] contract failed");
+        }
+        assert!(
+            parsed_v2.golden_samples.iter().all(|g| g.expect_class_uid > 0),
+            "all goldens must now have concrete non-zero class_uid"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan6230_fable_r1_p1_2_failing_split_leaves_value_on_remnant_without_poisoning_upgraded_sibling() {
+        use crate::ir::{ActivityRule, BranchSpec, FieldBinding, GoldenSample, TransformOp};
+
+        /// Backend that delegates `stdout` cleanly to `DeterministicBackend` (passes 5-Gate as 6002)
+        /// but returns an INVALID `class_uid: 6002` branch (missing required `application` object
+        /// + bogus activity_id=777 so Gate 3 fails!) for `stderr`.
+        struct PartialFailSplitBackend;
+
+        #[async_trait]
+        impl SynthesizerBackend for PartialFailSplitBackend {
+            fn name(&self) -> &str {
+                "partial-fail-split-mock"
+            }
+
+            async fn synthesize(&self, req: &SynthesisRequest<'_>) -> Result<OcsfParserIr> {
+                let is_stderr = req.prior_ir.is_some_and(|ir| {
+                    ir.router.branches.iter().any(|b| {
+                        b.match_values
+                            .iter()
+                            .any(|v| v.ends_with("/stderr"))
+                    })
+                });
+                if is_stderr {
+                    let mut bad_ir = req
+                        .prior_ir
+                        .cloned()
+                        .expect("split synthesis provides mini prior IR");
+                    if let Some(b) = bad_ir.router.branches.first_mut() {
+                        b.class_uid = 6002;
+                        b.class_name = "Application Lifecycle".to_string();
+                        b.category_uid = 6;
+                        b.category_name = "Application Activity".to_string();
+                        b.activity = ActivityRule::Constant {
+                            activity_id: 777,
+                            activity_name: "InvalidActivity".to_string(),
+                        };
+                        b.bindings.clear();
+                    }
+                    return Ok(bad_ir);
+                }
+                crate::backend::DeterministicBackend.synthesize(req).await
+            }
+        }
+
+        let contract = OcsfContract::global();
+        let requests_golden = r#"{"insertId":"req-p12-1","logName":"projects/demo-proj/logs/requests","timestamp":"2026-12-27T14:00:00Z","severity":"INFO","httpRequest":{"requestMethod":"GET","requestUrl":"https://api.example.test/v1/health","status":200,"remoteIp":"198.51.100.10","serverIp":"192.0.2.10"},"textPayload":"GET /v1/health 200"}"#.to_string();
+        let stdout_golden = r#"{"insertId":"std-p12-1","logName":"projects/demo-proj/logs/stdout","timestamp":"2026-12-27T14:01:00Z","severity":"INFO","resource":{"type":"k8s_container","labels":{"cluster_name":"demo","container_name":"api","location":"us-east1","namespace_name":"default","pod_name":"api-0","project_id":"demo-proj"}},"textPayload":"api server listening on 8080"}"#.to_string();
+        let stderr_golden = r#"{"insertId":"err-p12-1","logName":"projects/demo-proj/logs/stderr","timestamp":"2026-12-27T14:02:00Z","severity":"ERROR","resource":{"type":"k8s_container","labels":{"cluster_name":"demo","container_name":"worker","location":"us-east1","namespace_name":"default","pod_name":"worker-0","project_id":"demo-proj"}},"textPayload":"worker retrying queue poll"}"#.to_string();
+        let stderr_drift = r#"{"insertId":"err-p12-2","logName":"projects/demo-proj/logs/stderr","timestamp":"2026-12-27T14:03:00Z","severity":"ERROR","resource":{"type":"k8s_container","labels":{"cluster_name":"demo","container_name":"worker","location":"us-east1","namespace_name":"default","pod_name":"worker-1","project_id":"demo-proj"}},"textPayload":"worker backoff 5s"}"#.to_string();
+
+        let ts = || {
+            Some(TransformOp::ParseTimestamp {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["timestamp".to_string()],
+                }),
+                format_hint: None,
+            })
+        };
+
+        let prior_ir = OcsfParserIr {
+            parser_name: "gcp_logging_p12_ocsf".to_string(),
+            source_type: "gcp_logging_p12".to_string(),
+            vendor_name: "Google Cloud".to_string(),
+            product_name: "Cloud Logging".to_string(),
+            ocsf_version: contract.version().to_string(),
+            framing: crate::ir::FramingSpec {
+                format: crate::types::DetectedFormat::Json,
+                envelope: crate::types::EnvelopeKind::None,
+                regex_templates: Vec::new(),
+            },
+            router: crate::ir::RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![
+                    BranchSpec {
+                        name: "branch_requests_4002".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/requests".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 4002,
+                        class_name: "HTTP Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 3,
+                            activity_name: "Get".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "http_request.http_method".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec![
+                                        "httpRequest".to_string(),
+                                        "requestMethod".to_string(),
+                                    ],
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "remoteIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: Vec::new(),
+                    },
+                    BranchSpec {
+                        name: "branch_shared_streams_0".to_string(),
+                        match_values: vec![
+                            "projects/demo-proj/logs/stdout".to_string(),
+                            "projects/demo-proj/logs/stderr".to_string(),
+                        ],
+                        match_conditions: Vec::new(),
+                        class_uid: 0,
+                        class_name: "Base Event".to_string(),
+                        category_uid: 0,
+                        category_name: "Uncategorized".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 0,
+                            activity_name: "Unknown".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: Vec::new(),
+                        explicit_profiles: Vec::new(),
+                    },
+                ],
+            },
+            golden_samples: vec![
+                GoldenSample {
+                    raw: requests_golden.clone(),
+                    expect_class_uid: 4002,
+                    expect_activity_id: Some(3),
+                },
+                GoldenSample {
+                    raw: stdout_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+                GoldenSample {
+                    raw: stderr_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+            ],
+        };
+
+        let prior_vrl =
+            crate::vrl_compiler::compile_ir_to_vrl_with_contract(&prior_ir, contract)
+                .expect("compile prior IR");
+        let partition = partition_drift_samples_against_prior_ir(
+            &prior_ir,
+            &prior_vrl,
+            &prior_ir.golden_samples,
+            &[stdout_golden.clone(), stderr_drift.clone()],
+            contract,
+        )
+        .expect("split partition");
+        let combined = vec![
+            requests_golden.clone(),
+            stdout_golden.clone(),
+            stderr_golden.clone(),
+            stderr_drift.clone(),
+        ];
+
+        let engine = ForgeEngine::with_backend(
+            ForgeConfig {
+                max_rounds: 2,
+                ..ForgeConfig::default()
+            },
+            Arc::new(PartialFailSplitBackend),
+        );
+        let artifact = engine
+            .forge_split_path_drift(&prior_ir, &partition, &combined, Some("gcp_logging_p12"), contract)
+            .await
+            .expect("split-path drift returns artifact");
+
+        // `stdout` MUST be upgraded to a non-zero concrete class without being poisoned by `stderr`.
+        let stdout_branch = artifact
+            .ir
+            .router
+            .branches
+            .iter()
+            .find(|b| b.match_values.iter().any(|v| v == "projects/demo-proj/logs/stdout"))
+            .expect("stdout must have an upgraded branch");
+        assert!(
+            stdout_branch.class_uid > 0,
+            "passing stdout split must upgrade to class_uid > 0, got {}",
+            stdout_branch.class_uid
+        );
+
+        // `stderr` FAILED 5-Gate verification so it MUST remain intact on `branch_shared_streams_0`
+        // (`class_uid == 0`) instead of being stripped into an invalid 6002/777 branch!
+        let remnant = artifact
+            .ir
+            .router
+            .branches
+            .iter()
+            .find(|b| b.name == "branch_shared_streams_0")
+            .expect("failing stderr split must leave branch_shared_streams_0 remnant intact");
+        assert_eq!(remnant.class_uid, 0, "remnant must stay class_uid=0");
+        assert_eq!(
+            remnant.match_values,
+            vec!["projects/demo-proj/logs/stderr".to_string()],
+            "remnant must retain ONLY the failing stderr value after stdout split cleanly"
+        );
+        assert!(
+            artifact
+                .ir
+                .router
+                .branches
+                .iter()
+                .all(|b| b.activity != ActivityRule::Constant {
+                    activity_id: 777,
+                    activity_name: "InvalidActivity".to_string(),
+                }),
+            "unverified failing split candidate must NEVER be committed to working_ir"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan6230_fable_r1_p2_2_shared_base_split_at_branch_cap_replaces_final_remnant_at_net_zero() {
+        use crate::ir::{ActivityRule, BranchSpec, FieldBinding, GoldenSample, TransformOp};
+
+        let contract = OcsfContract::global();
+        let requests_golden = r#"{"insertId":"req-p22-1","logName":"projects/demo-proj/logs/requests","timestamp":"2026-12-27T14:00:00Z","severity":"INFO","httpRequest":{"requestMethod":"GET","requestUrl":"https://api.example.test/v1/health","status":200,"remoteIp":"198.51.100.10","serverIp":"192.0.2.10"},"textPayload":"GET /v1/health 200"}"#.to_string();
+        let stdout_golden = r#"{"insertId":"std-p22-1","logName":"projects/demo-proj/logs/stdout","timestamp":"2026-12-27T14:01:00Z","severity":"INFO","resource":{"type":"k8s_container","labels":{"cluster_name":"demo","container_name":"api","location":"us-east1","namespace_name":"default","pod_name":"api-0","project_id":"demo-proj"}},"textPayload":"api server listening on 8080"}"#.to_string();
+        let stderr_golden = r#"{"insertId":"err-p22-1","logName":"projects/demo-proj/logs/stderr","timestamp":"2026-12-27T14:02:00Z","severity":"ERROR","resource":{"type":"k8s_container","labels":{"cluster_name":"demo","container_name":"worker","location":"us-east1","namespace_name":"default","pod_name":"worker-0","project_id":"demo-proj"}},"textPayload":"worker retrying queue poll"}"#.to_string();
+        let stderr_drift = r#"{"insertId":"err-p22-2","logName":"projects/demo-proj/logs/stderr","timestamp":"2026-12-27T14:03:00Z","severity":"ERROR","resource":{"type":"k8s_container","labels":{"cluster_name":"demo","container_name":"worker","location":"us-east1","namespace_name":"default","pod_name":"worker-1","project_id":"demo-proj"}},"textPayload":"worker recovered"}"#.to_string();
+
+        let ts = || {
+            Some(TransformOp::ParseTimestamp {
+                input: Box::new(TransformOp::Path {
+                    segments: vec!["timestamp".to_string()],
+                }),
+                format_hint: None,
+            })
+        };
+
+        let prior_ir = OcsfParserIr {
+            parser_name: "gcp_logging_p22_ocsf".to_string(),
+            source_type: "gcp_logging_p22".to_string(),
+            vendor_name: "Google Cloud".to_string(),
+            product_name: "Cloud Logging".to_string(),
+            ocsf_version: contract.version().to_string(),
+            framing: crate::ir::FramingSpec {
+                format: crate::types::DetectedFormat::Json,
+                envelope: crate::types::EnvelopeKind::None,
+                regex_templates: Vec::new(),
+            },
+            router: crate::ir::RouterSpec {
+                discriminator_path: Some(vec!["logName".to_string()]),
+                discriminator_normalize: None,
+                branches: vec![
+                    BranchSpec {
+                        name: "branch_requests_4002".to_string(),
+                        match_values: vec!["projects/demo-proj/logs/requests".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 4002,
+                        class_name: "HTTP Activity".to_string(),
+                        category_uid: 4,
+                        category_name: "Network Activity".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 3,
+                            activity_name: "Get".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "http_request.http_method".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec![
+                                        "httpRequest".to_string(),
+                                        "requestMethod".to_string(),
+                                    ],
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "src_endpoint.ip".to_string(),
+                                transform: TransformOp::IpGuard {
+                                    input: Box::new(TransformOp::Path {
+                                        segments: vec![
+                                            "httpRequest".to_string(),
+                                            "remoteIp".to_string(),
+                                        ],
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: Vec::new(),
+                    },
+                    BranchSpec {
+                        name: "branch_shared_streams_0".to_string(),
+                        match_values: vec![
+                            "projects/demo-proj/logs/stdout".to_string(),
+                            "projects/demo-proj/logs/stderr".to_string(),
+                        ],
+                        match_conditions: Vec::new(),
+                        class_uid: 0,
+                        class_name: "Base Event".to_string(),
+                        category_uid: 0,
+                        category_name: "Uncategorized".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 0,
+                            activity_name: "Unknown".to_string(),
+                        },
+                        time: ts(),
+                        status: None,
+                        severity_source: Some(TransformOp::Path {
+                            segments: vec!["severity".to_string()],
+                        }),
+                        bindings: Vec::new(),
+                        explicit_profiles: Vec::new(),
+                    },
+                ],
+            },
+            golden_samples: vec![
+                GoldenSample {
+                    raw: requests_golden.clone(),
+                    expect_class_uid: 4002,
+                    expect_activity_id: Some(3),
+                },
+                GoldenSample {
+                    raw: stdout_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+                GoldenSample {
+                    raw: stderr_golden.clone(),
+                    expect_class_uid: 0,
+                    expect_activity_id: Some(0),
+                },
+            ],
+        };
+
+        let prior_vrl =
+            crate::vrl_compiler::compile_ir_to_vrl_with_contract(&prior_ir, contract)
+                .expect("compile prior IR");
+        let partition = partition_drift_samples_against_prior_ir(
+            &prior_ir,
+            &prior_vrl,
+            &prior_ir.golden_samples,
+            &[stdout_golden.clone(), stderr_drift.clone()],
+            contract,
+        )
+        .expect("split partition");
+        let combined = vec![
+            requests_golden.clone(),
+            stdout_golden.clone(),
+            stderr_golden.clone(),
+            stderr_drift.clone(),
+        ];
+
+        let engine = ForgeEngine::with_backend(
+            ForgeConfig {
+                max_rounds: 3,
+                ..ForgeConfig::default()
+            },
+            Arc::new(crate::backend::DeterministicBackend),
+        );
+
+        // Prior IR starts at 2 branches with cap = 3 (MAX - 1):
+        // - Iter 1 (`stderr`) splits out -> 3 branches (reaches cap!), remnant holds 1 value (`stdout`).
+        // - Iter 2 (`stdout`) replaces the final 1-value remnant at net +0 branches -> 3 branches total!
+        let artifact = engine
+            .forge_split_path_drift_with_branch_cap(
+                &prior_ir,
+                &partition,
+                &combined,
+                Some("gcp_logging_p22"),
+                contract,
+                3,
+            )
+            .await
+            .expect("split at cap-1 must upgrade both values");
+
+        assert_eq!(
+            artifact.ir.router.branches.len(),
+            3,
+            "final remnant replacement at net +0 must stay at cap=3"
+        );
+        assert!(
+            artifact.ir.router.branches.iter().all(|b| b.class_uid > 0),
+            "both stdout and stderr must upgrade cleanly with emptied remnant removed: {:?}",
+            artifact
+                .ir
+                .router
+                .branches
+                .iter()
+                .map(|b| (&b.name, b.class_uid, &b.match_values))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            artifact.verification.passed,
+            "resulting 3-branch IR must pass 5-Gate verification: {:?}",
+            artifact.verification.errors
         );
     }
 }

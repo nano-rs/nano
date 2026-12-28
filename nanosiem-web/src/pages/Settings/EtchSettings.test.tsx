@@ -78,11 +78,11 @@ beforeAll(() => {
   }
 });
 
-function renderPage() {
+function renderPage(initialUrl = '/settings/etch') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[initialUrl]}>
         <EtchSettings />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -438,7 +438,14 @@ test('lists pending proposals, inspects diff & validation in DetailSheet, and su
   // Trigger Generate & Validate
   fireEvent.click(within(sheet).getByTestId('etch-proposal-migrate-btn'));
   await waitFor(() => {
-    expect(migrateProposal).toHaveBeenCalledWith('prop_01', { use_pivt: true });
+    expect(migrateProposal).toHaveBeenCalledWith(
+      'prop_01',
+      { use_pivt: true },
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        onProgress: expect.any(Function),
+      }),
+    );
   });
 
   // Validation PASS report pills render and Approve becomes enabled
@@ -730,7 +737,7 @@ test('rollback toast warns accurately when parser_rolled_back is false or items_
   await waitFor(() => {
     expect(toast).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: 'Partial rollback — parser not reverted',
+        title: 'Partial rollback: parser not reverted',
         variant: 'destructive',
       }),
     );
@@ -768,6 +775,41 @@ test('rollback toast warns accurately when parser_rolled_back is false or items_
       }),
     );
   });
+});
+
+test('deep-link ?proposal=<id> auto-opens proposal sheet, switches to All filter for non-pending proposal, and links to parser revisions (NAN-6185)', async () => {
+  perms.list = ['settings:system', 'settings:view', 'parsers:view', 'parsers:edit'];
+  const promotedProposal: EtchChangeProposal = {
+    ...samplePendingProposal,
+    id: 'prop_deep',
+    status: 'promoted_after_review',
+    promoted_revision: 4,
+  };
+  getAutoHealSettings.mockResolvedValue(defaultSettings);
+  listProposals.mockResolvedValue({
+    proposals: [promotedProposal],
+    total: 1,
+    pending_review_count: 0,
+  });
+  getProposal.mockResolvedValue({
+    proposal: promotedProposal,
+    items: [sampleValidatedItem],
+  });
+
+  renderPage('/settings/etch?proposal=prop_deep');
+
+  const sheet = await screen.findByTestId('etch-proposal-detail-sheet');
+  expect(getProposal).toHaveBeenCalledWith('prop_deep');
+
+  // Auto-switched queue filter from pending_review -> all because proposal is promoted
+  await waitFor(() => {
+    expect(listProposals).toHaveBeenCalledWith({ status: undefined, limit: 50 });
+  });
+
+  const revLink = await within(sheet).findByTestId('etch-proposal-view-revisions');
+  expect(revLink.getAttribute('href')).toBe(
+    '/ingestion/log-sources?etch_parser=okta_system_ocsf&revision=4',
+  );
 });
 
 test('formatEtchProposalTrigger maps canonical backend trigger kinds', () => {

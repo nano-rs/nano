@@ -321,6 +321,100 @@ describe('EasyModeParserEditor UI', () => {
     expect((screen.getByRole('textbox', { name: 'Parser YAML' }) as HTMLTextAreaElement).value).toContain('ocsf_auto_normalize: true');
   });
 
+  test('Format and OCSF class pickers write the chosen value back to the IR', async () => {
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    const onIrChange = vi.fn();
+    const noop = vi.fn();
+    renderWithQuery(
+      <EasyModeParserEditor
+        ir={sampleIr}
+        recipeYaml=""
+        compiledVrl=""
+        parserYaml=""
+        autoNormalize
+        samples={[]}
+        profiledFieldPaths={[]}
+        verification={null}
+        previews={[]}
+        compiling={false}
+        compileError={null}
+        onIrChange={onIrChange}
+        onRecipeYamlChange={noop}
+        onAutoNormalizeChange={noop}
+        onParserYamlChange={noop}
+        onCompileFromIr={noop}
+        onCompileFromRecipeYaml={noop}
+      />,
+    );
+    const pick = async (label: string, option: RegExp) => {
+      fireEvent.keyDown(screen.getByRole('combobox', { name: label }), { key: 'Enter' });
+      fireEvent.keyDown(await screen.findByRole('option', { name: option }), { key: 'Enter' });
+      return onIrChange.mock.lastCall?.[0] as ForgeParserIr;
+    };
+    expect((await pick('Format', /^csv$/)).framing.format).toEqual({ kind: 'csv', headers: [] });
+    expect((await pick('OCSF class', /^4001 /)).router.branches[0].class_uid).toBe(4001);
+  });
+
+  test('Source and OCSF target field inputs offer themed SuggestionInput options with descriptions (NAN-6258)', async () => {
+    const onIrChange = vi.fn();
+    const noop = vi.fn();
+    const blankRowIr: ForgeParserIr = {
+      ...sampleIr,
+      router: {
+        ...sampleIr.router,
+        branches: [
+          {
+            ...sampleIr.router.branches[0],
+            bindings: [
+              {
+                target_path: '',
+                transform: { op: 'path', segments: [] },
+                omit_if_empty: true,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    renderWithQuery(
+      <EasyModeParserEditor
+        ir={blankRowIr}
+        recipeYaml=""
+        compiledVrl=""
+        parserYaml=""
+        autoNormalize
+        samples={['{"ts":"2026-12-18T12:00:00Z","client_ip":"10.0.0.5"}']}
+        profiledFieldPaths={['ts', 'client_ip']}
+        verification={null}
+        previews={[]}
+        compiling={false}
+        compileError={null}
+        onIrChange={onIrChange}
+        onRecipeYamlChange={noop}
+        onAutoNormalizeChange={noop}
+        onParserYamlChange={noop}
+        onCompileFromIr={noop}
+        onCompileFromRecipeYaml={noop}
+      />,
+    );
+
+    // Source field suggestions include profiled/sample keys.
+    const srcInput = screen.getByLabelText('Source field row 1');
+    fireEvent.focus(srcInput);
+    const clientIpOpt = await screen.findByRole('option', { name: 'client_ip' });
+    fireEvent.click(clientIpOpt);
+    expect(onIrChange).toHaveBeenCalled();
+
+    // OCSF target suggestions preserve type_name + requirement descriptions.
+    const targetInput = screen.getByLabelText('OCSF target row 1');
+    fireEvent.focus(targetInput);
+    const targetOpt = await screen.findByRole('option', { name: /src_endpoint\.ip/ });
+    expect(targetOpt.textContent).toContain('ip_t (recommended)');
+    fireEvent.click(targetOpt);
+    const lastIr = onIrChange.mock.lastCall?.[0] as ForgeParserIr;
+    expect(lastIr.router.branches[0].bindings[0].target_path).toBe('src_endpoint.ip');
+  });
+
   test('OcsfForgePanel opens Easy Mode, compiles via /compile-ir, and promotes compiled parser.yaml', async () => {
     parsersForge.status.mockResolvedValue(baseStatus);
     const compileResp: ForgeCompileIrResponse = {

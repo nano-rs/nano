@@ -22,7 +22,6 @@ import {
   AlertCircle,
   ArrowUpRight,
   Cloud,
-  CloudDownload,
   Database,
   KeyRound,
   MoreHorizontal,
@@ -46,6 +45,7 @@ import {
 } from '@/components/cloud-pull/CloudPullSetup';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { DetailSheet } from '@/components/ui/detail-sheet';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -53,16 +53,13 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { FilterTabs, type FilterTabOption } from '@/components/ui/filter-tabs';
 import { InfoTip } from '@/components/ui/info-tip';
 import { Input } from '@/components/ui/input';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { Notice } from '@/components/ui/notice';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
 import { useAuth } from '@/contexts/AuthContext';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -71,7 +68,6 @@ import { api } from '@/lib/api';
 import type { SourceConfiguration, TestPullSourceResponse } from '@/lib/api';
 import { PULL_CONFIG_TYPES } from '@/lib/cloud-pull';
 import { INGEST_CREDENTIALS_PATH, sourceConfigPath } from '@/lib/ingestion-paths';
-import { cn } from '@/lib/utils';
 
 type StatusFilter = 'all' | 'pulling' | 'paused' | 'error';
 type PullStatus = 'pulling' | 'paused' | 'error';
@@ -161,28 +157,20 @@ function ambientAuthLabel(configType: string): string {
   }
 }
 
-function StatusPill({ status }: { status: PullStatus }) {
-  const [label, cls] =
-    status === 'pulling'
-      ? ['pulling', 'text-emerald-600 dark:text-emerald-400 border-emerald-600/40 bg-emerald-500/[0.06]']
-      : status === 'error'
-        ? ['error', 'text-red-600 dark:text-red-400 border-red-600/40 bg-red-500/[0.06]']
-        : ['paused', 'text-muted-foreground border-border'];
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center rounded border px-1.5 py-px font-mono text-[10.5px] uppercase tracking-wider',
-        cls,
-      )}
-    >
-      {label}
-    </span>
-  );
+const PULL_STATUS_META: Record<PullStatus, { label: string; tone: StatusTone }> = {
+  pulling: { label: 'Pulling', tone: 'success' },
+  paused: { label: 'Paused', tone: 'neutral' },
+  error: { label: 'Error', tone: 'danger' },
+};
+
+function PullStatusText({ status }: { status: PullStatus }) {
+  const { label, tone } = PULL_STATUS_META[status];
+  return <StatusText tone={tone}>{label}</StatusText>;
 }
 
 type SheetState =
   | { mode: 'closed' }
-  | { mode: 'create'; provider: PullProviderId }
+  | { mode: 'create'; provider: PullProviderId; lockProvider: boolean }
   | {
       mode: 'edit';
       config: SourceConfiguration;
@@ -472,50 +460,44 @@ export function CloudPull() {
     }
   };
 
-  const openCreate = (provider: PullProviderId = 'aws_s3') => {
-    setSheet({ mode: 'create', provider });
+  const openCreate = (provider: PullProviderId = 'aws_s3', lockProvider = false) => {
+    setSheet({ mode: 'create', provider, lockProvider });
   };
 
   const openEdit = (config: SourceConfiguration) => {
     setSheet({ mode: 'edit', config, initialTestResult: null, nonce: Date.now() });
   };
 
-  const filterTabs: Array<{ id: StatusFilter; label: string; count: number }> = [
-    { id: 'all', label: 'All', count: counts.total },
-    { id: 'pulling', label: 'Pulling', count: counts.pulling },
-    { id: 'paused', label: 'Paused', count: counts.paused },
-    ...(counts.error > 0 ? [{ id: 'error' as const, label: 'Error', count: counts.error }] : []),
+  const filterTabs: FilterTabOption<StatusFilter>[] = [
+    { value: 'all', label: 'All', count: counts.total },
+    { value: 'pulling', label: 'Pulling', count: counts.pulling },
+    { value: 'paused', label: 'Paused', count: counts.paused },
+    ...(counts.error > 0 ? [{ value: 'error' as const, label: 'Error', count: counts.error }] : []),
   ];
 
   return (
     <LogSourcesPageShell active="cloud-pull" testId="cloud-pull-page">
       <LogSourcesPageHeader
-        icon={CloudDownload}
-        title={<Term id="cloud-pull">Cloud pull</Term>}
-        description="Pull logs directly from cloud queues, storage buckets, event hubs, and Kafka topics."
-        meta={
-          canSources ? (
-            <>
-              <span>{counts.pulling} pulling</span>
-              <span>{counts.paused} paused</span>
-              {counts.error > 0 && (
-                <span className="text-red-600 dark:text-red-400">{counts.error} error</span>
-              )}
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <Term id="cloud-pull">Cloud pull</Term>
+            {canSources && (
               <InfoTip label="About cloud pull" side="bottom" contentClassName="max-w-[300px]">
                 Pull logs directly from AWS S3/SQS, GCP Pub/Sub, Azure Event Hubs, Kafka, or
                 CrowdStrike FDR. Paste your queue/topic and credentials inline, peek live samples
                 non-destructively, and start pulling in one step.
               </InfoTip>
-            </>
-          ) : undefined
+            )}
+          </span>
         }
+        description="Pull logs directly from cloud queues, storage buckets, event hubs, and Kafka topics."
         actions={
           <>
             {canSources && (
               <Button
                 variant="outline"
                 size="sm"
-                className="h-7 gap-1.5 text-[11.5px]"
+                className="h-8 gap-1.5 text-[12px]"
                 onClick={() => void configsQuery.refetch()}
               >
                 <RefreshCw className="w-3 h-3" strokeWidth={1.5} />
@@ -525,7 +507,7 @@ export function CloudPull() {
             {canCreate && (
               <Button
                 size="sm"
-                className="h-7 gap-1.5 text-[11.5px]"
+                className="h-8 gap-1.5 text-[12px]"
                 onClick={() => openCreate('aws_s3')}
                 data-testid="cloud-pull-header-add"
               >
@@ -537,7 +519,7 @@ export function CloudPull() {
         }
       />
 
-      <div className="px-5 py-4 space-y-4" data-testid="cloud-pull-region">
+      <div className="space-y-4" data-testid="cloud-pull-region">
         {!canSources ? (
           <div className="text-[12px] text-muted-foreground">
             You need <code className="font-mono">source_configs:view</code> to manage cloud pull
@@ -557,29 +539,26 @@ export function CloudPull() {
             )}
           </div>
         ) : configsQuery.isLoading ? (
-          <div className="rounded-md border border-border bg-card flex items-center justify-center py-12">
+          <div className="flex items-center justify-center py-12">
             <LoadingIcon className="w-5 h-5 text-muted-foreground" />
           </div>
         ) : configsQuery.isError ? (
-          <div
-            role="alert"
-            className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-4 py-3 text-[12px] text-destructive"
-          >
+          <Notice tone="danger" role="alert">
             {configsQuery.error instanceof Error
               ? configsQuery.error.message
               : 'Failed to load cloud pull sources.'}
-          </div>
+          </Notice>
         ) : pullConfigs.length === 0 ? (
           <section
-            className="rounded-md border border-border bg-card p-5 space-y-4"
+            className="space-y-4"
             data-testid="cloud-pull-sources"
             aria-label="Cloud pull sources"
           >
             <div className="space-y-1">
-              <div className="text-[13px] font-semibold text-foreground">
+              <h2 className="text-[12.5px] font-semibold text-foreground">
                 Pick a cloud queue or broker to start pulling
-              </div>
-              <p className="text-[11.5px] text-muted-foreground max-w-[640px] leading-relaxed">
+              </h2>
+              <p className="text-[12px] text-muted-foreground leading-relaxed">
                 Paste your queue, subscription, Event Hub, or Kafka topic along with credentials,
                 verify live samples with a non-destructive peek, and start ingesting right away.
               </p>
@@ -592,14 +571,14 @@ export function CloudPull() {
                     key={p.id}
                     type="button"
                     disabled={!canCreate}
-                    onClick={() => openCreate(p.id)}
+                    onClick={() => openCreate(p.id, true)}
                     data-testid={`empty-provider-${p.id}`}
-                    className="flex items-start gap-2.5 rounded-md border border-border bg-background/60 px-3.5 py-3 text-left transition-colors hover:border-primary/60 hover:bg-primary/[0.04] disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="flex items-start gap-2.5 rounded-md border border-border px-3.5 py-3 text-left transition-colors hover:bg-card/50 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    <Icon className="w-4 h-4 mt-0.5 text-primary shrink-0" strokeWidth={1.5} />
+                    <Icon className="w-4 h-4 mt-0.5 text-muted-foreground shrink-0" strokeWidth={1.5} />
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-medium text-foreground">{p.label}</div>
-                      <div className="text-[11px] text-muted-foreground mt-0.5 leading-snug">
+                      <div className="text-[11.5px] text-muted-foreground mt-0.5 leading-snug">
                         {p.description}
                       </div>
                     </div>
@@ -610,46 +589,26 @@ export function CloudPull() {
           </section>
         ) : (
           <section
-            className="rounded-md border border-border bg-card"
+            className="space-y-3"
             data-testid="cloud-pull-sources"
             aria-label="Cloud pull sources"
           >
-            <div className="flex items-center gap-2 px-3 py-2 border-b border-border flex-wrap">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <div className="flex items-center gap-3 flex-wrap">
+              <InputGroup icon={Search}>
                 <Input
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search pull sources…"
                   aria-label="Search pull sources"
-                  className="h-7 pl-8 w-[240px] text-[12px] bg-background"
+                  className="h-8 w-[240px] text-[12px]"
                 />
-              </div>
-              <div className="flex items-center gap-0.5 bg-background rounded-md p-0.5 border border-border">
-                {filterTabs.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setStatusFilter(t.id)}
-                    className={cn(
-                      'h-[24px] px-2.5 rounded-[4px] text-[11px] font-medium flex items-center gap-1.5 transition-colors',
-                      statusFilter === t.id
-                        ? 'bg-primary/15 text-primary'
-                        : 'text-foreground/80 hover:text-foreground hover:bg-foreground/5',
-                    )}
-                  >
-                    {t.label}
-                    <span
-                      className={cn(
-                        'font-mono text-[10px] tabular-nums',
-                        statusFilter === t.id ? 'text-primary/80' : 'text-muted-foreground/70',
-                      )}
-                    >
-                      {t.count}
-                    </span>
-                  </button>
-                ))}
-              </div>
+              </InputGroup>
+              <FilterTabs
+                aria-label="Filter by status"
+                value={statusFilter}
+                onValueChange={setStatusFilter}
+                options={filterTabs}
+              />
             </div>
 
             {filtered.length === 0 ? (
@@ -674,42 +633,42 @@ export function CloudPull() {
                 className="overflow-x-auto @container/table focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
               >
                 <table className="w-full text-[12px]">
-                  <thead className="sticky top-0 bg-card">
+                  <thead>
                     <tr className="border-b border-border text-left">
                       <th
                         scope="col"
-                        className="px-3 py-1.5 font-normal text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground"
+                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground"
                       >
                         Source
                       </th>
                       <th
                         scope="col"
-                        className="px-3 py-1.5 font-normal text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground w-[140px] @max-[780px]/table:hidden"
+                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[140px] @max-[780px]/table:hidden"
                       >
                         Provider
                       </th>
                       <th
                         scope="col"
-                        className="px-3 py-1.5 font-normal text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground w-[190px] @max-[980px]/table:hidden"
+                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[190px] @max-[980px]/table:hidden"
                       >
                         Credential
                       </th>
                       <th
                         scope="col"
-                        className="px-3 py-1.5 font-normal text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground w-[96px]"
+                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[96px]"
                       >
                         Status
                       </th>
                       <th
                         scope="col"
-                        className="px-3 py-1.5 font-normal text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground w-[110px] @max-[1120px]/table:hidden"
+                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[110px] @max-[1120px]/table:hidden"
                       >
                         24h volume
                       </th>
                       <th scope="col" className="px-3 py-1.5 w-[180px]" aria-label="Actions" />
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody className="divide-y divide-border/60">
                     {filtered.map((config) => {
                       const meta = pullProviderMeta(config.config_type);
                       const Icon = meta?.icon === 'database' ? Database : Cloud;
@@ -726,7 +685,7 @@ export function CloudPull() {
                           key={config.id}
                           onClick={() => openEdit(config)}
                           data-testid={`pull-source-row-${config.id}`}
-                          className="border-b border-border last:border-b-0 align-middle cursor-pointer hover:bg-muted/30 transition-colors"
+                          className="align-middle cursor-pointer hover:bg-card/50 transition-colors"
                         >
                           <td className="px-3 py-2">
                             <div className="flex items-start gap-2 min-w-0">
@@ -735,18 +694,18 @@ export function CloudPull() {
                                 strokeWidth={1.5}
                               />
                               <div className="min-w-0">
-                                <div className="font-medium text-foreground truncate">
+                                <div className="text-[12.5px] font-medium text-foreground truncate">
                                   {config.name}
                                 </div>
                                 <div
-                                  className="font-mono text-[10.5px] text-muted-foreground truncate max-w-[420px]"
+                                  className="font-mono text-[11.5px] text-muted-foreground truncate max-w-[640px]"
                                   title={summarizePullTarget(config)}
                                 >
                                   {summarizePullTarget(config)}
                                 </div>
                                 {failure && (
                                   <div
-                                    className="flex items-center gap-1 font-mono text-[10.5px] text-red-600 dark:text-red-400 truncate max-w-[420px] mt-0.5"
+                                    className="flex items-center gap-1 text-[11.5px] text-destructive truncate max-w-[640px] mt-0.5"
                                     title={failure}
                                   >
                                     <AlertCircle className="w-3 h-3 shrink-0" />
@@ -756,10 +715,10 @@ export function CloudPull() {
                               </div>
                             </div>
                           </td>
-                          <td className="px-3 py-2 font-mono text-[11px] text-foreground/90 whitespace-nowrap @max-[780px]/table:hidden">
+                          <td className="px-3 py-2 text-foreground/90 whitespace-nowrap @max-[780px]/table:hidden">
                             {meta?.label ?? config.config_type}
                           </td>
-                          <td className="px-3 py-2 font-mono text-[11px] @max-[980px]/table:hidden">
+                          <td className="px-3 py-2 text-[11.5px] @max-[980px]/table:hidden">
                             {config.credential_id ? (
                               <span className="inline-flex items-center gap-1.5 min-w-0">
                                 <KeyRound
@@ -797,12 +756,12 @@ export function CloudPull() {
                             )}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
-                            <StatusPill status={status} />
+                            <PullStatusText status={status} />
                           </td>
-                          <td className="px-3 py-2 font-mono text-[11px] tabular-nums text-muted-foreground whitespace-nowrap @max-[1120px]/table:hidden">
+                          <td className="px-3 py-2 text-[11px] tabular-nums text-muted-foreground whitespace-nowrap @max-[1120px]/table:hidden">
                             {config.events_24h && config.events_24h > 0
                               ? `${fmtCount(config.events_24h)} events`
-                              : '—'}
+                              : '-'}
                           </td>
                           <td
                             className="px-3 py-2 text-right whitespace-nowrap"
@@ -814,7 +773,7 @@ export function CloudPull() {
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  className="h-6 px-2 text-[11px] gap-1"
+                                  className="h-7 px-2 text-[11.5px] gap-1"
                                   disabled={isTesting}
                                   onClick={() => void handleQuickTest(config)}
                                   data-testid={`test-row-${config.id}`}
@@ -834,7 +793,7 @@ export function CloudPull() {
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  className="h-6 px-2 text-[11px] gap-1"
+                                  className="h-7 px-2 text-[11.5px] gap-1"
                                   disabled={isToggling}
                                   onClick={() => void handleTogglePull(config)}
                                   data-testid={`toggle-row-${config.id}`}
@@ -857,7 +816,7 @@ export function CloudPull() {
                                   <Button
                                     size="sm"
                                     variant="ghost"
-                                    className="h-6 w-6 p-0"
+                                    className="h-7 w-7 p-0"
                                     aria-label={`More actions for ${config.name}`}
                                   >
                                     <MoreHorizontal className="w-3.5 h-3.5" />
@@ -877,8 +836,7 @@ export function CloudPull() {
                                   {canDelete && (
                                     <>
                                       <DropdownMenuSeparator />
-                                      <DropdownMenuItem
-                                        className="text-red-600 focus:text-red-600"
+                                      <DropdownMenuItem className="text-destructive focus:text-destructive"
                                         onClick={() => setDeleteTarget(config)}
                                       >
                                         <Trash2 className="w-3.5 h-3.5 mr-2" />
@@ -901,49 +859,40 @@ export function CloudPull() {
         )}
       </div>
 
-      <Sheet
+      <DetailSheet
         open={sheet.mode !== 'closed'}
         onOpenChange={(open) => {
           if (!open) setSheet({ mode: 'closed' });
         }}
+        data-testid="cloud-pull-setup-sheet"
+        title={sheet.mode === 'edit' ? sheet.config.name : 'Add cloud pull source'}
+        description={
+          sheet.mode === 'edit'
+            ? 'Update connection details or credentials, peek live samples, and apply changes.'
+            : 'Paste your queue, topic, or subscription and credentials, verify with a live non-destructive peek, then save & start pulling.'
+        }
+        metaFont="sans"
+        meta={
+          sheet.mode === 'edit' ? (
+            <>
+              <PullStatusText status={pullStatusOf(sheet.config)} />
+              <Link
+                to={sourceConfigPath(sheet.config.id)}
+                className="inline-flex items-center gap-1 text-[11.5px] text-primary hover:underline"
+                data-testid="cloud-pull-advanced-routing-link"
+              >
+                Advanced routing
+                <ArrowUpRight className="w-3 h-3" />
+              </Link>
+            </>
+          ) : undefined
+        }
       >
-        <SheetContent
-          side="right"
-          className="w-full sm:w-[600px] sm:max-w-[600px] p-0 gap-0 bg-card border-l border-border text-foreground flex flex-col"
-          data-testid="cloud-pull-setup-sheet"
-        >
-          <SheetHeader className="border-b border-border px-5 py-4">
-            <div className="flex items-center justify-between gap-2 pr-6">
-              <SheetTitle className="text-[14.5px] font-semibold truncate">
-                {sheet.mode === 'edit' ? sheet.config.name : 'Add cloud pull source'}
-              </SheetTitle>
-              {sheet.mode === 'edit' && (
-                <StatusPill status={pullStatusOf(sheet.config)} />
-              )}
-            </div>
-            <SheetDescription className="text-[11.5px] text-muted-foreground flex items-center justify-between gap-2">
-              <span>
-                {sheet.mode === 'edit'
-                  ? 'Update connection details or credentials, peek live samples, and apply changes.'
-                  : 'Paste your queue, topic, or subscription and credentials, verify with a live non-destructive peek, then save & start pulling.'}
-              </span>
-              {sheet.mode === 'edit' && (
-                <Link
-                  to={sourceConfigPath(sheet.config.id)}
-                  className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline shrink-0"
-                  data-testid="cloud-pull-advanced-routing-link"
-                >
-                  Advanced routing
-                  <ArrowUpRight className="w-3 h-3" />
-                </Link>
-              )}
-            </SheetDescription>
-          </SheetHeader>
-          <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
             {sheet.mode === 'create' && (
               <CloudPullSetup
-                key={`create-${sheet.provider}`}
+                key={`create-${sheet.provider}-${sheet.lockProvider ? 'locked' : 'free'}`}
                 initialProvider={sheet.provider}
+                lockProvider={sheet.lockProvider}
                 onComplete={() => setSheet({ mode: 'closed' })}
                 onCancel={() => setSheet({ mode: 'closed' })}
               />
@@ -958,9 +907,7 @@ export function CloudPull() {
                 onCancel={() => setSheet({ mode: 'closed' })}
               />
             )}
-          </div>
-        </SheetContent>
-      </Sheet>
+      </DetailSheet>
 
       <ConfirmDialog
         open={deleteTarget !== null}

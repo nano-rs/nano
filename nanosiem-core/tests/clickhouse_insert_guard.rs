@@ -33,14 +33,33 @@ fn production_typed_inserts_go_through_the_qualified_name_seam() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for krate in [
+        "nanosiem-query",
         "nanosiem-core",
+        "nanosiem-behavior",
+        "nanosiem-rules",
+        "nanosiem-parsers",
+        "nanosiem-cases",
+        "nanosiem-hunts",
+        "nanosiem-soar",
+        "nanosiem-risk",
+        "nanosiem-melod",
         "nanosiem-enterprise",
         "nanosiem-api",
         "nanosiem-api-lib",
         "nanosiem-search",
         "nano-connector",
     ] {
-        rust_sources(&repo.join(krate).join("src"), &mut files);
+        let src = repo.join(krate).join("src");
+        // Only enterprise-only crates may be absent (the open mirror strips them).
+        assert!(
+            src.is_dir()
+                || matches!(
+                    krate,
+                    "nanosiem-enterprise" | "nanosiem-cases" | "nanosiem-hunts" | "nanosiem-soar" | "nanosiem-risk" | "nanosiem-melod"
+                ),
+            "guard crate {krate} is missing"
+        );
+        rust_sources(&src, &mut files);
     }
     assert!(files.len() > 100, "scan found only {} files; the walk broke", files.len());
 

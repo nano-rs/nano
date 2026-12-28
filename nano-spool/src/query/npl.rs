@@ -920,7 +920,7 @@ impl EvalVal {
 }
 
 #[inline]
-fn parse_eval_num(s: &str) -> f64 {
+pub(crate) fn parse_eval_num(s: &str) -> f64 {
     let t = s.trim();
     if t.eq_ignore_ascii_case("true") {
         1.0
@@ -928,6 +928,24 @@ fn parse_eval_num(s: &str) -> f64 {
         0.0
     } else {
         t.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
+}
+
+/// `+ - * / %` on eval numbers: dividing by zero and overflow give 0.
+#[inline]
+fn eval_arithmetic_op(op: BinOp, l: f64, r: f64) -> f64 {
+    let res = match op {
+        BinOp::Add => l + r,
+        BinOp::Sub => l - r,
+        BinOp::Mul => l * r,
+        BinOp::Div if r != 0.0 => l / r,
+        BinOp::Mod if r != 0.0 => l % r,
+        _ => 0.0,
+    };
+    if res.is_finite() {
+        res
+    } else {
+        0.0
     }
 }
 
@@ -2405,7 +2423,7 @@ pub trait CiStripeColumnView: StripeColumnView {
     }
 
     /// Borrow a contiguous 2-allocation FSST [`ByteViewColumn`] + presence bitmap when loaded
-    /// directly via `SegmentReader::read_stripe_fsst_byte_view` (`T2.2`).
+    /// directly via `SegmentReader::read_stripe_byte_view` (`T2.2`).
     fn byte_view_column(
         &self,
         _field: &str,
@@ -5217,6 +5235,48 @@ impl EvalExpr {
         }
     }
 
+    /// The value of an expression made only of `+ - * / %`, negation, fields and numbers, or
+    /// `None` for anything else (NAN-6179). Equals [`Self::eval_to_json_value_with_budget`], which
+    /// writes every number as text and parses it back, when `number(f)` is [`parse_eval_num`] of
+    /// field `f`'s text. Arithmetic builds no strings, so it needs no string budget.
+    pub(crate) fn eval_arithmetic(
+        &self,
+        number: &dyn Fn(&str) -> f64,
+    ) -> Option<serde_json::Value> {
+        if matches!(self, Self::Field(_) | Self::NumLit(_)) {
+            return None;
+        }
+        self.arithmetic(number, 0)
+            .map(|n| EvalVal::Num(n).into_json_value())
+    }
+
+    fn arithmetic(&self, number: &dyn Fn(&str) -> f64, depth: usize) -> Option<f64> {
+        if depth > Self::MAX_EVAL_DEPTH {
+            return None;
+        }
+        match self {
+            Self::Field(f) => Some(number(f)),
+            Self::NumLit(n) => Some(EvalVal::Num(*n).as_num()),
+            Self::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => Some(-expr.arithmetic(number, depth + 1)?),
+            Self::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                ) =>
+            {
+                Some(eval_arithmetic_op(
+                    *op,
+                    left.arithmetic(number, depth + 1)?,
+                    right.arithmetic(number, depth + 1)?,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Evaluate an `eval` expression as a boolean truthiness predicate against a row budget.
     pub fn eval_to_bool_with_budget(
         &self,
@@ -6109,27 +6169,7 @@ impl EvalExpr {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                     let ln = left.eval_val_depth(lookup, next_depth).as_num();
                     let rn = right.eval_val_depth(lookup, next_depth).as_num();
-                    let res = match op {
-                        BinOp::Add => ln + rn,
-                        BinOp::Sub => ln - rn,
-                        BinOp::Mul => ln * rn,
-                        BinOp::Div => {
-                            if rn == 0.0 {
-                                0.0
-                            } else {
-                                ln / rn
-                            }
-                        }
-                        BinOp::Mod => {
-                            if rn == 0.0 {
-                                0.0
-                            } else {
-                                ln % rn
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    EvalVal::Num(if res.is_finite() { res } else { 0.0 })
+                    EvalVal::Num(eval_arithmetic_op(*op, ln, rn))
                 }
             },
         }
@@ -9461,8 +9501,9 @@ fn split_pipes(input: &str) -> Result<Vec<String>> {
             '/' => {
                 // Start of regex literal only if preceded by operator/delimiter AND followed
                 // by a valid closing `/flags` (never misclassifying `/admin | prevalence`).
-                let prev = cur.trim_end().chars().last();
-                if matches!(prev, Some('=' | '~' | '(' | ',') | None)
+                let trimmed = cur.trim_end();
+                if (matches!(trimmed.chars().last(), Some('=' | '~' | '(' | ',') | None)
+                    || trimmed.ends_with("<>"))
                     && looks_like_regex_literal_at_chars(&chars, i)
                 {
                     in_regex = true;
@@ -9507,6 +9548,7 @@ enum Tok {
     Eq,
     Neq,
     RegexEq,
+    NotRegexEq,
     ContainsOp,
     Gt,
     Gte,
@@ -9521,7 +9563,7 @@ enum Tok {
     Slash,
     Percent,
     Dot,
-    Str(String),
+    Str { value: String, double_quoted: bool },
     Regex(String, bool),
     Word(String),
 }
@@ -9566,6 +9608,9 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
                     toks.push(Tok::Neq);
                     i += 2;
+                } else if i + 1 < chars.len() && chars[i + 1] == '~' {
+                    toks.push(Tok::NotRegexEq);
+                    i += 2;
                 } else {
                     toks.push(Tok::NotBang);
                     i += 1;
@@ -9593,6 +9638,9 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
                     toks.push(Tok::Lte);
                     i += 2;
+                } else if i + 1 < chars.len() && chars[i + 1] == '>' {
+                    toks.push(Tok::Neq);
+                    i += 2;
                 } else {
                     toks.push(Tok::Lt);
                     i += 1;
@@ -9613,7 +9661,7 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                 if close >= chars.len() {
                     bail!("unterminated string literal");
                 }
-                let is_regex_rhs = matches!(toks.last(), Some(Tok::RegexEq))
+                let is_regex_rhs = matches!(toks.last(), Some(Tok::RegexEq | Tok::NotRegexEq))
                     || matches!(toks.last(), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("matches"));
                 let s = if is_regex_rhs {
                     chars[open + 1..close].iter().collect()
@@ -9645,7 +9693,10 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                     }
                     toks.push(Tok::Word(w));
                 } else {
-                    toks.push(Tok::Str(s));
+                    toks.push(Tok::Str {
+                        value: s,
+                        double_quoted: q == '"',
+                    });
                 }
             }
             '/' if looks_like_regex_literal_at_chars(&chars, i) => {
@@ -9740,6 +9791,108 @@ pub fn parse_filter_expr(input: &str) -> Result<FilterExpr> {
     Ok(expr)
 }
 
+/// Controls whether double-quoted LHS field names are unquoted into field
+/// predicates (NAN-6244). Mirrors `nanosiem-query`'s search vs `where` split so
+/// base search / `| search` accepts SQL-style `"actor.user.email_addr"="..."`
+/// while `| where "a" = "b"` keeps string-literal comparison semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotedLhsMode {
+    Search,
+    Where,
+}
+
+/// Returns `true` when `s` (unquoted body of a double-quoted LHS string) is a
+/// valid nPL search field name — kept in exact parity with
+/// `nanosiem-query::query::parser::values::is_valid_quoted_search_field_name`
+/// (NAN-6244).
+fn is_valid_quoted_search_field_name(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(tail) = s
+        .strip_prefix("unmapped.")
+        .or_else(|| s.strip_prefix("ext."))
+    {
+        if tail.trim().is_empty()
+            || tail.starts_with('.')
+            || tail.ends_with('.')
+            || tail.contains("..")
+        {
+            return false;
+        }
+        let mut chars = tail.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '~' && matches!(chars.peek(), Some('0' | '1')) {
+                chars.next();
+                continue;
+            }
+            if !ch.is_ascii_alphanumeric()
+                && !matches!(ch, '_' | '.' | '-' | '/' | ':' | '@' | '$' | ' ')
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if matches!(
+        s.to_ascii_uppercase().as_str(),
+        "AND" | "OR" | "NOT" | "TRUE" | "FALSE"
+    ) {
+        return false;
+    }
+
+    let mut segments = s.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let mut first_chars = first.chars().peekable();
+    match first_chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    while let Some(ch) = first_chars.next() {
+        if ch == '~' && matches!(first_chars.peek(), Some('0' | '1')) {
+            first_chars.next();
+            continue;
+        }
+        if !ch.is_ascii_alphanumeric() && ch != '_' {
+            return false;
+        }
+    }
+
+    for seg in segments {
+        let mut chars = seg.chars().peekable();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphanumeric() || c == '_' => {}
+            _ => return false,
+        }
+        while let Some(ch) = chars.next() {
+            if ch == '~' && matches!(chars.peek(), Some('0' | '1')) {
+                chars.next();
+                continue;
+            }
+            if !ch.is_ascii_alphanumeric() && ch != '_' {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Strip outer double quotes from a field argument (e.g. `dc("actor.user.email_addr")`,
+/// `| table "actor.user.email_addr"`) when the inner text is a valid field name.
+fn unquote_double_quoted_field_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if !inner.contains('"') && is_valid_quoted_search_field_name(inner) {
+            return inner.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Parse a filter and lower every field-to-field ordering comparison (`bytes_out > bytes_in`)
 /// to an `Eval` stage plus a `Compare` on its helper column (R3-a4-6).
 ///
@@ -9752,6 +9905,14 @@ pub(crate) fn parse_filter_expr_with_field_cmps(
     input: &str,
     next_helper_idx: &mut usize,
 ) -> Result<(FilterExpr, Vec<PipeStage>)> {
+    parse_filter_expr_with_field_cmps_mode(input, next_helper_idx, QuotedLhsMode::Search)
+}
+
+fn parse_filter_expr_with_field_cmps_mode(
+    input: &str,
+    next_helper_idx: &mut usize,
+    quoted_lhs_mode: QuotedLhsMode,
+) -> Result<(FilterExpr, Vec<PipeStage>)> {
     let toks = tokenize_filter(input)?;
     if toks.is_empty() {
         return Ok((FilterExpr::True, Vec::new()));
@@ -9762,6 +9923,7 @@ pub(crate) fn parse_filter_expr_with_field_cmps(
         depth: 0,
         field_cmps: Vec::new(),
         next_helper_idx: *next_helper_idx,
+        quoted_lhs_mode,
     };
     let expr = p.parse_or()?;
     if p.pos < p.toks.len() {
@@ -9790,6 +9952,7 @@ struct FilterParser<'a> {
     /// `Eval` stages for field-to-field comparisons met so far (R3-a4-6).
     field_cmps: Vec<PipeStage>,
     next_helper_idx: usize,
+    quoted_lhs_mode: QuotedLhsMode,
 }
 
 impl<'a> FilterParser<'a> {
@@ -9865,6 +10028,213 @@ impl<'a> FilterParser<'a> {
         self.parse_primary()
     }
 
+    /// True when a double-quoted `Tok::Str` at `self.pos` with body `s` starts a
+    /// field predicate in the current [`QuotedLhsMode`].
+    ///
+    /// - `QuotedLhsMode::Search`: accepts any `s` passing
+    ///   [`is_valid_quoted_search_field_name`] followed by a field predicate.
+    /// - `QuotedLhsMode::Where`: mirrors `nanosiem-query`'s `where_expr` parity:
+    ///   allows `IN`/`NOT IN`, word comparators (`CONTAINS`/`LIKE`/`STARTSWITH`/
+    ///   `ENDSWITH`/`MATCHES`), regex operators (`=~`/`!~`/`~=`/`=/pat/`/`!=/pat/`/
+    ///   `<>/pat/`), and ordering/equality comparisons whose RHS is NOT a quoted
+    ///   string (e.g. `| where "status_id" > 1`), plus `unmapped.*`/`ext.*` vendor
+    ///   paths even with a quoted RHS — while keeping `| where "a" = "b"` on the
+    ///   eval string-literal comparison path.
+    fn quoted_lhs_starts_field_predicate(&self, s: &str) -> bool {
+        if !self.next_token_starts_field_predicate() {
+            return false;
+        }
+        match self.quoted_lhs_mode {
+            QuotedLhsMode::Search => is_valid_quoted_search_field_name(s),
+            QuotedLhsMode::Where => {
+                if s.is_empty() {
+                    return false;
+                }
+                // `IN (...)`, `NOT IN (...)`, `NOT <word_op>`
+                if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("IN") || ow.eq_ignore_ascii_case("NOT"))
+                {
+                    return true;
+                }
+                match self.toks.get(self.pos + 1) {
+                    // Word comparators (`CONTAINS`, `LIKE`, `STARTSWITH`, `ENDSWITH`, `MATCHES`)
+                    // and regex operators (`=~`, `!~`, `~=`) are unambiguous field predicates.
+                    Some(Tok::RegexEq | Tok::NotRegexEq | Tok::ContainsOp) => true,
+                    Some(Tok::Word(ow)) if is_word_cmp_op(ow) => true,
+                    // `=`, `!=`, `<>`, `>`, `>=`, `<`, `<=`:
+                    // - regex RHS (`=/pat/`, `!=/pat/`, `<>/pat/`) -> field predicate
+                    // - non-quoted RHS (`"status_id" > 1`, `"p95 latency" > 1`) -> field predicate
+                    // - quoted RHS (`"a" = "b"`) -> field predicate ONLY for `unmapped.*`/`ext.*`,
+                    //   preserving eval string-literal comparison semantics for `"a" = "b"`.
+                    Some(Tok::Eq | Tok::Neq | Tok::Gt | Tok::Gte | Tok::Lt | Tok::Lte) => {
+                        match self.toks.get(self.pos + 2) {
+                            Some(Tok::Str { .. }) => {
+                                (s.starts_with("unmapped.") || s.starts_with("ext."))
+                                    && is_valid_quoted_search_field_name(s)
+                            }
+                            _ => true,
+                        }
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn next_token_starts_field_predicate(&self) -> bool {
+        if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("IN"))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::LParen))
+        {
+            return true;
+        }
+        if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("NOT"))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Word(iw)) if iw.eq_ignore_ascii_case("IN"))
+            && matches!(self.toks.get(self.pos + 3), Some(Tok::LParen))
+        {
+            return true;
+        }
+        if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("NOT"))
+            && matches!(
+                self.toks.get(self.pos + 2),
+                Some(Tok::Word(wop)) if is_word_cmp_op(wop)
+            )
+        {
+            return true;
+        }
+        match self.toks.get(self.pos + 1) {
+            Some(
+                Tok::Eq
+                | Tok::Neq
+                | Tok::RegexEq
+                | Tok::NotRegexEq
+                | Tok::ContainsOp
+                | Tok::Gt
+                | Tok::Gte
+                | Tok::Lt
+                | Tok::Lte,
+            ) => true,
+            Some(Tok::Word(ow)) if is_word_cmp_op(ow) => true,
+            _ => false,
+        }
+    }
+
+    /// Parse a field comparison/membership predicate starting at `self.pos`
+    /// where `self.toks[self.pos]` is the field token (bare `Tok::Word` or
+    /// validated double-quoted `Tok::Str`).
+    fn parse_field_predicate(&mut self, field: String) -> Result<FilterExpr> {
+        // Check for `field IN (v1, v2, ...)` or `field NOT IN (v1, v2, ...)`
+        if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("IN"))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::LParen))
+        {
+            self.next(); // consume field
+            self.next(); // consume IN
+            return self.parse_in_list(&field, false);
+        }
+        if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("NOT"))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Word(iw)) if iw.eq_ignore_ascii_case("IN"))
+            && matches!(self.toks.get(self.pos + 3), Some(Tok::LParen))
+        {
+            self.next(); // consume field
+            self.next(); // consume NOT
+            self.next(); // consume IN
+            return self.parse_in_list(&field, true);
+        }
+
+        // Check for `field NOT <word_op> value` (e.g. `field NOT CONTAINS "x"`).
+        if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("NOT"))
+            && matches!(
+                self.toks.get(self.pos + 2),
+                Some(Tok::Word(wop)) if is_word_cmp_op(wop)
+            )
+        {
+            self.next(); // consume field
+            self.next(); // consume NOT
+            let (op, val) = self.parse_op_and_rhs()?;
+            return Ok(FilterExpr::Not(Box::new(FilterExpr::Compare {
+                field,
+                op,
+                value: val,
+            })));
+        }
+
+        self.next(); // consume field
+        // R3-a4-6: `a > b` with an unquoted identifier compares two fields.
+        let cmp_op = match self.peek() {
+            Some(Tok::Gt) => Some(BinOp::Gt),
+            Some(Tok::Gte) => Some(BinOp::Gte),
+            Some(Tok::Lt) => Some(BinOp::Lt),
+            Some(Tok::Lte) => Some(BinOp::Lte),
+            _ => None,
+        };
+        if let (Some(bin), Some(Tok::Word(other))) = (cmp_op, self.toks.get(self.pos + 1)) {
+            let followed_by_arith = matches!(
+                self.toks.get(self.pos + 2),
+                Some(Tok::Word(w)) if matches!(w.as_str(), "+" | "-" | "*" | "/" | "%")
+            ) || other.contains(['+', '*', '/', '%']);
+            if followed_by_arith {
+                bail!("arithmetic right-hand expression requires eval parser");
+            }
+            if is_field_ref_word(other) {
+                self.next(); // consume operator
+                self.next(); // consume the other field
+                let col = format!("__nano_where_{}", self.next_helper_idx);
+                self.next_helper_idx += 1;
+                self.field_cmps.push(PipeStage::Eval {
+                    target: col.clone(),
+                    expr: EvalExpr::FuncCall {
+                        name: "if".to_string(),
+                        args: vec![
+                            EvalExpr::Binary {
+                                op: bin,
+                                left: Box::new(EvalExpr::Field(field)),
+                                right: Box::new(EvalExpr::Field(other.clone())),
+                            },
+                            EvalExpr::StrLit("true".to_string()),
+                            EvalExpr::StrLit("false".to_string()),
+                        ],
+                    },
+                });
+                return Ok(FilterExpr::Compare {
+                    field: col,
+                    op: CmpOp::Eq,
+                    value: "true".to_string(),
+                });
+            }
+        }
+        if matches!(self.peek(), Some(Tok::NotRegexEq)) {
+            self.next(); // consume !~
+            let pat = match self.next() {
+                Some(Tok::Regex(pat, _)) => pat.clone(),
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => s.clone(),
+                other => bail!("expected regex after `!~`, got {:?}", other),
+            };
+            return Ok(FilterExpr::Not(Box::new(FilterExpr::Compare {
+                field,
+                op: CmpOp::RegexIgnoreCase,
+                value: pat,
+            })));
+        }
+        if matches!(self.peek(), Some(Tok::Neq)) {
+            self.next(); // consume != / <>
+            if let Some(Tok::Regex(pat, _)) = self.peek() {
+                let pat = pat.clone();
+                self.next();
+                return Ok(FilterExpr::Not(Box::new(FilterExpr::Compare {
+                    field,
+                    op: CmpOp::RegexIgnoreCase,
+                    value: pat,
+                })));
+            }
+            let raw = self.expect_scalar_value()?;
+            return Ok(wildcard_to_filter(field, &raw, true));
+        }
+        let (op, val) = self.parse_op_and_rhs()?;
+        Ok(FilterExpr::Compare {
+            field,
+            op,
+            value: val,
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<FilterExpr> {
         match self.peek() {
             Some(Tok::LParen) => {
@@ -9875,7 +10245,14 @@ impl<'a> FilterParser<'a> {
                     other => bail!("expected `)`, got {:?}", other),
                 }
             }
-            Some(Tok::Str(s)) => {
+            Some(Tok::Str {
+                value: s,
+                double_quoted,
+            }) => {
+                if *double_quoted && self.quoted_lhs_starts_field_predicate(s) {
+                    let field = s.clone();
+                    return self.parse_field_predicate(field);
+                }
                 let kw = s.clone();
                 self.next();
                 Ok(FilterExpr::Keyword(kw))
@@ -9888,117 +10265,9 @@ impl<'a> FilterParser<'a> {
                     return self.parse_elem_match();
                 }
 
-                // Check for `field IN (v1, v2, ...)` or `field NOT IN (v1, v2, ...)`
                 let field = w.clone();
-                if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("IN"))
-                    && matches!(self.toks.get(self.pos + 2), Some(Tok::LParen))
-                {
-                    self.next(); // consume field
-                    self.next(); // consume IN
-                    return self.parse_in_list(&field, false);
-                }
-                if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("NOT"))
-                    && matches!(self.toks.get(self.pos + 2), Some(Tok::Word(iw)) if iw.eq_ignore_ascii_case("IN"))
-                    && matches!(self.toks.get(self.pos + 3), Some(Tok::LParen))
-                {
-                    self.next(); // consume field
-                    self.next(); // consume NOT
-                    self.next(); // consume IN
-                    return self.parse_in_list(&field, true);
-                }
-
-                // Check for `field NOT <word_op> value` (e.g. `field NOT CONTAINS "x"`).
-                if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("NOT"))
-                    && matches!(
-                        self.toks.get(self.pos + 2),
-                        Some(Tok::Word(wop)) if is_word_cmp_op(wop)
-                    )
-                {
-                    self.next(); // consume field
-                    self.next(); // consume NOT
-                    let (op, val) = self.parse_op_and_rhs()?;
-                    return Ok(FilterExpr::Not(Box::new(FilterExpr::Compare {
-                        field,
-                        op,
-                        value: val,
-                    })));
-                }
-
-                // Check for `field <op> value`
-                if let Some(op_tok) = self.toks.get(self.pos + 1) {
-                    let is_op = matches!(
-                        op_tok,
-                        Tok::Eq
-                            | Tok::Neq
-                            | Tok::RegexEq
-                            | Tok::ContainsOp
-                            | Tok::Gt
-                            | Tok::Gte
-                            | Tok::Lt
-                            | Tok::Lte
-                    ) || matches!(
-                        op_tok,
-                        Tok::Word(ow) if is_word_cmp_op(ow)
-                    );
-                    if is_op {
-                        self.next(); // consume field
-                        // R3-a4-6: `a > b` with an unquoted identifier compares two fields.
-                        let cmp_op = match self.peek() {
-                            Some(Tok::Gt) => Some(BinOp::Gt),
-                            Some(Tok::Gte) => Some(BinOp::Gte),
-                            Some(Tok::Lt) => Some(BinOp::Lt),
-                            Some(Tok::Lte) => Some(BinOp::Lte),
-                            _ => None,
-                        };
-                        if let (Some(bin), Some(Tok::Word(other))) =
-                            (cmp_op, self.toks.get(self.pos + 1))
-                        {
-                            let followed_by_arith = matches!(
-                                self.toks.get(self.pos + 2),
-                                Some(Tok::Word(w)) if matches!(w.as_str(), "+" | "-" | "*" | "/" | "%")
-                            ) || other.contains(['+', '*', '/', '%']);
-                            if followed_by_arith {
-                                bail!("arithmetic right-hand expression requires eval parser");
-                            }
-                            if is_field_ref_word(other) {
-                                self.next(); // consume operator
-                                self.next(); // consume the other field
-                                let col = format!("__nano_where_{}", self.next_helper_idx);
-                                self.next_helper_idx += 1;
-                                self.field_cmps.push(PipeStage::Eval {
-                                    target: col.clone(),
-                                    expr: EvalExpr::FuncCall {
-                                        name: "if".to_string(),
-                                        args: vec![
-                                            EvalExpr::Binary {
-                                                op: bin,
-                                                left: Box::new(EvalExpr::Field(field)),
-                                                right: Box::new(EvalExpr::Field(other.clone())),
-                                            },
-                                            EvalExpr::StrLit("true".to_string()),
-                                            EvalExpr::StrLit("false".to_string()),
-                                        ],
-                                    },
-                                });
-                                return Ok(FilterExpr::Compare {
-                                    field: col,
-                                    op: CmpOp::Eq,
-                                    value: "true".to_string(),
-                                });
-                            }
-                        }
-                        if matches!(self.peek(), Some(Tok::Neq)) {
-                            self.next(); // consume !=
-                            let raw = self.expect_scalar_value()?;
-                            return Ok(wildcard_to_filter(field, &raw, true));
-                        }
-                        let (op, val) = self.parse_op_and_rhs()?;
-                        return Ok(FilterExpr::Compare {
-                            field,
-                            op,
-                            value: val,
-                        });
-                    }
+                if self.next_token_starts_field_predicate() {
+                    return self.parse_field_predicate(field);
                 }
 
                 // Otherwise bare keyword (or `*` -> True)
@@ -10059,7 +10328,7 @@ impl<'a> FilterParser<'a> {
         self.next(); // `elem`
         self.next(); // `(`
         let array_path = match self.next() {
-            Some(Tok::Word(w)) | Some(Tok::Str(w)) => w.clone(),
+            Some(Tok::Word(w)) | Some(Tok::Str { value: w, .. }) => w.clone(),
             other => bail!("expected array path in elem(...), got {:?}", other),
         };
         match self.next() {
@@ -10069,7 +10338,7 @@ impl<'a> FilterParser<'a> {
         let mut predicates = Vec::new();
         loop {
             let sub_field = match self.next() {
-                Some(Tok::Word(w)) | Some(Tok::Str(w)) => w.clone(),
+                Some(Tok::Word(w)) | Some(Tok::Str { value: w, .. }) => w.clone(),
                 other => bail!("expected subfield in elem(...), got {:?}", other),
             };
             let (op, val) = self.parse_op_and_rhs()?;
@@ -10099,62 +10368,68 @@ impl<'a> FilterParser<'a> {
                 // Round 3 #8: regexes are case-insensitive by default in every gear; write
                 // `(?-i)` in the pattern for a case-sensitive match (`/x/i` still works).
                 Some(Tok::Regex(pat, _ci)) => Ok((CmpOp::RegexIgnoreCase, pat.clone())),
-                Some(Tok::Str(s)) => Ok(wildcard_or_eq(s)),
+                Some(Tok::Str { value: s, .. }) => Ok(wildcard_or_eq(s)),
                 Some(Tok::Word(w)) => Ok(wildcard_or_eq(w)),
                 other => bail!("expected value after `=`, got {:?}", other),
             },
             Tok::Neq => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => Ok((CmpOp::Neq, s.clone())),
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => Ok((CmpOp::Neq, s.clone())),
                 other => bail!("expected value after `!=`, got {:?}", other),
             },
             Tok::RegexEq => match self.next() {
                 // Round 3 #8: regexes are case-insensitive by default in every gear; write
                 // `(?-i)` in the pattern for a case-sensitive match (`/x/i` still works).
                 Some(Tok::Regex(pat, _ci)) => Ok((CmpOp::RegexIgnoreCase, pat.clone())),
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => Ok((CmpOp::RegexIgnoreCase, s.clone())),
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
+                    Ok((CmpOp::RegexIgnoreCase, s.clone()))
+                }
                 other => bail!("expected regex after `=~`, got {:?}", other),
             },
             Tok::ContainsOp => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => Ok((CmpOp::ContainsIgnoreCase, s.clone())),
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
+                    Ok((CmpOp::ContainsIgnoreCase, s.clone()))
+                }
                 other => bail!("expected value after `~=`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("contains") => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => Ok((CmpOp::Contains, s.clone())),
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
+                    Ok((CmpOp::Contains, s.clone()))
+                }
                 other => bail!("expected value after `contains`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("icontains") => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => {
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
                     Ok((CmpOp::ContainsIgnoreCase, s.clone()))
                 }
                 other => bail!("expected value after `icontains`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("startswith") => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => {
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
                     Ok((CmpOp::Regex, format!("^{}", regex::escape(s))))
                 }
                 other => bail!("expected value after `startswith`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("istartswith") => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => {
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
                     Ok((CmpOp::RegexIgnoreCase, format!("^{}", regex::escape(s))))
                 }
                 other => bail!("expected value after `istartswith`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("endswith") => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => {
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
                     Ok((CmpOp::Regex, format!("{}$", regex::escape(s))))
                 }
                 other => bail!("expected value after `endswith`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("iendswith") => match self.next() {
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => {
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
                     Ok((CmpOp::RegexIgnoreCase, format!("{}$", regex::escape(s))))
                 }
                 other => bail!("expected value after `iendswith`, got {:?}", other),
             },
             Tok::Word(w) if w.eq_ignore_ascii_case("like") || w.eq_ignore_ascii_case("ilike") => {
                 match self.next() {
-                    Some(Tok::Str(s)) | Some(Tok::Word(s)) => {
+                    Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
                         Ok((CmpOp::RegexIgnoreCase, sql_like_to_regex(s)))
                     }
                     other => bail!("expected pattern after `like`, got {:?}", other),
@@ -10164,7 +10439,9 @@ impl<'a> FilterParser<'a> {
                 // Round 3 #8: regexes are case-insensitive by default in every gear; write
                 // `(?-i)` in the pattern for a case-sensitive match (`/x/i` still works).
                 Some(Tok::Regex(pat, _ci)) => Ok((CmpOp::RegexIgnoreCase, pat.clone())),
-                Some(Tok::Str(s)) | Some(Tok::Word(s)) => Ok((CmpOp::RegexIgnoreCase, s.clone())),
+                Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => {
+                    Ok((CmpOp::RegexIgnoreCase, s.clone()))
+                }
                 other => bail!("expected regex after `matches`, got {:?}", other),
             },
             Tok::Gt => {
@@ -10189,7 +10466,7 @@ impl<'a> FilterParser<'a> {
 
     fn expect_scalar_value(&mut self) -> Result<String> {
         match self.next() {
-            Some(Tok::Str(s)) | Some(Tok::Word(s)) => Ok(s.clone()),
+            Some(Tok::Str { value: s, .. }) | Some(Tok::Word(s)) => Ok(s.clone()),
             other => bail!("expected scalar value, got {:?}", other),
         }
     }
@@ -10305,8 +10582,13 @@ fn parse_stages_with_ctx(
     }
     if cmd.eq_ignore_ascii_case("where") || cmd.eq_ignore_ascii_case("search") {
         let is_where = cmd.eq_ignore_ascii_case("where");
+        let mode = if is_where {
+            QuotedLhsMode::Where
+        } else {
+            QuotedLhsMode::Search
+        };
         let mut helper_idx = *where_fallback_idx;
-        let parsed = parse_filter_expr_with_field_cmps(rest, &mut helper_idx);
+        let parsed = parse_filter_expr_with_field_cmps_mode(rest, &mut helper_idx, mode);
         if let Ok((expr, field_cmps)) = &parsed {
             if !field_cmps.is_empty()
                 && !(is_where && (filter_needs_eval_expr(expr) || text_has_native_eval_call(rest)))
@@ -10329,7 +10611,9 @@ fn parse_stages_with_ctx(
             }
             Ok(expr) => {
                 if let Ok(eval_expr) = parse_eval_expr(rest) {
-                    if eval_expr.validate_native_functions().is_ok() {
+                    if eval_expr_has_arithmetic_or_call(&eval_expr)
+                        && eval_expr.validate_native_functions().is_ok()
+                    {
                         let col = format!("__nano_where_{}", *where_fallback_idx);
                         *where_fallback_idx += 1;
                         let bool_str_expr = EvalExpr::FuncCall {
@@ -10431,7 +10715,18 @@ fn text_has_native_eval_call(text: &str) -> bool {
         }
         match c {
             b'"' | b'\'' => quote = Some(c),
-            b'/' if i > 0 && b[..i].iter().rev().find(|x| !x.is_ascii_whitespace()) == Some(&b'=') => {
+            b'/' if {
+                let prefix = &b[..i];
+                let trimmed_end = prefix
+                    .iter()
+                    .rposition(|x| !x.is_ascii_whitespace())
+                    .map(|idx| &prefix[..=idx]);
+                matches!(
+                    trimmed_end.and_then(|s| s.last()),
+                    Some(b'=' | b'~')
+                ) || trimmed_end.is_some_and(|s| s.ends_with(b"<>"))
+            } =>
+            {
                 in_regex = true
             }
             b'(' => {
@@ -10454,6 +10749,28 @@ fn text_has_native_eval_call(text: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// True when `eval_expr` actually contains an arithmetic operator or a function call
+/// (NAN-6244 Fable R2 P2-3). Prevents `parse_stages_with_ctx` from replacing an already-parsed
+/// `FilterExpr::Compare` on a quoted slash-bearing vendor field (`| where "unmapped.k8s/replicas" > 1`
+/// or `| where "unmapped.labels.k8s-pod/app" = 200`) with an `EvalExpr::StrLit` comparison while
+/// still lowering real arithmetic (`bytes/div > 10`) and calls (`isnull(x)`).
+fn eval_expr_has_arithmetic_or_call(expr: &EvalExpr) -> bool {
+    match expr {
+        EvalExpr::FuncCall { .. } => true,
+        EvalExpr::Unary { expr, .. } => eval_expr_has_arithmetic_or_call(expr),
+        EvalExpr::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            ) || eval_expr_has_arithmetic_or_call(left)
+                || eval_expr_has_arithmetic_or_call(right)
+        }
+        EvalExpr::Field(_) | EvalExpr::StrLit(_) | EvalExpr::NumLit(_) | EvalExpr::BoolLit(_) => {
+            false
+        }
+    }
 }
 
 /// True when a `| where` filter parse is really an expression: a keyword that is a function
@@ -10847,7 +11164,19 @@ fn parse_risk_stages(rest: &str, has_prior_risk: bool) -> Result<Vec<PipeStage>>
 fn parse_stage(segment: &str) -> Result<PipeStage> {
     let (cmd, rest) = split_first_word(segment);
     match cmd.to_ascii_lowercase().as_str() {
-        "where" | "search" => Ok(PipeStage::Where(parse_filter_expr(rest)?)),
+        "where" => {
+            let mut idx = 0usize;
+            let (expr, field_cmps) =
+                parse_filter_expr_with_field_cmps_mode(rest, &mut idx, QuotedLhsMode::Where)?;
+            if !field_cmps.is_empty() {
+                bail!(
+                    "`field > other_field` compares two fields and needs the query pipeline; \
+                     quote the right side to compare with text"
+                );
+            }
+            Ok(PipeStage::Where(expr))
+        }
+        "search" => Ok(PipeStage::Where(parse_filter_expr(rest)?)),
         "rename" => parse_rename_stage(rest),
         "eval" => parse_eval_stage(rest),
         "stats" => parse_stats_stage(rest, false),
@@ -10866,11 +11195,10 @@ fn parse_stage(segment: &str) -> Result<PipeStage> {
             Ok(PipeStage::Head(n))
         }
         "table" => {
-            let cols: Vec<String> = rest
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .map(|s| s.trim())
+            let cols: Vec<String> = split_quoted_tokens(rest, true)
+                .into_iter()
+                .map(|s| unquote_double_quoted_field_arg(&s))
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
                 .collect();
             if cols.is_empty() {
                 bail!("`table` requires at least one column");
@@ -10886,11 +11214,10 @@ fn parse_stage(segment: &str) -> Result<PipeStage> {
             } else {
                 (true, trimmed)
             };
-            let cols: Vec<String> = body
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .map(|s| s.trim())
+            let cols: Vec<String> = split_quoted_tokens(body, true)
+                .into_iter()
+                .map(|s| unquote_double_quoted_field_arg(&s))
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
                 .collect();
             if cols.is_empty() {
                 bail!("`fields` requires at least one column");
@@ -11081,6 +11408,9 @@ fn tokenize_eval(input: &str) -> Result<Vec<Tok>> {
                 if chars.get(i + 1) == Some(&'=') {
                     toks.push(Tok::Lte);
                     i += 2;
+                } else if chars.get(i + 1) == Some(&'>') {
+                    toks.push(Tok::Neq);
+                    i += 2;
                 } else {
                     toks.push(Tok::Lt);
                     i += 1;
@@ -11123,7 +11453,10 @@ fn tokenize_eval(input: &str) -> Result<Vec<Tok>> {
                 }
                 let s = decode_npl_quoted_chars(&chars[i + 1..close], q);
                 i = close + 1;
-                toks.push(Tok::Str(s));
+                toks.push(Tok::Str {
+                    value: s,
+                    double_quoted: q == '"',
+                });
             }
             _ => {
                 let start = i;
@@ -11376,7 +11709,7 @@ fn parse_eval_atom(toks: &[Tok], pos: &mut usize, depth: usize) -> Result<EvalEx
             *pos += 1;
             Ok(e)
         }
-        Some(Tok::Str(s)) => {
+        Some(Tok::Str { value: s, .. }) => {
             *pos += 1;
             Ok(EvalExpr::StrLit(s.clone()))
         }
@@ -11834,6 +12167,8 @@ fn parse_agg_func(s: &str) -> Result<AggFunc> {
         });
     }
 
+    let arg = unquote_double_quoted_field_arg(&arg);
+
     match fname.as_str() {
         "count" => {
             if arg.is_empty() || arg == "*" {
@@ -11879,7 +12214,10 @@ fn parse_agg_func(s: &str) -> Result<AggFunc> {
                 .parse::<f64>()
                 .map_err(|_| anyhow!("invalid percentile `{}`", parts[1]))?;
             let p_x100 = (p_f.clamp(0.0, 100.0) * 100.0).round() as u16;
-            Ok(AggFunc::Percentile(parts[0].to_string(), p_x100))
+            Ok(AggFunc::Percentile(
+                unquote_double_quoted_field_arg(parts[0]),
+                p_x100,
+            ))
         }
         other => {
             if let Some(p_x100) = parse_perc_fn_name(other) {
@@ -12121,31 +12459,102 @@ fn parse_prevalence_stage(rest: &str) -> Result<PipeStage> {
     })
 }
 
+/// Quote-aware token splitter for stage field lists (`table`, `fields`, `stats by`, `sort`).
+/// Keeps spaces (and optional commas) inside `"..."` / `'...'` intact so vendor fields like
+/// `"unmapped.User Agent"` survive intact without splitting on interior spaces (NAN-6244).
+fn split_quoted_tokens(s: &str, split_commas: bool) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let close = scan_npl_quoted_end_chars(&chars, i);
+            let end = if close < chars.len() {
+                close + 1
+            } else {
+                chars.len()
+            };
+            cur.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if ch.is_whitespace() || (split_commas && ch == ',') {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// Split `s` on commas outside `"..."` / `'...'` literals.
+fn split_quoted_commas(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let close = scan_npl_quoted_end_chars(&chars, i);
+            let end = if close < chars.len() {
+                close + 1
+            } else {
+                chars.len()
+            };
+            cur.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if ch == ',' {
+            out.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
 fn parse_ident_list(s: &str) -> Vec<String> {
-    s.split(|c: char| c == ',' || c.is_whitespace())
-        .map(|x| x.trim())
+    split_quoted_tokens(s, true)
+        .into_iter()
+        .map(|x| strip_quotes(&x).to_string())
         .filter(|x| !x.is_empty())
-        .map(|x| strip_quotes(x).to_string())
         .collect()
 }
 
 fn parse_sort_stage(rest: &str) -> Result<PipeStage> {
     let mut keys = Vec::new();
-    for raw in rest.split(',') {
+    for raw in split_quoted_commas(rest) {
         let item = raw.trim();
         if item.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = item.split_whitespace().collect();
+        let parts = split_quoted_tokens(item, false);
         if parts.is_empty() {
             continue;
         }
         let (field, mut descending) = if let Some(f) = parts[0].strip_prefix('-') {
-            (f.to_string(), true)
+            (unquote_double_quoted_field_arg(f), true)
         } else if let Some(f) = parts[0].strip_prefix('+') {
-            (f.to_string(), false)
+            (unquote_double_quoted_field_arg(f), false)
         } else {
-            (parts[0].to_string(), false)
+            (unquote_double_quoted_field_arg(&parts[0]), false)
         };
         if parts.len() >= 2 {
             if parts[1].eq_ignore_ascii_case("desc") {
@@ -14454,5 +14863,336 @@ mod tests {
         // `func(eval(<expr>))` wrapper must still parse cleanly.
         let eval_agg = parse_agg_func("sum(EVAL(a + b))").expect("eval wrapper must still parse");
         assert!(matches!(eval_agg, AggFunc::EvalArg { kind: EvalAggKind::Sum, .. }));
+    }
+
+    /// NAN-6179: arithmetic on typed numbers equals arithmetic on their text, for each kind of
+    /// value a field can hold, and only arithmetic takes that path.
+    #[test]
+    fn eval_arithmetic_matches_the_text_path() {
+        let texts = [
+            "0", "-0", "7", "-7", " 42 ", "2.5", "1e300", "-1e-300", "9007199254740993",
+            "18446744073709551615", "-9223372036854775808", "0.1", "true", "FALSE", "", "abc",
+            "NaN", "inf", "1e400",
+        ];
+        let exprs = [
+            "a+b", "a-b", "a*b", "a/b", "a%b", "-a", "-(a-b)", "(a+b)*2/(b-1)", "a/0", "a%0",
+            "a*1e308*10-b", "a+0.1+0.2",
+        ];
+        for text in exprs {
+            let plan = parse_and_optimize(&format!("* | eval t={text}")).unwrap();
+            let Some(PipeStage::Eval { expr, .. }) = plan.stages.first() else {
+                panic!("{text}: {:?}", plan.stages);
+            };
+            for a in texts {
+                for b in texts {
+                    let field = |f: &str| if f == "a" { a } else { b };
+                    assert_eq!(
+                        expr.eval_arithmetic(&|f| parse_eval_num(field(f))),
+                        Some(expr.eval_to_json_value(&|f| field(f).to_string())),
+                        "{text} with a={a:?} b={b:?}"
+                    );
+                }
+            }
+        }
+        for text in ["a", "1", "a.b", "if(a>b,a,b)", "len(a)+1", "a>b", "abs(a)*2"] {
+            let plan = parse_and_optimize(&format!("* | eval t={text}")).unwrap();
+            let Some(PipeStage::Eval { expr, .. }) = plan.stages.first() else {
+                panic!("{text}: {:?}", plan.stages);
+            };
+            assert_eq!(expr.eval_arithmetic(&|_| 1.0), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn nan6244_double_quoted_lhs_field_names_parse_identically_to_unquoted() {
+        // Exact production failure repro + all supported comparison/membership operators.
+        for (quoted, unquoted) in [
+            (
+                r#"source_type=gcp_audit "actor.user.email_addr"="alice@example.com""#,
+                r#"source_type=gcp_audit actor.user.email_addr="alice@example.com""#,
+            ),
+            (
+                r#"class_uid=6003 source_type=gcp_audit "actor.user.name" = "managed-provisioner@nano-rs.iam.gserviceaccount.com" | stats count, dc("api.operation") by "actor.user.name""#,
+                r#"class_uid=6003 source_type=gcp_audit actor.user.name = "managed-provisioner@nano-rs.iam.gserviceaccount.com" | stats count, dc(api.operation) by actor.user.name"#,
+            ),
+            (
+                r#""src_endpoint.ip" IN ("1.2.3.4", "5.6.7.8")"#,
+                r#"src_endpoint.ip IN ("1.2.3.4", "5.6.7.8")"#,
+            ),
+            (
+                r#""src_endpoint.ip" NOT IN ("1.2.3.4", "5.6.7.8")"#,
+                r#"src_endpoint.ip NOT IN ("1.2.3.4", "5.6.7.8")"#,
+            ),
+            (
+                r#""api.operation" CONTAINS "Create""#,
+                r#"api.operation CONTAINS "Create""#,
+            ),
+            (
+                r#""api.operation" NOT CONTAINS "Delete""#,
+                r#"api.operation NOT CONTAINS "Delete""#,
+            ),
+            (
+                r#""api.operation" STARTSWITH "Create""#,
+                r#"api.operation STARTSWITH "Create""#,
+            ),
+            (
+                r#""api.operation" ENDSWITH "Key""#,
+                r#"api.operation ENDSWITH "Key""#,
+            ),
+            (
+                r#""actor.user.name"!="unknown""#,
+                r#"actor.user.name!="unknown""#,
+            ),
+            (
+                r#""actor.user.name"<>"unknown""#,
+                r#"actor.user.name!="unknown""#,
+            ),
+            (
+                r#""actor.user.name" <> /admin|root/ | stats count"#,
+                r#"actor.user.name != /admin|root/ | stats count"#,
+            ),
+            (
+                r#""actor.user.name" =~ "^admin""#,
+                r#"actor.user.name =~ "^admin""#,
+            ),
+            (
+                r#""actor.user.name" !~ "^admin""#,
+                r#"actor.user.name !~ "^admin""#,
+            ),
+            (
+                r#""status_id" >= 2"#,
+                r#"status_id >= 2"#,
+            ),
+            (
+                r#""status_id" <= 2"#,
+                r#"status_id <= 2"#,
+            ),
+            (
+                r#""status_id" > 1"#,
+                r#"status_id > 1"#,
+            ),
+            (
+                r#""status_id" < 3"#,
+                r#"status_id < 3"#,
+            ),
+            (
+                r#"NOT "actor.user.email_addr"="bob@example.com""#,
+                r#"NOT actor.user.email_addr="bob@example.com""#,
+            ),
+            (
+                r#"("actor.user.email_addr"="a@x.com" OR "actor.user.name"="alice")"#,
+                r#"(actor.user.email_addr="a@x.com" OR actor.user.name="alice")"#,
+            ),
+            (
+                r#"* | search "actor.user.email_addr"="alice@example.com""#,
+                r#"* | search actor.user.email_addr="alice@example.com""#,
+            ),
+            (
+                r#"* | table "actor.user.email_addr", "api.operation" | sort -"actor.user.email_addr""#,
+                r#"* | table actor.user.email_addr, api.operation | sort -actor.user.email_addr"#,
+            ),
+            (
+                r#"* | fields "actor.user.email_addr", "api.operation""#,
+                r#"* | fields actor.user.email_addr, api.operation"#,
+            ),
+            (
+                r#"* | fields - "actor.user.email_addr""#,
+                r#"* | fields - actor.user.email_addr"#,
+            ),
+            (
+                r#"* | where "actor.user.email_addr" CONTAINS "alice""#,
+                r#"* | where actor.user.email_addr CONTAINS "alice""#,
+            ),
+            (
+                r#"* | where "status_id" > 1"#,
+                r#"* | where status_id > 1"#,
+            ),
+            (
+                r#"* | where "actor.user.email_addr" IN ("a", "b")"#,
+                r#"* | where actor.user.email_addr IN ("a", "b")"#,
+            ),
+            (
+                r#"* | where "actor.user.email_addr" =~ "^alice""#,
+                r#"* | where actor.user.email_addr =~ "^alice""#,
+            ),
+            (
+                r#"* | where "actor.user.name" <> /admin|root/"#,
+                r#"* | where actor.user.name != /admin|root/"#,
+            ),
+        ] {
+            let p_quoted = parse_npl(quoted)
+                .unwrap_or_else(|e| panic!("quoted query must parse: `{quoted}` -> {e:#}"));
+            let p_unquoted = parse_npl(unquoted)
+                .unwrap_or_else(|e| panic!("unquoted query must parse: `{unquoted}` -> {e:#}"));
+            assert_eq!(
+                p_quoted.search, p_unquoted.search,
+                "quoted LHS `{quoted}` search filter must parse identically to `{unquoted}`"
+            );
+            assert_eq!(
+                format!("{:?}", p_quoted.stages),
+                format!("{:?}", p_unquoted.stages),
+                "quoted LHS `{quoted}` stages must parse identically to `{unquoted}`"
+            );
+        }
+
+        // Vendor dotted label paths under `unmapped.` parse as field comparisons.
+        let label = parse_npl(r#""unmapped.labels.k8s-pod/app"="web""#).unwrap();
+        assert_eq!(
+            label.search,
+            FilterExpr::Compare {
+                field: "unmapped.labels.k8s-pod/app".to_string(),
+                op: CmpOp::Eq,
+                value: "web".to_string(),
+            }
+        );
+
+        // Quote-aware splitting preserves spaces inside vendor field names across
+        // `table`, `fields`, `sort`, and `stats ... by`.
+        let p_spaced = parse_npl(
+            r#"* | table "unmapped.User Agent", "actor.user.email_addr" | fields "unmapped.User Agent", "actor.user.email_addr" | sort -"unmapped.User Agent", "actor.user.email_addr" desc | stats count by "unmapped.User Agent", "actor.user.email_addr""#,
+        )
+        .unwrap();
+        assert_eq!(p_spaced.stages.len(), 4);
+        assert!(matches!(
+            &p_spaced.stages[0],
+            PipeStage::Table(cols) if cols == &vec!["unmapped.User Agent".to_string(), "actor.user.email_addr".to_string()]
+        ));
+        assert!(matches!(
+            &p_spaced.stages[1],
+            PipeStage::Table(cols) if cols == &vec!["unmapped.User Agent".to_string(), "actor.user.email_addr".to_string()]
+        ));
+        assert!(matches!(
+            &p_spaced.stages[2],
+            PipeStage::Sort(keys)
+                if keys.len() == 2
+                    && keys[0].field == "unmapped.User Agent"
+                    && keys[0].descending
+                    && keys[1].field == "actor.user.email_addr"
+                    && keys[1].descending
+        ));
+        assert!(matches!(
+            &p_spaced.stages[3],
+            PipeStage::Stats { by, .. }
+                if by == &vec!["unmapped.User Agent".to_string(), "actor.user.email_addr".to_string()]
+        ));
+
+        // Standalone quoted strings (no following operator) MUST remain free-text keyword searches.
+        assert_eq!(
+            parse_npl(r#""actor.user.email_addr""#).unwrap().search,
+            FilterExpr::Keyword("actor.user.email_addr".to_string())
+        );
+        assert_eq!(
+            parse_npl(r#""failed login""#).unwrap().search,
+            FilterExpr::Keyword("failed login".to_string())
+        );
+        assert_eq!(
+            parse_npl(r#""error connecting" AND source_type=gcp_audit"#)
+                .unwrap()
+                .search,
+            FilterExpr::And(vec![
+                FilterExpr::Keyword("error connecting".to_string()),
+                FilterExpr::Compare {
+                    field: "source_type".to_string(),
+                    op: CmpOp::Eq,
+                    value: "gcp_audit".to_string(),
+                },
+            ])
+        );
+        assert_eq!(
+            parse_npl(r#""actor.user.email_addr" NOT "bob""#).unwrap().search,
+            FilterExpr::And(vec![
+                FilterExpr::Keyword("actor.user.email_addr".to_string()),
+                FilterExpr::Not(Box::new(FilterExpr::Keyword("bob".to_string()))),
+            ])
+        );
+
+        // Invalid field names (spaces, `-`/`/` outside `unmapped.`/`ext.`, empty, leading
+        // digit/dollar, single quotes) MUST NOT silently turn into invalid field filters.
+        for bad in [
+            r#""has spaces"="foo""#,
+            r#""has spaces" IN ("a", "b")"#,
+            r#""has spaces" =~ "foo""#,
+            r#"""="foo""#,
+            r#""$user"="*""#,
+            r#""123"="456""#,
+            r#""alice@example.com"="alice@example.com""#,
+            r#""app.us-east-1"="app.us-east-1""#,
+            r#""labels.k8s-pod/app"="web""#,
+            r#""unmapped..foo"="v""#,
+            r#""unmapped.   "="v""#,
+            r#"'actor.user.email_addr'="alice@example.com""#,
+        ] {
+            assert!(
+                parse_npl(bad).is_err(),
+                "invalid quoted LHS `{bad}` must not become a field filter"
+            );
+        }
+        // `"has spaces" CONTAINS "foo"` falls back to three implicit-AND keywords, NEVER Compare.
+        assert_eq!(
+            parse_npl(r#""has spaces" CONTAINS "foo""#).unwrap().search,
+            FilterExpr::And(vec![
+                FilterExpr::Keyword("has spaces".to_string()),
+                FilterExpr::Keyword("CONTAINS".to_string()),
+                FilterExpr::Keyword("foo".to_string()),
+            ])
+        );
+
+        // `| where "a" = "b"`, `| where "status" = "status"`, and `| where 'unmapped.foo'="bar"`
+        // keep string-literal comparison semantics via eval lowering.
+        for (where_q, exp_l, exp_r) in [
+            (r#"* | where "a" = "b""#, "a", "b"),
+            (r#"* | where "status" = "status""#, "status", "status"),
+            (r#"* | where 'unmapped.foo'="bar""#, "unmapped.foo", "bar"),
+        ] {
+            let where_lit = parse_npl(where_q).unwrap();
+            assert!(
+                matches!(
+                    where_lit.stages.first(),
+                    Some(PipeStage::Eval {
+                        expr: EvalExpr::FuncCall { args, .. },
+                        ..
+                    }) if matches!(
+                        args.first(),
+                        Some(EvalExpr::Binary {
+                            op: BinOp::Eq,
+                            left,
+                            right,
+                        }) if matches!((left.as_ref(), right.as_ref()), (EvalExpr::StrLit(l), EvalExpr::StrLit(r)) if l == exp_l && r == exp_r)
+                    )
+                ),
+                "`{where_q}` must stay a string literal comparison, got {:?}",
+                where_lit.stages
+            );
+        }
+
+        // Quoted slash-bearing vendor paths with numeric comparisons stay `PipeStage::Where`
+        // (never silently lowered to `EvalExpr::StrLit`), while real arithmetic (`bytes/div > 10`)
+        // still lowers to `PipeStage::Eval`.
+        let p_k8s_gt = parse_npl(r#"* | where "unmapped.k8s/replicas" > 1"#).unwrap();
+        assert!(
+            matches!(
+                &p_k8s_gt.stages[..],
+                [PipeStage::Where(FilterExpr::Compare { field, op: CmpOp::Gt, value })]
+                    if field == "unmapped.k8s/replicas" && value == "1"
+            ),
+            "expected PipeStage::Where for quoted k8s/replicas > 1, got {:?}",
+            p_k8s_gt.stages
+        );
+        let p_k8s_eq = parse_npl(r#"* | where "unmapped.labels.k8s-pod/app" = 200"#).unwrap();
+        assert!(
+            matches!(
+                &p_k8s_eq.stages[..],
+                [PipeStage::Where(FilterExpr::Compare { field, op: CmpOp::Eq, value })]
+                    if field == "unmapped.labels.k8s-pod/app" && value == "200"
+            ),
+            "expected PipeStage::Where for quoted k8s-pod/app = 200, got {:?}",
+            p_k8s_eq.stages
+        );
+        let p_arith = parse_npl("* | where bytes/div > 10").unwrap();
+        assert!(
+            matches!(p_arith.stages.first(), Some(PipeStage::Eval { .. })),
+            "expected arithmetic bytes/div > 10 to lower to Eval, got {:?}",
+            p_arith.stages
+        );
     }
 }

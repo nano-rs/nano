@@ -59,13 +59,13 @@ describe('Search sticky console bar', () => {
 
   it('holds no full-screen dialog, error drawer or AI panel', () => {
     const inner = sticky!.getText();
-    for (const tag of ['<SavedQueriesPalette', '<ScheduleReportDialog', '<SearchJobsModal', 'saveDialogOpen &&', 'fixed inset-0']) {
+    for (const tag of ['<SavedQueriesPalette', '<ScheduleReportDialog', '<SearchJobsModal', '<SaveQueryDialog', 'fixed inset-0']) {
       expect(inner, `${tag} must render outside the sticky bar`).not.toContain(tag);
     }
     expect(inner).not.toContain('gridTemplateRows: showErrorOrWarning');
     expect(inner).not.toContain('Analyzing your question');
     // ...and they still exist on the page.
-    for (const tag of ['<SavedQueriesPalette', '<ScheduleReportDialog', '<SearchJobsModal', 'saveDialogOpen && (']) {
+    for (const tag of ['<SavedQueriesPalette', '<ScheduleReportDialog', '<SearchJobsModal', '<SaveQueryDialog']) {
       expect(src).toContain(tag);
     }
   });

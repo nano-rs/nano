@@ -55,8 +55,6 @@ fn main() -> Result<()> {
 
 async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-search");
-    // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
-    let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-search");
     nano_budget::RuntimeResourceBudget::detect().log_resolved("nanosiem-search");
 
     tracing::info!(
@@ -338,6 +336,7 @@ async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
             let _ = handle.await;
         }
         if let Some(nano) = nano_backend_for_shutdown {
+            nano.stop_multi_vm_background_tasks();
             nano.workload_monitor().stop_sampler();
             nano.background_jobs().stop_reaper();
         }

@@ -256,7 +256,7 @@ pub async fn create_detection(
     }
 
     // Auto-correct real-time rules whose query cannot stream in real time.
-    use nanosiem_core::detection::materialized_view::MaterializedViewGenerator;
+    use nanosiem_rules::detection::materialized_view::MaterializedViewGenerator;
     use nanosiem_core::models::detection_rule::DetectionMode;
 
     let mut warning = None;
@@ -486,7 +486,7 @@ pub async fn update_detection(
     }
 
     // Auto-correct real-time rules whose query cannot stream in real time.
-    use nanosiem_core::detection::materialized_view::MaterializedViewGenerator;
+    use nanosiem_rules::detection::materialized_view::MaterializedViewGenerator;
     use nanosiem_core::models::detection_rule::DetectionMode;
 
     let mut warning = None;
@@ -885,8 +885,8 @@ pub(crate) async fn record_nano_rule_version(
     created_by: Option<uuid::Uuid>,
     change_reason: &str,
 ) {
-    use nanosiem_core::tuning::types::RuleVersion;
-    use nanosiem_core::tuning::versions::RuleVersionManager;
+    use nanosiem_rules::tuning::types::RuleVersion;
+    use nanosiem_rules::tuning::versions::RuleVersionManager;
 
     let baseline_version = baseline.map(RuleVersion::baseline_from_rule);
     let version = RuleVersion::from_rule(rule, created_by, change_reason, true, None);
@@ -1104,7 +1104,7 @@ fn requires_promote_for_update(old: &DetectionRule, req: &UpdateDetectionRule) -
     // NAN-5826: giving a cron-less Live/Alerting scheduled rule its first
     // schedule (the caller's or the default one the service fills in) starts
     // it running on the spot: a promotion, even on a metadata-only edit.
-    if nanosiem_core::detection::DetectionService::update_activation_needs_promote(old, req) {
+    if nanosiem_rules::detection::DetectionService::update_activation_needs_promote(old, req) {
         return true;
     }
     if let Some(new_sev) = req.severity {

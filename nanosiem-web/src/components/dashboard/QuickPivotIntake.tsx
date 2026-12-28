@@ -4,22 +4,33 @@
 // isn't available. Takes a raw IOC (IP, domain, hash, user, URL) or free-text
 // search term, classifies it, builds the appropriate nPL query, and lands the
 // user on /search with a run grant so the result executes immediately.
-//
-// The point isn't to be clever — analysts already know how to write
-// `src_ip="..." OR dest_ip="..."`. The point is "paste-and-pivot" speed for
-// the common triage move where someone hands you an IOC and you want it
-// queried across both src/dest fields without typing it out.
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search as SearchIcon, ArrowRight } from 'lucide-react';
-import { buildFieldFilter, buildMultiFieldFilter, type SchemaProfileId, type SemanticField } from '@/lib/schema-fields';
+import { Button } from '@/components/ui/button';
+import {
+  buildFieldFilter,
+  buildMultiFieldFilter,
+  type SchemaProfileId,
+  type SemanticField,
+} from '@/lib/schema-fields';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { isInternalName } from '@/lib/internal-domains';
 import { useInternalDomains } from '@/hooks/use-internal-domains';
 import { withSearchAutoRun } from '@/lib/search-auto-run';
 
-export type IocKind = 'ipv4' | 'ipv6' | 'sha256' | 'sha1' | 'md5' | 'email' | 'url' | 'domain' | 'host' | 'text';
+export type IocKind =
+  | 'ipv4'
+  | 'ipv6'
+  | 'sha256'
+  | 'sha1'
+  | 'md5'
+  | 'email'
+  | 'url'
+  | 'domain'
+  | 'host'
+  | 'text';
 
 const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d?\d)$/;
 const IPV6 = /^(?=.*:)[0-9a-fA-F:]+$/;
@@ -55,11 +66,11 @@ const KIND_LABEL: Record<IocKind, string> = {
   sha256: 'SHA-256 hash',
   sha1: 'SHA-1 hash',
   md5: 'MD5 hash',
-  email: 'email / user',
+  email: 'Email / user',
   url: 'URL',
-  domain: 'domain',
-  host: 'internal host',
-  text: 'free text',
+  domain: 'Domain',
+  host: 'Internal host',
+  text: 'Free text',
 };
 
 /** Build the pivot nPL for a classified IOC under the active schema profile
@@ -121,48 +132,44 @@ export function QuickPivotIntake() {
   };
 
   return (
-    <div className="flex flex-col items-center gap-2 py-4">
-      <div className="w-full max-w-[640px]">
-        <div className="rounded-md border border-border bg-card overflow-hidden">
-          <div className="px-3 py-1.5 border-b border-border flex items-center gap-2">
-            <span className="text-[10px] uppercase tracking-[0.12em] font-medium text-foreground">Quick pivot</span>
-            <span className="text-muted-foreground/60">::</span>
-            <span className="text-[10px] uppercase tracking-[0.08em] text-muted-foreground">IP, domain, hash, user, URL</span>
-            <span className="ml-auto text-[10px] font-mono text-muted-foreground/60">↵</span>
-          </div>
-          <div className="flex items-center gap-2 px-3 py-2.5">
-            <div className="w-6 h-6 rounded-md bg-muted flex items-center justify-center shrink-0">
-              <SearchIcon className="h-3 w-3 text-muted-foreground" strokeWidth={1.75} />
-            </div>
-            <textarea
-              ref={inputRef}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={onKeyDown}
-              placeholder="Paste an IP, domain, hash, user or URL, or type a search term"
-              rows={1}
-              className="flex-1 bg-transparent text-foreground text-[13.5px] placeholder:text-muted-foreground/60 resize-none outline-none min-h-[20px] max-h-[120px] leading-5"
-              style={{ fieldSizing: 'content' } as React.CSSProperties}
-            />
-            <button
-              onClick={submit}
-              disabled={!trimmed || !ready}
-              title={unresolvedReason ?? undefined}
-              aria-label="Run search"
-              className="w-7 h-7 rounded-md bg-muted hover:bg-muted/70 flex items-center justify-center transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
-            >
-              <ArrowRight className="h-3.5 w-3.5 text-foreground" strokeWidth={1.75} />
-            </button>
-          </div>
-          {trimmed && (
-            <div className="px-3 py-1.5 border-t border-border bg-muted/30 flex items-center gap-2 text-[10.5px] font-mono">
-              <span className="text-muted-foreground uppercase tracking-[0.08em]">{KIND_LABEL[kind]}</span>
-              <span className="text-muted-foreground/60">→</span>
-              <span className="text-foreground/80 truncate">{buildQuery(kind, trimmed, profile)}</span>
-            </div>
-          )}
-        </div>
+    <div className="flex w-full flex-col gap-2">
+      <div className="flex items-center gap-2.5 rounded-md border border-input-border bg-card px-3 py-1.5 transition-colors focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-ring/30">
+        <SearchIcon className="h-4 w-4 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+        <textarea
+          ref={inputRef}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={onKeyDown}
+          placeholder="Paste an IP, domain, hash, user, URL, or type a search term..."
+          aria-label="Quick pivot search"
+          rows={1}
+          className="min-h-[20px] max-h-[120px] flex-1 resize-none bg-transparent text-[12.5px] leading-5 text-foreground placeholder:text-muted-foreground outline-none"
+          style={{ fieldSizing: 'content' } as React.CSSProperties}
+        />
+        <Button
+          type="button"
+          size="sm"
+          onClick={submit}
+          disabled={!trimmed || !ready}
+          title={unresolvedReason ?? undefined}
+          aria-label="Run search"
+          className="h-7 shrink-0 px-2.5 text-[12px]"
+        >
+          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+          Search
+        </Button>
       </div>
+      {trimmed && (
+        <div className="flex items-center gap-2 px-1 text-[11.5px] text-muted-foreground">
+          <span className="shrink-0">{KIND_LABEL[kind]}</span>
+          <span aria-hidden="true" className="opacity-60">
+            →
+          </span>
+          <span className="truncate font-mono text-[11.5px] text-foreground/85">
+            {buildQuery(kind, trimmed, profile)}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

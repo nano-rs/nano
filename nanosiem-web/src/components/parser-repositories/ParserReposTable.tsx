@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-526 — header strip, toolbar, filter row, table, row, and per-row action.
-// Port of design-ref/shadcn/log-repos-view.jsx (header) and log-repos-table.jsx.
+// NAN-526: page header, bulk selection bar, table, row, and per-row action.
 
 import type { ReactNode } from 'react';
-import {
-  Download,
-  GitCommit,
-  Search as SearchIcon,
-} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { BetaBadge } from '@/components/ui/beta-badge';
 import { PageHeader } from '@/components/ui/page-header';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { PermissionAction } from '@/components/repositories/PermissionAction';
 import type { ActionAccess } from '@/components/repositories/repository-action-policy';
-import { CategoryChip, Chk, FilterPills, StatusChip, TransportChip } from './chips';
-import type { CategoryCount, RepoParserView } from './helpers';
+import { CategoryChip, Chk, StatusChip, TransportChip } from './chips';
+import type { RepoParserView } from './helpers';
 import { Term } from '@/components/ui/term';
 
 // ------------------------------------------------------------------
@@ -30,18 +24,20 @@ interface HeaderProps {
   airgapSlot?: ReactNode;
   /** Optional segmented view switch (e.g. Catalog | etch). */
   viewToggleSlot?: ReactNode;
+  /** Optional description override for offline / empty states. */
+  description?: ReactNode;
 }
 
 export function ReposHeader({
   airgapSlot,
   viewToggleSlot,
+  description = 'Browse, import, and sync community and official OCSF parsers from Git repositories.',
 }: HeaderProps) {
   return (
     <PageHeader
-      className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5"
       title={<Term id="parser-repository">Parser repositories</Term>}
       badge={<BetaBadge />}
-      description="Browse, import, and sync community and official OCSF parsers from Git repositories."
+      description={description}
       actions={
         viewToggleSlot || airgapSlot ? (
           <>
@@ -55,95 +51,44 @@ export function ReposHeader({
 }
 
 // ------------------------------------------------------------------
-// Middle pane toolbar — search, bulk-select summary
+// Inline bulk selection bar (shown only when rows are selected)
 // ------------------------------------------------------------------
 
-interface ToolbarProps {
+interface BulkBarProps {
   selectedCount: number;
   totalShown: number;
-  query: string;
-  onQueryChange: (q: string) => void;
   onBulkImport: () => void;
   onBulkClear: () => void;
   bulkImportAccess: ActionAccess;
 }
 
-export function ReposToolbar({
+export function ReposBulkBar({
   selectedCount,
   totalShown,
-  query,
-  onQueryChange,
   onBulkImport,
   onBulkClear,
   bulkImportAccess,
-}: ToolbarProps) {
+}: BulkBarProps) {
+  const link =
+    'min-h-6 rounded-sm font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60';
   return (
-    <div className="flex items-center gap-2 px-3.5 h-[42px] border-b border-border bg-card/30 shrink-0">
-      {selectedCount > 0 ? (
-        <>
-          <span className="text-[12px] text-foreground font-medium">
-            <span className="font-mono tabular-nums">{selectedCount}</span> selected
-          </span>
-          <span className="text-[11px] text-muted-foreground">of {totalShown}</span>
-          <PermissionAction access={bulkImportAccess}>
-            <button
-              type="button"
-              onClick={onBulkImport}
-              disabled={!bulkImportAccess.allowed}
-              className="h-[26px] px-2.5 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              <Download className="w-[11px] h-[11px]" strokeWidth={2} />
-              Import {selectedCount}
-            </button>
-          </PermissionAction>
-          <button
-            type="button"
-            onClick={onBulkClear}
-            className="h-[26px] px-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px]"
-          >
-            Clear
-          </button>
-        </>
-      ) : (
-        <>
-          <span className="text-[12px] text-foreground font-medium">Parsers</span>
-          <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
-            {totalShown}
-          </span>
-        </>
-      )}
-
-      <span className="flex-1" />
-
-      <div className="relative">
-        <SearchIcon className="w-[12px] h-[12px] text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
-        <input
-          value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
-          placeholder="Search parsers, vendors, source types…"
-          className="h-[26px] pl-6 pr-2 rounded-md border border-border bg-card text-[12px] placeholder:text-muted-foreground focus:outline-none focus:border-primary w-[240px]"
-        />
-      </div>
-    </div>
-  );
-}
-
-// ------------------------------------------------------------------
-// Filter pills row
-// ------------------------------------------------------------------
-
-export function FilterRow({
-  categories,
-  activeId,
-  onActivate,
-}: {
-  categories: CategoryCount[];
-  activeId: CategoryCount['id'];
-  onActivate: (id: CategoryCount['id']) => void;
-}) {
-  return (
-    <div className="px-3.5 py-2 border-b border-border bg-card/30 flex items-center gap-2">
-      <FilterPills categories={categories} activeId={activeId} onActivate={onActivate} />
+    <div
+      role="toolbar"
+      aria-label="Bulk parser actions"
+      className="mt-3 flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md bg-muted px-3 py-1 text-[12px]"
+    >
+      <span className="tabular-nums text-foreground">
+        <span className="font-medium">{selectedCount} selected</span>{' '}
+        <span className="text-muted-foreground">of {totalShown}</span>
+      </span>
+      <PermissionAction access={bulkImportAccess}>
+        <button type="button" onClick={onBulkImport} disabled={!bulkImportAccess.allowed} className={link}>
+          Import {selectedCount}
+        </button>
+      </PermissionAction>
+      <button type="button" onClick={onBulkClear} className={link}>
+        Clear
+      </button>
     </div>
   );
 }
@@ -200,11 +145,11 @@ export function ReposTable({
   const empty = parserEmptyStateCopy(activeCat);
 
   return (
-    <div className="flex-1 min-h-0 overflow-auto" style={{ containerType: 'inline-size' }}>
+    <div className="w-full overflow-x-auto" style={{ containerType: 'inline-size' }}>
       <table className="w-full text-[12px] tabular-nums" style={{ tableLayout: 'fixed' }}>
-        <thead className="sticky top-0 bg-card border-b border-border z-10">
-          <tr className="text-[10px] uppercase tracking-wider text-muted-foreground">
-            <th className="py-2 pl-3 w-[28px]">
+        <thead className="border-b border-border">
+          <tr className="text-[11.5px] text-muted-foreground">
+            <th className="py-2 pl-1 w-[28px]">
               <Chk
                 checked={allSel}
                 indeterminate={someSel}
@@ -212,16 +157,16 @@ export function ReposTable({
                 ariaLabel="Select all parsers"
               />
             </th>
-            <th className="py-2 pl-1 text-left font-medium w-[88px]">Status</th>
+            <th className="py-2 pl-1 text-left font-medium w-[96px]">Status</th>
             <th className="py-2 pl-1 text-left font-medium">Parser</th>
             <th className="py-2 pl-1 text-left font-medium w-[78px] @max-[820px]:hidden">Category</th>
             <th className="py-2 pl-1 text-left font-medium w-[74px] @max-[900px]:hidden"><Term id="transport">Transport</Term></th>
             <th className="py-2 pl-1 text-left font-medium w-[74px] @max-[680px]:hidden">Version</th>
             <th className="py-2 pl-1 text-left font-medium w-[100px] @max-[1060px]:hidden">Commit</th>
-            <th className="py-2 pl-1 pr-3 w-[80px]" />
+            <th className="py-2 pl-1 pr-1 w-[80px]" />
           </tr>
         </thead>
-        <tbody>
+        <tbody className="divide-y divide-border/60">
           {parsers.map((p) => (
             <ParserRow
               key={p.id}
@@ -236,12 +181,9 @@ export function ReposTable({
           ))}
           {parsers.length === 0 && (
             <tr>
-              <td colSpan={8} className="py-8 text-center">
-                <div className="flex flex-col items-center gap-1.5 text-muted-foreground">
-                  <SearchIcon className="w-5 h-5" strokeWidth={1.5} />
-                  <div className="text-[12.5px] font-medium text-foreground">{empty.title}</div>
-                  <div className="text-[11px]">{empty.hint}</div>
-                </div>
+              <td colSpan={8} className="py-10 text-left">
+                <p className="text-[12.5px] font-medium text-foreground">{empty.title}</p>
+                <p className="mt-1 text-[12px] text-muted-foreground">{empty.hint}</p>
               </td>
             </tr>
           )}
@@ -277,16 +219,12 @@ function ParserRow({
     <tr
       onClick={onSelect}
       className={cn(
-        'border-b border-border/60 cursor-pointer transition',
-        active
-          ? 'bg-primary/[0.06]'
-          : selected
-            ? 'bg-foreground/[0.03]'
-            : 'hover:bg-foreground/[0.02]',
+        'cursor-pointer transition-colors',
+        active ? 'bg-muted' : selected ? 'bg-primary/5' : 'hover:bg-card/50',
         deleted && 'opacity-70',
       )}
     >
-      <td className="py-2 pl-3" onClick={(e) => e.stopPropagation()}>
+      <td className="py-2 pl-1" onClick={(e) => e.stopPropagation()}>
         <Chk
           checked={selected}
           onChange={onToggleSelect}
@@ -299,10 +237,10 @@ function ParserRow({
       </td>
       <td className="py-2 pl-1 pr-3 min-w-0">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
-          <div className="font-mono text-[12px] text-foreground truncate">{parser.name}</div>
+          <div className="font-mono text-[12.5px] text-foreground truncate">{parser.name}</div>
           {parser.importMode === 'forked' && (
             <span
-              className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-muted-foreground border border-border rounded px-1 py-px"
+              className="shrink-0 text-[11px] text-muted-foreground"
               title="Imported as a fork"
             >
               fork
@@ -310,30 +248,29 @@ function ParserRow({
           )}
           {parser.importMode === 'linked' && parser.status !== 'AVAILABLE' && (
             <span
-              className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-success border border-success/30 bg-success/5 rounded px-1 py-px"
+              className="shrink-0 text-[11px] text-muted-foreground"
               title="Linked to upstream"
             >
               linked
             </span>
           )}
         </div>
-        <div className="text-[10.5px] text-muted-foreground truncate">
-          {[parser.vendor, parser.product].filter(Boolean).join(' · ')}
-          {(parser.vendor || parser.product) && parser.desc && parser.desc !== '—' ? ' — ' : ''}
-          {parser.desc !== '—' ? parser.desc : ''}
+        <div className="text-[11.5px] text-muted-foreground truncate">
+          {[parser.vendor, parser.product].filter(Boolean).join(' ')}
+          {(parser.vendor || parser.product) && parser.desc && parser.desc !== '-' ? ': ' : ''}
+          {parser.desc !== '-' ? parser.desc : ''}
         </div>
         {/* Inline metadata when columns hidden */}
-        <div className="hidden @max-[1060px]:flex items-center gap-1.5 flex-wrap mt-1">
+        <div className="hidden @max-[1060px]:flex items-center gap-x-3 gap-y-0.5 flex-wrap mt-1">
           <span className="hidden @max-[820px]:inline-block">
             <CategoryChip cat={parser.category} />
           </span>
           <span className="hidden @max-[900px]:inline-block">
             <TransportChip t={parser.transport} />
           </span>
-          <span className="flex items-center gap-1 font-mono text-[9.5px] text-muted-foreground">
-            <GitCommit className="w-[9px] h-[9px]" strokeWidth={1.5} />
-            {parser.commit}
-            <span className="text-muted-foreground/70">· {parser.updated}</span>
+          <span className="flex items-center gap-3 text-[11px] text-muted-foreground">
+            <span className="font-mono">{parser.commit}</span>
+            <span>{parser.updated}</span>
           </span>
         </div>
       </td>
@@ -347,11 +284,8 @@ function ParserRow({
         <VersionCell parser={parser} />
       </td>
       <td className="py-2 pl-1 @max-[1060px]:hidden">
-        <div className="flex items-center gap-1.5">
-          <GitCommit className="w-[11px] h-[11px] text-muted-foreground" strokeWidth={1.5} />
-          <span className="font-mono text-[10.5px] text-foreground/70">{parser.commit}</span>
-        </div>
-        <div className="text-[10px] text-muted-foreground truncate">{parser.updated}</div>
+        <div className="font-mono text-[11.5px] text-muted-foreground">{parser.commit}</div>
+        <div className="text-[11px] text-muted-foreground truncate">{parser.updated}</div>
       </td>
       <td className="py-2 pl-1 pr-3" onClick={(e) => e.stopPropagation()}>
         <RowAction parser={parser} onAction={onAction} access={actionAccess} />
@@ -363,7 +297,7 @@ function ParserRow({
 function VersionCell({ parser }: { parser: RepoParserView }) {
   if (parser.status === 'UPDATED' && parser.upstreamVersion && parser.version) {
     return (
-      <span className="font-mono text-[10.5px]">
+      <span className="font-mono text-[11.5px]">
         <span className="text-muted-foreground line-through mr-1">v{parser.version}</span>
         <span className="text-warning">v{parser.upstreamVersion}</span>
       </span>
@@ -371,16 +305,15 @@ function VersionCell({ parser }: { parser: RepoParserView }) {
   }
   if (parser.status === 'DRIFT' && parser.upstreamVersion) {
     return (
-      <span className="font-mono text-[10.5px]">
-        <span className="text-foreground/70">v{parser.version}</span>
-        <span className="text-muted-foreground mx-0.5">·</span>
+      <span className="font-mono text-[11.5px]">
+        <span className="mr-1.5 text-muted-foreground">v{parser.version}</span>
         <span className="text-destructive">v{parser.upstreamVersion}</span>
       </span>
     );
   }
   return (
-    <span className="font-mono text-[10.5px] text-foreground/70">
-      {parser.version ? `v${parser.version}` : '—'}
+    <span className="font-mono text-[11.5px] text-foreground/70">
+      {parser.version ? `v${parser.version}` : '-'}
     </span>
   );
 }
@@ -403,7 +336,7 @@ function RowAction({
             type="button"
             onClick={onAction}
             disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-border bg-card hover:bg-muted text-[10.5px] font-mono text-foreground/70 disabled:opacity-60 disabled:cursor-not-allowed"
+            className="h-7 px-2.5 rounded-md border border-border hover:bg-muted text-[11.5px] text-foreground/70 disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Open
           </button>
@@ -422,7 +355,7 @@ function RowAction({
             type="button"
             onClick={onAction}
             disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-destructive/30 text-[10.5px] font-mono text-destructive hover:bg-destructive/5 disabled:opacity-60 disabled:cursor-not-allowed"
+            className="h-7 px-2.5 rounded-md border border-destructive/30 text-[11.5px] text-destructive hover:bg-destructive/5 disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Review
           </button>
@@ -441,7 +374,7 @@ function RowAction({
             type="button"
             onClick={onAction}
             disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-destructive/30 bg-destructive/5 text-[10.5px] font-mono text-destructive hover:bg-destructive/10 disabled:opacity-60 disabled:cursor-not-allowed"
+            className="h-7 px-2.5 rounded-md border border-destructive/30 text-[11.5px] text-destructive hover:bg-destructive/10 disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Resolve
           </button>
@@ -460,7 +393,7 @@ function RowAction({
             type="button"
             onClick={onAction}
             disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-warning/30 bg-warning/10 text-[10.5px] font-mono text-warning hover:bg-warning/15 disabled:opacity-60 disabled:cursor-not-allowed"
+            className="h-7 px-2.5 rounded-md border border-warning/30 text-[11.5px] text-warning hover:bg-warning/10 disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Update
           </button>
@@ -478,7 +411,7 @@ function RowAction({
           type="button"
           onClick={onAction}
           disabled={!access.allowed}
-          className="h-[22px] px-2 rounded-md bg-primary text-primary-foreground text-[10.5px] font-mono font-semibold hover:bg-primary/90 disabled:opacity-60 disabled:cursor-not-allowed"
+          className="h-7 px-2.5 rounded-md bg-primary text-primary-foreground text-[11.5px] font-medium hover:bg-primary/90 disabled:opacity-60 disabled:cursor-not-allowed"
         >
           Import
         </button>

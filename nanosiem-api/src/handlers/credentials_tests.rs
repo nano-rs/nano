@@ -4,7 +4,7 @@
 //! still uses it, not a 500 "Encryption error".
 
 use axum::http::StatusCode;
-use nanosiem_core::parsers::CredentialRepositoryError;
+use nanosiem_parsers::parsers::CredentialRepositoryError;
 
 use super::CredentialApiError;
 

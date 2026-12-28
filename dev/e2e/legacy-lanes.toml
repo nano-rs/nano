@@ -245,7 +245,7 @@ timeout_min = 20
 [[lane]]
 name = "ch-detection-alert-cooldown"
 kind = "cargo"
-package = "nanosiem-core"
+package = "nanosiem-rules"
 test = "detection_alert_cooldown_integration"
 stack = true
 threads = 1
@@ -255,7 +255,7 @@ timeout_min = 30
 [[lane]]
 name = "ch-detection-aggregate-dedup"
 kind = "cargo"
-package = "nanosiem-core"
+package = "nanosiem-rules"
 test = "detection_aggregate_dedup_integration"
 stack = true
 threads = 1
@@ -287,7 +287,7 @@ timeout_min = 20
 [[lane]]
 name = "pg-vector-config-publication"
 kind = "cargo"
-package = "nanosiem-core"
+package = "nanosiem-parsers"
 test = "vector_config_publication_integration"
 stack = true
 threads = 1
@@ -297,7 +297,7 @@ timeout_min = 20
 [[lane]]
 name = "pg-effective-deployed-parsers"
 kind = "cargo"
-package = "nanosiem-core"
+package = "nanosiem-parsers"
 test = "effective_deployed_parsers_integration"
 stack = true
 threads = 1

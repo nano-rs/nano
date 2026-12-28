@@ -488,7 +488,7 @@ export function ServiceDetail({ service, timeRange, apiTimeRange, onBack, onOpen
       <div className="flex flex-col gap-3">
         {Header}
         <div className="flex items-center justify-center py-16 text-fg-3">
-          <LoadingIcon className="w-4 h-4" />
+          <LoadingIcon variant="stripes" className="w-4 h-4" />
         </div>
       </div>
     );

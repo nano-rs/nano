@@ -15,6 +15,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { safeRandomUUID } from '@/lib/uuid';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { VrlEditor } from '@/components/editor/VrlEditor';
 import {
@@ -108,7 +109,7 @@ export function PipelineStepList({
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pl-3 pr-1.5 text-[11.5px] font-medium">
         <span className="min-w-0 truncate">Processing steps</span>
-        <span className="font-mono text-[10.5px] text-muted-foreground">
+        <span className="font-mono text-[11px] text-muted-foreground">
           {steps.length}
         </span>
         <span className="ml-auto" />
@@ -236,11 +237,11 @@ export function PipelineStepList({
               }}
               id={`pipeline-step-${step.id}`}
               className={cn(
-                'group border-l-2 pl-1 pr-2.5 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
+                'group pl-1.5 pr-2.5 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
                 open ? 'py-1.5' : 'py-0.5',
                 selectedId === step.id
-                  ? 'border-primary bg-primary/5'
-                  : 'border-transparent hover:bg-accent/60',
+                  ? 'bg-primary/10'
+                  : 'hover:bg-accent/60',
                 !step.enabled && 'opacity-60'
               )}
             >
@@ -264,19 +265,19 @@ export function PipelineStepList({
                     strokeWidth={1.5}
                   />
                 </button>
-                <span className="w-4 shrink-0 font-mono text-[10px] text-muted-foreground">
+                <span className="w-4 shrink-0 text-[11px] text-muted-foreground">
                   {index + 1}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[12px] font-medium">
                   {step.name}
                 </span>
                 {!open && (
-                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                  <span className="shrink-0 text-[11px] text-muted-foreground">
                     {STEP_LABELS[step.kind]}
                   </span>
                 )}
                 {!open && previewOnlyReason(step.kind) && (
-                  <span className="shrink-0 font-mono text-[10px] text-warning" title={previewOnlyReason(step.kind)}>preview only</span>
+                  <span className="shrink-0 text-[11px] text-warning" title={previewOnlyReason(step.kind)}>preview only</span>
                 )}
                 {!open && <StepStatusBadge status={result} />}
                 <Checkbox
@@ -298,26 +299,25 @@ export function PipelineStepList({
               </div>
               {open && (
                 <>
-                  <div className="mt-0.5 flex items-center gap-1 pl-9 font-mono text-[10px] text-muted-foreground">
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 pl-9 text-[11px] text-muted-foreground">
                     <span>{STEP_LABELS[step.kind]}</span>
                     {result && (result.errors > 0 || result.changed > 0) && (
                       <span
                         className={cn(result.errors > 0 && 'text-destructive')}
                       >
-                        ·{' '}
                         {result.errors > 0
                           ? `${result.errors} error${result.errors === 1 ? '' : 's'}`
                           : `${result.changed} changed`}
                       </span>
                     )}
                     {step.condition && (
-                      <span title={step.condition}>· conditional</span>
+                      <span title={step.condition}>conditional</span>
                     )}
                     {!supportedSteps.includes(step.kind) && (
-                      <span className="text-warning">· unavailable</span>
+                      <span className="text-warning">unavailable</span>
                     )}
                     {previewOnlyReason(step.kind) && (
-                      <span className="text-warning" title={previewOnlyReason(step.kind)}>· preview only</span>
+                      <span className="text-warning" title={previewOnlyReason(step.kind)}>preview only</span>
                     )}
                   </div>
                   {!readOnly && (
@@ -392,7 +392,6 @@ export function PipelineStepList({
                 <DropdownMenuItem
                   key={kind}
                   disabled={!supportedSteps.includes(kind)}
-                  className="text-[11.5px]"
                   onSelect={() => {
                     const step = newPipelineStep(kind);
                     onChange([...steps, step]);
@@ -402,11 +401,11 @@ export function PipelineStepList({
                 >
                   <Term nested id={STEP_TERMS[kind]} side="right">{label}</Term>
                   {!supportedSteps.includes(kind) ? (
-                    <span className="ml-auto text-[10px] text-muted-foreground">
+                    <span className="ml-auto text-[11px] text-muted-foreground">
                       unavailable
                     </span>
                   ) : previewOnlyReason(kind) ? (
-                    <span className="ml-auto text-[10px] text-warning" title={previewOnlyReason(kind)}>
+                    <span className="ml-auto text-[11px] text-warning" title={previewOnlyReason(kind)}>
                       preview only
                     </span>
                   ) : null}
@@ -425,7 +424,7 @@ function StepStatusBadge({ status }: { status?: PipelineStepStatus }) {
   if (status.errors > 0)
     return (
       <span
-        className="shrink-0 font-mono text-[10px] text-destructive"
+        className="shrink-0 text-[11px] text-destructive"
         title={`${status.errors} preview input${status.errors === 1 ? '' : 's'} failed at this step`}
       >
         {status.errors} err
@@ -434,7 +433,7 @@ function StepStatusBadge({ status }: { status?: PipelineStepStatus }) {
   if (status.changed > 0)
     return (
       <span
-        className="shrink-0 font-mono text-[10px] text-muted-foreground"
+        className="shrink-0 text-[11px] text-muted-foreground"
         title={`Changed ${status.changed} preview event${status.changed === 1 ? '' : 's'}`}
       >
         Δ{status.changed}
@@ -478,7 +477,7 @@ export function PipelineStepSettings({
   const text = (key: string, label: string, placeholder?: string) => (
     <PipelineField label={label}>
       <Input
-        className="h-7 font-mono text-[11.5px]"
+        className="h-8 font-mono text-[11.5px]"
         disabled={readOnly || !supported}
         value={String(config[key] ?? '')}
         placeholder={placeholder}
@@ -492,7 +491,7 @@ export function PipelineStepSettings({
         type="number"
         min={min}
         max={max}
-        className="h-7 font-mono text-[11.5px]"
+        className="h-8 font-mono text-[11.5px]"
         disabled={readOnly || !supported}
         value={typeof config[key] === 'number' ? max !== undefined && ((step.kind === 'combine' && key === 'timeoutSec') || (step.kind === 'dedupe' && key === 'cacheEvents')) ? Math.min(config[key], max) : config[key] : ''}
         onChange={(event) =>
@@ -503,24 +502,28 @@ export function PipelineStepSettings({
   );
   const select = (key: string, label: string, options: [string, string][]) => (
     <PipelineField label={label}>
-      <select
-        className="h-7 w-full rounded-md border border-border bg-input px-2 text-[12px] text-foreground"
+      <Select
         disabled={readOnly || !supported}
-        value={String(config[key] ?? options[0][0])}
-        onChange={(event) => set(key, event.target.value)}
+        value={String(options.find(([value]) => value === config[key])?.[0] ?? options[0][0])}
+        onValueChange={(value) => set(key, value)}
       >
-        {options.map(([value, name]) => (
-          <option key={value} value={value}>
-            {name}
-          </option>
-        ))}
-      </select>
+        <SelectTrigger aria-label={label} className="h-8 w-full text-[12px] text-foreground">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map(([value, name]) => (
+            <SelectItem key={value} value={value}>
+              {name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </PipelineField>
   );
   const fields = (key: string, label: string) => (
     <PipelineField label={label} hint="Comma-separated field paths">
       <Input
-        className="h-7 font-mono text-[11.5px]"
+        className="h-8 font-mono text-[11.5px]"
         disabled={readOnly || !supported}
         value={
           Array.isArray(config[key])
@@ -550,7 +553,7 @@ export function PipelineStepSettings({
   );
   return (
     <div className="flex min-h-0 flex-col gap-3 p-3 text-[12px]">
-      <div className="font-mono text-[10.5px] text-muted-foreground">
+      <div className="text-[12.5px] font-semibold text-foreground">
         <Term id={STEP_TERMS[step.kind]}>{STEP_LABELS[step.kind]}</Term>
       </div>
       {!supported && (
@@ -583,7 +586,7 @@ export function PipelineStepSettings({
         hint="Leave blank to run on every event."
       >
         <Input
-          className="h-7 font-mono text-[11.5px]"
+          className="h-8 font-mono text-[11.5px]"
           disabled={readOnly || !supported}
           value={step.condition ?? ''}
           onChange={(event) =>
@@ -602,7 +605,7 @@ export function PipelineStepSettings({
         <>
           {select('format', 'Format', [['json', 'JSON']])}
           {text('field', 'Input field', 'message')}
-          <p className="text-[10.5px] text-muted-foreground">
+          <p className="text-[11px] text-muted-foreground">
             JSON fields merge into the event.
           </p>
         </>
@@ -672,7 +675,7 @@ export function PipelineStepSettings({
           {fields('keys', 'Group keys')}
           {text('countField', 'Count field')}
           {json('merge', 'Merge rules')}
-          <p className="text-[10.5px] text-muted-foreground">At most 64 tracked group keys; the oldest flushes first. Idle expiry is capped at 5 seconds.</p>
+          <p className="text-[11px] text-muted-foreground">At most 64 tracked group keys; the oldest flushes first. Idle expiry is capped at 5 seconds.</p>
           {number('maxEvents', 'Maximum events per group')}
           {number('timeoutSec', 'Flush timeout (seconds)', 1, 5)}
           <PipelineNotice title="Stateful preview">
@@ -707,7 +710,7 @@ export function PipelineStepSettings({
           {text('table', 'Lookup name')}
           {text('version', 'Lookup version')}
           {json('rows', 'Lookup snapshot rows')}
-          <p className="text-[10.5px] text-muted-foreground">String-valued rows are saved with the pipeline and pinned to its release.</p>
+          <p className="text-[11px] text-muted-foreground">String-valued rows are saved with the pipeline and pinned to its release.</p>
           {json('match', 'Match fields')}
           {json('outputs', 'Output mappings')}
           {select('missing', 'Missing match', [
@@ -720,7 +723,7 @@ export function PipelineStepSettings({
         <>
           {fields('fields', 'Comparison fields')}
           {number('cacheEvents', 'Maximum cached events', 1, 5000)}
-          <p className="text-[10.5px] text-muted-foreground">Up to 5,000 cached signatures per ingest node; clears on restart. Push and cloud pull inputs dedupe separately.</p>
+          <p className="text-[11px] text-muted-foreground">Up to 5,000 cached signatures per ingest node; clears on restart. Push and cloud pull inputs dedupe separately.</p>
           {'ttlSec' in config && <Button disabled={readOnly} className="h-7 text-[11px]" onClick={() => { const native = { ...config }; delete native.ttlSec; onChange({ ...step, config: native }); }}>Use native LRU cache and remove prototype TTL</Button>}
         </>
       )}
@@ -733,7 +736,7 @@ export function PipelineStepSettings({
           <RouteBranches routes={config.routes} inputs={laneInputs} disabled={readOnly || !supported} onChange={(routes) => set('routes', routes)} />
           {text('field', 'Branch label field')}
           {select('fallback', 'Unmatched events', [['keep', 'Keep'], ['drop', 'Drop']])}
-          <p className="text-[10.5px] text-muted-foreground">
+          <p className="text-[11px] text-muted-foreground">
             Kept branches continue to storage; fan-out keeps one copy per match; no external destinations. &ldquo;Input is&rdquo; matches the ingress input
             and must come before any Combine step.
           </p>
@@ -810,7 +813,7 @@ function JsonConfigField({
       {error && (
         <span
           role="alert"
-          className="mt-1 block text-[10.5px] text-destructive"
+          className="mt-1 block text-[11px] text-destructive"
         >
           {error}
         </span>

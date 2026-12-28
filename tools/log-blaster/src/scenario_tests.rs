@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -11,7 +10,8 @@ use serde_json::Value;
 use event_core::entity::WorldState;
 use event_core::event::Event;
 use event_core::generators::{
-    generate_attack_needle, RealisticBaselineConfig, ATTACK_SCENARIO_COUNT, ATTACK_SCENARIO_NAMES,
+    generate_attack_needle, PayloadProfile, RealisticBaselineConfig, ATTACK_SCENARIO_COUNT,
+    ATTACK_SCENARIO_NAMES,
 };
 
 use crate::{generate_event, pick_attack_target, spike, EventGenerators};
@@ -36,6 +36,8 @@ fn parser_dir_for_source(source_type: &str) -> &'static str {
         "cisco_umbrella" => "cisco_umbrella",
         "cloudflare" => "cloudflare",
         "conduit_proxy" => "conduit_proxy",
+        "crowdstrike_falcon" => "crowdstrike_falcon",
+        "fortinet" => "fortinet",
         "github_audit" => "github_audit",
         "kubernetes_audit" => "kubernetes_audit",
         "linux_auditd" => "linux_auditd",
@@ -112,22 +114,12 @@ fn load_parser_yaml(yaml_path: &Path) -> (Vec<String>, String) {
     (match_values, vrl)
 }
 
-fn vector_binary_available() -> bool {
-    Command::new("vector")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Execute the real `deploy/parsers-ocsf/<dir>/parser.yaml` via `vector vrl` on a batch of events.
+/// Execute the real `deploy/parsers-ocsf/<dir>/parser.yaml` VRL program
+/// **in-process** via the workspace `vrl` crate (`vrl::compiler::compile` +
+/// `vrl::stdlib::all()` + `vrl::compiler::runtime::Runtime`) on every event.
+///
+/// Runs unconditionally in CI without requiring an external `vector` binary or
+/// temporary files on disk.
 fn run_real_vrl_parser(source_type: &str, events: &[&Event]) -> Vec<Value> {
     let root = repo_root();
     let parser_dir = parser_dir_for_source(source_type);
@@ -144,60 +136,46 @@ fn run_real_vrl_parser(source_type: &str, events: &[&Event]) -> Vec<Value> {
         match_values
     );
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lb-vrl-test-{}-{}-{}",
-        std::process::id(),
-        source_type,
-        events.len()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let _guard = TempDirGuard(tmp_dir.clone());
-    let vrl_file = tmp_dir.join("parser.vrl");
-    let input_file = tmp_dir.join("input.jsonl");
-    std::fs::write(&vrl_file, format!("{vrl_src}\n")).unwrap();
+    let fns = vrl::stdlib::all();
+    let program = vrl::compiler::compile(&vrl_src, &fns)
+        .unwrap_or_else(|diags| {
+            panic!(
+                "VRL failed to compile for `{source_type}` ({}): {diags:?}",
+                yaml_path.display()
+            )
+        })
+        .program;
+    let tz = vrl::compiler::TimeZone::parse("UTC").expect("UTC timezone is valid");
+    let mut runtime =
+        vrl::compiler::runtime::Runtime::new(vrl::compiler::state::RuntimeState::default());
 
-    let mut jsonl = String::new();
-    for ev in events {
-        let row = serde_json::json!({
+    let mut parsed = Vec::with_capacity(events.len());
+    for (idx, ev) in events.iter().enumerate() {
+        let input = serde_json::json!({
             "message": ev.message,
             "source_type": ev.source_type,
         });
-        jsonl.push_str(&row.to_string());
-        jsonl.push('\n');
+        let mut target = vrl::compiler::TargetValue {
+            value: vrl::value::Value::from(input),
+            metadata: vrl::value::Value::Object(BTreeMap::new()),
+            secrets: vrl::value::Secrets::new(),
+        };
+        runtime.clear();
+        if let Err(err) = runtime.resolve(&mut target, &program, &tz) {
+            panic!(
+                "VRL runtime error for `{source_type}#{idx}` (parser `{parser_dir}`): {err:?}\nraw={}",
+                ev.message
+            );
+        }
+        let rec: Value = target.value.try_into().unwrap_or_else(|e| {
+            panic!("failed to convert VRL output to JSON for `{source_type}#{idx}`: {e:?}")
+        });
+        parsed.push(rec);
     }
-    std::fs::write(&input_file, jsonl).unwrap();
-
-    let output = Command::new("vector")
-        .args([
-            "vrl",
-            "-q",
-            "-o",
-            "-z",
-            "UTC",
-            "-p",
-            vrl_file.to_str().unwrap(),
-            "-i",
-            input_file.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed to spawn vector vrl");
-
-    assert!(
-        output.status.success(),
-        "vector vrl failed for `{source_type}` (parser `{parser_dir}`): {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let parsed: Vec<Value> = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("valid OCSF JSON from vector vrl"))
-        .collect();
     assert_eq!(
         parsed.len(),
         events.len(),
-        "vector vrl record count mismatch for `{source_type}`"
+        "in-process VRL record count mismatch for `{source_type}`"
     );
     parsed
 }
@@ -217,6 +195,15 @@ fn assert_clean_ocsf_record(source_type: &str, idx: usize, rec: &Value, raw_msg:
         rec["metadata"]["log_level"].as_str(),
         Some("error"),
         "[{source_type}#{idx}] parser fell back to error record! raw={raw_msg}\nparsed={rec}"
+    );
+    assert!(
+        rec["unmapped"].get("parse_fallback").is_none(),
+        "[{source_type}#{idx}] parser emitted parse_fallback! raw={raw_msg}\nparsed={rec}"
+    );
+    assert_ne!(
+        rec["unmapped"]["parse_status"].as_str(),
+        Some("no_key_value_pairs"),
+        "[{source_type}#{idx}] parser failed to extract key=value pairs! raw={raw_msg}\nparsed={rec}"
     );
 }
 
@@ -413,6 +400,7 @@ fn realistic_baseline_invariants_and_dormant_account_silence() {
             &gens,
             &spike::REALISTIC_BASELINES_MIX,
             Some(cfg),
+            PayloadProfile::Standard,
             &mut rng,
         );
         *counts.entry(ev.source_type.clone()).or_default() += 1;
@@ -530,6 +518,7 @@ fn every_benign_and_attack_event_matches_real_ocsf_parsers_with_zero_class_uid_0
             &gens,
             &spike::REALISTIC_BASELINES_MIX,
             Some(cfg),
+            PayloadProfile::Standard,
             &mut rng,
         );
         let bucket = by_source.entry(ev.source_type.clone()).or_default();
@@ -585,13 +574,7 @@ fn every_benign_and_attack_event_matches_real_ocsf_parsers_with_zero_class_uid_0
         assert!(!vrl.is_empty());
     }
 
-    if !vector_binary_available() {
-        // CI environments without the `vector` CLI still get the full match_values +
-        // payload contract checks above; skip live `vector vrl` subprocess execution.
-        return;
-    }
-
-    // Execute REAL `deploy/parsers-ocsf/` VRL parsers via `vector vrl` on ALL benign + attack events!
+    // Execute REAL `deploy/parsers-ocsf/` VRL parsers in-process on ALL benign + attack events!
     let mut parsed_by_source: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for (source_type, evs) in &by_source {
         let refs: Vec<&Event> = evs.iter().collect();
@@ -813,6 +796,14 @@ fn every_benign_and_attack_event_matches_real_ocsf_parsers_with_zero_class_uid_0
     assert_eq!(attack_events_by_scenario.len(), ATTACK_SCENARIO_COUNT);
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn output_mode_small_event_count_still_emits_all_13_attack_scenarios() {
     event_core::rng::set_seed(20261227);
@@ -836,9 +827,243 @@ fn output_mode_small_event_count_still_emits_all_13_attack_scenarios() {
         crate::bench::OutputModeOptions {
             realistic: Some(RealisticBaselineConfig::default()),
             inject_attacks: true,
+            payload_profile: PayloadProfile::Standard,
         },
     )
     .unwrap();
     assert_eq!(attacks, ATTACK_SCENARIO_COUNT as u64);
     assert!(written > 200);
+}
+
+#[test]
+fn enterprise_payload_profile_byte_distribution_and_100pct_ocsf_parse_accuracy() {
+    event_core::rng::set_seed(20266236);
+    event_core::rng::reseed_thread(0);
+    let world = WorldState::new(80);
+    let gens = EventGenerators::new();
+    let mut rng = event_core::rng::stream_rng(6236);
+    let base_ts = DateTime::parse_from_rfc3339("2026-12-27T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let cfg = RealisticBaselineConfig {
+        oom_stress_rate: 0.05,
+    };
+
+    const CORPUS_SIZE: usize = 6_000;
+    let mut by_source: BTreeMap<String, Vec<Event>> = BTreeMap::new();
+    let mut total_bytes: usize = 0;
+
+    for i in 0..CORPUS_SIZE {
+        let entity = world.random_entity();
+        let ev = generate_event(
+            base_ts + chrono::Duration::milliseconds(i as i64 * 100),
+            entity,
+            world.entities(),
+            &gens,
+            &spike::ENTERPRISE_HEAVY_MIX,
+            Some(cfg),
+            PayloadProfile::Enterprise,
+            &mut rng,
+        );
+        total_bytes += ev.message.len();
+        by_source.entry(ev.source_type.clone()).or_default().push(ev);
+    }
+
+    let expected_sources = [
+        "aws_cloudtrail",
+        "azure_signin",
+        "cloudflare",
+        "crowdstrike_falcon",
+        "fortinet",
+        "kubernetes_audit",
+        "linux_sysmon",
+        "okta",
+        "windows_event",
+        "windows_sysmon",
+    ];
+    assert_eq!(
+        by_source.len(),
+        expected_sources.len(),
+        "expected exact 10 enterprise sources; saw {:?}",
+        by_source.keys().collect::<Vec<_>>()
+    );
+    for src in expected_sources {
+        assert!(
+            by_source.contains_key(src),
+            "missing enterprise source `{src}`"
+        );
+    }
+
+    // 1. Overall weighted average strictly inside 1,200..=2,000 B/event
+    let overall_avg = total_bytes as f64 / CORPUS_SIZE as f64;
+    assert!(
+        (1_200.0..=2_000.0).contains(&overall_avg),
+        "enterprise weighted avg bytes/event must be in 1,200..=2,000; got {overall_avg:.1}"
+    );
+
+    // 2. Natural per-source size ranges & genuine variance across sources (no artificial padding)
+    let mut min_src_avg = f64::MAX;
+    let mut max_src_avg = 0.0_f64;
+    for (src, evs) in &by_source {
+        let sum: usize = evs.iter().map(|e| e.message.len()).sum();
+        let avg = sum as f64 / evs.len() as f64;
+        min_src_avg = min_src_avg.min(avg);
+        max_src_avg = max_src_avg.max(avg);
+        let (lo, hi) = match src.as_str() {
+            "fortinet" => (700.0, 1_050.0),
+            "cloudflare" => (1_150.0, 1_750.0),
+            "windows_sysmon" => (1_350.0, 2_250.0),
+            "windows_event" => (1_350.0, 2_250.0),
+            "okta" => (1_450.0, 2_250.0),
+            "crowdstrike_falcon" => (1_550.0, 2_450.0),
+            "aws_cloudtrail" => (1_750.0, 2_850.0),
+            "azure_signin" => (1_950.0, 2_750.0),
+            "kubernetes_audit" => (750.0, 1_600.0),
+            "linux_sysmon" => (850.0, 1_600.0),
+            other => panic!("unexpected source `{other}`"),
+        };
+        assert!(
+            (lo..=hi).contains(&avg),
+            "source `{src}` avg bytes {avg:.1} outside realistic range {lo}..={hi} (n={})",
+            evs.len()
+        );
+    }
+    assert!(
+        min_src_avg < 1_000.0 && max_src_avg > 2_000.0,
+        "enterprise corpus should naturally span <1 KB to >2 KB across sources; got min={min_src_avg:.1}, max={max_src_avg:.1}"
+    );
+
+    // 3. Verify parser.yaml match_values exist for every enterprise source
+    let root = repo_root();
+    for source_type in by_source.keys() {
+        let parser_dir = parser_dir_for_source(source_type);
+        let yaml_path = root
+            .join("deploy")
+            .join("parsers-ocsf")
+            .join(parser_dir)
+            .join("parser.yaml");
+        let (match_values, vrl) = load_parser_yaml(&yaml_path);
+        assert!(
+            match_values.iter().any(|m| m == source_type),
+            "deploy/parsers-ocsf/{parser_dir}/parser.yaml match_values {:?} missing `{source_type}`",
+            match_values
+        );
+        assert!(!vrl.is_empty());
+    }
+
+    // 4. Execute REAL shipped deploy/parsers-ocsf/ VRL parsers in-process on 100% of all 6,000 events!
+    let mut parsed_by_source: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (source_type, evs) in &by_source {
+        let refs: Vec<&Event> = evs.iter().collect();
+        let parsed = run_real_vrl_parser(source_type, &refs);
+        for (idx, (rec, ev)) in parsed.iter().zip(evs.iter()).enumerate() {
+            assert_clean_ocsf_record(source_type, idx, rec, &ev.message);
+        }
+        parsed_by_source.insert(source_type.clone(), parsed);
+    }
+
+    // 5. Source-specific OCSF class & enriched-field verification
+    // CrowdStrike Falcon -> 1007 (ProcessRollup2), 4001 (NetworkConnectIP4/CloseIP4), 4003 (DnsRequest A/CNAME/AAAA)
+    let falcon = &parsed_by_source["crowdstrike_falcon"];
+    assert!(falcon.iter().all(|r| r["activity_id"].as_u64() != Some(99)));
+    assert!(falcon.iter().any(|r| r["class_uid"] == 1007 && r["activity_id"] == 1));
+    assert!(falcon.iter().any(|r| r["class_uid"] == 4001 && r["activity_id"] == 1));
+    assert!(falcon.iter().any(|r| r["class_uid"] == 4003 && r["activity_id"] == 1 && r["query"]["type"] == "A"));
+    assert!(falcon.iter().any(|r| r["class_uid"] == 4003 && r["activity_id"] == 1 && r["query"]["type"] == "AAAA"));
+
+    // Fortinet FortiGate -> 4001 (traffic), 4002 (webfilter), 4003 (dns), 2004 (ips), 3002 (vpn)
+    let forti = &parsed_by_source["fortinet"];
+    assert!(forti.iter().all(|r| r["activity_id"].as_u64() != Some(99)));
+    assert!(forti.iter().any(|r| r["class_uid"] == 4001));
+    assert!(forti.iter().any(|r| r["class_uid"] == 4002));
+    assert!(forti.iter().any(|r| r["class_uid"] == 4003));
+    assert!(forti.iter().any(|r| r["class_uid"] == 2004));
+    assert!(forti.iter().any(|r| r["class_uid"] == 3002));
+
+    // Enriched Windows Sysmon -> multi-hash extraction + 1007/1005/4001/4003/1001/201002
+    let sysmon = &parsed_by_source["windows_sysmon"];
+    assert!(sysmon.iter().any(|r| {
+        r["class_uid"] == 1007
+            && r["process"]["file"]["hashes"]
+                .as_array()
+                .is_some_and(|h| h.len() >= 4)
+    }));
+    assert!(sysmon.iter().any(|r| r["class_uid"] == 1005));
+    assert!(sysmon.iter().any(|r| r["class_uid"] == 4001));
+    assert!(sysmon.iter().any(|r| r["class_uid"] == 4003));
+
+    // Enriched Windows Event -> 3002, 3003, 1007
+    let winevt = &parsed_by_source["windows_event"];
+    assert!(winevt.iter().any(|r| r["class_uid"] == 3002));
+    assert!(winevt.iter().any(|r| r["class_uid"] == 3003));
+    assert!(winevt.iter().any(|r| r["class_uid"] == 1007));
+
+    // Enriched CloudTrail -> 6003 with resources[]
+    let ct = &parsed_by_source["aws_cloudtrail"];
+    assert!(ct.iter().all(|r| r["class_uid"] == 6003));
+    assert!(ct
+        .iter()
+        .all(|r| r["resources"].as_array().is_some_and(|a| !a.is_empty())));
+
+    // Enriched Okta -> 3002 & 3006 with debug/request_uri/geo
+    let okta = &parsed_by_source["okta"];
+    assert!(okta.iter().any(|r| r["class_uid"] == 3002 && r["unmapped"].get("request_uri").is_some()));
+    assert!(okta.iter().any(|r| r["class_uid"] == 3006));
+
+    // Enriched Azure Sign-In -> 3002 with conditional_access_policies & network_location_details
+    let az = &parsed_by_source["azure_signin"];
+    assert!(az.iter().all(|r| {
+        r["class_uid"] == 3002
+            && r["unmapped"].get("conditional_access_policies").is_some()
+            && r["unmapped"].get("network_location_details").is_some()
+    }));
+
+    // Enriched Cloudflare -> 4002 (HTTP) & 4003 (DNS) with TLS/JA4/bot metadata
+    let cf = &parsed_by_source["cloudflare"];
+    assert!(cf
+        .iter()
+        .any(|r| r["class_uid"] == 4002 && r["unmapped"].get("ja4").is_some()));
+    assert!(cf.iter().any(|r| r["class_uid"] == 4003));
+}
+
+#[test]
+fn enterprise_payload_profile_is_byte_deterministic_under_seed() {
+    let base_ts = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let gens = EventGenerators::new();
+    let cfg = RealisticBaselineConfig {
+        oom_stress_rate: 0.15,
+    };
+    let world = WorldState::new(40);
+
+    let run_once = || -> Vec<(String, String)> {
+        let mut rng = event_core::rng::stream_rng_seeded(2026_6236, 7);
+        let ents = world.entities();
+        (0..400)
+            .map(|i| {
+                let entity = &ents[i % ents.len()];
+                let ev = generate_event(
+                    base_ts + chrono::Duration::milliseconds(i as i64 * 250),
+                    entity,
+                    ents,
+                    &gens,
+                    &spike::ENTERPRISE_HEAVY_MIX,
+                    Some(cfg),
+                    PayloadProfile::Enterprise,
+                    &mut rng,
+                );
+                (ev.source_type, ev.message)
+            })
+            .collect()
+    };
+
+    let first = run_once();
+    let second = run_once();
+    assert_eq!(
+        first, second,
+        "enterprise profile (including crowdstrike_falcon & fortinet UUIDs) must be 100% deterministic from caller RNG"
+    );
+    assert!(first.iter().any(|(s, _)| s == "crowdstrike_falcon"));
+    assert!(first.iter().any(|(s, _)| s == "fortinet"));
 }

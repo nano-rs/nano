@@ -32,6 +32,7 @@ import { isCoverageMeasured, type ArtifactCoverage, type CoverageState, type Mar
 import { Skeleton } from '@/components/ui/skeleton';
 import { formatUTCCompact } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
+import { MetaRow } from '@/components/ui/page-header';
 
 interface CoverageHeroProps {
   coverage: MarketplaceCoverage | null;
@@ -88,63 +89,44 @@ export function CoverageHero({
   const thinCount = measured.filter(a => a.state !== 'good').length;
 
   return (
-    <div className="bg-card border border-border/60 rounded-xl overflow-hidden shadow-none">
-      <div className="px-5 py-4 flex items-end justify-between gap-6 border-b border-border/60 bg-muted/20">
+    <section aria-label="Enrichment coverage by artifact type" className="border-t border-border pt-4">
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2 pb-3">
         <div className="min-w-0 flex-1">
-          <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/80 mb-1.5">
-            Enrichment coverage · by artifact type
-          </div>
-          <div className="flex items-end gap-3">
-            <div
-              className="font-semibold tabular-nums shrink-0 leading-none"
-              style={{ fontSize: '36px', color: 'var(--primary)' }}
-            >
+          <h2 className="text-[12.5px] font-semibold text-foreground">Enrichment coverage by artifact type</h2>
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 text-[12px] text-foreground">
+            <span className="text-[18px] font-semibold leading-6 tabular-nums">
+              {overall === null ? <span className="text-muted-foreground">-</span> : <>{overall}%</>}
+            </span>
+            <span>
               {overall === null ? (
-                <span className="text-muted-foreground">—</span>
+                <>Coverage not measured yet.</>
               ) : (
+                <>Of measured artifacts in your events get enriched.</>
+              )}{' '}
+              {overall === null ? null : thinCount > 0 ? (
                 <>
-                  {overall}
-                  <span className="text-muted-foreground" style={{ fontSize: '18px' }}>%</span>
+                  {thinCount} {thinCount === 1 ? 'type is' : 'types are'} thin.
                 </>
+              ) : (
+                <>All types are healthy.</>
               )}
-            </div>
-            <div className="pb-0.5 min-w-0">
-              <div className="text-[12.5px] text-foreground">
-                {overall === null ? (
-                  <>Coverage not measured yet.</>
-                ) : (
-                  <>Of measured artifacts in your events get enriched.</>
-                )}{' '}
-                {overall === null ? null : thinCount > 0 ? (
-                  <>
-                    <span className="text-foreground">{thinCount}</span>{' '}
-                    {thinCount === 1 ? 'type is' : 'types are'} thin.
-                  </>
-                ) : (
-                  <>All types are healthy.</>
-                )}
-              </div>
-              <div className="text-[11px] text-muted-foreground mt-0.5 whitespace-nowrap">
-                {coverage.artifacts.length} artifact types
-                {unmeasuredCount > 0 && overall !== null && <> · {unmeasuredCount} not measured yet</>}
-                {' · '}{totalProviders} active providers · {totalMissing} recommended
-                {coverage.computed_at && (
-                  <>
-                    {' · '}as of{' '}
-                    <span className="font-mono text-foreground">
-                      {formatUTCCompact(coverage.computed_at)}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
+            </span>
           </div>
+          <MetaRow className="mt-1">
+            <span>{coverage.artifacts.length} artifact types</span>
+            {unmeasuredCount > 0 && overall !== null && <span>{unmeasuredCount} not measured yet</span>}
+            <span>{totalProviders} active providers</span>
+            <span>{totalMissing} recommended</span>
+            {coverage.computed_at && (
+              <span>As of <span className="font-mono">{formatUTCCompact(coverage.computed_at)}</span></span>
+            )}
+          </MetaRow>
         </div>
-        <div className="flex items-center gap-1.5 text-[10.5px] font-mono text-muted-foreground shrink-0">
+        <div className="flex items-center gap-3 text-[11px] text-muted-foreground shrink-0">
           {(['good', 'partial', 'gap'] as const).map(k => (
             <span
               key={k}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-border/60 bg-muted/20"
+              className="inline-flex items-center gap-1"
             >
               <span className="w-1.5 h-1.5 rounded-full" style={{ background: STATE_TONE[k].color }} />
               {STATE_TONE[k].label}
@@ -158,8 +140,8 @@ export function CoverageHero({
               aria-label="Refresh coverage"
               title="Recompute now. This refreshes the shared 6-hour cache."
               className={cn(
-                'inline-flex items-center justify-center w-6 h-6 rounded border border-border/60 bg-muted/20 ml-0.5',
-                'text-muted-foreground hover:text-foreground hover:bg-muted/40',
+                'inline-flex items-center justify-center w-7 h-7 rounded-md',
+                'text-muted-foreground hover:text-foreground hover:bg-muted',
                 'disabled:opacity-60 disabled:cursor-not-allowed',
               )}
             >
@@ -169,7 +151,7 @@ export function CoverageHero({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 divide-x divide-border/60">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8">
         {coverage.artifacts.map((row, i) => (
           <CoverageRow
             key={row.id}
@@ -181,7 +163,7 @@ export function CoverageHero({
           />
         ))}
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -196,7 +178,7 @@ interface CoverageRowProps {
 function CoverageRow({ row, measured, isAfterFirstRow, onAddMissing }: CoverageRowProps) {
   const tone = measured ? STATE_TONE[row.state].color : UNMEASURED_TONE;
   return (
-    <div className={cn('p-4', isAfterFirstRow && 'border-t border-border/60')}>
+    <div className={cn('py-3', isAfterFirstRow && 'md:border-t md:border-border/60')}>
       <div className="flex items-center gap-2 mb-2">
         <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: tone }} />
         <span className="text-[12.5px] font-medium text-foreground whitespace-nowrap truncate">
@@ -204,12 +186,11 @@ function CoverageRow({ row, measured, isAfterFirstRow, onAddMissing }: CoverageR
         </span>
         {measured ? (
           <span className="font-mono text-[11px] tabular-nums text-foreground ml-auto shrink-0">
-            {row.pct}
-            <span className="text-muted-foreground/60">%</span>
+            {row.pct}%
           </span>
         ) : (
           <span
-            className="font-mono text-[10.5px] text-muted-foreground ml-auto shrink-0 whitespace-nowrap"
+            className="text-[11px] text-muted-foreground ml-auto shrink-0 whitespace-nowrap"
             title="nano has not measured coverage for this kind of content on this install yet."
           >
             not measured yet
@@ -218,31 +199,31 @@ function CoverageRow({ row, measured, isAfterFirstRow, onAddMissing }: CoverageR
       </div>
       <SegmentedBar pct={measured ? row.pct : 0} tone={tone} />
       {row.have.length > 0 && (
-        <div className="mt-3 flex flex-wrap items-center gap-1">
+        <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1">
           {row.have.slice(0, 3).map(h => (
             <span
               key={h}
-              className="inline-flex items-center gap-1 text-[10.5px] font-mono text-muted-foreground px-1.5 py-0.5 rounded bg-muted/40 border border-border/60 whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground whitespace-nowrap"
             >
-              <Check className="w-[9px] h-[9px] text-emerald-500 shrink-0" />
+              <Check className="w-[9px] h-[9px] text-success shrink-0" />
               {h}
             </span>
           ))}
           {row.have.length > 3 && (
-            <span className="text-[10.5px] font-mono text-muted-foreground/70">
+            <span className="text-[11px] text-muted-foreground">
               +{row.have.length - 3}
             </span>
           )}
         </div>
       )}
       {row.missing.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
           {row.missing.map(m => (
             <button
               key={m}
               type="button"
               onClick={() => onAddMissing(m)}
-              className="inline-flex items-center gap-1 text-[10.5px] font-mono px-1.5 py-0.5 rounded border border-dashed border-border text-muted-foreground hover:text-primary hover:border-primary/50 hover:bg-primary/5 whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-md border border-dashed border-border text-muted-foreground hover:text-primary hover:border-primary/50 hover:bg-primary/5 whitespace-nowrap"
             >
               <Plus className="w-[9px] h-[9px] shrink-0" />
               {m}
@@ -281,16 +262,16 @@ function SegmentedBar({ pct, tone }: { pct: number; tone: string }) {
 function CoverageHeroSkeleton() {
   return (
     <div
-      className="bg-card border border-border/60 rounded-xl overflow-hidden shadow-none"
+      className="border-t border-border pt-4"
       role="status"
       aria-label="Loading enrichment coverage"
       aria-busy="true"
     >
-      <div className="px-5 py-4 flex items-end justify-between gap-6 border-b border-border/60 bg-muted/20">
+      <div className="flex items-end justify-between gap-6 pb-3">
         <div className="min-w-0 flex-1">
           <Skeleton className="h-[10px] w-[200px] mb-2" />
           <div className="flex items-end gap-3">
-            <Skeleton className="h-[36px] w-[88px]" />
+            <Skeleton className="h-[20px] w-[48px]" />
             <div className="pb-0.5 min-w-0 flex-1 max-w-[420px]">
               <Skeleton className="h-[12px] w-full mb-1.5" />
               <Skeleton className="h-[10px] w-[70%]" />
@@ -304,7 +285,7 @@ function CoverageHeroSkeleton() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 divide-x divide-border/60">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8">
         {Array.from({ length: 6 }).map((_, i) => (
           <div
             key={i}
@@ -316,11 +297,11 @@ function CoverageHeroSkeleton() {
               <Skeleton className="h-[11px] w-[28px] ml-auto" />
             </div>
             <Skeleton className="h-[8px] w-full" />
-            <div className="mt-3 flex flex-wrap items-center gap-1">
+            <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <Skeleton className="h-[16px] w-[64px] rounded" />
               <Skeleton className="h-[16px] w-[80px] rounded" />
             </div>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <Skeleton className="h-[16px] w-[72px] rounded" />
               <Skeleton className="h-[16px] w-[60px] rounded" />
             </div>

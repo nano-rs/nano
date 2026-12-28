@@ -6,7 +6,7 @@ import { checkIfAggregateQuery } from './search-aggregate-query';
 
 /**
  * Every filter condition field name accepted by `| prevalence` in
- * `nanosiem-core/src/query/parser/commands_security.rs` (`PREVALENCE_FILTER_FIELD_NAMES`).
+ * `nanosiem-query/src/query/parser/commands_security.rs` (`PREVALENCE_FILTER_FIELD_NAMES`).
  */
 const ALL_PREVALENCE_FILTER_ALIASES = [
   // Parent->child process
@@ -55,7 +55,7 @@ const ALL_PREVALENCE_FILTER_ALIASES = [
 ] as const;
 
 const repoUrl = (rel: string) => new URL(`../../../${rel}`, import.meta.url);
-const HAS_PARSER_SRC = existsSync(repoUrl('nanosiem-core/src/query/parser/commands_security.rs'));
+const HAS_PARSER_SRC = existsSync(repoUrl('nanosiem-query/src/query/parser/commands_security.rs'));
 const parserIt = HAS_PARSER_SRC ? it : it.skip;
 
 describe('checkIfAggregateQuery — prevalence filter classification', () => {
@@ -74,7 +74,7 @@ describe('checkIfAggregateQuery — prevalence filter classification', () => {
   });
 
   parserIt('stays in sync with PREVALENCE_FILTER_FIELD_NAMES in commands_security.rs', () => {
-    const src = readFileSync(repoUrl('nanosiem-core/src/query/parser/commands_security.rs'), 'utf8');
+    const src = readFileSync(repoUrl('nanosiem-query/src/query/parser/commands_security.rs'), 'utf8');
     const block = src.match(/const PREVALENCE_FILTER_FIELD_NAMES:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/);
     expect(block, 'PREVALENCE_FILTER_FIELD_NAMES block found').toBeTruthy();
     const parserNames = [...block![1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]);

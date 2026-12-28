@@ -8,6 +8,7 @@ publish = false
 description = "Core library for NanoSIEM - data models, query parsing, and business logic"
 
 [dependencies]
+nanosiem-query = { path = "../nanosiem-query", features = ["clickhouse"] }
 nano-budget = { path = "../nano-budget" }
 tokio.workspace = true
 sqlx.workspace = true
@@ -21,9 +22,8 @@ webpki-roots = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
-semver = "1.0"
 chrono.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -98,11 +98,6 @@ jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 async-trait = "0.1"
 # Temp file handling for sandbox execution
 tempfile = "3.25"
-# Native VRL validation (from Vector). Tracks the VRL in the Vector we ship
-# (nano-rs/vector nano/v0.61 = VRL 0.38) so validation rejects what Vector
-# rejects. VRL 0.36+ adds `cli` (clap, rustyline, webbrowser) to its default
-# features; this list is 0.30's default set: compiler + full stdlib + datadog.
-vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
 # Structured TOML emission for generated Vector source configs (NAN-689)
 toml = "0.9"
 # Air-gapped signed bundle verification (NAN-1202): detached Ed25519 signature
@@ -116,25 +111,19 @@ libc = "0.2"
 maxminddb = "0.30"
 ipnetwork = "0.21"
 
-# NAN-4919: Vector observability gRPC messages for the live tap relay.
-prost = "0.13"
-
-# NAN-4919: resource limits for the Nano Pipe preview worker process.
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [features]
 default = []
 # NAN-5789: test-only constructors (e.g. `DualPool::for_postgres_integration_tests`)
 # for the integration tests. Enabled ONLY by this crate's own dev-dependency
 # below, so no service build ever compiles them.
-test-support = []
+test-support = ["nanosiem-query/test-support"]
 
 [dev-dependencies]
 # NAN-5967: the only way DB-backed tests get a database URL or pool.
 nanosiem-test-db = { path = "../nanosiem-test-db" }
 # NAN-5789: integration tests link the crate with its test-only constructors.
 nanosiem-core = { path = ".", features = ["test-support"] }
+nanosiem-query = { path = "../nanosiem-query", features = ["clickhouse", "test-support"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
 proptest.workspace = true
 wiremock = "0.6"
@@ -149,6 +138,9 @@ syn = { version = "2", features = ["full", "parsing", "visit"] }
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
+# Only used by ingest_tokens::vector_lane_tests (unit tests); production VRL
+# compilation lives in `nanosiem-parsers` (NAN-6171).
+vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib"] }
 
 [[bin]]
 name = "parse_udm_csv"

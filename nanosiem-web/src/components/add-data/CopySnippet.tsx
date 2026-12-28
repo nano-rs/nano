@@ -5,24 +5,21 @@ import { Check, Copy } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { SectionLabel } from '@/components/ui/section-label';
+import { copyText } from '@/lib/clipboard';
 
 /** A titled, copyable code block (sender snippets on Ingest tokens and Add data). */
 export function Snippet({ title, body, testId }: { title: string; body: string; testId: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div className="border border-border">
+    <div className="rounded-md border border-border">
       <div className="flex items-center h-7 px-2 border-b border-border">
         <SectionLabel as="div">{title}</SectionLabel>
         <span className="flex-1" />
         <Button
           variant="ghost"
-          size="sm"
-          className="h-6 px-2 gap-1 text-[11px]"
+          size="xs"
           onClick={() => {
-            void navigator.clipboard
-              .writeText(body)
-              .then(() => setCopied(true))
-              .catch(() => setCopied(false));
+            void copyText(body).then(setCopied);
           }}
         >
           {copied ? <Check className="w-3 h-3" strokeWidth={1.5} /> : <Copy className="w-3 h-3" strokeWidth={1.5} />}

@@ -3,6 +3,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// jsdom lacks ResizeObserver; Radix Checkbox measures itself inside a form.
+if (!('ResizeObserver' in globalThis)) {
+  (globalThis as Record<string, unknown>).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+}
+
 const mocks = vi.hoisted(() => ({
   listWebhooks: vi.fn(),
   createWebhook: vi.fn(),

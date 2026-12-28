@@ -107,6 +107,25 @@ describe('CodeBlock', () => {
     expect(vrlContainer.querySelector('[data-syntax-token="function"]')?.textContent).toBe('downcase!');
   });
 
+  test('highlights markdown fenced code blocks with info strings without breaking subsequent text (Fable P3)', () => {
+    const md = [
+      '# Parser bundle',
+      '```yaml title=parser.yaml',
+      'name: okta_ocsf',
+      '```',
+      '# Next heading',
+    ].join('\n');
+    const { container } = render(
+      <CodeBlock language="markdown" code={md} data-testid="md-block" />,
+    );
+    expect(screen.getByTestId('md-block').textContent).toBe(md);
+    expect(container.querySelector('[data-syntax-token="property"]')?.textContent).toBe('name');
+    const headings = Array.from(container.querySelectorAll('[data-syntax-token="keyword"]')).map(
+      (n) => n.textContent?.trim(),
+    );
+    expect(headings).toEqual(['# Parser bundle', '# Next heading']);
+  });
+
   test('escapes untrusted HTML/script payloads as plain React text nodes (XSS safe)', () => {
     const xssPayload = {
       note: '<script>window.__xss = 1</script><img src=x onerror=alert(1)>',

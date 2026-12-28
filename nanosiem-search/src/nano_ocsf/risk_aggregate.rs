@@ -139,6 +139,9 @@ pub type Buckets = HashMap<BucketKey, HourBucket>;
 pub fn fold_contributions(contribs: impl IntoIterator<Item = RiskContribution>) -> Buckets {
     let mut out: Buckets = HashMap::new();
     for c in contribs {
+        if !c.score.is_finite() || c.score <= 0.0 {
+            continue;
+        }
         let hour = hour_floor(c.ts_ms);
         let key = (c.entity.clone(), c.entity_type.clone(), hour);
         out.entry(key)
@@ -875,5 +878,24 @@ mod tests {
         assert!(residual_hours((0..100).map(|i| i * HOUR_MS), 0, None).is_none());
         assert!(aggregate_enabled_from(None));
         assert!(!aggregate_enabled_from(Some("off")));
+    }
+
+    #[test]
+    fn fold_contributions_drops_zero_negative_and_non_finite_scores() {
+        let hour = 1_760_000_400_000i64 - 1_760_000_400_000i64 % HOUR_MS;
+        let rows = vec![
+            c("alice", hour + 1_000, 40.0, "real-rule"),
+            c("alice", hour + 2_000, 0.0, "ghost-zero"),
+            c("alice", hour + 3_000, -15.0, "ghost-neg"),
+            c("alice", hour + 4_000, f64::NAN, "ghost-nan"),
+            c("ghost_only", hour + 5_000, 0.0, "ghost-only"),
+        ];
+        let folded = fold_contributions(rows);
+        assert_eq!(folded.len(), 1);
+        let b = &folded[&("alice".into(), "user".into(), hour)];
+        assert_eq!(b.count, 1);
+        assert_eq!(b.sum_score, 40.0);
+        assert_eq!(b.last_rule_name, "n-real-rule");
+        assert!(!folded.keys().any(|k| k.0 == "ghost_only"));
     }
 }

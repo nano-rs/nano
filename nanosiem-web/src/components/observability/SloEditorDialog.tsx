@@ -13,16 +13,9 @@
  */
 
 import { useEffect, useState } from 'react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -74,7 +67,7 @@ function fromSlo(slo: Slo): FormState {
   };
 }
 
-const FIELD_LABEL = 'text-[10px] uppercase tracking-[0.1em] text-fg-3 font-medium';
+const FIELD_LABEL = 'text-[11.5px] font-medium text-muted-foreground';
 
 export function SloEditorDialog({ open, onOpenChange, slo, onSubmit }: SloEditorDialogProps) {
   const editing = slo != null;
@@ -131,17 +124,24 @@ export function SloEditorDialog({ open, onOpenChange, slo, onSubmit }: SloEditor
   };
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-[460px] flex flex-col overflow-y-auto gap-0 p-0 bg-card border-border text-foreground">
-        <SheetHeader className="space-y-1.5 border-b border-border px-5 py-4 text-left">
-          <SheetTitle>{editing ? 'Edit SLO' : 'New SLO'}</SheetTitle>
-          <SheetDescription>
-            A reliability goal for one service, measured from its <Term id="span">spans</Term> over a rolling window. Each failed or
-            too-slow request uses up part of its <Term id="error-budget">error budget</Term>.
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="flex flex-col gap-3.5 px-5 py-4">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title={editing ? 'Edit SLO' : 'New SLO'}
+      description={
+        <>
+          A reliability goal for one service, measured from its <Term id="span">spans</Term> over a rolling window. Each failed or
+          too-slow request uses up part of its <Term id="error-budget">error budget</Term>.
+        </>
+      }
+      onSubmit={() => void handleSubmit()}
+      submitLabel={editing ? 'Save changes' : 'Create SLO'}
+      pending={submitting}
+      submitDisabled={!valid}
+      submitOnEnter={false}
+    >
+      <div className="flex flex-col gap-3.5">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="slo-name" className={FIELD_LABEL}>
               Name
@@ -221,7 +221,7 @@ export function SloEditorDialog({ open, onOpenChange, slo, onSubmit }: SloEditor
                 className="font-mono tabular-nums"
               />
               {form.windowDays.length > 0 && !windowValid && (
-                <span className="text-[10px] text-danger">1–30 days.</span>
+                <span className="text-[11px] text-destructive">1–30 days.</span>
               )}
             </div>
             {isLatency && (
@@ -244,32 +244,10 @@ export function SloEditorDialog({ open, onOpenChange, slo, onSubmit }: SloEditor
           </div>
 
           {error != null && (
-            <div className="rounded-md border border-danger/30 bg-danger/[0.06] px-3 py-2 text-[11px] text-danger">
-              {error}
-            </div>
+            <Notice tone="danger" role="alert">{error}</Notice>
           )}
         </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
-          <Button
-            variant="outline"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={submitting}
-          >
-            Cancel
-          </Button>
-          <Button
-            className="h-8 gap-1.5 text-[11.5px]"
-            onClick={handleSubmit}
-            disabled={!valid || submitting}
-          >
-            {submitting && <LoadingIcon className="h-[11px] w-[11px]" />}
-            {editing ? 'Save changes' : 'Create SLO'}
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 

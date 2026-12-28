@@ -216,3 +216,41 @@ it('shows plain calm Deployed text for healthy deployed sources and syncs filter
   expect(statusEl.className).not.toContain('bg-success');
   expect(statusEl.className).not.toContain('border');
 });
+
+it('opens inline InspectorCard on row click with source type, health, last error, quick actions, and Esc close (NAN-6151)', async () => {
+  mocks.sources = [
+    {
+      ...draft('lsrc_err', 'Broken Syslog'),
+      lifecycle_status: 'active',
+      validated: false,
+      deployed: false,
+      enabled: true,
+      validation_error: 'Invalid VRL mapping at line 4',
+    },
+    draft('lsrc_saved', 'Vercel'),
+  ];
+  renderPage();
+  await waitFor(() => expect(mocks.list).toHaveBeenCalled());
+
+  expect(screen.queryByTestId('log-source-inspector-card')).toBeNull();
+  const brokenName = await screen.findByText('Broken Syslog');
+  fireEvent.click(brokenName.closest('tr')!);
+
+  const card = screen.getByTestId('log-source-inspector-card');
+  expect(card.textContent).toContain('Broken Syslog');
+  expect(within(card).getByTestId('log-source-inspector-type').textContent).toContain('routed');
+  expect(card.textContent).toContain('Invalid VRL mapping at line 4');
+  expect(within(card).getByTestId('log-source-inspector-configure-link').getAttribute('href')).toBe(
+    '/ingestion/log-sources/lsrc_err',
+  );
+  expect(within(card).getByTestId('log-source-inspect-full-btn')).toBeTruthy();
+
+  // ArrowDown moves to Vercel draft and shows Finish setup quick action; Esc closes.
+  fireEvent.keyDown(window, { key: 'ArrowDown' });
+  const nextCard = screen.getByTestId('log-source-inspector-card');
+  expect(nextCard.textContent).toContain('Vercel');
+  expect(within(nextCard).getByTestId('log-source-inspector-setup-link')).toBeTruthy();
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.queryByTestId('log-source-inspector-card')).toBeNull();
+});

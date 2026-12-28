@@ -103,7 +103,7 @@ test('onboarding drops the sso_setup step and its slot in the progress total', (
   expect(screen.queryByText('Single Sign-On')).toBeNull();
   expect(screen.queryByText(/Connect your identity provider/)).toBeNull();
   // Open build with melod off: team, log source, parser, first search = 4.
-  expect(screen.getByText('/4')).toBeTruthy();
+  expect(screen.getByText(/ of 4 steps complete/)).toBeTruthy();
   expect(screen.getAllByRole('progressbar')[0].children.length).toBe(4);
 });
 
@@ -111,7 +111,7 @@ test('onboarding keeps the sso_setup step when sso is available', () => {
   mock.sso = true;
   renderAt(<OnboardingWizard />);
   expect(screen.getByText('Single Sign-On')).toBeTruthy();
-  expect(screen.getByText('/5')).toBeTruthy();
+  expect(screen.getByText(/ of 5 steps complete/)).toBeTruthy();
 });
 
 test('SSO provider route renders a notice instead of the page when sso is unavailable', () => {

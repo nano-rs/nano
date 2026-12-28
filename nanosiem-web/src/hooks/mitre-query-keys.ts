@@ -37,8 +37,8 @@ export function normalizeMitreFilter(values: readonly string[]): string[] {
 export const mitreQueryKeys = {
   all: ['mitre'] as const,
   catalog: (authScope: string) => [...mitreQueryKeys.all, 'catalog', authScope] as const,
-  coverage: (authScope: string, severity: string, mode: string) =>
-    [...mitreQueryKeys.all, 'coverage', authScope, severity, mode] as const,
+  coverage: (authScope: string, severity: string, mode: string, view: 'full' | 'summary' = 'full') =>
+    [...mitreQueryKeys.all, 'coverage', authScope, severity, mode, view] as const,
   quarantine: (authScope: string) => [...mitreQueryKeys.all, 'quarantine', authScope] as const,
 };
 

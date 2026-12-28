@@ -27,6 +27,7 @@ import { cn } from '@/lib/utils';
 import { CachedNotice } from '@/components/search/CachedNotice';
 import { Sparkline } from '@/components/observability/charts';
 import { HEALTH, fmtNum, fmtRate, fmtMs, fmtPct, toDesignHealth, type DesignHealth } from '@/components/observability/format';
+import { InputGroup } from '@/components/ui/input-group';
 import type { ServiceSummary, ServiceHealth, ServicesSort } from '@/lib/api/observability';
 import type { ObservabilityTabProps } from '../types';
 
@@ -441,7 +442,7 @@ export function ServicesTab({ apiTimeRange, timeRange, onOpenService }: Observab
   if (loading && services == null) {
     return (
       <div className="flex items-center justify-center py-16 text-fg-3">
-        <LoadingIcon className="w-4 h-4" />
+        <LoadingIcon variant="stripes" className="w-4 h-4" />
       </div>
     );
   }
@@ -505,15 +506,14 @@ export function ServicesTab({ apiTimeRange, timeRange, onOpenService }: Observab
           ))}
         </div>
 
-        <div className="relative">
-          <Search className="w-[13px] h-[13px] text-fg-4 absolute left-2.5 top-1/2 -translate-y-1/2" />
+        <InputGroup icon={Search}>
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder="Filter services"
-            className="h-8 w-[200px] rounded-md border border-border bg-transparent pl-8 pr-2.5 text-[12px] font-mono outline-none focus:border-brand/50 placeholder:text-fg-4"
+            className="h-8 w-[200px] rounded-md border border-border bg-transparent pr-2.5 text-[12px] font-mono outline-none focus:border-brand/50 placeholder:text-fg-4"
           />
-        </div>
+        </InputGroup>
         <div className="flex items-center gap-px rounded-md bg-foreground/5 border border-border p-0.5">
           {(
             [
@@ -557,7 +557,7 @@ export function ServicesTab({ apiTimeRange, timeRange, onOpenService }: Observab
             disabled={loadingMore}
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border text-[11.5px] font-mono text-fg-2 hover:border-border-2 hover:text-foreground disabled:opacity-50"
           >
-            {loadingMore ? <LoadingIcon className="w-3 h-3" /> : null}
+            {loadingMore ? <LoadingIcon variant="stripes" className="w-3 h-3" /> : null}
             Load more · {rows.length}/{total}
           </button>
         </div>

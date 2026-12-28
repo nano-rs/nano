@@ -52,7 +52,7 @@ export function CoverageBadge({
     return (
       <span
         data-testid={`coverage-badge-${normalized}`}
-        className="inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-sm border border-amber-500/35 bg-amber-500/[0.08] px-1.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300"
+        className="inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-sm border border-warning/35 bg-warning/[0.08] px-1.5 font-mono text-[10px] font-medium text-warning"
       >
         <AlertTriangle className="h-2.5 w-2.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
         {label}
@@ -92,15 +92,15 @@ export function CoverageBanner({
       role="status"
       data-testid={`coverage-banner-${normalized}`}
       className={cn(
-        'flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/[0.07] text-foreground',
+        'flex items-start gap-2 rounded-md border border-warning/35 bg-warning/[0.07] text-foreground',
         compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3 py-2 text-[11.5px]',
       )}
     >
-      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.5} />
+      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" strokeWidth={1.5} />
       <div className="min-w-0 leading-relaxed">
         {normalized === 'none' ? (
           <>
-            <span className="font-semibold text-amber-800 dark:text-amber-300">No baseline history</span>
+            <span className="font-semibold text-warning">No baseline history</span>
             {subject ? (
               <>
                 {' '}
@@ -111,7 +111,7 @@ export function CoverageBanner({
           </>
         ) : (
           <>
-            <span className="font-semibold text-amber-800 dark:text-amber-300">Thin baseline history</span>
+            <span className="font-semibold text-warning">Thin baseline history</span>
             {activeDays != null ? (
               <>
                 {' '}
@@ -131,11 +131,11 @@ export function CoverageBanner({
 export function StatusBadge({ status }: { status: BaselineTriageStatus | string }) {
   const dotColor =
     status === 'escalated'
-      ? 'bg-red-500'
+      ? 'bg-destructive'
       : status === 'open'
         ? 'bg-primary'
         : status === 'triaging' || status === 'annotated'
-          ? 'bg-amber-500'
+          ? 'bg-warning'
           : 'bg-muted-foreground/45';
 
   return (
@@ -180,7 +180,7 @@ export function FamilyBadge({ family }: { family: string }) {
 export function BenignCheckOutcomePill({ outcome }: { outcome: BenignCheckOutcome | string }) {
   if (outcome === 'confirmed') {
     return (
-      <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10.5px] text-emerald-600 dark:text-emerald-400">
+      <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10.5px] text-success">
         <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
         confirmed
       </span>
@@ -217,7 +217,7 @@ export function BenignChecksSummaryPill({ checks }: { checks: BaselineBenignChec
     return (
       <span
         title={tooltip}
-        className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10.5px] text-emerald-600 dark:text-emerald-400"
+        className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10.5px] text-success"
       >
         <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
         {confirmed} benign

@@ -37,7 +37,7 @@ const BASELINE = path.join(HERE, 'dead-links-baseline.json');
 const UPDATE = process.argv.includes('--update-baseline');
 
 const FE_ROOTS = ['nanosiem-web/src'];
-const BE_ROOTS = ['nanosiem-core/src', 'nanosiem-api/src', 'nanosiem-enterprise/src', 'nanosiem-search/src'];
+const BE_ROOTS = ['nanosiem-query/src', 'nanosiem-core/src', 'nanosiem-behavior/src', 'nanosiem-rules/src', 'nanosiem-parsers/src', 'nanosiem-api/src', 'nanosiem-cases/src', 'nanosiem-hunts/src', 'nanosiem-soar/src', 'nanosiem-risk/src', 'nanosiem-melod/src', 'nanosiem-enterprise/src', 'nanosiem-search/src'];
 const SKIP_DIRS = new Set(['node_modules', 'target', '.git', 'dist', 'build', '.next']);
 
 // Valid non-SPA destinations that intentionally leave the router (served by the

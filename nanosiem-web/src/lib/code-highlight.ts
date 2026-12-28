@@ -7,7 +7,7 @@ import { highlightTree, tagHighlighter, tags } from '@lezer/highlight';
 import type { Parser } from '@lezer/common';
 import { tokenizeQuery, type Token as QueryToken } from '@/lib/syntax-highlight';
 
-export type CodeBlockLanguage = 'json' | 'yaml' | 'sql' | 'npl' | 'vrl' | 'text';
+export type CodeBlockLanguage = 'json' | 'yaml' | 'sql' | 'npl' | 'vrl' | 'markdown' | 'text';
 
 export type CodeTokenKind =
   | 'text'
@@ -444,6 +444,77 @@ function tokenizeVrl(code: string): CodeToken[] {
   return tokens;
 }
 
+function fencedCodeLanguage(tag: string): CodeBlockLanguage {
+  const lower = tag.trim().toLowerCase();
+  if (lower === 'yaml' || lower === 'yml') return 'yaml';
+  if (lower === 'json' || lower === 'ndjson') return 'json';
+  if (lower === 'vrl') return 'vrl';
+  if (lower === 'npl') return 'npl';
+  if (lower === 'sql') return 'sql';
+  return 'text';
+}
+
+function tokenizeMarkdown(code: string): CodeToken[] {
+  const tokens: CodeToken[] = [];
+  const lines = code.split('\n');
+  let fenceLang: CodeBlockLanguage | null = null;
+  let fenceLines: string[] = [];
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const nl = idx < lines.length - 1 ? '\n' : '';
+
+    if (fenceLang !== null) {
+      if (/^\s*```/.test(line)) {
+        if (fenceLines.length > 0) {
+          const inner = fenceLines.join('\n') + '\n';
+          for (const t of tokenizeCode(inner, fenceLang)) {
+            pushToken(tokens, t.kind, t.value);
+          }
+          fenceLines = [];
+        }
+        pushToken(tokens, 'punctuation', line + nl);
+        fenceLang = null;
+      } else {
+        fenceLines.push(line);
+      }
+      continue;
+    }
+
+    const openMatch = /^\s*```([\w-]*)(?:\s+[^`]*)?\s*$/.exec(line);
+    if (openMatch) {
+      fenceLang = fencedCodeLanguage(openMatch[1] ?? '');
+      fenceLines = [];
+      pushToken(tokens, 'punctuation', line + nl);
+      continue;
+    }
+
+    if (/^\s{0,3}#{1,6}\s/.test(line)) {
+      pushToken(tokens, 'keyword', line + nl);
+      continue;
+    }
+
+    // Highlight inline `code` spans while preserving exact text.
+    let pos = 0;
+    const inlineRe = /`[^`]+`/g;
+    let m: RegExpExecArray | null;
+    while ((m = inlineRe.exec(line)) !== null) {
+      if (m.index > pos) pushToken(tokens, 'text', line.slice(pos, m.index));
+      pushToken(tokens, 'string', m[0]);
+      pos = m.index + m[0].length;
+    }
+    if (pos < line.length) pushToken(tokens, 'text', line.slice(pos));
+    if (nl) pushToken(tokens, 'text', nl);
+  }
+
+  if (fenceLang !== null && fenceLines.length > 0) {
+    for (const t of tokenizeCode(fenceLines.join('\n'), fenceLang)) {
+      pushToken(tokens, t.kind, t.value);
+    }
+  }
+  return tokens;
+}
+
 /** Synchronously tokenize source text for React `<CodeBlock>` rendering. */
 export function tokenizeCode(code: string, language: CodeBlockLanguage): CodeToken[] {
   if (!code || language === 'text' || code.length > MAX_HIGHLIGHT_CHARS) {
@@ -460,6 +531,8 @@ export function tokenizeCode(code: string, language: CodeBlockLanguage): CodeTok
       return tokenizeNpl(code);
     case 'vrl':
       return tokenizeVrl(code);
+    case 'markdown':
+      return tokenizeMarkdown(code);
     default:
       return [{ kind: 'text', value: code }];
   }

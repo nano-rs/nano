@@ -264,7 +264,7 @@ export function Setup() {
     return (
       <AuthSplitShell {...SHELL_PROPS}>
         <div className="flex items-center gap-2 text-[12px] text-muted-foreground" role="status">
-          <LoadingIcon className="h-3.5 w-3.5" />
+          <LoadingIcon variant="nano" className="h-3.5 w-3.5" />
           Checking setup status…
         </div>
       </AuthSplitShell>
@@ -283,7 +283,7 @@ export function Setup() {
             title="Setup Complete!"
             subtitle="Your admin account has been created. Redirecting to sign in…"
           />
-          <LoadingIcon className="h-4 w-4 text-primary" />
+          <LoadingIcon variant="nano" className="h-4 w-4 text-primary" />
         </div>
       </AuthSplitShell>
     );
@@ -442,7 +442,7 @@ export function Setup() {
         >
           {isSubmitting ? (
             <>
-              <LoadingIcon className="h-3.5 w-3.5" />
+              <LoadingIcon variant="nano" className="h-3.5 w-3.5" />
               Creating Account…
             </>
           ) : (

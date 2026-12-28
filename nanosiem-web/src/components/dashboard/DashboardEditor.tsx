@@ -13,15 +13,13 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { StatusText } from '@/components/ui/status-text';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import {
   Save,
   X,
   Plus,
-  Eye,
-  Pencil,
   LayoutDashboard,
-  CircleAlert,
   Variable,
   LayoutGrid,
   Shield,
@@ -30,8 +28,9 @@ import {
   Globe,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
-import { GridLayout, compactLayout } from './GridLayout';
+import { GridLayout, checkOverlap, compactLayout } from './GridLayout';
 import { Panel, type PanelDataState } from './Panel';
 import { VisualizationRenderer } from './VisualizationRenderer';
 import { ObsMetricWidget, metricSeriesToRows } from './ObsMetricWidget';
@@ -120,15 +119,15 @@ const DEFAULT_LAYOUT: DashboardLayout = {
 };
 
 // Visibility icon helper
-function VisibilityIcon({ visibility, className = '' }: { visibility?: DashboardVisibility; className?: string }) {
+export function VisibilityIcon({ visibility, className = '' }: { visibility?: DashboardVisibility; className?: string }) {
   switch (visibility) {
     case 'public':
-      return <span title="Public - visible to all users"><Globe className={`${className} text-green-500`} /></span>;
+      return <span title="Public - visible to all users"><Globe className={cn('text-muted-foreground/75', className)} strokeWidth={1.5} /></span>;
     case 'group':
-      return <span title="Group - shared with specific groups"><Users className={`${className} text-blue-500`} /></span>;
+      return <span title="Group - shared with specific groups"><Users className={cn('text-muted-foreground/75', className)} strokeWidth={1.5} /></span>;
     case 'private':
     default:
-      return <span title="Private - only visible to you"><Lock className={`${className} text-muted-foreground`} /></span>;
+      return <span title="Private - only visible to you"><Lock className={cn('text-muted-foreground/75', className)} strokeWidth={1.5} /></span>;
   }
 }
 
@@ -137,50 +136,35 @@ function generatePanelId(): string {
   return `panel-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 }
 
-// Find the next available position for a new panel
-function findNextPosition(items: LayoutItem[], columns: number = 12): { x: number; y: number } {
+// Find the next available non-overlapping position for a new/duplicated panel.
+// Scans from the bottom row band upward to `maxY` using `checkOverlap` against
+// ALL existing items so shorter panels above or beside the last row are never
+// overlapped.
+// eslint-disable-next-line react-refresh/only-export-components -- pure layout helper exported for unit tests
+export function findNextPosition(
+  items: LayoutItem[],
+  columns: number = 12,
+  w: number = 4,
+  h: number = 3,
+): { x: number; y: number } {
   if (items.length === 0) {
     return { x: 0, y: 0 };
   }
 
-  // Find the maximum y position
-  let maxY = 0;
-  let maxYItems: LayoutItem[] = [];
+  const clampedW = Math.min(Math.max(1, w), columns);
+  const clampedH = Math.max(1, h);
+  const maxY = items.reduce((m, item) => Math.max(m, item.y + item.h), 0);
+  const startY = Math.max(0, maxY - clampedH);
 
-  items.forEach(item => {
-    const itemBottom = item.y + item.h;
-    if (itemBottom > maxY) {
-      maxY = itemBottom;
-      maxYItems = [item];
-    } else if (itemBottom === maxY) {
-      maxYItems.push(item);
-    }
-  });
-
-  // Try to find space in the last row
-  const lastRowItems = items.filter(item => item.y + item.h === maxY);
-  const occupiedX = new Set<number>();
-  lastRowItems.forEach(item => {
-    for (let x = item.x; x < item.x + item.w; x++) {
-      occupiedX.add(x);
-    }
-  });
-
-  // Find first available x position in last row
-  for (let x = 0; x <= columns - 4; x++) {
-    let hasSpace = true;
-    for (let dx = 0; dx < 4; dx++) {
-      if (occupiedX.has(x + dx)) {
-        hasSpace = false;
-        break;
+  for (let y = startY; y <= maxY; y++) {
+    for (let x = 0; x <= columns - clampedW; x++) {
+      const candidate: LayoutItem = { i: '__candidate__', x, y, w: clampedW, h: clampedH };
+      if (!items.some(item => checkOverlap(candidate, item))) {
+        return { x, y };
       }
-    }
-    if (hasSpace) {
-      return { x, y: Math.max(0, maxY - 3) }; // Place at same row level (never above row 0)
     }
   }
 
-  // No space in last row, add to new row
   return { x: 0, y: maxY };
 }
 
@@ -230,11 +214,6 @@ export function DashboardEditor({
   }, []);
   const { hasPermission } = useAuth();
   const isAdmin = hasPermission('settings:system');
-  // Who the server lets save: a new dashboard needs dashboards:create; an
-  // existing one dashboards:edit AND (owner or settings:system).
-  const canEdit = dashboard?.id
-    ? hasPermission('dashboards:edit') && (!!dashboard.is_owner || isAdmin)
-    : hasPermission('dashboards:create');
   // The share dialog's result (visibility, groups, new updated_at), kept
   // until the parent hands down a newer dashboard. Without it the header
   // showed the old visibility and the next save sent a stale updated_at (409).
@@ -321,15 +300,17 @@ export function DashboardEditor({
   }, [isDirty, onDirtyChange]);
 
   // Substitute variables in query string via the SHARED module (CONTRACT 5) so
-  // the editor preview matches the saved view exactly. In the editor we only
-  // have the authored defaults (no live selections), so those drive the values.
-  const substituteVariables = useCallback((query: string): string => {
+  // the editor preview matches the saved view exactly across both piped (nPL)
+  // and SQL query modes (dialect-aware: DuckDB on nano/spool vs ClickHouse).
+  // In the editor we only have the authored defaults (no live selections).
+  const substituteVariables = useCallback((query: string, queryMode: 'piped' | 'sql' = 'piped'): string => {
     const definedNames = variables.map(v => v.name);
     const values: Record<string, string> = {};
     for (const variable of variables) {
       values[variable.name] = variable.defaultValue ?? '';
     }
-    return substituteQueryVariables(query, values, definedNames);
+    const sqlDialect = storageEngineRef.current === 'nanostore' ? 'duckdb' : 'clickhouse';
+    return substituteQueryVariables(query, values, definedNames, queryMode, sqlDialect);
   }, [variables]);
 
   // Build the variable map the Test modal previews with. Uses authored defaults
@@ -390,13 +371,21 @@ export function DashboardEditor({
         return;
       }
 
-      // Substitute variables client-side to handle undefined vars with '*' fallback
-      const substitutedQuery = substituteVariables(panel.query);
+      // Substitute variables client-side per panel query mode (`piped` nPL vs `sql`).
+      // If SQL mode fires before deployment flags hydrate, defer substitution to
+      // the server so it uses its authoritative ClickHouse/DuckDB dialect.
+      const deferSqlToServer =
+        panel.queryMode === 'sql' && storageEngineRef.current === undefined;
+      const deferredVariables = deferSqlToServer ? getCompleteVariables() : undefined;
+      const substitutedQuery = deferSqlToServer
+        ? panel.query
+        : substituteVariables(panel.query, panel.queryMode);
 
       const response = await executePanelQuery({
         query: substitutedQuery,
         query_mode: panel.queryMode,
         time_range: effectiveTimeRange,
+        variables: deferredVariables,
         bypass_cache: bypassCache,
       });
       if (!isLatestPanelRequestSeq(panel.id, reqSeq)) return;
@@ -444,7 +433,7 @@ export function DashboardEditor({
         return newMap;
       });
     }
-  }, [executePanelQuery, timeRange, substituteVariables, claimPanelRequestSeq, isLatestPanelRequestSeq]);
+  }, [executePanelQuery, timeRange, substituteVariables, getCompleteVariables, claimPanelRequestSeq, isLatestPanelRequestSeq]);
 
   // Fetch ALL panels on mount and whenever the time range or variable values
   // change — both affect every panel. DSH45: we intentionally do NOT key this on
@@ -465,7 +454,7 @@ export function DashboardEditor({
       const resolvedQueries = new Map<string, string>();
       const batchSeqs = new Map<string, number>();
       for (const panel of batchPanels) {
-        resolvedQueries.set(panel.id, substituteVariables(panel.query));
+        resolvedQueries.set(panel.id, substituteVariables(panel.query, panel.queryMode));
         batchSeqs.set(panel.id, claimPanelRequestSeq(panel.id));
       }
       setPanelData(prev => {
@@ -687,13 +676,30 @@ export function DashboardEditor({
     // Find the original panel's layout item
     const originalItem = layout.items.find(item => item.i === panel.id);
     if (originalItem) {
-      // Place duplicate adjacent to original
-      const newX = originalItem.x + originalItem.w;
+      const clampedW = Math.min(originalItem.w, layout.columns);
+      const adjacentX = originalItem.x + originalItem.w;
+      const adjacentCandidate: LayoutItem = {
+        i: newPanel.id,
+        x: adjacentX,
+        y: originalItem.y,
+        w: clampedW,
+        h: originalItem.h,
+        minW: originalItem.minW,
+        minH: originalItem.minH,
+      };
+      const fitsAdjacent =
+        adjacentX + clampedW <= layout.columns &&
+        !layout.items.some(item => checkOverlap(adjacentCandidate, item));
+
+      const pos = fitsAdjacent
+        ? { x: adjacentX, y: originalItem.y }
+        : findNextPosition(layout.items, layout.columns, clampedW, originalItem.h);
+
       const newItem: LayoutItem = {
         i: newPanel.id,
-        x: newX >= layout.columns ? 0 : newX,
-        y: newX >= layout.columns ? originalItem.y + originalItem.h : originalItem.y,
-        w: originalItem.w,
+        x: pos.x,
+        y: pos.y,
+        w: clampedW,
         h: originalItem.h,
         minW: originalItem.minW,
         minH: originalItem.minH,
@@ -779,6 +785,7 @@ export function DashboardEditor({
           description: description.trim() || undefined,
           layout, // variables are embedded in layout
           panels,
+          visibility: 'private',
         };
         savedDashboard = await createDashboard(dashboardData);
         toast.success('Dashboard created');
@@ -798,7 +805,7 @@ export function DashboardEditor({
         toast.error(err instanceof Error ? err.message : 'Failed to save dashboard');
       }
     }
-  }, [name, description, layout, panels, variables, dashboard, lastSeenUpdatedAt, updateDashboard, createDashboard, onSave, navigate]);
+  }, [name, description, layout, panels, dashboard, lastSeenUpdatedAt, updateDashboard, createDashboard, onSave, navigate]);
 
   // Cancel editing
   const handleCancel = useCallback(() => {
@@ -820,25 +827,18 @@ export function DashboardEditor({
     setIsDirty(false);
     onCancel?.();
     if (dashboard?.id) {
-      // Reset to original values (variables are in layout)
+      // Reset to original values (variables and default time range are in layout)
       setName(dashboard.name);
       setDescription(dashboard.description || '');
       setPanels(dashboard.panels);
       setLayout(dashboard.layout);
+      timeRangeMountedRef.current = false;
+      setTimeRange(hydrateDashboardTimeRange(dashboard.layout?.defaultTimeRange));
       setIsEditing(false);
     } else {
       navigate('/dashboards');
     }
   }, [dashboard, onCancel, navigate]);
-
-  // Toggle edit mode
-  const handleToggleEditMode = useCallback(() => {
-    if (isEditing && isDirty) {
-      setShowDiscardConfirm(true);
-    } else {
-      setIsEditing(!isEditing);
-    }
-  }, [isEditing, isDirty]);
 
   // Render panel content
   const renderPanel = useCallback((panel: PanelConfig) => {
@@ -871,57 +871,54 @@ export function DashboardEditor({
               config={panel.visualizationConfig}
               data={data.data}
               columnOrder={data.columnOrder}
+              query={data.resolvedQuery ?? panel.query}
             />
           )
         )}
       </Panel>
     );
-  }, [panelData, timeRange, isEditing, handleEditPanel, handleDuplicatePanel, fetchPanelData]);
+  }, [panelData, timeRange, isEditing, handleEditPanel, handleDuplicatePanel, handleDeletePanel, fetchPanelData]);
 
   const isSaving = updating || creating;
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Editor header — single 46px toolbar matching the NOC view */}
-      <div className="flex items-center gap-3 h-[46px] border-b border-border">
+      {/* Editor header — wraps cleanly on narrower viewports so Save/Cancel never clip */}
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 min-h-[46px] py-2 border-b border-border">
         <LayoutDashboard className="w-[14px] h-[14px] text-primary shrink-0" />
         {isEditing ? (
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
             <Input
               value={name}
               onChange={e => setName(e.target.value)}
               placeholder="Dashboard name"
-              className="h-[28px] w-[260px] text-[13px] font-semibold"
+              className="h-8 min-w-[160px] w-[220px] max-w-[260px] text-[13px] font-semibold"
             />
             <Input
               value={description}
               onChange={e => setDescription(e.target.value)}
               placeholder="Description (optional)"
-              className="h-[28px] w-[280px] text-[12px]"
+              className="h-8 min-w-[160px] w-[220px] max-w-[260px] text-[12px]"
             />
           </div>
         ) : (
-          <div className="flex items-baseline gap-2 min-w-0">
-            <span className="text-[13.5px] font-semibold text-foreground truncate max-w-[400px]">
+          <div className="flex items-baseline gap-2 min-w-0 flex-1">
+            <span className="min-w-0 text-[13.5px] font-semibold text-foreground truncate">
               {name || 'Untitled Dashboard'}
             </span>
             {dashboard && <VisibilityIcon visibility={visibility} className="w-[12px] h-[12px]" />}
             {description && (
-              <>
-                <span className="text-[10.5px] font-mono text-muted-foreground/60">·</span>
-                <span className="text-[11.5px] text-muted-foreground truncate max-w-[400px]">{description}</span>
-              </>
+              <span className="min-w-0 truncate text-[11.5px] text-muted-foreground">{description}</span>
             )}
           </div>
         )}
 
-        <span className="flex-1" />
-
+        <div className="flex flex-wrap items-center gap-2 ml-auto">
         {dashboard?.id && !isEditing && (dashboard.is_owner || isAdmin) && (
           <Button
             variant="outline"
             size="sm"
-            className="h-[28px] gap-1.5"
+            className="h-8 gap-1.5"
             onClick={() => setShowShareDialog(true)}
           >
             <Shield className="w-[12px] h-[12px]" />
@@ -929,40 +926,19 @@ export function DashboardEditor({
           </Button>
         )}
 
-        {dashboard?.id && (canEdit || isEditing) && (
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-[28px] gap-1.5"
-            onClick={handleToggleEditMode}
-          >
-            {isEditing ? (
-              <>
-                <Eye className="w-[12px] h-[12px]" />
-                View Mode
-              </>
-            ) : (
-              <>
-                <Pencil className="w-[12px] h-[12px]" />
-                Edit Mode
-              </>
-            )}
-          </Button>
-        )}
-
         {isEditing && (
           <>
             <div
-              className="flex items-center gap-2 [&_button]:h-[28px] [&_button]:text-[12px]"
+              className="flex items-center gap-2 [&_button]:h-8 [&_button]:text-[12px]"
               title="Default time range applied when this dashboard is opened"
             >
               <DateTimeRangePicker value={timeRange} onChange={setTimeRange} />
-              <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70 whitespace-nowrap">
+              <span className="hidden 2xl:inline text-[11px] text-muted-foreground whitespace-nowrap">
                 saves as dashboard default
               </span>
             </div>
 
-            <Button size="sm" data-testid="editor-add-panel" className="h-[28px] gap-1.5" onClick={handleAddPanel}>
+            <Button size="sm" data-testid="editor-add-panel" className="h-8 gap-1.5" onClick={handleAddPanel}>
               <Plus className="w-[12px] h-[12px]" />
               Add Panel
             </Button>
@@ -970,22 +946,20 @@ export function DashboardEditor({
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] gap-1.5"
+              className="h-8 gap-1.5"
               onClick={() => setShowVariableEditor(true)}
             >
               <Variable className="w-[12px] h-[12px]" />
               Variables
               {variables.length > 0 && (
-                <span className="font-mono text-[10px] tabular-nums px-1 rounded bg-primary/20 text-primary">
-                  {variables.length}
-                </span>
+                <span className="text-[11px] tabular-nums text-muted-foreground">{variables.length}</span>
               )}
             </Button>
 
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] gap-1.5"
+              className="h-8 gap-1.5"
               onClick={handleSnapToGrid}
               title="Reorganize panels into a clean grid layout"
             >
@@ -996,7 +970,7 @@ export function DashboardEditor({
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] gap-1.5"
+              className="h-8 gap-1.5"
               onClick={handleCancel}
             >
               <X className="w-[12px] h-[12px]" />
@@ -1010,12 +984,12 @@ export function DashboardEditor({
               <Button
                 size="sm"
                 data-testid="editor-save"
-                className="h-[28px] gap-1.5"
+                className="h-8 gap-1.5"
                 onClick={handleSave}
                 disabled={isSaving || !name.trim() || (Boolean(dashboard?.id) && !isDirty)}
               >
                 {isSaving ? (
-                  <LoadingIcon className="w-[12px] h-[12px]" />
+                  <LoadingIcon variant="stripes" className="w-[12px] h-[12px]" />
                 ) : (
                   <Save className="w-[12px] h-[12px]" />
                 )}
@@ -1024,39 +998,33 @@ export function DashboardEditor({
             </span>
           </>
         )}
+        </div>
       </div>
 
       {/* Status strip */}
-      <div className="flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
+      <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
         <span className="tabular-nums">
           {panels.length} {panels.length === 1 ? 'panel' : 'panels'}
         </span>
         {isEditing && (
-          <span className="inline-flex items-center gap-1 h-5 px-1.5 rounded-[3px] border border-primary/30 text-primary text-[9.5px] uppercase tracking-[0.1em] font-semibold">
-            <Pencil className="w-[10px] h-[10px]" />
-            Editing
-          </span>
+          <StatusText tone="info" dot={false}>Editing</StatusText>
         )}
         {isDirty && (
-          <span className="inline-flex items-center gap-1 h-5 px-1.5 rounded-[3px] border border-amber-500/40 text-amber-400 text-[9.5px] uppercase tracking-[0.1em] font-semibold">
-            <CircleAlert className="w-[10px] h-[10px]" />
-            Unsaved changes
-          </span>
+          <StatusText tone="warning">Unsaved changes</StatusText>
         )}
       </div>
 
       {/* Panels Grid */}
       {panels.length === 0 ? (
-        <div className="rounded-md border border-border bg-card flex flex-col items-center gap-2 py-12 px-6 text-center">
-          <LayoutDashboard className="w-10 h-10 text-muted-foreground/40" />
-          <p className="text-[13px] font-medium text-foreground">No panels yet</p>
+        <div className="flex flex-col items-center gap-2 py-16 px-6 text-center">
+          <p className="text-[12.5px] font-medium text-foreground">No panels yet</p>
           <p className="text-[11.5px] text-muted-foreground">
             {isEditing
               ? 'Click "Add Panel" to create your first panel.'
               : 'Edit this dashboard to add panels.'}
           </p>
           {isEditing && (
-            <Button size="sm" className="h-[28px] gap-1.5 mt-1" onClick={handleAddPanel}>
+            <Button size="sm" className="h-8 gap-1.5 mt-1" onClick={handleAddPanel}>
               <Plus className="w-[12px] h-[12px]" />
               Add Panel
             </Button>

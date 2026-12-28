@@ -260,9 +260,19 @@ pub struct LogSource {
     pub validation_error: Option<String>,
     pub deployed: bool,
     pub deployed_at: Option<DateTime<Utc>>,
+    /// Immutable timestamp of when this source was first deployed (NAN-5785, migration 399).
+    /// Preserved across redeploys and deploy-all so silent/age anchors never reset.
+    #[serde(default)]
+    pub first_deployed_at: Option<DateTime<Utc>>,
 
     // Status
     pub enabled: bool,
+
+    /// NAN-6208: When `true` (default), autonomous Etch auto-heal may finish unpublished /
+    /// passthrough sources, evolve parsers additively on drift or rare unseen shapes, and
+    /// heal quarantined sources. Set to `false` for Manual mode (complete opt-out).
+    #[serde(default = "default_true")]
+    pub auto_heal_enabled: bool,
 
     // Lifecycle (NAN-1920): "draft" = created via the AddFeed wizard but not yet
     // deployed (survives navigation, shown as a Draft in the Log Sources list);
@@ -316,6 +326,48 @@ pub struct LogSource {
     // Timestamps
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Timestamp of the last edit to any pipeline-deployed column (migration 451, NAN-6239).
+    /// Maintained by PostgreSQL's `log_sources_pipeline_updated_at` trigger so non-pipeline
+    /// metadata, validation, and OCSF attestation writes never falsely flag pending deploy.
+    #[serde(default)]
+    pub pipeline_updated_at: Option<DateTime<Utc>>,
+}
+
+impl LogSource {
+    /// Immutable anchor for when this source first went live (NAN-5785 / NAN-6187 P2-4):
+    /// prefers `first_deployed_at` (never overwritten on redeploy/deploy-all),
+    /// falling back to `deployed_at` then `created_at`.
+    pub fn first_live_at(&self) -> DateTime<Utc> {
+        self.first_deployed_at
+            .or(self.deployed_at)
+            .unwrap_or(self.created_at)
+    }
+
+    /// Effective timestamp of the last edit to a pipeline-deployed column (`NAN-6239`):
+    /// prefers `pipeline_updated_at` and falls back to `updated_at` for rows or fixtures
+    /// predating migration 451.
+    pub fn effective_pipeline_updated_at(&self) -> DateTime<Utc> {
+        self.pipeline_updated_at.unwrap_or(self.updated_at)
+    }
+
+    /// Returns `true` when this source has never been deployed and is still
+    /// unfinished (`NAN-6240`): either a modern `draft` row, or a legacy
+    /// pre-draft row created with `lifecycle_status = 'active'`,
+    /// `enabled = false`, `deployed = false`, `deployed_at = None`, and
+    /// `first_deployed_at = None`.
+    ///
+    /// Previously-deployed sources carry `deployed == true`,
+    /// `deployed_at.is_some()`, or the immutable `first_deployed_at.is_some()`
+    /// anchor (`NAN-5785`), so operator-paused / undeployed sources NEVER match
+    /// here (preserving B9).
+    pub fn is_never_deployed_unfinished(&self) -> bool {
+        self.lifecycle_status == "draft"
+            || (self.lifecycle_status == "active"
+                && !self.enabled
+                && !self.deployed
+                && self.deployed_at.is_none()
+                && self.first_deployed_at.is_none())
+    }
 }
 
 /// Request to create a new log source
@@ -362,6 +414,14 @@ pub struct NewLogSource {
     /// AddFeed wizard sends "draft" for its auto-persisted in-progress feed.
     #[serde(default)]
     pub lifecycle_status: Option<String>,
+    /// NAN-6208: Per-source Etch auto-heal toggle (`None` defaults to `true` = Auto mode;
+    /// `Some(false)` opts the source into Manual mode).
+    #[serde(default)]
+    pub auto_heal_enabled: Option<bool>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_namespace() -> String {
@@ -414,6 +474,10 @@ pub struct UpdateLogSource {
     pub match_pattern: Option<String>,
     pub match_values: Option<Vec<String>>,
     pub enabled: Option<bool>,
+    /// NAN-6208: Per-source Etch auto-heal toggle (`Some(true)` = Auto, `Some(false)` = Manual,
+    /// `None` = unchanged). Changing this never resets `deployed`.
+    #[serde(default)]
+    pub auto_heal_enabled: Option<bool>,
     // NAN-1920: lifecycle_status is intentionally NOT updatable via this generic
     // update path. It is server-controlled — set to 'draft'/'active' at create
     // and flipped to 'active' only by the deploy path (which enforces the tier
@@ -805,7 +869,7 @@ pub struct DeploymentResult {
     /// generation, `pending` when it is published and some hosts are still
     /// installing it (re-check at `status_path`). Absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<crate::parsers::vector_config_remote_delivery::GenerationDelivery>,
+    pub delivery: Option<crate::vector_env::GenerationDelivery>,
 }
 
 /// Structured VRL diagnostic, extracted from the VRL compiler when possible.
@@ -855,7 +919,7 @@ pub struct ParserTestResult {
     /// OCSF contract result for `output` (NAN-5079). Present only when the
     /// caller asked for OCSF validation and the VRL ran successfully.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_validation: Option<crate::parsers::OcsfValidationResult>,
+    pub schema_validation: Option<crate::schema::ocsf_validation::OcsfValidationResult>,
 }
 
 /// Result of testing VRL against a real event, comparing current vs new parse
@@ -1010,4 +1074,84 @@ pub enum WizardProgressEvent {
     DeploymentStarted,
     /// Deployment complete
     DeploymentComplete { success: bool, message: String },
+}
+
+#[cfg(test)]
+mod never_deployed_unfinished_tests {
+    use super::*;
+
+    fn sample_log_source(
+        lifecycle_status: &str,
+        enabled: bool,
+        deployed: bool,
+        deployed_at: Option<DateTime<Utc>>,
+        first_deployed_at: Option<DateTime<Utc>>,
+    ) -> LogSource {
+        let now = Utc::now();
+        LogSource {
+            id: Uuid::now_v7(),
+            name: "ops_nano_mssp_cp".to_string(),
+            description: None,
+            namespace: "default".to_string(),
+            timezone: "UTC".to_string(),
+            source_type: "routed".to_string(),
+            dispatch_source_config_id: None,
+            dispatch_source_config_type: None,
+            parser_vrl: String::new(),
+            output_fields: None,
+            extension_vrl: None,
+            extension_enabled: false,
+            category: None,
+            vendor: None,
+            product: None,
+            icon: None,
+            color: None,
+            match_field: None,
+            match_pattern: None,
+            match_values: None,
+            validated: false,
+            validation_error: None,
+            deployed,
+            deployed_at,
+            first_deployed_at,
+            enabled,
+            auto_heal_enabled: true,
+            lifecycle_status: lifecycle_status.to_string(),
+            stale_alert_enabled: false,
+            stale_threshold_minutes: 60,
+            sampling_ratio: None,
+            sampling_exclude_condition: None,
+            kind: "log".to_string(),
+            enrich_kind: None,
+            enrich_source: None,
+            target_table: None,
+            normalize_vrl: None,
+            source_parser_repository_id: None,
+            source_parser_path: None,
+            source_parser_linked: false,
+            created_at: now,
+            updated_at: now,
+            pipeline_updated_at: None,
+        }
+    }
+
+    #[test]
+    fn classifies_draft_and_legacy_never_deployed_without_matching_paused_sources() {
+        let now = Utc::now();
+        // Modern draft
+        assert!(sample_log_source("draft", false, false, None, None).is_never_deployed_unfinished());
+        // Legacy pre-draft never-deployed row (ops_nano_mssp_cp)
+        assert!(sample_log_source("active", false, false, None, None).is_never_deployed_unfinished());
+
+        // B9: Previously-deployed sources that were paused or undeployed NEVER match.
+        assert!(!sample_log_source("active", false, true, Some(now), Some(now)).is_never_deployed_unfinished());
+        assert!(!sample_log_source("active", false, true, None, None).is_never_deployed_unfinished());
+        assert!(!sample_log_source("active", false, false, None, Some(now)).is_never_deployed_unfinished());
+        assert!(!sample_log_source("active", false, false, Some(now), None).is_never_deployed_unfinished());
+
+        // Already-enabled or unknown lifecycle states do not match.
+        assert!(!sample_log_source("active", true, false, None, None).is_never_deployed_unfinished());
+        assert!(!sample_log_source("active", true, true, Some(now), Some(now)).is_never_deployed_unfinished());
+        assert!(!sample_log_source("disabled", false, false, None, None).is_never_deployed_unfinished());
+    }
 }

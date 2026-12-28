@@ -20,4 +20,14 @@ describe('extractDataset', () => {
   it('ignores a dataset= token in the query body', () => {
     expect(extractDataset(doc('title: x') + '\ndataset: risk')).toBeUndefined();
   });
+
+  it('ignores dataset: text inside a multi-line block-scalar description', () => {
+    expect(
+      extractDataset(doc('title: x\ndescription: |-\n  Mentions:\n  dataset: risk\nseverity: high')),
+    ).toBeUndefined();
+  });
+
+  it('uses last-key-wins when duplicate dataset keys appear in frontmatter', () => {
+    expect(extractDataset(doc('title: x\ndataset: logs\ndataset: risk'))).toBe('risk');
+  });
 });

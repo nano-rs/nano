@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tracing::{error, info, instrument, warn};
 
-use super::gate::{verdict, IdentityRecordGate, NormalizerOrigin, SyncTally, SyncVerdict};
+use super::gate::{
+    verdict, IdentityNormalizerCompiler, IdentityRecordGate, NormalizerOrigin, SyncTally,
+    SyncVerdict,
+};
 use super::repository::{IdentityRepository, IdentityRepositoryError};
 use super::sync::{
     entra::EntraIdSync, google::GoogleWorkspaceSync, okta::OktaSync, workday::WorkdaySync,
@@ -58,10 +61,17 @@ pub struct IdentitySyncService {
     /// of writing ClickHouse directly; the per-source normalize VRL in the
     /// parsers repo does the mapping. See [`crate::enrichment::EnrichmentLaneClient`].
     lane_client: EnrichmentLaneClient,
+    /// Compiler port injected by the API layer (`nanosiem_parsers::VrlIdentityNormalizerCompiler`)
+    /// so identity sync compiles enrichment VRL fail-closed without coupling core to VRL.
+    normalizer_compiler: Arc<dyn IdentityNormalizerCompiler>,
 }
 
 impl IdentitySyncService {
-    pub fn new(repo: IdentityRepository, lane_client: EnrichmentLaneClient) -> Self {
+    pub fn new(
+        repo: IdentityRepository,
+        lane_client: EnrichmentLaneClient,
+        normalizer_compiler: Arc<dyn IdentityNormalizerCompiler>,
+    ) -> Self {
         if lane_client.is_nano_ocsf() || crate::enrichment::nano_feeds::is_nano_ocsf_mode() {
             if lane_client.is_configured() {
                 tracing::info!(
@@ -86,7 +96,11 @@ impl IdentitySyncService {
         } else {
             tracing::info!("identity enrichment lane client configured");
         }
-        Self { repo, lane_client }
+        Self {
+            repo,
+            lane_client,
+            normalizer_compiler,
+        }
     }
 
     pub fn repository(&self) -> &IdentityRepository {
@@ -330,7 +344,8 @@ impl IdentitySyncService {
                 (NormalizerOrigin::Builtin, builtin.normalize_vrl.to_string())
             }
         };
-        IdentityRecordGate::new(source, origin, &vrl).map_err(IdentityServiceError::NoNormalizer)
+        IdentityRecordGate::new(source, origin, &vrl, self.normalizer_compiler.as_ref())
+            .map_err(IdentityServiceError::NoNormalizer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -672,7 +687,17 @@ mod nanostore_identity_tests {
         assert!(lane.is_nano_ocsf());
         assert_eq!(lane.ingest_url(), "http://127.0.0.1:18080/ingest");
 
-        let svc = IdentitySyncService::new(repo, lane);
+        struct UnreachableCompiler;
+        impl IdentityNormalizerCompiler for UnreachableCompiler {
+            fn compile(
+                &self,
+                _normalize_vrl: &str,
+            ) -> Result<Box<dyn crate::identity::gate::IdentityNormalizer>, String> {
+                Err("unused in reconcile test".into())
+            }
+        }
+
+        let svc = IdentitySyncService::new(repo, lane, Arc::new(UnreachableCompiler));
         let disabled = svc
             .reconcile_stale_users("okta-main", chrono::Utc::now())
             .await

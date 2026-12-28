@@ -5,7 +5,6 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Cloud,
@@ -14,13 +13,13 @@ import {
   History,
   KeyRound,
   Lock,
-  Plug,
   Plus,
   Radio,
   RotateCcw,
   Search,
   Server,
   Undo2,
+  X,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
@@ -30,10 +29,18 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import {
   Sheet,
+  SheetClose,
   SheetContent,
   SheetDescription,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { DetailSheet } from '@/components/ui/detail-sheet';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { Notice } from '@/components/ui/notice';
+import { SectionLabel } from '@/components/ui/section-label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Stat, StatStrip } from '@/components/ui/stat-strip';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { VisuallyHidden } from '@radix-ui/react-visually-hidden';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
@@ -53,6 +60,11 @@ import type {
   UpdateCloudCredentialRequest,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import {
+  AwsExternalIdField,
+  defaultAwsExternalId,
+  isHostedOrMsspDeployment,
+} from '@/components/credentials/AwsExternalIdField';
 import { ConnectorCredentialFields } from '@/components/credentials/ConnectorCredentialFields';
 import {
   connectorSecretFields,
@@ -63,18 +75,12 @@ import {
 import { Checkbox } from '@/components/ui/checkbox';
 import { DatePicker } from '@/components/ui/date-picker';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
 
 type Provider = 'aws_s3' | 'gcp_pubsub' | 'kafka' | 'azure_event_hubs';
 /** How an AWS credential authenticates — see `AwsS3Credentials` (NAN-2186). */
 type AwsAuthMode = 'keys' | 'role';
 
-/**
- * A fresh `sts:ExternalId` for a cross-account trust policy.
- *
- * Random by construction: the whole point of an ExternalId is that the tenant
- * whose role we assume can pin it to a value only we know, so an operator-typed
- * (and therefore guessable) one provides no confused-deputy protection at all.
- */
 /** One segment of the AWS auth-mode switch (NAN-2186). */
 function AwsAuthModeButton({
   mode,
@@ -95,28 +101,12 @@ function AwsAuthModeButton({
         'h-7 px-2.5 text-[11.5px] border rounded-sm transition-colors',
         active
           ? 'border-primary text-primary bg-primary/10'
-          : 'border-border text-muted-foreground hover:text-fg',
+          : 'border-border text-muted-foreground hover:text-foreground',
       )}
     >
       {label}
     </button>
   );
-}
-
-function newExternalId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `nano-${crypto.randomUUID()}`;
-  }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `nano-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 type ProviderFilter = 'all' | Provider;
 type EnvironmentFilter = 'all' | CredentialEnvironment;
@@ -179,45 +169,20 @@ const KAFKA_PRESET_BY_ID: Record<KafkaPresetId, KafkaPreset> = Object.fromEntrie
   KAFKA_PRESETS.map((p) => [p.id, p]),
 ) as Record<KafkaPresetId, KafkaPreset>;
 
-interface HealthBadge {
-  label: string;
-  dot: string;
-  text: string;
-  bg: string;
+const HEALTH_STATUS: Record<Health, { label: string; tone: StatusTone }> = {
+  healthy: { label: 'Healthy', tone: 'success' },
+  'expires-soon': { label: 'Expires soon', tone: 'warning' },
+  expired: { label: 'Expired', tone: 'danger' },
+  unknown: { label: 'Unknown', tone: 'neutral' },
+};
+
+/** Expiry state as text; nothing when no expiry is set. */
+function CredentialHealth({ expiresAt }: { expiresAt: string | null | undefined }) {
+  const health = deriveHealth(expiresAt);
+  if (health === 'unknown') return null;
+  const { label, tone } = HEALTH_STATUS[health];
+  return <StatusText tone={tone}>{label}</StatusText>;
 }
-
-const HEALTH_BADGES: Record<Health, HealthBadge> = {
-  healthy: {
-    label: 'Healthy',
-    dot: 'bg-emerald-500',
-    text: 'text-emerald-500',
-    bg: 'bg-emerald-500/12',
-  },
-  'expires-soon': {
-    label: 'Expires soon',
-    dot: 'bg-amber-500',
-    text: 'text-amber-600 dark:text-amber-400',
-    bg: 'bg-amber-500/12',
-  },
-  expired: {
-    label: 'Expired',
-    dot: 'bg-red-500',
-    text: 'text-red-500',
-    bg: 'bg-red-500/12',
-  },
-  unknown: {
-    label: 'Unknown',
-    dot: 'bg-foreground/30',
-    text: 'text-muted-foreground',
-    bg: 'bg-foreground/[0.05]',
-  },
-};
-
-const ENV_BADGE: Record<CredentialEnvironment, string> = {
-  prod: 'bg-primary/15 text-primary',
-  staging: 'bg-foreground/[0.06] text-foreground/80',
-  dev: 'bg-foreground/[0.04] text-muted-foreground',
-};
 
 /** NAN-4914: rotation / rollback redeploys bound source configs. */
 function redeploySummary(response: CredentialRotationResponse): string {
@@ -275,7 +240,6 @@ interface ProviderSpec {
   label: string;
   short: string;
   icon: React.ComponentType<{ className?: string }>;
-  iconClass: string;
   description: string;
 }
 
@@ -285,7 +249,6 @@ const PROVIDERS: ProviderSpec[] = [
     label: 'AWS S3',
     short: 'AWS',
     icon: Cloud,
-    iconClass: 'text-orange-400',
     description: 'Access key + secret for reading CloudTrail, ALB, VPC Flow from S3.',
   },
   {
@@ -293,7 +256,6 @@ const PROVIDERS: ProviderSpec[] = [
     label: 'GCP Pub/Sub',
     short: 'GCP',
     icon: Server,
-    iconClass: 'text-sky-400',
     description: 'Google credentials JSON for pulling from Pub/Sub subscriptions.',
   },
   {
@@ -301,7 +263,6 @@ const PROVIDERS: ProviderSpec[] = [
     label: 'Kafka',
     short: 'Kafka',
     icon: Radio,
-    iconClass: 'text-emerald-400',
     description: 'Bootstrap servers + SASL credentials for topic subscription.',
   },
   {
@@ -309,7 +270,6 @@ const PROVIDERS: ProviderSpec[] = [
     label: 'Azure Event Hubs',
     short: 'Azure',
     icon: Cloud,
-    iconClass: 'text-blue-400',
     description:
       'Event Hubs + checkpoint storage connection strings, or an Entra service principal.',
   },
@@ -423,7 +383,7 @@ function useEventHubsCredential() {
           placeholder="DefaultEndpointsProtocol=https;AccountName=…;AccountKey=…"
         />
       </FieldRow>
-      <div className="text-[10.5px] text-muted-foreground leading-relaxed">
+      <div className="text-[11.5px] text-muted-foreground leading-relaxed">
         {mode === 'connection_string'
           ? 'A listen-only shared access policy is enough. Without a storage connection string, checkpoints use the managed identity.'
           : 'The principal needs Azure Event Hubs Data Receiver on the hub, and Storage Blob Data Contributor on the checkpoint container unless a storage connection string is given.'}
@@ -436,10 +396,10 @@ function useEventHubsCredential() {
 
 /** NAN-4914 connector vendor credentials: entered with their pull feed, rotated here. */
 const CONNECTOR_PROVIDER_SPECS: ProviderSpec[] = [
-  { value: 'okta' as Provider, label: 'Okta', short: 'Okta', icon: KeyRound, iconClass: 'text-sky-400', description: 'Okta API token for the System Log.' },
-  { value: 'google_workspace' as Provider, label: 'Google Workspace', short: 'GWS', icon: KeyRound, iconClass: 'text-emerald-400', description: 'Service-account key with domain-wide delegation.' },
-  { value: 'slack' as Provider, label: 'Slack', short: 'Slack', icon: KeyRound, iconClass: 'text-violet-400', description: 'Slack audit-logs API token.' },
-  { value: 'saas_api' as Provider, label: 'SaaS API', short: 'SaaS', icon: KeyRound, iconClass: 'text-muted-foreground', description: 'Vendor API token.' },
+  { value: 'okta' as Provider, label: 'Okta', short: 'Okta', icon: KeyRound, description: 'Okta API token for the System Log.' },
+  { value: 'google_workspace' as Provider, label: 'Google Workspace', short: 'GWS', icon: KeyRound, description: 'Service-account key with domain-wide delegation.' },
+  { value: 'slack' as Provider, label: 'Slack', short: 'Slack', icon: KeyRound, description: 'Slack audit-logs API token.' },
+  { value: 'saas_api' as Provider, label: 'SaaS API', short: 'SaaS', icon: KeyRound, description: 'Vendor API token.' },
 ];
 
 const PROVIDER_BY_VALUE = new Map<string, ProviderSpec>([...PROVIDERS, ...CONNECTOR_PROVIDER_SPECS].map((p) => [p.value, p]));
@@ -450,13 +410,12 @@ const providerSpec = (value: string): ProviderSpec =>
     label: value,
     short: value,
     icon: KeyRound,
-    iconClass: 'text-muted-foreground',
     description: '',
   };
 
 const formatRelative = (iso: string): string => {
   const ts = new Date(iso).getTime();
-  if (!Number.isFinite(ts)) return '—';
+  if (!Number.isFinite(ts)) return '-';
   const diff = Date.now() - ts;
   const mins = Math.round(diff / 60_000);
   if (mins < 1) return 'just now';
@@ -472,7 +431,7 @@ const formatRelative = (iso: string): string => {
 
 const formatUtc = (iso: string): string => {
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
+  if (Number.isNaN(d.getTime())) return '-';
   return d.toISOString().slice(0, 16).replace('T', ' ');
 };
 
@@ -532,7 +491,7 @@ export function useCredentialUsage(): Map<string, CredentialUsage[]> {
       add(feed.credential_id, {
         id: feed.id,
         name: feed.name,
-        kind: `pull feed · ${feed.connector}`,
+        kind: `pull feed (${feed.connector})`,
         href: PULL_FEEDS_PATH,
         active: feed.enabled,
         activeLabel: 'running',
@@ -647,13 +606,14 @@ export function CredentialInspectorSheet({
       <Sheet modal={false} open={!!cred && inspecting && !rotating} onOpenChange={(next) => { if (!next) onClose(); }}>
         <SheetContent
           side="right"
-          className="w-[480px] sm:max-w-[480px] gap-0 p-0 bg-card border-l border-border text-foreground flex flex-col"
+          hideClose
+          className="w-[480px] max-w-[calc(100vw-24px)] sm:max-w-[calc(100vw-24px)] gap-0 p-0 bg-card border-l border-border text-foreground shadow-xl flex flex-col"
           onInteractOutside={(e) => e.preventDefault()}
           onPointerDownOutside={(e) => e.preventDefault()}
           data-testid="credential-inspector"
         >
           <VisuallyHidden>
-            <SheetTitle>{cred?.name ?? 'Credential'}</SheetTitle>
+            {!cred && <SheetTitle>Credential</SheetTitle>}
             <SheetDescription>View and edit credential details, versions, usage, and danger-zone actions.</SheetDescription>
           </VisuallyHidden>
           {cred && (
@@ -676,7 +636,7 @@ export function CredentialInspectorSheet({
       </Sheet>
 
       {/* Rotate: only the provider's secret fields; the new version becomes active. */}
-      <Sheet
+      <DetailSheet
         open={!!cred && rotating}
         onOpenChange={(next) => {
           if (next) return;
@@ -684,26 +644,28 @@ export function CredentialInspectorSheet({
           if (rotateOnOpen) onClose();
           else setInspecting(true);
         }}
+        size="md"
+        title={cred ? `Rotate credential: ${cred.name}` : 'Rotate credential'}
+        description={
+          cred
+            ? `Replace the secret material. Version ${cred.active_version} is active now; this activates version ${cred.active_version + 1}.`
+            : 'Replace the secret material.'
+        }
+        bodyClassName="flex flex-col overflow-hidden p-0"
       >
-        <SheetContent side="right" className="w-[520px] sm:max-w-[520px] gap-0 p-0 bg-card border-l border-border text-foreground flex flex-col">
-          <VisuallyHidden>
-            <SheetTitle>Rotate credential{cred ? `: ${cred.name}` : ''}</SheetTitle>
-            <SheetDescription>Replace the secret material. The previous version stays retained for rollback.</SheetDescription>
-          </VisuallyHidden>
-          {cred && (
-            <RotateCredentialForm
-              cred={cred}
-              submitting={rotateMutation.isPending}
-              onCancel={() => {
-                setRotating(false);
-                if (rotateOnOpen) onClose();
-                else setInspecting(true);
-              }}
-              onSubmit={(req) => rotateMutation.mutate({ id: cred.id, request: req })}
-            />
-          )}
-        </SheetContent>
-      </Sheet>
+        {cred && (
+          <RotateCredentialForm
+            cred={cred}
+            submitting={rotateMutation.isPending}
+            onCancel={() => {
+              setRotating(false);
+              if (rotateOnOpen) onClose();
+              else setInspecting(true);
+            }}
+            onSubmit={(req) => rotateMutation.mutate({ id: cred.id, request: req })}
+          />
+        )}
+      </DetailSheet>
     </>
   );
 }
@@ -736,26 +698,24 @@ export function AddCredentialSheet({
     onError: (error) => toast({ title: 'Failed to create credential', description: errorText(error), variant: 'destructive' }),
   });
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-[560px] sm:max-w-[560px] gap-0 p-0 bg-card border-l border-border text-foreground flex flex-col"
-        data-testid="add-credential-sheet"
-      >
-        <VisuallyHidden>
-          <SheetTitle>Add credential</SheetTitle>
-          <SheetDescription>Encrypted with AES-256-GCM before storage. Secret values are never returned in plain text.</SheetDescription>
-        </VisuallyHidden>
-        <AddCredentialForm
-          key={open ? `open-${initialProvider}` : 'closed'}
-          initialProvider={initialProvider}
-          providers={providers}
-          submitting={createMutation.isPending}
-          onCancel={() => onOpenChange(false)}
-          onSubmit={(req) => createMutation.mutate(req)}
-        />
-      </SheetContent>
-    </Sheet>
+    <DetailSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title="Add credential"
+      description="Encrypted with AES-256-GCM before storage. Secret values are never returned in plain text."
+      bodyClassName="flex flex-col overflow-hidden p-0"
+      data-testid="add-credential-sheet"
+    >
+      <AddCredentialForm
+        key={open ? `open-${initialProvider}` : 'closed'}
+        initialProvider={initialProvider}
+        providers={providers}
+        submitting={createMutation.isPending}
+        onCancel={() => onOpenChange(false)}
+        onSubmit={(req) => createMutation.mutate(req)}
+      />
+    </DetailSheet>
   );
 }
 
@@ -842,7 +802,7 @@ export function CredentialsManager({
       if (h === 'expires-soon') expiresSoon += 1;
       if (h === 'expired') expired += 1;
     }
-    return { total: credentials.length, inUse, expiresSoon, expired };
+    return { inUse, expiresSoon, expired };
   }, [credentials, usageByCredential]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -861,7 +821,7 @@ export function CredentialsManager({
   }, [openId, opened, isLoading]);
 
   return (
-    <section className="rounded-md border border-border bg-card" data-testid="credentials-manager" aria-label={title}>
+    <section className="space-y-4" data-testid="credentials-manager" aria-label={title}>
       <HeroStrip stats={stats} title={title} description={description} />
 
       <Toolbar
@@ -893,18 +853,18 @@ export function CredentialsManager({
             <LoadingIcon className="w-5 h-5 text-muted-foreground" />
           </div>
         ) : isError ? (
-          <div
+          <Notice
+            tone="danger"
             role="alert"
             data-testid="credentials-load-error"
-            className="flex items-center justify-between gap-3 px-4 py-6 text-[12px] text-red-600 dark:text-red-400"
+            actions={
+              <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={() => void refetch()}>
+                Retry
+              </Button>
+            }
           >
-            <span>
-              Failed to load credentials: {error instanceof Error ? error.message : 'Request failed'}
-            </span>
-            <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={() => void refetch()}>
-              Retry
-            </Button>
-          </div>
+            Failed to load credentials: {error instanceof Error ? error.message : 'Request failed'}
+          </Notice>
         ) : credentials.length === 0 ? (
           <EmptyState
             canCreate={canCreate}
@@ -931,10 +891,10 @@ export function CredentialsManager({
 
       {totalPages > 1 && (
         <div
-          className="flex items-center justify-between gap-3 border-t border-border px-4 py-2 text-[11px] text-muted-foreground"
+          className="flex items-center gap-4 border-t border-border pt-3 text-[11px] text-muted-foreground"
           data-testid="credentials-pagination"
         >
-          <span className="font-mono tabular-nums">
+          <span className="tabular-nums">
             Showing {pageStart + 1}–{Math.min(pageStart + pageSize, filtered.length)} of {filtered.length} credentials
           </span>
           <div className="flex items-center gap-1">
@@ -942,20 +902,20 @@ export function CredentialsManager({
               type="button"
               variant="outline"
               size="sm"
-              className="h-6 px-2 text-[11px] gap-0.5"
+              className="h-7 px-2 text-[11px] gap-0.5"
               disabled={safePage <= 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
             >
               <ChevronLeft className="w-3 h-3" /> Prev
             </Button>
-            <span className="font-mono tabular-nums px-1.5 text-foreground">
+            <span className="tabular-nums px-1.5 text-foreground">
               {safePage} / {totalPages}
             </span>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className="h-6 px-2 text-[11px] gap-0.5"
+              className="h-7 px-2 text-[11px] gap-0.5"
               disabled={safePage >= totalPages}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
             >
@@ -987,7 +947,6 @@ export function CredentialsManager({
 // ----- Hero strip -----
 
 interface HeroStats {
-  total: number;
   inUse: number;
   expiresSoon: number;
   expired: number;
@@ -995,51 +954,23 @@ interface HeroStats {
 
 function HeroStrip({ stats, title, description }: { stats: HeroStats; title: string; description?: string }) {
   return (
-    <div className="border-b border-border px-4 py-2.5 flex items-start gap-3">
-      <KeyRound className="w-3.5 h-3.5 mt-0.5 text-muted-foreground shrink-0" strokeWidth={1.5} />
-      <div className="flex-1 min-w-0">
-        <div className="text-[13px] font-semibold text-foreground">{title}</div>
-        <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed max-w-[740px]">
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-[12.5px] font-semibold text-foreground">{title}</h2>
+        <p className="mt-0.5 text-[12px] leading-[1.45] text-muted-foreground">
           {description ??
             'Encrypted with AES-256-GCM at rest and never returned by the API. Rotate to replace a secret; prior versions stay for rollback.'}
-        </div>
+        </p>
       </div>
-      <div className="hidden md:flex items-center gap-4 shrink-0">
-        <HeroStat value={stats.total} label="Credentials" />
-        <HeroStat value={stats.inUse} label="In use" />
-        <HeroStat value={stats.expiresSoon} label="Expiring < 30d" tone={stats.expiresSoon > 0 ? 'warn' : undefined} />
-        <HeroStat value={stats.expired} label="Expired" tone={stats.expired > 0 ? 'danger' : undefined} />
-      </div>
-    </div>
-  );
-}
-
-function HeroStat({
-  value,
-  label,
-  tone,
-}: {
-  value: number | string;
-  label: string;
-  tone?: 'warn' | 'danger';
-}) {
-  return (
-    <div className="flex flex-col items-end">
-      <div
-        className={cn(
-          'font-mono text-[14px] tabular-nums',
-          tone === 'warn'
-            ? 'text-amber-600 dark:text-amber-400'
-            : tone === 'danger'
-              ? 'text-red-500'
-              : 'text-foreground',
-        )}
-      >
-        {value}
-      </div>
-      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-        {label}
-      </div>
+      <StatStrip>
+        <Stat label="In use" value={stats.inUse} />
+        <Stat
+          label="Expiring within 30 days"
+          value={stats.expiresSoon}
+          valueClassName={stats.expiresSoon > 0 ? 'text-warning' : undefined}
+        />
+        <Stat label="Expired" value={stats.expired} valueClassName={stats.expired > 0 ? 'text-destructive' : undefined} />
+      </StatStrip>
     </div>
   );
 }
@@ -1071,83 +1002,39 @@ function Toolbar({
   onAdd: () => void;
   providers: readonly string[];
 }) {
-  const providerTabs: Array<{ id: ProviderFilter; label: string }> = [
-    { id: 'all', label: 'All' },
-    ...providers.map((p) => ({ id: p as ProviderFilter, label: providerSpec(p).label })),
+  const providerTabs: Array<{ value: ProviderFilter; label: string }> = [
+    { value: 'all', label: 'All' },
+    ...providers.map((p) => ({ value: p as ProviderFilter, label: providerSpec(p).label })),
   ];
-  const envTabs: Array<{ id: EnvironmentFilter; label: string }> = [
-    { id: 'all', label: 'All envs' },
-    { id: 'prod', label: 'prod' },
-    { id: 'staging', label: 'staging' },
-    { id: 'dev', label: 'dev' },
+  const envTabs: Array<{ value: EnvironmentFilter; label: string }> = [
+    { value: 'all', label: 'All envs' },
+    { value: 'prod', label: 'prod' },
+    { value: 'staging', label: 'staging' },
+    { value: 'dev', label: 'dev' },
   ];
   return (
-    <div className="flex items-center gap-2 px-4 py-2 border-b border-border flex-wrap">
-      <div className="relative">
-        <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+    <div className="flex items-center gap-x-4 gap-y-2 flex-wrap">
+      <InputGroup icon={Search}>
         <Input
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           placeholder="Search name, description, region…"
           aria-label="Search credentials"
-          className="h-7 pl-8 w-[260px] text-[12px] bg-card"
+          className="h-8 w-[260px] text-[12px]"
         />
-      </div>
-      <SegmentedTabs
-        value={provider}
-        onChange={onProviderChange}
-        options={providerTabs}
-      />
-      <SegmentedTabs
-        value={env}
-        onChange={onEnvChange}
-        options={envTabs}
-        mono
-      />
-      <div className="flex-1" />
-      <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-        {resultsCount}
-        {resultsCount !== totalCount && <span className="text-muted-foreground/60"> / {totalCount}</span>}
+      </InputGroup>
+      <FilterTabs aria-label="Filter by provider" value={provider} onValueChange={onProviderChange} options={providerTabs} />
+      <FilterTabs aria-label="Filter by environment" value={env} onValueChange={onEnvChange} options={envTabs} />
+      <span className="text-[11px] tabular-nums text-muted-foreground">
+        {resultsCount === totalCount ? `${totalCount} total` : `${resultsCount} of ${totalCount}`}
       </span>
+      <div className="flex-1" />
       {canCreate && (
         <Button size="sm" className="h-8 gap-1.5" onClick={onAdd}>
           <Plus className="w-3.5 h-3.5" />
           Add credential
         </Button>
       )}
-    </div>
-  );
-}
-
-function SegmentedTabs<T extends string>({
-  value,
-  onChange,
-  options,
-  mono,
-}: {
-  value: T;
-  onChange: (id: T) => void;
-  options: Array<{ id: T; label: string }>;
-  mono?: boolean;
-}) {
-  return (
-    <div className="flex items-center gap-0.5 bg-card rounded-md p-0.5 border border-border">
-      {options.map((o) => (
-        <button
-          key={o.id}
-          type="button"
-          onClick={() => onChange(o.id)}
-          className={cn(
-            'h-[26px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
-            mono && 'font-mono text-[10.5px] uppercase tracking-wider',
-            value === o.id
-              ? 'bg-primary/15 text-primary'
-              : 'text-foreground/80 hover:text-foreground hover:bg-foreground/5',
-          )}
-        >
-          {o.label}
-        </button>
-      ))}
     </div>
   );
 }
@@ -1169,31 +1056,31 @@ function CredentialsTable({
     <div className="@container/table">
       <table className="w-full text-[12px]">
         <thead>
-          <tr className="border-b border-border bg-card/40">
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground pl-4 py-2">
+          <tr className="border-b border-border">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 pr-4">
               Credential
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[140px] @max-[780px]/table:hidden">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[140px] @max-[780px]/table:hidden">
               Provider
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[80px] @max-[900px]/table:hidden">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[80px] @max-[900px]/table:hidden">
               Env
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[110px] @max-[1000px]/table:hidden">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[110px] @max-[1000px]/table:hidden">
               Region
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[120px]">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[120px]">
               Used by
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[150px] @max-[1200px]/table:hidden">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[150px] @max-[1200px]/table:hidden">
               Rotates
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[110px] pr-4 @max-[1100px]/table:hidden">
+            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[110px] @max-[1100px]/table:hidden">
               Last used
             </th>
           </tr>
         </thead>
-        <tbody>
+        <tbody className="divide-y divide-border/60">
           {rows.map((cred) => (
             <CredentialRow
               key={cred.id}
@@ -1221,110 +1108,61 @@ function CredentialRow({
   onOpen: () => void;
 }) {
   const spec = providerSpec(cred.provider);
-  const Icon = spec.icon;
-  const health = deriveHealth(cred.expires_at);
-  const healthBadge = HEALTH_BADGES[health];
   return (
     <tr
-      className={cn(
-        'border-b border-border cursor-pointer group hover:bg-foreground/[0.03]',
-        active && 'bg-foreground/[0.05]',
-      )}
+      className={cn('cursor-pointer group transition-colors hover:bg-card/50', active && 'bg-muted')}
       onClick={onOpen}
     >
-      <td className="pl-4 py-3 align-top">
-        <div className="flex items-start gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-md border border-border bg-foreground/[0.03] flex items-center justify-center shrink-0 mt-0.5">
-            <Icon className={cn('w-[14px] h-[14px]', spec.iconClass)} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[12.5px] font-medium text-foreground truncate group-hover:text-primary transition-colors">
-                {cred.name}
-              </span>
-              {health !== 'unknown' && (
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1 h-[16px] px-1 rounded-[3px] text-[9.5px] font-semibold uppercase tracking-wider',
-                    healthBadge.bg,
-                    healthBadge.text,
-                  )}
-                >
-                  <span className={cn('w-[5px] h-[5px] rounded-full', healthBadge.dot)} />
-                  {healthBadge.label}
-                </span>
-              )}
-              <span className="font-mono text-[9.5px] text-muted-foreground">
-                v{cred.active_version}
-              </span>
-              <span className="hidden @max-[780px]/table:inline-flex items-center gap-1 h-[15px] px-1 rounded-[3px] border border-border bg-foreground/[0.03]">
-                <Icon className={cn('w-[8px] h-[8px]', spec.iconClass)} />
-                <span className="text-[9.5px] font-mono uppercase tracking-wider text-foreground/80">
-                  {spec.short}
-                </span>
-              </span>
-              {cred.environment && (
-                <span
-                  className={cn(
-                    'hidden @max-[900px]/table:inline-flex items-center h-[15px] px-1 rounded-[3px] text-[9.5px] font-mono uppercase tracking-wider',
-                    ENV_BADGE[cred.environment],
-                  )}
-                >
-                  {cred.environment}
-                </span>
-              )}
-            </div>
-            {cred.description && (
-              <div className="text-[11px] text-muted-foreground line-clamp-2 mt-0.5 leading-relaxed max-w-[520px]">
-                {cred.description}
-              </div>
-            )}
-          </div>
-        </div>
-      </td>
-
-      <td className="py-3 align-top @max-[780px]/table:hidden">
-        <span className="inline-flex items-center gap-1.5 h-[22px] px-1.5 rounded-[4px] border border-border bg-foreground/[0.03]">
-          <Icon className={cn('w-3 h-3', spec.iconClass)} />
-          <span className="text-[10.5px] font-mono text-foreground/80">{spec.label}</span>
-        </span>
-      </td>
-
-      <td className="py-3 align-top @max-[900px]/table:hidden">
-        {cred.environment ? (
-          <span
-            className={cn(
-              'inline-flex items-center h-[20px] px-1.5 rounded-[3px] text-[10.5px] font-mono uppercase tracking-wider',
-              ENV_BADGE[cred.environment],
-            )}
-          >
-            {cred.environment}
+      <td className="py-2.5 pr-4 align-top">
+        <div className="flex items-center gap-x-3 gap-y-0.5 flex-wrap">
+          <span className="text-[12.5px] font-medium text-foreground truncate group-hover:text-primary transition-colors">
+            {cred.name}
           </span>
-        ) : (
-          <span className="text-[11px] text-muted-foreground/60">—</span>
+          <span className="font-mono text-[11px] text-muted-foreground">v{cred.active_version}</span>
+          <CredentialHealth expiresAt={cred.expires_at} />
+          <span className="hidden @max-[780px]/table:inline text-[11px] text-muted-foreground">{spec.short}</span>
+          {cred.environment && (
+            <span className="hidden @max-[900px]/table:inline text-[11px] text-muted-foreground">{cred.environment}</span>
+          )}
+        </div>
+        {cred.description && (
+          <div className="text-[11.5px] text-muted-foreground line-clamp-2 mt-0.5 leading-relaxed">
+            {cred.description}
+          </div>
         )}
       </td>
 
-      <td className="py-3 align-top @max-[1000px]/table:hidden">
-        <span className="font-mono text-[11px] text-muted-foreground">{cred.region || '—'}</span>
+      <td className="py-2.5 align-top @max-[780px]/table:hidden">
+        <span className="text-[11.5px] text-foreground/80">{spec.label}</span>
       </td>
 
-      <td className="py-3 align-top">
+      <td className="py-2.5 align-top @max-[900px]/table:hidden">
+        {cred.environment ? (
+          <span className="text-[11.5px] text-foreground/80">{cred.environment}</span>
+        ) : (
+          <span className="text-[11px] text-muted-foreground/60">-</span>
+        )}
+      </td>
+
+      <td className="py-2.5 align-top @max-[1000px]/table:hidden">
+        <span className="font-mono text-[11px] text-muted-foreground">{cred.region || '-'}</span>
+      </td>
+
+      <td className="py-2.5 align-top">
         {usageCount === 0 ? (
           <span className="text-[11px] text-muted-foreground/70">Unused</span>
         ) : (
-          <span className="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-[4px] bg-foreground/[0.03] border border-border text-[10.5px] text-foreground/80">
-            <Plug className="w-3 h-3" />
+          <span className="text-[11.5px] text-foreground/80 tabular-nums">
             {usageCount} config{usageCount > 1 ? 's' : ''}
           </span>
         )}
       </td>
 
-      <td className="py-3 align-top @max-[1200px]/table:hidden">
+      <td className="py-2.5 align-top @max-[1200px]/table:hidden">
         <RotatesCell expiresAt={cred.expires_at} />
       </td>
 
-      <td className="pr-4 py-3 align-top @max-[1100px]/table:hidden">
+      <td className="py-2.5 align-top @max-[1100px]/table:hidden">
         <LastUsedCell value={cred.last_used_at} />
       </td>
     </tr>
@@ -1332,45 +1170,44 @@ function CredentialRow({
 }
 
 function RotatesCell({ expiresAt }: { expiresAt: string | null | undefined }) {
-  if (!expiresAt) return <span className="text-[11px] text-muted-foreground/60">—</span>;
+  if (!expiresAt) return <span className="text-[11px] text-muted-foreground/60">-</span>;
   const days = daysUntil(expiresAt);
   const date = isoToDateInput(expiresAt);
-  if (days === null) return <span className="text-[11px] text-muted-foreground/60">—</span>;
+  if (days === null) return <span className="text-[11px] text-muted-foreground/60">-</span>;
   if (days < 0) {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-red-500">
-        <AlertTriangle className="w-3 h-3" />
-        expired · {Math.abs(days)}d ago
+      <span className="text-[11px] text-destructive">
+        Expired {Math.abs(days)}d ago
       </span>
     );
   }
   if (days <= 7) {
     return (
-      <span className="text-[11px] text-red-500">
-        {days}d · <span className="font-mono text-muted-foreground">{date}</span>
+      <span className="text-[11px] text-destructive">
+        {days}d <span className="ml-1.5 font-mono text-muted-foreground">{date}</span>
       </span>
     );
   }
   if (days <= 30) {
     return (
-      <span className="text-[11px] text-amber-600 dark:text-amber-400">
-        {days}d · <span className="font-mono text-muted-foreground">{date}</span>
+      <span className="text-[11px] text-warning">
+        {days}d <span className="ml-1.5 font-mono text-muted-foreground">{date}</span>
       </span>
     );
   }
   return (
     <span className="text-[11px] text-muted-foreground">
-      in {days}d · <span className="font-mono text-muted-foreground/80">{date}</span>
+      in {days}d <span className="ml-1.5 font-mono text-muted-foreground/80">{date}</span>
     </span>
   );
 }
 
 function LastUsedCell({ value }: { value: string | null | undefined }) {
-  if (!value) return <span className="text-[11px] text-muted-foreground/60">—</span>;
+  if (!value) return <span className="text-[11px] text-muted-foreground/60">-</span>;
   return (
     <div className="flex flex-col">
       <span className="text-[11px] text-foreground/80">{formatRelative(value)}</span>
-      <span className="font-mono text-[10px] text-muted-foreground">{formatUtc(value)}</span>
+      <span className="font-mono text-[11px] text-muted-foreground">{formatUtc(value)}</span>
     </div>
   );
 }
@@ -1379,63 +1216,53 @@ function LastUsedCell({ value }: { value: string | null | undefined }) {
 
 function EmptyState({ canCreate, providers, onPick }: { canCreate: boolean; providers: readonly Provider[]; onPick: (p: Provider) => void }) {
   return (
-    <div className="flex items-center justify-center py-8 px-4">
-      <div className="w-full max-w-[680px] text-center">
-        <KeyRound className="w-5 h-5 mx-auto mb-2 text-muted-foreground" strokeWidth={1.5} />
-        <div className="text-[13px] font-semibold text-foreground">No credentials yet</div>
-        <div className="text-[11.5px] text-muted-foreground mt-1 max-w-[460px] mx-auto leading-relaxed">
-          {canCreate
-            ? 'Add one here or while setting up a source. Secrets are encrypted at rest and never returned in plain text.'
-            : 'Credentials are entered while setting up a pull feed. Secrets are encrypted at rest and never returned in plain text.'}
-        </div>
-
-        {canCreate && (
-          <div className="mt-5 grid grid-cols-2 gap-2.5">
-            {PROVIDERS.filter((p) => providers.includes(p.value)).map((p) => {
-              const Icon = p.icon;
-              return (
-                <button
-                  key={p.value}
-                  type="button"
-                  onClick={() => onPick(p.value)}
-                  className="group text-left p-3 rounded-md border border-border bg-card hover:border-primary/40 hover:bg-foreground/[0.03] transition-colors"
-                >
-                  <div className="flex items-center gap-2">
-                    <div className="w-7 h-7 rounded-md border border-border bg-foreground/[0.03] flex items-center justify-center">
-                      <Icon className={cn('w-[14px] h-[14px]', p.iconClass)} />
-                    </div>
-                    <div className="text-[12.5px] font-medium text-foreground group-hover:text-primary transition-colors">
-                      {p.label}
-                    </div>
-                  </div>
-                  <div className="text-[10.5px] text-muted-foreground mt-2 leading-relaxed">
-                    {p.description}
-                  </div>
-                  <div className="mt-2.5 text-[10px] font-mono text-muted-foreground/80 flex items-center gap-1 group-hover:text-primary transition-colors">
-                    <Plus className="w-[10px] h-[10px]" />
-                    Add credential
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        )}
+    <div className="py-4">
+      <div className="text-[12.5px] font-semibold text-foreground">No credentials yet</div>
+      <div className="text-[12px] text-muted-foreground mt-0.5 leading-[1.45]">
+        {canCreate
+          ? 'Add one here or while setting up a source. Secrets are encrypted at rest and never returned in plain text.'
+          : 'Credentials are entered while setting up a pull feed. Secrets are encrypted at rest and never returned in plain text.'}
       </div>
+
+      {canCreate && (
+        <div className="mt-4 divide-y divide-border/60 border-y border-border">
+          {PROVIDERS.filter((p) => providers.includes(p.value)).map((p) => {
+            const Icon = p.icon;
+            return (
+              <button
+                key={p.value}
+                type="button"
+                onClick={() => onPick(p.value)}
+                className="group flex w-full items-center gap-3 py-2.5 text-left transition-colors hover:bg-card/50"
+              >
+                <Icon className="w-4 h-4 shrink-0 text-muted-foreground" />
+                <span className="min-w-0">
+                  <span className="block text-[12.5px] font-medium text-foreground">{p.label}</span>
+                  <span className="block text-[11.5px] text-muted-foreground">{p.description}</span>
+                </span>
+                <span className="ml-2 inline-flex shrink-0 items-center gap-1 text-[11.5px] text-primary group-hover:underline">
+                  <Plus className="w-3 h-3" />
+                  Add credential
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
 function NoResults({ query, onReset }: { query: string; onReset: () => void }) {
   return (
-    <div className="flex flex-col items-center justify-center py-16 px-4 text-center">
-      <Search className="w-8 h-8 text-muted-foreground/50 mb-3" />
+    <div className="py-8">
       <div className="text-[12.5px] font-medium text-foreground">
         {query ? `No credentials match "${query}"` : 'No credentials match the filter'}
       </div>
       <button
         type="button"
         onClick={onReset}
-        className="text-[11px] text-primary hover:underline mt-2"
+        className="text-[12px] text-primary hover:underline mt-1.5"
       >
         Clear filters
       </button>
@@ -1474,9 +1301,6 @@ function Inspector({
 }) {
   const [tab, setTab] = useState<InspectorTab>('overview');
   const spec = providerSpec(cred.provider);
-  const Icon = spec.icon;
-  const health = deriveHealth(cred.expires_at);
-  const healthBadge = HEALTH_BADGES[health];
 
   useEffect(() => {
     setTab('overview');
@@ -1484,54 +1308,32 @@ function Inspector({
 
   return (
     <>
-      <div className="px-5 pt-4 pb-3 shrink-0 border-b border-border bg-card/40">
-        <div className="flex items-start gap-2.5 pr-8">
-          <div className="w-9 h-9 rounded-md border border-border bg-card flex items-center justify-center shrink-0">
-            <Icon className={cn('w-4 h-4', spec.iconClass)} />
-          </div>
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
-              {health !== 'unknown' && (
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1 h-[16px] px-1 rounded-[3px] text-[9.5px] font-semibold uppercase tracking-wider',
-                    healthBadge.bg,
-                    healthBadge.text,
-                  )}
-                >
-                  <span className={cn('w-[5px] h-[5px] rounded-full', healthBadge.dot)} />
-                  {healthBadge.label}
-                </span>
-              )}
-              <span className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-                {spec.label} · v{cred.active_version}
-              </span>
-              {cred.environment && (
-                <span
-                  className={cn(
-                    'inline-flex items-center h-[15px] px-1 rounded-[3px] text-[9.5px] font-mono uppercase tracking-wider',
-                    ENV_BADGE[cred.environment],
-                  )}
-                >
-                  {cred.environment}
-                </span>
-              )}
-            </div>
-            <div className="text-[14px] font-semibold text-foreground leading-tight truncate">
-              {cred.name}
-            </div>
-            <div className="text-[10.5px] font-mono text-muted-foreground mt-0.5 truncate">
-              {cred.id}
-            </div>
-          </div>
+      <div className="px-6 pt-5 shrink-0 border-b border-border">
+        <div className="flex items-center gap-2">
+          <SheetTitle className="min-w-0 flex-1 truncate text-[16px] font-semibold leading-7 tracking-[-0.015em] text-foreground">
+            {cred.name}
+          </SheetTitle>
+          <SheetClose
+            aria-label="Close"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <X className="h-4 w-4" strokeWidth={1.5} />
+          </SheetClose>
+        </div>
+        <div className="mt-1 flex items-center gap-x-3 gap-y-0.5 flex-wrap text-[11px] text-muted-foreground">
+          <span>{spec.label}</span>
+          <span className="font-mono">v{cred.active_version}</span>
+          {cred.environment && <span>{cred.environment}</span>}
+          <CredentialHealth expiresAt={cred.expires_at} />
+          <span className="font-mono truncate">{cred.id}</span>
         </div>
 
-        <div className="flex items-center gap-0.5 mt-3 -mb-3.5">
+        <div className="flex items-center gap-4 mt-3 -mb-px">
           {(
             [
               { id: 'overview', label: 'Overview' },
               { id: 'versions', label: 'Versions' },
-              { id: 'usage', label: `Used by · ${usage.length}` },
+              { id: 'usage', label: `Used by ${usage.length}` },
               { id: 'danger', label: 'Danger' },
             ] as Array<{ id: InspectorTab; label: string }>
           ).map((t) => (
@@ -1540,7 +1342,7 @@ function Inspector({
               type="button"
               onClick={() => setTab(t.id)}
               className={cn(
-                'px-2.5 h-[28px] text-[11.5px] border-b-[1.5px] transition-colors font-medium',
+                'h-8 text-[12px] border-b-2 transition-colors font-medium',
                 tab === t.id
                   ? 'border-primary text-foreground'
                   : 'border-transparent text-muted-foreground hover:text-foreground/80',
@@ -1578,12 +1380,12 @@ function Inspector({
       </div>
 
       {canRotate && (
-        <div className="px-4 py-2.5 border-t border-border shrink-0 flex items-center gap-2 bg-card/40">
-          <span className="text-[10.5px] text-muted-foreground flex-1 truncate">
+        <div className="px-6 py-3 border-t border-border shrink-0 flex items-center gap-2">
+          <span className="text-[11px] text-muted-foreground flex-1 truncate">
             {cred.expires_at ? `Rotates ${isoToDateInput(cred.expires_at)}` : 'No rotation deadline set'}
-            {cred.last_used_at ? ` · last used ${formatRelative(cred.last_used_at)}` : ''}
+            {cred.last_used_at ? `, last used ${formatRelative(cred.last_used_at)}` : ''}
           </span>
-          <Button size="sm" variant="outline" className="h-7 text-[11px] gap-1.5" onClick={onRotate}>
+          <Button size="sm" variant="outline" className="h-8 text-[12px] gap-1.5" onClick={onRotate}>
             <RotateCcw className="w-3 h-3" />
             Rotate
           </Button>
@@ -1663,21 +1465,21 @@ function OverviewTab({
   };
 
   return (
-    <div className="p-4 space-y-4">
+    <div className="px-6 py-4 space-y-5">
       <div>
-        <SectionLabel>Metadata</SectionLabel>
-        <div className="grid grid-cols-2 gap-px rounded-md overflow-hidden border border-border bg-border">
+        <SectionLabel as="div" className="mb-1.5">Metadata</SectionLabel>
+        <div className="grid grid-cols-2 gap-x-6 gap-y-3">
           <MetaCell label="Provider" value={spec.label} />
           <MetaCell label="Active version" value={`v${cred.active_version}`} mono />
-          <MetaCell label="Region" value={cred.region || '—'} mono />
-          <MetaCell label="Environment" value={cred.environment || '—'} mono />
+          <MetaCell label="Region" value={cred.region || '-'} mono />
+          <MetaCell label="Environment" value={cred.environment || '-'} mono />
           <MetaCell
             label="Last used"
-            value={cred.last_used_at ? formatRelative(cred.last_used_at) : '—'}
+            value={cred.last_used_at ? formatRelative(cred.last_used_at) : '-'}
           />
           <MetaCell
             label="Expires"
-            value={cred.expires_at ? isoToDateInput(cred.expires_at) : '—'}
+            value={cred.expires_at ? isoToDateInput(cred.expires_at) : '-'}
             mono
             tone={
               deriveHealth(cred.expires_at) === 'expired'
@@ -1693,7 +1495,7 @@ function OverviewTab({
       </div>
 
       <div>
-        <SectionLabel>Details</SectionLabel>
+        <SectionLabel as="div" className="mb-1.5">Details</SectionLabel>
         <div className="space-y-2.5">
           <FieldRow label="Name" required>
             <Input
@@ -1715,17 +1517,7 @@ function OverviewTab({
           </FieldRow>
           <div className="grid grid-cols-2 gap-2.5">
             <FieldRow label="Environment">
-              <select
-                value={environment}
-                onChange={(e) => setEnvironment(e.target.value as CredentialEnvironment | '')}
-                disabled={!canEdit || updating}
-                className="h-8 w-full rounded-md border border-border bg-card px-2.5 text-[12px] text-foreground outline-none focus:border-primary/60 font-mono uppercase"
-              >
-                <option value="">—</option>
-                <option value="prod">prod</option>
-                <option value="staging">staging</option>
-                <option value="dev">dev</option>
-              </select>
+              <EnvironmentSelect value={environment} onChange={setEnvironment} disabled={!canEdit || updating} />
             </FieldRow>
             <FieldRow label="Expires at">
               <DatePicker
@@ -1762,7 +1554,7 @@ function OverviewTab({
                 readOnly
                 className="h-8 text-[12px] bg-card font-mono text-muted-foreground"
               />
-              <p className="text-[10.5px] text-muted-foreground leading-snug">
+              <p className="text-[11.5px] text-muted-foreground leading-snug">
                 The account owner&apos;s role trust policy must require this as{' '}
                 <span className="font-mono">sts:ExternalId</span>.
               </p>
@@ -1774,7 +1566,7 @@ function OverviewTab({
             <Button
               variant="ghost"
               size="sm"
-              className="h-7 text-[11px]"
+              className="h-8 text-[12px]"
               onClick={reset}
               disabled={updating}
             >
@@ -1783,7 +1575,7 @@ function OverviewTab({
             <div className="flex-1" />
             <Button
               size="sm"
-              className="h-7 text-[11px]"
+              className="h-8 text-[12px]"
               onClick={save}
               disabled={!valid || updating}
             >
@@ -1800,13 +1592,19 @@ function OverviewTab({
           data-testid="credential-secret-masked"
         >
           <Lock className="w-3 h-3 shrink-0" />
-          <span aria-label="Secret hidden">{cred.external_id ? 'role assumption · no stored key' : '••••••••••••••••'}</span>
+          <span aria-label="Secret hidden">
+            {cred.external_id
+              ? 'role assumption, no stored key'
+              : cred.provider === 'aws_s3'
+                ? '•••••••••••••••• (role ARN or access key)'
+                : '••••••••••••••••'}
+          </span>
           <span className="flex-1" />
           <span className="text-[10.5px]">v{cred.active_version}</span>
         </div>
       </FieldRow>
 
-      <div className="rounded-md border border-border bg-foreground/[0.02] px-3 py-2.5 text-[11px] text-muted-foreground leading-relaxed flex items-start gap-2">
+      <div className="text-[11.5px] text-muted-foreground leading-relaxed flex items-start gap-2">
         <Lock className="w-3 h-3 mt-0.5 shrink-0" />
         <span>
           Encrypted with AES-256-GCM, never returned by the API. Use{' '}
@@ -1821,10 +1619,10 @@ function OverviewTab({
 
 function SqsRotationDeliveryNotice() {
   return (
-    <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
+    <Notice tone="warning">
       For SQS sources, rotate or rollback can delay in-flight messages until the visibility timeout
       (300 seconds by default). Delivery stays at-least-once: messages are delayed, not lost.
-    </div>
+    </Notice>
   );
 }
 
@@ -1855,7 +1653,7 @@ function VersionsTab({
   }
   if (error) {
     return (
-      <div className="p-4 text-[12px] text-red-500">
+      <div className="px-6 py-4 text-[12px] text-destructive">
         Failed to load versions: {String(error)}
       </div>
     );
@@ -1863,24 +1661,23 @@ function VersionsTab({
   const versions = data?.versions ?? [];
   if (versions.length === 0) {
     return (
-      <div className="space-y-3 p-4">
+      <div className="space-y-3 px-6 py-4">
         <SqsRotationDeliveryNotice />
-        <div className="text-center text-[12px] text-muted-foreground">No version history yet.</div>
+        <div className="text-[12px] text-muted-foreground">No version history yet.</div>
       </div>
     );
   }
   return (
-    <div className="p-4 space-y-3">
+    <div className="px-6 py-4 space-y-3">
       <SqsRotationDeliveryNotice />
       <div>
-        <SectionLabel>Version history</SectionLabel>
+        <SectionLabel as="div" className="mb-1.5">Version history</SectionLabel>
         <div className="text-[11px] text-muted-foreground leading-relaxed">
           Rolling back swaps source configs to that version&apos;s secret at the next deploy.
         </div>
       </div>
 
-      <div className="relative pl-4 space-y-3">
-        <span className="absolute left-[5px] top-1.5 bottom-1.5 w-px bg-border" />
+      <div className="divide-y divide-border/60">
         {versions.map((v) => (
           <VersionRow
             key={v.id}
@@ -1911,30 +1708,19 @@ function VersionRow({
 }) {
   const isActive = version.is_active || version.version_number === activeVersion;
   return (
-    <div className="relative">
-      <span
-        className={cn(
-          'absolute -left-4 top-1.5 w-[11px] h-[11px] rounded-full border-2',
-          isActive ? 'bg-primary border-primary' : 'bg-card border-border',
-        )}
-      />
-      <div className="flex items-center gap-2 mb-0.5 flex-wrap">
+    <div className="py-2.5">
+      <div className="flex items-center gap-3 mb-0.5 flex-wrap">
         <span className="font-mono text-[12.5px] text-foreground">v{version.version_number}</span>
         {isActive && (
-          <span className="inline-flex items-center gap-1 h-[16px] px-1.5 rounded-[3px] bg-primary/15 text-primary text-[9.5px] font-semibold uppercase tracking-wider">
-            <CheckCircle2 className="w-[9px] h-[9px]" />
-            Active
-          </span>
+          <StatusText tone="success">Active</StatusText>
         )}
         {version.reverted_from_version != null && (
-          <span className="inline-flex items-center gap-1 h-[16px] px-1.5 rounded-[3px] bg-foreground/[0.06] text-foreground/80 text-[9.5px] font-semibold uppercase tracking-wider">
-            <Undo2 className="w-[9px] h-[9px]" />
-            from v{version.reverted_from_version}
-          </span>
+          <span className="text-[11px] text-muted-foreground">from v{version.reverted_from_version}</span>
         )}
       </div>
-      <div className="text-[10.5px] font-mono text-muted-foreground">
-        {formatUtc(version.created_at)} · {formatRelative(version.created_at)}
+      <div className="flex gap-3 text-[11px] text-muted-foreground">
+        <span className="font-mono">{formatUtc(version.created_at)}</span>
+        <span>{formatRelative(version.created_at)}</span>
       </div>
       {version.note && (
         <div className="text-[11.5px] text-foreground/80 mt-1">{version.note}</div>
@@ -1944,7 +1730,7 @@ function VersionRow({
           type="button"
           onClick={onRollback}
           disabled={rollingBack}
-          className="text-[10.5px] text-muted-foreground hover:text-primary transition-colors mt-1 inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="text-[11.5px] text-muted-foreground hover:text-primary transition-colors mt-1 inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {rollingBack ? (
             <LoadingIcon className="w-3 h-3" />
@@ -1961,12 +1747,11 @@ function VersionRow({
 function UsageTab({ usage }: { usage: CredentialUsage[] }) {
   if (usage.length === 0) {
     return (
-      <div className="p-4 text-center">
-        <Plug className="w-6 h-6 text-muted-foreground/60 mx-auto mb-2" />
+      <div className="px-6 py-4">
         <div className="text-[12px] text-foreground/80">
           No source or <Term id="pull-feed">pull feed</Term> references this credential yet.
         </div>
-        <div className="text-[10.5px] text-muted-foreground mt-1">
+        <div className="text-[11.5px] text-muted-foreground mt-1">
           Safe to delete, or attach it from{' '}
           <Link to={CLOUD_PULL_PATH} className="text-primary hover:underline">
             <Term nested id="cloud-pull">Cloud pull</Term>
@@ -1977,37 +1762,32 @@ function UsageTab({ usage }: { usage: CredentialUsage[] }) {
     );
   }
   return (
-    <div className="p-4 space-y-3">
+    <div className="px-6 py-4 space-y-3">
       <div>
-        <SectionLabel>Bound to this credential</SectionLabel>
+        <SectionLabel as="div" className="mb-1.5">Bound to this credential</SectionLabel>
         <div className="text-[11px] text-muted-foreground leading-relaxed">
           Delete is refused while {usage.length} binding{usage.length > 1 ? 's' : ''} reference it.
         </div>
       </div>
-      <div className="rounded-md border border-border divide-y divide-border bg-card">
+      <div className="divide-y divide-border/60 border-y border-border">
         {usage.map((item) => (
           <Link
             key={item.id}
             to={item.href}
-            className="flex items-center gap-3 px-3 py-2 hover:bg-foreground/[0.03] transition-colors group"
+            className="flex items-center gap-3 py-2 hover:bg-muted/50 transition-colors group"
           >
-            <Plug className="w-3 h-3 text-muted-foreground shrink-0" />
             <div className="flex-1 min-w-0">
               <div className="text-[12px] text-foreground group-hover:text-primary transition-colors truncate">
                 {item.name}
               </div>
-              <div className="text-[10.5px] font-mono text-muted-foreground mt-0.5 truncate">
-                {item.kind} · {item.id}
+              <div className="flex gap-3 text-[11px] text-muted-foreground mt-0.5">
+                <span className="shrink-0">{item.kind}</span>
+                <span className="font-mono truncate">{item.id}</span>
               </div>
             </div>
-            <span
-              className={cn(
-                'inline-flex items-center h-[18px] px-1.5 rounded-[3px] text-[9.5px] font-semibold uppercase tracking-wider',
-                item.active ? 'bg-emerald-500/15 text-emerald-500' : 'bg-foreground/[0.05] text-foreground/70',
-              )}
-            >
+            <StatusText tone={item.active ? 'success' : 'neutral'}>
               {item.active ? item.activeLabel : item.idleLabel}
-            </span>
+            </StatusText>
           </Link>
         ))}
       </div>
@@ -2033,22 +1813,47 @@ function DangerTab({
   const usedCount = usage.length;
 
   return (
-    <div className="p-4 space-y-4">
-      <div className="rounded-md border border-red-500/30 bg-red-500/[0.04] px-3 py-3">
-        <div className="text-[12.5px] font-medium text-red-500 mb-1">Delete credential</div>
+    <div className="px-6 py-4 space-y-5">
+      <div>
+        <div className="text-[12.5px] font-medium text-destructive mb-1">Delete credential</div>
         <div className="text-[11px] text-muted-foreground leading-relaxed mb-2.5">
           Permanently remove this credential. This cannot be undone.
           {usedCount > 0 && (
             <>
               {' '}
-              <strong className="text-red-500">
-                {usedCount} binding{usedCount > 1 ? 's' : ''} still reference it; the API refuses the delete until they are detached.
+              <strong className="text-destructive">
+                {usedCount} dependent source{usedCount > 1 ? 's' : ''} still use it; the API refuses the delete until they are detached.
               </strong>
             </>
           )}
         </div>
-        <div className="text-[10.5px] text-muted-foreground mb-1 font-mono">
-          Type <span className="text-foreground">{cred.name}</span> to confirm
+        {usedCount > 0 && (
+          <div
+            data-testid="credential-delete-dependents"
+            className="mb-3 rounded-md border border-warning/30 bg-warning/5 px-3 py-2 space-y-1.5"
+          >
+            <div className="text-[11px] font-medium text-foreground">
+              Sources that depend on this credential
+            </div>
+            <ul className="space-y-1">
+              {usage.map((item) => (
+                <li key={item.id} className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <Link
+                    to={item.href}
+                    className="truncate text-foreground hover:text-primary hover:underline"
+                  >
+                    {item.name}
+                  </Link>
+                  <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                    {item.kind}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div className="text-[11.5px] text-muted-foreground mb-1">
+          Type <span className="font-mono text-foreground">{cred.name}</span> to confirm
         </div>
         <Input
           value={confirm}
@@ -2060,9 +1865,9 @@ function DangerTab({
         <Button
           size="sm"
           className={cn(
-            'h-8 text-[11.5px] w-full',
+            'h-8 text-[12px]',
             matches
-              ? 'bg-red-600 hover:bg-red-700 text-white'
+              ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90'
               : 'bg-foreground/5 text-muted-foreground cursor-not-allowed hover:bg-foreground/5',
           )}
           disabled={!canDelete || !matches || deleting}
@@ -2102,19 +1907,11 @@ function AddCredentialForm({
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [showAwsSecret, setShowAwsSecret] = useState(false);
-  // NAN-2186: static keys vs. cross-account role assumption. Kept as an
-  // explicit choice rather than "fill in whichever fields you like" because the
-  // two postures have different security stories and mixing them silently is
-  // how you end up storing a long-lived key nobody meant to create.
-  const [awsAuthMode, setAwsAuthMode] = useState<AwsAuthMode>('keys');
+  // NAN-2186 / NAN-6188: cross-account IAM role is the preferred default posture.
+  const [awsAuthMode, setAwsAuthMode] = useState<AwsAuthMode>('role');
   const [assumeRoleArn, setAssumeRoleArn] = useState('');
-  // Generated, not typed: an ExternalId the operator can choose is an
-  // ExternalId an attacker can guess, which defeats the confused-deputy
-  // protection it exists to provide.
-  // Read-only by design: to change it, rotate the credential — the rotate
-  // form mints a fresh one, which is the operation you actually want if an
-  // ExternalId is ever exposed.
-  const [externalId] = useState(newExternalId);
+  // Optional and editable for self-hosted operators; pre-filled only on hosted/MSSP.
+  const [externalId, setExternalId] = useState<string>(defaultAwsExternalId);
 
   // GCP Pub/Sub
   const [credentialsJson, setCredentialsJson] = useState('');
@@ -2210,23 +2007,9 @@ function AddCredentialForm({
 
   return (
     <>
-      <div className="border-b border-border px-5 py-4 bg-card/40 flex items-start gap-2.5 pr-12 shrink-0">
-        <div className="w-7 h-7 rounded-md border border-border bg-card flex items-center justify-center shrink-0">
-          <KeyRound className="w-[14px] h-[14px] text-muted-foreground" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="text-[14px] font-semibold text-foreground leading-tight">
-            Add credential
-          </div>
-          <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mt-0.5">
-            Encrypted with AES-256-GCM before storage
-          </div>
-        </div>
-      </div>
-
-      <div className="flex-1 min-h-0 overflow-auto px-5 py-4 space-y-4">
+      <div className="flex-1 min-h-0 overflow-auto px-6 py-4 space-y-4">
         <div>
-          <Label className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+          <Label className="text-[11px] text-muted-foreground">
             Provider
           </Label>
           <div className="mt-1.5 grid grid-cols-2 gap-1.5">
@@ -2245,15 +2028,13 @@ function AddCredentialForm({
                       : 'border-border bg-card hover:border-border/80 text-foreground/80',
                   )}
                 >
-                  <div className="w-6 h-6 rounded border border-border bg-foreground/[0.03] flex items-center justify-center shrink-0">
-                    <Icon className={cn('w-[11px] h-[11px]', p.iconClass)} />
-                  </div>
+                  <Icon className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
                   <span className="text-[12px] font-medium">{p.label}</span>
                 </button>
               );
             })}
           </div>
-          <div className="text-[10.5px] text-muted-foreground mt-1.5">{spec.description}</div>
+          <div className="text-[11.5px] text-muted-foreground mt-1.5">{spec.description}</div>
         </div>
 
         <FieldRow label="Name" required>
@@ -2278,16 +2059,7 @@ function AddCredentialForm({
 
         <div className="grid grid-cols-2 gap-2.5">
           <FieldRow label="Environment">
-            <select
-              value={environment}
-              onChange={(e) => setEnvironment(e.target.value as CredentialEnvironment | '')}
-              className="h-8 w-full rounded-md border border-border bg-card px-2.5 text-[12px] text-foreground outline-none focus:border-primary/60 font-mono uppercase"
-            >
-              <option value="">—</option>
-              <option value="prod">prod</option>
-              <option value="staging">staging</option>
-              <option value="dev">dev</option>
-            </select>
+            <EnvironmentSelect value={environment} onChange={setEnvironment} />
           </FieldRow>
           <FieldRow label="Expires at">
             <DatePicker
@@ -2300,8 +2072,8 @@ function AddCredentialForm({
           </FieldRow>
         </div>
 
-        <div className="rounded-md border border-border bg-card px-3 py-3">
-          <div className="flex items-center gap-1.5 text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-2.5">
+        <div className="border-t border-border pt-4">
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground mb-2.5">
             <Lock className="w-3 h-3" />
             {spec.label} credentials
           </div>
@@ -2319,15 +2091,15 @@ function AddCredentialForm({
               <FieldRow label="Authentication">
                 <div className="flex gap-1.5">
                   <AwsAuthModeButton
-                    mode="keys"
-                    label="Access key"
-                    active={awsAuthMode === 'keys'}
-                    onSelect={setAwsAuthMode}
-                  />
-                  <AwsAuthModeButton
                     mode="role"
                     label="Assume role"
                     active={awsAuthMode === 'role'}
+                    onSelect={setAwsAuthMode}
+                  />
+                  <AwsAuthModeButton
+                    mode="keys"
+                    label="Access key"
+                    active={awsAuthMode === 'keys'}
                     onSelect={setAwsAuthMode}
                   />
                 </div>
@@ -2342,22 +2114,19 @@ function AddCredentialForm({
                       className="h-8 text-[12px] bg-card font-mono"
                     />
                   </FieldRow>
-                  <FieldRow label="External ID">
-                    <div className="space-y-1">
-                      <Input
-                        value={externalId}
-                        readOnly
-                        className="h-8 text-[12px] bg-card font-mono text-muted-foreground"
-                      />
-                      <p className="text-[10.5px] text-muted-foreground leading-snug">
-                        Give this to the account owner; their role trust policy must require it as{' '}
-                        <span className="font-mono">sts:ExternalId</span>. Generated per credential, so it
-                        cannot be guessed.
-                      </p>
-                    </div>
+                  <FieldRow
+                    label={isHostedOrMsspDeployment() ? 'External ID' : 'External ID (optional)'}
+                    required={isHostedOrMsspDeployment()}
+                  >
+                    <AwsExternalIdField
+                      id="create-aws-external-id"
+                      value={externalId}
+                      onChange={setExternalId}
+                      showLabel={false}
+                    />
                   </FieldRow>
-                  <p className="text-[10.5px] text-muted-foreground leading-snug">
-                    No key is stored: this deployment's own identity (instance profile or IRSA) assumes the
+                  <p className="text-[11.5px] text-muted-foreground leading-snug">
+                    No key is stored: this deployment&apos;s own identity (instance profile or IRSA) assumes the
                     role. Revoke by deleting the role.
                   </p>
                 </>
@@ -2423,24 +2192,18 @@ function AddCredentialForm({
                 </div>
               </FieldRow>
               {kafkaPreset && (
-                <div className="rounded-md border border-border bg-foreground/[0.02] px-2.5 py-1.5 text-[11px] text-muted-foreground leading-relaxed">
+                <div className="text-[11.5px] text-muted-foreground leading-relaxed">
                   {KAFKA_PRESET_BY_ID[kafkaPreset].hint}
                 </div>
               )}
               <FieldRow label="SASL mechanism">
-                <select
+                <SaslMechanismSelect
                   value={saslMechanism}
-                  onChange={(e) => {
-                    setSaslMechanism(e.target.value);
+                  onChange={(next) => {
+                    setSaslMechanism(next);
                     setKafkaPreset(null);
                   }}
-                  className="h-8 w-full rounded-md border border-border bg-card px-2.5 text-[12px] text-foreground outline-none focus:border-primary/60 font-mono"
-                >
-                  <option value="_none">None (unauthenticated)</option>
-                  <option value="PLAIN">PLAIN</option>
-                  <option value="SCRAM-SHA-256">SCRAM-SHA-256</option>
-                  <option value="SCRAM-SHA-512">SCRAM-SHA-512</option>
-                </select>
+                />
               </FieldRow>
               {saslMechanism && saslMechanism !== '_none' && (
                 <>
@@ -2495,23 +2258,19 @@ function AddCredentialForm({
           )}
         </div>
 
-        <div className="rounded-md border border-amber-500/20 bg-amber-500/5 px-3 py-2.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed flex items-start gap-2">
-          <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
-          <span>
+        <Notice tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}>
             You can&apos;t view this secret again after you save it. To replace it later, open the
             credential and choose Rotate.
-          </span>
-        </div>
+          </Notice>
       </div>
 
-      <div className="border-t border-border px-5 py-3 flex items-center gap-2 bg-card/40 shrink-0">
-        <Button variant="ghost" size="sm" className="h-8 text-[11.5px]" onClick={onCancel}>
+      <div className="border-t border-border px-6 py-3 flex items-center justify-end gap-2 shrink-0">
+        <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={onCancel}>
           Cancel
         </Button>
-        <div className="flex-1" />
         <Button
           size="sm"
-          className="h-8 text-[11.5px] gap-1.5"
+          className="h-8 text-[12px] gap-1.5"
           disabled={!isValid || submitting}
           onClick={() => onSubmit(buildPayload())}
         >
@@ -2542,14 +2301,16 @@ export function RotateCredentialForm({
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [showAwsSecret, setShowAwsSecret] = useState(false);
-  // NAN-2186: a rotation may also switch posture — a tenant that started on
-  // static keys and moved to a cross-account role rotates INTO role mode.
-  const [awsAuthMode, setAwsAuthMode] = useState<AwsAuthMode>('keys');
+  // NAN-2186 / NAN-6188: initialize from the existing credential's posture
+  // (credentials with an External ID open on role assumption; others default to keys
+  // while keeping the Assume role toggle available for self-hosted blank-External-ID roles).
+  const [awsAuthMode, setAwsAuthMode] = useState<AwsAuthMode>(() =>
+    cred.external_id ? 'role' : 'keys',
+  );
   const [assumeRoleArn, setAssumeRoleArn] = useState('');
-  // Read-only by design: to change it, rotate the credential — the rotate
-  // form mints a fresh one, which is the operation you actually want if an
-  // ExternalId is ever exposed.
-  const [externalId] = useState(newExternalId);
+  const [externalId, setExternalId] = useState<string>(() =>
+    cred.external_id ?? defaultAwsExternalId(),
+  );
   const [credentialsJson, setCredentialsJson] = useState('');
   const [saslMechanism, setSaslMechanism] = useState<string>('_none');
   const [saslUsername, setSaslUsername] = useState('');
@@ -2640,23 +2401,9 @@ export function RotateCredentialForm({
 
   return (
     <>
-      <div className="border-b border-border px-5 py-4 bg-card/40 flex items-start gap-2.5 pr-12 shrink-0">
-        <div className="w-7 h-7 rounded-md border border-border bg-card flex items-center justify-center shrink-0">
-          <RotateCcw className="w-[14px] h-[14px] text-muted-foreground" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="text-[14px] font-semibold text-foreground leading-tight truncate">
-            Rotate: {cred.name}
-          </div>
-          <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mt-0.5">
-            Currently active: v{cred.active_version} → next: v{cred.active_version + 1}
-          </div>
-        </div>
-      </div>
-
-      <div className="flex-1 min-h-0 overflow-auto px-5 py-4 space-y-4">
+      <div className="flex-1 min-h-0 overflow-auto px-6 py-4 space-y-4">
         <SqsRotationDeliveryNotice />
-        <div className="rounded-md border border-border bg-foreground/[0.02] px-3 py-2.5 text-[11px] text-muted-foreground leading-relaxed flex items-start gap-2">
+        <div className="text-[11.5px] text-muted-foreground leading-relaxed flex items-start gap-2">
           <History className="w-3 h-3 mt-0.5 shrink-0" />
           <span>
             The previous version is kept for rollback. Deployed source configs get the new secret now
@@ -2664,9 +2411,9 @@ export function RotateCredentialForm({
           </span>
         </div>
 
-        <div className="rounded-md border border-border bg-card px-3 py-3">
-          <div className="flex items-center gap-1.5 text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-2.5">
-            <Icon className={cn('w-3 h-3', spec.iconClass)} />
+        <div className="border-t border-border pt-4">
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground mb-2.5">
+            <Icon className="w-3.5 h-3.5 text-muted-foreground" />
             New {spec.label} secrets
           </div>
 
@@ -2683,15 +2430,15 @@ export function RotateCredentialForm({
               <FieldRow label="Authentication">
                 <div className="flex gap-1.5">
                   <AwsAuthModeButton
-                    mode="keys"
-                    label="Access key"
-                    active={awsAuthMode === 'keys'}
-                    onSelect={setAwsAuthMode}
-                  />
-                  <AwsAuthModeButton
                     mode="role"
                     label="Assume role"
                     active={awsAuthMode === 'role'}
+                    onSelect={setAwsAuthMode}
+                  />
+                  <AwsAuthModeButton
+                    mode="keys"
+                    label="Access key"
+                    active={awsAuthMode === 'keys'}
                     onSelect={setAwsAuthMode}
                   />
                 </div>
@@ -2707,22 +2454,19 @@ export function RotateCredentialForm({
                       className="h-8 text-[12px] bg-card font-mono"
                     />
                   </FieldRow>
-                  <FieldRow label="External ID">
-                    <div className="space-y-1">
-                      <Input
-                        value={externalId}
-                        readOnly
-                        className="h-8 text-[12px] bg-card font-mono text-muted-foreground"
-                      />
-                      <p className="text-[10.5px] text-muted-foreground leading-snug">
-                        Give this to the account owner; their role trust policy must require it as{' '}
-                        <span className="font-mono">sts:ExternalId</span>. Generated per credential, so it
-                        cannot be guessed.
-                      </p>
-                    </div>
+                  <FieldRow
+                    label={isHostedOrMsspDeployment() ? 'External ID' : 'External ID (optional)'}
+                    required={isHostedOrMsspDeployment()}
+                  >
+                    <AwsExternalIdField
+                      id="rotate-aws-external-id"
+                      value={externalId}
+                      onChange={setExternalId}
+                      showLabel={false}
+                    />
                   </FieldRow>
-                  <p className="text-[10.5px] text-muted-foreground leading-snug">
-                    No key is stored: this deployment's own identity (instance profile or IRSA) assumes the
+                  <p className="text-[11.5px] text-muted-foreground leading-snug">
+                    No key is stored: this deployment&apos;s own identity (instance profile or IRSA) assumes the
                     role. Revoke by deleting the role.
                   </p>
                 </>
@@ -2771,16 +2515,10 @@ export function RotateCredentialForm({
           {cred.provider === 'kafka' && (
             <div className="space-y-2.5">
               <FieldRow label="SASL mechanism">
-                <select
+                <SaslMechanismSelect
                   value={saslMechanism}
-                  onChange={(e) => setSaslMechanism(e.target.value)}
-                  className="h-8 w-full rounded-md border border-border bg-card px-2.5 text-[12px] text-foreground outline-none focus:border-primary/60 font-mono"
-                >
-                  <option value="_none">None (unauthenticated)</option>
-                  <option value="PLAIN">PLAIN</option>
-                  <option value="SCRAM-SHA-256">SCRAM-SHA-256</option>
-                  <option value="SCRAM-SHA-512">SCRAM-SHA-512</option>
-                </select>
+                  onChange={(next) => setSaslMechanism(next)}
+                />
               </FieldRow>
               {saslMechanism && saslMechanism !== '_none' && (
                 <>
@@ -2834,23 +2572,19 @@ export function RotateCredentialForm({
           />
         </FieldRow>
 
-        <div className="rounded-md border border-amber-500/20 bg-amber-500/5 px-3 py-2.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed flex items-start gap-2">
-          <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
-          <span>
+        <Notice tone="warning" icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}>
             Source configs using this credential will pick up the new secret on their{' '}
             <strong>next deploy</strong>. Previous versions stay retained for rollback.
-          </span>
-        </div>
+          </Notice>
       </div>
 
-      <div className="border-t border-border px-5 py-3 flex items-center gap-2 bg-card/40 shrink-0">
-        <Button variant="ghost" size="sm" className="h-8 text-[11.5px]" onClick={onCancel}>
+      <div className="border-t border-border px-6 py-3 flex items-center justify-end gap-2 shrink-0">
+        <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={onCancel}>
           Cancel
         </Button>
-        <div className="flex-1" />
         <Button
           size="sm"
-          className="h-8 text-[11.5px] gap-1.5"
+          className="h-8 text-[12px] gap-1.5"
           disabled={!isValid || submitting}
           onClick={() => onSubmit(buildPayload())}
         >
@@ -2865,11 +2599,53 @@ export function RotateCredentialForm({
 
 // ----- Shared field bits -----
 
-function SectionLabel({ children }: { children: React.ReactNode }) {
+/** Radix forbids an empty item value; this one stands for "no environment". */
+const NO_ENVIRONMENT = '_unset';
+
+function EnvironmentSelect({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: CredentialEnvironment | '';
+  onChange: (value: CredentialEnvironment | '') => void;
+  disabled?: boolean;
+}) {
   return (
-    <div className="text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-1.5">
-      {children}
-    </div>
+    <Select
+      value={value || NO_ENVIRONMENT}
+      onValueChange={(next) => {
+        // Inside a form, Radix can report ''; that is not a choice.
+        if (next) onChange(next === NO_ENVIRONMENT ? '' : (next as CredentialEnvironment));
+      }}
+      disabled={disabled}
+    >
+      <SelectTrigger aria-label="Environment" className="h-8 text-[12px]">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={NO_ENVIRONMENT}>Not set</SelectItem>
+        <SelectItem value="prod">prod</SelectItem>
+        <SelectItem value="staging">staging</SelectItem>
+        <SelectItem value="dev">dev</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+}
+
+function SaslMechanismSelect({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  return (
+    <Select value={value} onValueChange={(next) => next && onChange(next)}>
+      <SelectTrigger aria-label="SASL mechanism" className="h-8 text-[12px]">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="_none">None (unauthenticated)</SelectItem>
+        <SelectItem value="PLAIN">PLAIN</SelectItem>
+        <SelectItem value="SCRAM-SHA-256">SCRAM-SHA-256</SelectItem>
+        <SelectItem value="SCRAM-SHA-512">SCRAM-SHA-512</SelectItem>
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -2885,8 +2661,8 @@ function MetaCell({
   tone?: 'warn' | 'danger';
 }) {
   return (
-    <div className="bg-card px-3 py-2">
-      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+    <div className="min-w-0">
+      <div className="text-[11px] text-muted-foreground">
         {label}
       </div>
       <div
@@ -2894,9 +2670,9 @@ function MetaCell({
           'text-[11.5px] mt-0.5',
           mono && 'font-mono',
           tone === 'warn'
-            ? 'text-amber-600 dark:text-amber-400'
+            ? 'text-warning'
             : tone === 'danger'
-              ? 'text-red-500'
+              ? 'text-destructive'
               : 'text-foreground',
         )}
       >
@@ -2930,9 +2706,9 @@ function FieldRow({
 }) {
   return (
     <label className="block">
-      <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-1 flex items-center gap-1.5">
+      <div className="text-[11px] text-muted-foreground mb-1 flex items-center gap-1.5">
         <span>{label}</span>
-        {required && <span className="text-red-500">*</span>}
+        {required && <span className="text-destructive">*</span>}
         {secret && <Lock className="w-[9px] h-[9px] ml-auto" />}
       </div>
       {children}

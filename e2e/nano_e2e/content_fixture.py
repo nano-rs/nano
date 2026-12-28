@@ -138,7 +138,7 @@ def _tar(files: dict[str, bytes], *, compressed: bool) -> bytes:
 
 
 def _soar_catalog(root: Path, key: Ed25519PrivateKey) -> bytes:
-    fixture = root / "nanosiem-enterprise/src/soar/catalog/fixtures/publication-okta"
+    fixture = root / "nanosiem-soar/src/catalog/fixtures/publication-okta"
     release = json.loads((fixture / "release.json").read_text())
     artifact = (fixture / "bundle.tar.gz").read_bytes()
     now = datetime.now(UTC)

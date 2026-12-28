@@ -163,13 +163,13 @@ export function CasesDemoHint() {
       <div className="flex items-start gap-3 pr-6">
         <Briefcase className="h-5 w-5 text-primary shrink-0 mt-0.5" />
         <div>
-          <h3 className="text-sm font-semibold mb-1">Case management</h3>
-          <p className="text-xs text-muted-foreground mb-3">
-            New cases get an automatic AI investigation of related activity.
+          <h3 className="text-[12.5px] font-semibold mb-1">Case management</h3>
+          <p className="text-[12px] text-muted-foreground mb-3">
+            New cases get an automatic pivt investigation of related activity.
           </p>
           <button
             onClick={() => navigate('/inbox', { state: { openNewCase: true } })}
-            className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
+            className="inline-flex items-center gap-1.5 h-8 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
           >
             <PivtIcon className="h-3 w-3" />
             Create a Case
@@ -191,28 +191,28 @@ export function HomeDemoHint() {
       <div className="flex items-start gap-3 pr-6">
         <BarChart3 className="h-5 w-5 text-primary shrink-0 mt-0.5" />
         <div>
-          <h3 className="text-sm font-semibold mb-1">Welcome to your demo environment</h3>
-          <p className="text-xs text-muted-foreground mb-3">
+          <h3 className="text-[12.5px] font-semibold mb-1">Welcome to your demo environment</h3>
+          <p className="text-[12px] text-muted-foreground mb-3">
             Sample logs are flowing from several sources.
           </p>
           <div className="flex flex-wrap gap-2">
             <button
               onClick={() => navigate('/search')}
-              className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
+              className="inline-flex items-center gap-1.5 h-8 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
             >
               <Search className="h-3 w-3" />
               Search Logs
             </button>
             <button
               onClick={() => navigate('/rules')}
-              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-muted transition-colors"
+              className="inline-flex items-center gap-1.5 h-8 rounded-md border border-border px-3 text-[12px] font-medium hover:bg-muted transition-colors"
             >
               <Shield className="h-3 w-3" />
               View Detections
             </button>
             <button
               onClick={() => navigate('/inbox')}
-              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-muted transition-colors"
+              className="inline-flex items-center gap-1.5 h-8 rounded-md border border-border px-3 text-[12px] font-medium hover:bg-muted transition-colors"
             >
               <Briefcase className="h-3 w-3" />
               Cases

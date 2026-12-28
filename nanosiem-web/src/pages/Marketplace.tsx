@@ -23,7 +23,7 @@ import { lazyWithRetry } from '@/lib/lazyWithRetry';
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowDownToLine, Bot, Box, Cloud, KeyRound, Package, Plus, Users } from 'lucide-react';
+import { KeyRound, Package, Plus, Users } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
 import { useAuth } from '@/contexts/AuthContext';
@@ -402,14 +402,12 @@ export function Marketplace() {
   } : {};
 
   return <MarketplacePageShell
-    totalCount={allCount} repos={repos} airGap={airGap}
+    repos={repos} airGap={airGap}
     headerActions={canOpenCreate && <Button size="sm" variant={airGap ? 'outline' : 'default'} className="h-8 rounded-md text-[12px]" onClick={() => openAuthor('new')}>
       <Plus className="w-3.5 h-3.5" /> Create / Connect
     </Button>}
-    statsStrip={<StatsStrip stats={{ total_entries: allCount, installed_count: 0, data_count: 0, agent_count: 0, identity_count: 0, collector_count: 0 }} tiles={[
+    statsStrip={<StatsStrip tiles={[
       { label: 'Enabled', value: items.filter(item => item.enabled).length + threatIntelProviders.filter(p => p.installed && p.enabled).length },
-      { label: 'Platform', value: platformCount },
-      { label: 'Custom', value: customCount },
       { label: 'Pull feeds on', value: installedPullCount },
     ]} />}
     coverage={<>
@@ -427,15 +425,15 @@ export function Marketplace() {
     </div>}
     </>}
     chips={[
-      { id: 'all' as const, label: 'All', icon: Box, count: allCount },
-      { id: 'platform' as const, label: 'Platform', icon: Cloud, count: platformCount },
-      { id: 'custom' as const, label: 'Custom', icon: Users, count: customCount },
-      ...(pullCount ? [{ id: 'pull' as const, label: 'Pull', icon: ArrowDownToLine, count: pullCount }] : []),
-      ...(agentCount || threatIntel ? [{ id: 'agent' as const, label: 'Agent', icon: Bot, count: agentCount }] : []),
+      { id: 'all' as const, label: 'All', count: allCount },
+      { id: 'platform' as const, label: 'Platform', count: platformCount },
+      { id: 'custom' as const, label: 'Custom', count: customCount },
+      ...(pullCount ? [{ id: 'pull' as const, label: 'Pull', count: pullCount }] : []),
+      ...(agentCount || threatIntel ? [{ id: 'agent' as const, label: 'Agent', count: agentCount }] : []),
     ]}
     categoryFilter={categoryFilter} setCategoryFilter={setCategoryFilter}
     searchQuery={searchQuery} setSearchQuery={setSearchQuery}
-    installedOnly={installedOnly} toggleInstalledOnly={toggleInstalledOnly} toggleLabel="enabled only"
+    installedOnly={installedOnly} toggleInstalledOnly={toggleInstalledOnly} toggleLabel="Enabled only"
     sourcesMenu={<SourcesMenu repos={repos} syncingId={syncingRepo} onSync={canConfigure ? id => { void handleSyncRepo(id); } : undefined} />}
     overlays={<>
       {editing ? <Suspense fallback={<p role="status">Loading provider editor…</p>}>

@@ -13,6 +13,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { AlertTriangle, ExternalLink, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { PivtIcon } from '@/components/icons/PivtIcon';
 import { cn } from '@/lib/utils';
 import {
   type CoveringRule,
@@ -39,10 +40,10 @@ const MODE_GROUPS: { key: string; label: string; match: (mode: string) => boolea
 ];
 
 const SEVERITY_COLOR: Record<string, string> = {
-  critical: '#f43f5e',
-  high: '#fb923c',
-  medium: '#f5a524',
-  low: '#6b7280',
+  critical: 'var(--destructive)',
+  high: 'var(--warning)',
+  medium: 'var(--accent-yellow)',
+  low: 'var(--muted-foreground)',
 };
 
 function SeverityDot({ severity }: { severity: string }) {
@@ -57,10 +58,10 @@ function SeverityDot({ severity }: { severity: string }) {
 
 function SectionHead({ title, count, gate }: { title: string; count?: ReactNode; gate?: string }) {
   return (
-    <h3 className="mb-1.5 flex items-baseline gap-1.5 text-[10.5px] font-medium uppercase tracking-wider text-muted-foreground">
+    <h3 className="mb-1.5 flex items-baseline gap-1.5 text-[12.5px] font-semibold text-foreground">
       {title}
-      {count != null && <span className="font-mono normal-case tracking-normal text-foreground/80">{count}</span>}
-      {gate && <span className="ml-auto font-mono text-[10px] normal-case tracking-normal">{gate}</span>}
+      {count != null && <span className="text-[11.5px] font-normal tabular-nums text-muted-foreground">{count}</span>}
+      {gate && <span className="ml-auto font-mono text-[11px] font-normal text-muted-foreground">{gate}</span>}
     </h3>
   );
 }
@@ -176,7 +177,7 @@ function ActionButton({
     <Button
       size="sm"
       variant={primary ? 'default' : 'outline'}
-      className="h-[26px] px-2.5 text-[11.5px]"
+      className="h-[26px] gap-1.5 px-2.5 text-[11.5px]"
       data-testid={`coverage-panel-action-${action}`}
       onClick={onClick}
     >
@@ -272,7 +273,10 @@ function NextStep({ technique, facts, huntLayer, tacticIds, perms, onDraftFromFi
         )}
         {draftBtn(!(huntLayer && onHuntFirst))}
         {!huntLayer && onGenerateAi && (
-          <ActionButton action="generate_ai" onClick={onGenerateAi}>Generate with AI</ActionButton>
+          <ActionButton action="generate_ai" onClick={onGenerateAi}>
+            <PivtIcon className="w-3.5 h-3.5" />
+            Generate with pivt
+          </ActionButton>
         )}
       </>
     );
@@ -433,7 +437,7 @@ export function TechniqueDetailSheet({
       <section className="px-3.5 py-2.5 border-b border-border" data-testid="coverage-panel-detection">
         <SectionHead
           title="Detection"
-          count={`${facts.live} live · ${rules.length} total`}
+          count={`${facts.live} live, ${rules.length} total`}
           gate="detections:view"
         />
         {rules.length === 0 ? (
@@ -444,8 +448,8 @@ export function TechniqueDetailSheet({
             if (rows.length === 0) return null;
             return (
               <div key={group.key}>
-                <div className="mt-1 font-mono text-[10px] uppercase text-muted-foreground">
-                  {group.label} · {rows.length}
+                <div className="mt-1 text-[11px] tabular-nums text-muted-foreground">
+                  {group.label} {rows.length}
                 </div>
                 {rows.map((rule) => <RuleRow key={rule.id} rule={rule} />)}
               </div>

@@ -20,7 +20,6 @@ import {
   Briefcase,
   Bell,
   // Webhook, — retired with the standalone webhooks rail item (folded into Notifications)
-  Bot,
   Activity,
   TrendingUp,
   Gauge,
@@ -51,8 +50,7 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
-
-export type SectionStatus = 'ok' | 'attention' | 'warn' | 'danger' | null;
+import { PivtIcon } from '@/components/icons/PivtIcon';
 
 export type SettingsGroupId = 'admin' | 'workspace' | 'detection';
 
@@ -82,9 +80,6 @@ export interface SettingsSection {
   permissions?: string | string[];
   /** Build-time capability gate — hides the section in open-core builds when off. */
   capability?: keyof Capabilities;
-  status?: SectionStatus;
-  /** Set to true if the page hasn't been built yet — rail still shows it; clicking lands on a stub. */
-  comingSoon?: boolean;
   /**
    * Hide this section from demo users (`demo_analyst`). Use when a section is
    * gated on a permission demo users hold for an unrelated reason — e.g. the AI
@@ -176,7 +171,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/access-control',
     matchPrefixes: ['/settings/access-control'],
     permissions: ['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'sessions:admin'],
-    status: 'ok',
     children: [
       {
         id: 'access-users',
@@ -229,7 +223,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/source-scopes',
     matchPrefixes: ['/settings/source-scopes'],
     permissions: 'source_scopes:view',
-    status: 'ok',
   },
   {
     id: 'sso',
@@ -240,7 +233,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/oidc',
     matchPrefixes: ['/settings/oidc'],
     permissions: 'settings:system',
-    status: 'ok',
     capability: 'sso',
   },
   {
@@ -252,7 +244,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/agentlane',
     matchPrefixes: ['/settings/agentlane'],
     permissions: 'agentlane:manage',
-    status: 'ok',
     // NAN-5880: not `capability` — at the license hard stop the page shows its
     // Paused state, where tokens can still be revoked and the lane switched
     // off, so the entry stays reachable in the enterprise build.
@@ -271,17 +262,15 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Immutable audit of every configuration change.',
     href: '/settings/audit',
     permissions: 'audit:view',
-    status: 'ok',
   },
   {
     id: 'gdpr',
     label: 'GDPR & Compliance',
     group: 'admin',
     icon: ShieldCheck,
-    desc: 'Data subject requests and record anonymization.',
+    desc: 'Submit and execute GDPR record anonymization requests for usernames, emails, and IPs.',
     href: '/settings/gdpr',
     permissions: 'gdpr:anonymize',
-    status: 'ok',
   },
   {
     // NAN-5382: Evidence Pack sits with GDPR & Compliance. A sibling rather than
@@ -296,7 +285,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/compliance/evidence-pack',
     matchPrefixes: ['/settings/compliance'],
     permissions: 'compliance:export',
-    status: 'ok',
     capability: 'complianceExport',
   },
   {
@@ -310,7 +298,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     // NAN-5310: the license page is how an unlicensed enterprise install gets
     // licensed, so it can't hide behind air-gap mode or a license capability.
     enterpriseOnly: true,
-    status: 'ok',
   },
 
   // ------- Workspace -------
@@ -324,7 +311,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     matchPrefixes: ['/settings/cases/queues'],
     permissions: 'settings:system',
     capability: 'cases',
-    status: 'ok',
     children: [
       {
         id: 'case-mgmt-general',
@@ -370,13 +356,12 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: 'Automation',
     group: 'workspace',
     icon: Workflow,
-    desc: 'SOAR switch, AI case triage, email, webhooks, pack updates and allowlist.',
+    desc: 'SOAR switch, pivt case triage, email, webhooks, pack updates and allowlist.',
     href: '/settings/soar',
     matchPrefixes: ['/settings/soar', '/automation/settings'],
     permissions: ['settings:system', 'soar:view'],
     capability: 'soar',
     demoHidden: true,
-    status: 'ok',
   },
   // Notification channels (NAN-1790): the unified outbound surface. Absorbs the
   // legacy generic webhooks — Slack / Teams / PagerDuty / generic all live here.
@@ -388,7 +373,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Slack, Teams, PagerDuty and webhook channels, plus routing.',
     href: '/settings/notifications',
     permissions: 'settings:webhooks',
-    status: 'ok',
   },
   // The standalone Webhooks rail item is retired in favor of the unified
   // Notifications surface (generic webhooks are a channel type there). The
@@ -409,7 +393,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     id: 'ai',
     label: 'AI & pivt',
     group: 'detection',
-    icon: Bot,
+    icon: PivtIcon,
     desc: 'Model selection, guardrails, allowed capabilities, cost caps.',
     href: '/settings/ai',
     permissions: ['settings:ai', 'settings:ai_providers', 'settings:agent_models'],
@@ -417,7 +401,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     // Demo users hold `settings:ai` only for the meloD-availability probe; the
     // section is otherwise demo-restricted by demo_guard, so hide it (NAN-1198).
     demoHidden: true,
-    status: 'ok',
     children: [
       {
         id: 'ai-providers',
@@ -464,7 +447,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Global thresholds for rarity scoring across entity types.',
     href: '/settings/prevalence',
     permissions: 'prevalence:configure',
-    status: 'ok',
   },
   // NAN-5850: hunt runners, install defaults and the default charter (were
   // under the Hunts "Hunt settings" entry; /hunts/runners redirects here).
@@ -478,7 +460,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     matchPrefixes: ['/settings/hunts'],
     permissions: 'hunts:view',
     capability: 'hunts',
-    status: 'ok',
     children: [
       {
         id: 'hunting-runners',
@@ -516,7 +497,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/risk',
     permissions: 'risk:configure',
     capability: 'risk',
-    status: 'ok',
   },
   {
     id: 'search',
@@ -526,7 +506,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Concurrency limits, query safety caps, and AI search commands.',
     href: '/settings/search',
     permissions: 'settings:system',
-    status: 'ok',
   },
   {
     id: 'etch',
@@ -536,7 +515,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Automatic parser synthesis and drift self-healing.',
     href: '/settings/etch',
     permissions: ['settings:view', 'settings:system', 'parsers:view'],
-    status: 'ok',
   },
   {
     // NAN-5443: hosts `inputlookup url=` may fetch from (admin list merged
@@ -548,7 +526,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Hosts that inputlookup url= may fetch from.',
     href: '/settings/lookup-urls',
     permissions: ['settings:view', 'settings:system'],
-    status: 'ok',
   },
   {
     id: 'storage',
@@ -558,7 +535,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Hot/warm/cold tiers and retention policies.',
     href: '/settings/storage',
     permissions: 'settings:retention',
-    status: 'ok',
   },
 ];
 

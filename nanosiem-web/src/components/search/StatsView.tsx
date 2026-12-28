@@ -8,6 +8,7 @@ import { copyText } from '@/lib/clipboard';
 import { CHART_AXIS_LINE, CHART_AXIS_TEXT } from '@/lib/chart-colors';
 import { FieldValueMenu } from './SearchResults';
 import { FieldName } from '@/components/ui/field-label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { formatVendorField } from '@/lib/vendor-fields';
 import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { completeColumnOrder } from './column-order';
@@ -139,9 +140,19 @@ export function StatsView({
     // (a `join`'s fields, a `rename`), not only the ones `column_order` names.
     const ordered = completeColumnOrder(columnOrder, rowsFields).filter((k) => !isHiddenResultColumn(k));
     const present = new Set(ordered);
-    // NAN-6140: epoch-ms time columns (first_seen, latest, ...) are points in
-    // time, not magnitudes: no bars, rendered as UTC date-times.
-    const timeCols = new Set(ordered.filter((k) => isTimeColumn(k)));
+    // NAN-6140 / NAN-6251: epoch-ms time columns (first_seen, latest, ...) are
+    // points in time, not magnitudes: no bars, rendered as UTC date-times.
+    // Defense-in-depth: only treat a column as time if at least one non-empty
+    // value actually parses as a timestamp so numeric counts/durations stay numeric.
+    const timeCols = new Set(
+      ordered.filter((k) => {
+        if (!isTimeColumn(k)) return false;
+        return rowsFields.some((f) => {
+          const v = f?.[k];
+          return v !== null && v !== undefined && v !== '' && parseTimeValue(v) !== null;
+        });
+      }),
+    );
     // A column is numeric when every value it has is a number (sort + bars).
     const numericCols = new Set(
       ordered.filter((k) => {
@@ -579,20 +590,32 @@ export function StatsView({
       {/* Footer */}
       <div className="border-t border-border px-3 py-2 flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground tracking-wide">
         <span className="flex items-center gap-2">
-          <span className="uppercase tracking-[0.12em] text-[9.5px] font-semibold">Rows</span>
-          <select
-            value={pageSize}
-            onChange={(e) => {
-              setPageSize(Number(e.target.value));
+          <span className="font-sans text-[11px] font-medium text-muted-foreground">Rows</span>
+          <Select
+            value={String(pageSize)}
+            onValueChange={(v) => {
+              setPageSize(Number(v));
               setPage(1);
             }}
-            className="bg-background border border-border rounded px-1.5 py-0.5 text-foreground text-[11px] outline-none hover:border-foreground/20 cursor-pointer"
           >
-            <option value={10}>10</option>
-            <option value={20}>20</option>
-            <option value={50}>50</option>
-            <option value={100}>100</option>
-          </select>
+            <SelectTrigger
+              aria-label="Rows per page"
+              className="h-7 w-auto gap-1.5 px-2 text-[11px] font-mono tabular-nums"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent className="min-w-[5rem]">
+              {[10, 20, 50, 100].map((n) => (
+                <SelectItem
+                  key={n}
+                  value={String(n)}
+                  className="font-mono tabular-nums text-[12px]"
+                >
+                  {n}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </span>
         <span className="flex-1" aria-hidden />
         <span className="text-foreground text-[11px] normal-case tracking-normal font-medium">

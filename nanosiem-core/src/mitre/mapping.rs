@@ -200,7 +200,7 @@ pub fn effective_mitre_mapping<'a>(
     )
 }
 
-pub(crate) fn database_mapping_violation(error: &sqlx::Error) -> Option<String> {
+pub fn database_mapping_violation(error: &sqlx::Error) -> Option<String> {
     let sqlx::Error::Database(database) = error else {
         return None;
     };

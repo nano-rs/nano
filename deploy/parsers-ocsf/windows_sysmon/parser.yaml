@@ -136,13 +136,17 @@ parser_vrl: |
       # so take the trailing path segment via regex)
       img = string(ed.Image) ?? ""
       actor_proc_name = ""
-      anm, anmerr = parse_regex(img, r'(?P<b>[^\\/]+)$')
-      if anmerr == null { actor_proc_name = string(anm.b) ?? "" }
+      if img != "" {
+          anm, anmerr = parse_regex(img, r'(?P<b>[^\\/]+)$')
+          if anmerr == null { actor_proc_name = string(anm.b) ?? "" }
+      }
       # parent basename
       pimg = string(ed.ParentImage) ?? ""
       parent_proc_name = ""
-      pnm, pnmerr = parse_regex(pimg, r'(?P<b>[^\\/]+)$')
-      if pnmerr == null { parent_proc_name = string(pnm.b) ?? "" }
+      if pimg != "" {
+          pnm, pnmerr = parse_regex(pimg, r'(?P<b>[^\\/]+)$')
+          if pnmerr == null { parent_proc_name = string(pnm.b) ?? "" }
+      }
       # All hash algorithms out of the "MD5=..,SHA1=..,SHA256=..,SHA512=..,IMPHASH=.." Hashes string
       hashes = []
       hs = string(ed.Hashes) ?? ""
@@ -186,20 +190,19 @@ parser_vrl: |
       }
 
       # The PARENT process (initiator), present on Process Create (EID 1).
-      parent_process = {
-          "name": parent_proc_name,
-          "cmd_line": string(ed.ParentCommandLine) ?? "",
-          "pid": to_int(ed.ParentProcessId) ?? 0
+      pcmd = string(ed.ParentCommandLine) ?? ""
+      has_parent = pimg != "" || pcmd != ""
+      parent_process = {}
+      if eid == 1 || has_parent {
+          parent_process = {
+              "name": parent_proc_name,
+              "cmd_line": pcmd,
+              "pid": to_int(ed.ParentProcessId) ?? 0
+          }
+          pguid = string(ed.ParentProcessGuid) ?? ""
+          if pguid != "" { parent_process.uid = pguid }
+          if pimg != "" { parent_process.file = { "name": parent_proc_name, "path": pimg, "type_id": 1 } }
       }
-      pguid = string(ed.ParentProcessGuid) ?? ""
-      if pguid != "" { parent_process.uid = pguid }
-      if pimg != "" { parent_process.file = { "name": parent_proc_name, "path": pimg, "type_id": 1 } }
-      has_parent = pimg != "" || (string(ed.ParentCommandLine) ?? "") != ""
-
-      # actor.process for the non-1007 classes (network/file/dns): the initiator
-      # is the Image-based process, with its parent nested.
-      actor_process = subject_process
-      if has_parent { actor_process.parent_process = parent_process }
 
       # ---- defaults; overridden per class below ----
       class_uid = 1007
@@ -265,16 +268,19 @@ parser_vrl: |
           activity_id = 1; activity_name = "Load"
           loaded = string(ed.ImageLoaded) ?? ""
           mod_name = ""
-          mnm, mnmerr = parse_regex(loaded, r'(?P<b>[^\\/]+)$')
-          if mnmerr == null { mod_name = string(mnm.b) ?? "" }
+          if loaded != "" {
+              mnm, mnmerr = parse_regex(loaded, r'(?P<b>[^\\/]+)$')
+              if mnmerr == null { mod_name = string(mnm.b) ?? "" }
+          }
           ocsf.actor = { "process": subject_process, "user": { "name": actor_user } }
           signed_raw = downcase(to_string(ed.Signed) ?? "")
           signature_state = string(ed.SignatureStatus) ?? ""
+          sig_state_l = downcase(signature_state)
           signature_state_id = 99
-          if downcase(signature_state) == "valid" { signature_state_id = 1; signature_state = "Valid" }
-          if downcase(signature_state) == "expired" { signature_state_id = 2; signature_state = "Expired" }
-          if downcase(signature_state) == "revoked" { signature_state_id = 3; signature_state = "Revoked" }
-          if downcase(signature_state) == "untrusted" { signature_state_id = 6; signature_state = "Untrusted" }
+          if sig_state_l == "valid" { signature_state_id = 1; signature_state = "Valid" }
+          else if sig_state_l == "expired" { signature_state_id = 2; signature_state = "Expired" }
+          else if sig_state_l == "revoked" { signature_state_id = 3; signature_state = "Revoked" }
+          else if sig_state_l == "untrusted" { signature_state_id = 6; signature_state = "Untrusted" }
           module_file = {
               "path": loaded,
               "name": mod_name,
@@ -340,22 +346,28 @@ parser_vrl: |
           ocsf.dst_endpoint = { "ip": downcase(string(ed.DestinationIp) ?? ""), "port": to_int(ed.DestinationPort) ?? 0, "hostname": downcase(string(ed.DestinationHostname) ?? "") }
           # protocol_num is an IANA number; only emit it when known (no -1 sentinel).
           if proto == "tcp" { ocsf.connection_info = { "direction_id": 0, "protocol_num": 6 } }
-          if proto == "udp" { ocsf.connection_info = { "direction_id": 0, "protocol_num": 17 } }
-          if !is_object(ocsf.connection_info) { ocsf.connection_info = { "direction_id": 0 } }
+          else if proto == "udp" { ocsf.connection_info = { "direction_id": 0, "protocol_num": 17 } }
+          else { ocsf.connection_info = { "direction_id": 0 } }
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = { "hostname": computer }
       } else if eid == 11 || eid == 23 {
           # File Create / Delete -> File System Activity 1001
           class_uid = 1001; class_name = "File System Activity"; category_uid = 1; category_name = "System Activity"
           if eid == 11 { activity_id = 1; activity_name = "Create" }
-          if eid == 23 { activity_id = 4; activity_name = "Delete" }
+          else { activity_id = 4; activity_name = "Delete" }
           tf = string(ed.TargetFilename) ?? ""
           file_name = ""
-          fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
-          if fnmerr == null { file_name = string(fnm.b) ?? "" }
+          if tf != "" {
+              fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
+              if fnmerr == null { file_name = string(fnm.b) ?? "" }
+          }
           file_obj = { "name": file_name, "path": tf, "type_id": 1 }
           if length(hashes) > 0 { file_obj.hashes = hashes }
           ocsf.file = file_obj
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = { "hostname": computer }
       } else if eid == 22 {
@@ -380,14 +392,14 @@ parser_vrl: |
                           rd = replace(downcase(strip_whitespace(string(tm.d) ?? "")), "::ffff:", "")
                           ans.rdata = rd
                           if rt == 1 { ans.type = "A" }
-                          if rt == 2 { ans.type = "NS" }
-                          if rt == 5 { ans.type = "CNAME" }
-                          if rt == 6 { ans.type = "SOA" }
-                          if rt == 12 { ans.type = "PTR" }
-                          if rt == 15 { ans.type = "MX" }
-                          if rt == 16 { ans.type = "TXT" }
-                          if rt == 28 { ans.type = "AAAA" }
-                          if rt == 33 { ans.type = "SRV" }
+                          else if rt == 2 { ans.type = "NS" }
+                          else if rt == 5 { ans.type = "CNAME" }
+                          else if rt == 6 { ans.type = "SOA" }
+                          else if rt == 12 { ans.type = "PTR" }
+                          else if rt == 15 { ans.type = "MX" }
+                          else if rt == 16 { ans.type = "TXT" }
+                          else if rt == 28 { ans.type = "AAAA" }
+                          else if rt == 33 { ans.type = "SRV" }
                       } else {
                           ans.rdata = replace(downcase(at), "::ffff:", "")
                       }
@@ -396,6 +408,8 @@ parser_vrl: |
               }
               if length(ans_list) > 0 { ocsf.answers = ans_list }
           }
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = { "hostname": computer }
       } else {
@@ -403,6 +417,8 @@ parser_vrl: |
           # 1007 requires `process`; the only process this record describes is the
           # Image-based one, so it is both subject and (with its parent) actor.
           ocsf.process = subject_process
+          actor_process = subject_process
+          if has_parent { actor_process.parent_process = parent_process }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = { "hostname": computer }
       }

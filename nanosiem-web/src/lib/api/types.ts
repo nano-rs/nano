@@ -1365,6 +1365,10 @@ export interface Alert {
   closed_at?: string;
   triage_status?: 'pending' | 'running' | 'in_progress' | 'completed' | 'failed';
   triage_verdict?: 'true_positive' | 'false_positive' | 'likely_true_positive' | 'likely_false_positive' | 'needs_investigation' | 'benign';
+  /** Reference to the case this alert belongs to (when linked in enterprise Cases). */
+  case_id?: string;
+  /** Optional human case number when supplied alongside `case_id`. */
+  case_number?: number;
   created_at: string;
   // NAN-1541 alert-spine discriminator — what produced this alert. The backend
   // always serializes it (defaulting legacy rows to `detection`).
@@ -3606,6 +3610,8 @@ export interface VisualizationConfig {
   unit?: string;
   thresholds?: ThresholdConfig[];
   showTrend?: boolean;
+  /** Semantic polarity for trend badge color. Defaults to 'neutral' (safe for SIEM alerts/failures). */
+  trendColorMode?: 'neutral' | 'positive_up' | 'negative_up';
   bucketSize?: string;
   // Tree visualization config
   parentField?: string;
@@ -3658,16 +3664,18 @@ export interface CreateDashboardRequest {
   layout: DashboardLayout;
   panels: PanelConfig[];
   refresh_interval?: number;
-  /** Visibility: 'public', 'group', or 'private' (defaults to 'public') */
+  /** Visibility: 'private' (default) or 'public' (use /share to share with groups) */
   visibility?: DashboardVisibility;
 }
 
 export interface UpdateDashboardRequest {
   name?: string;
-  description?: string;
+  description?: string | null;
   layout?: DashboardLayout;
   panels?: PanelConfig[];
   refresh_interval?: number;
+  /** Optimistic-concurrency precondition: last-seen `updated_at` timestamp (409 on mismatch). */
+  expected_updated_at?: string;
 }
 
 export interface ShareDashboardRequest {
@@ -3937,6 +3945,8 @@ export interface TokenPairResponse {
   refresh_token: string;
   token_type: string;
   expires_in: number;
+  /** NAN-6182: inline user object returned with refreshed session when available. */
+  user?: CurrentUser;
 }
 
 export interface CurrentUser {
@@ -4321,6 +4331,8 @@ export interface AuditLogQuery {
   success?: boolean;
   /** Free-text search, applied server-side over every matching row (NAN-5308). */
   q?: string;
+  /** NAN-6182: omit routine successful API-key auth and session refresh rows. */
+  exclude_routine?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -4833,9 +4845,13 @@ export interface Case {
   last_activity_at?: string;
   resolved_at?: string;
   closed_at?: string;
-  // SLA tracking timestamps
+  // SLA tracking timestamps & pause accounting (NAN-6155)
   first_response_at?: string;
   triage_completed_at?: string;
+  sla_paused_at?: string | null;
+  sla_paused_seconds?: number;
+  sla_ttr_paused_seconds?: number;
+  sla_paused_accounted_at?: string | null;
 }
 
 // NAN-417: Incidents — lightweight parent container grouping related cases.
@@ -4914,6 +4930,9 @@ export interface CaseWithDetails extends Case {
   pending_state?: CasePendingState | null;
   active_handoff?: ActiveHandoffSummary | null;
   collab_presence?: CollabPresenceSummary;
+  // NAN-6155 / NAN-6156: effective SLA tier resolved from assigned Queue default_sla_tier
+  // when configured, falling back to case severity.
+  sla_effective_tier?: string | null;
 }
 
 // NAN-420: summary of the latest open handoff for a case (pending/offered
@@ -4943,6 +4962,10 @@ export interface CaseListResponse {
   total_count: number;
   limit: number;
   offset: number;
+  /** NAN-6182: true when more rows exist beyond this page. */
+  has_more?: boolean;
+  /** NAN-6182: false when exact count was skipped (total_count is a lower bound). */
+  total_is_exact?: boolean;
 }
 
 // NAN-1072: case saved searches
@@ -4954,8 +4977,8 @@ export interface CaseSavedSearch {
   is_shared: boolean;
   /** NAN-1075: 'structured' | 'free' — restored on load. */
   mode: string;
-  /** NAN-1075: time-window id (e.g. '24h'). Matched against the page's
-   *  TIME_WINDOWS table; unknown values fall back to '24h'. */
+  /** NAN-1075: time-window id, see cases-wall/case-search-window.ts. '24h' is
+   *  the database default, not a choice: it and unknown ids mean all time. */
   time_window: string;
   created_at: string;
   updated_at: string;
@@ -5276,7 +5299,7 @@ export interface CaseWorkflowEvent {
     | 'handoff_bounced'
     | 'handoff_canceled'
     // NAN-422: emitted on first @-mention per (case, user) — see
-    // nanosiem-core/src/db/repository/cases/workflow.rs::insert_mention_added.
+    // nanosiem-cases/src/repository/cases/workflow.rs::insert_mention_added.
     | 'mention_added';
   from_status?: string | null;
   to_status?: string | null;
@@ -5355,6 +5378,8 @@ export interface CaseFilter {
    *  title/description AND joined alert content. Slower than `search`
    *  (which scans only case columns); pair with a tight `created_after`. */
   free_text?: string;
+  /** NAN-6182: skip exact count query on free-text search and return has_more / total_is_exact. */
+  skip_exact_count?: boolean;
   created_after?: string;
   created_before?: string;
   limit?: number;
@@ -5438,10 +5463,80 @@ export interface CloseNoteInputRequest {
   summary: string;
   emits: string[];
   tuning_action?: string | null;
+  tuning_rule_id?: string | null;
+  tuning_entity_type?: string | null;
+  tuning_entity_value?: string | null;
   escalation_target?: string | null;
   duplicate_primary_case_number?: number | null;
   duplicate_primary_case_id?: string | null;
   ack_audit: boolean;
+}
+
+export type CloseTuningOutcome = 'created' | 'duplicate_exists' | 'failed' | 'skipped';
+
+export interface CaseStatusChangeResponse extends Case {
+  tuning_outcome?: CloseTuningOutcome | null;
+  tuning_proposal_id?: string | null;
+  tuning_message?: string | null;
+}
+
+export interface DraftClosureSummaryRequest {
+  close_reason?: CaseCloseReason | null;
+  disposition?: CaseDisposition | null;
+}
+
+export interface DraftClosureSummaryResponse {
+  title: string;
+  summary: string;
+}
+
+export interface CaseEntityGraphBaselineEpisode {
+  id: string;
+  title: string;
+  status: string;
+  max_surprise_bits: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface CaseEntityGraphNode {
+  id: string;
+  entity_type: string;
+  entity_value: string;
+  is_primary: boolean;
+  first_seen?: string | null;
+  last_seen?: string | null;
+  alert_count: number;
+  risk_score?: number | null;
+  risk_band?: string | null;
+  baseline_episode_count: number;
+  baseline_episodes: CaseEntityGraphBaselineEpisode[];
+}
+
+export interface CaseEntityGraphEdge {
+  id: string;
+  source_node_id: string;
+  target_node_id: string;
+  relation: string;
+  label: string;
+  event_count: number;
+  first_seen?: string | null;
+  last_seen?: string | null;
+  alert_ids: string[];
+  episode_ids?: string[];
+  sample_event_uids: string[];
+  drilldown_query: string | null;
+}
+
+export interface CaseEntityGraphResponse {
+  case_id: string;
+  nodes: CaseEntityGraphNode[];
+  edges: CaseEntityGraphEdge[];
+  truncated_nodes: boolean;
+  truncated_edges: boolean;
+  truncated_alerts?: boolean;
+  truncated_events?: boolean;
+  truncated_provenance?: boolean;
 }
 
 export interface CreateHandoffRequest {
@@ -5576,8 +5671,18 @@ export interface CaseSettings {
   autonomy_mode: AutonomyMode;
   auto_close_min_confidence: number; // 0.0–1.0
   auto_close_max_severity: string;
-  /** NAN-5438: pivt case actions that reduce visibility wait for analyst approval. Default off. */
+  /** NAN-5438: pivt case actions that reduce visibility wait for analyst approval. Default on. */
   ai_action_confirmation: boolean;
+  /** NAN-6215: minimum 95% Wilson lower bound for Shadow Investigator auto-close (default 0.95). */
+  auto_close_wilson_lb?: number;
+  /** NAN-6215: minimum 95% Wilson lower bound for Shadow Investigator auto-escalate (default 0.90). */
+  auto_escalate_wilson_lb?: number;
+  /** NAN-6215: minimum resolved human calibration rulings required per model (default 20). */
+  min_calibration_rulings?: number;
+  /** NAN-6217: enable fresh-context Devil's-Advocate Shadow Judge gauntlet (default true). */
+  shadow_gauntlet_enabled?: boolean;
+  /** NAN-6217: enable 2-voter fail-closed consensus panel on High/Critical and autonomous actions (default true). */
+  shadow_gauntlet_multi_voter_enabled?: boolean;
 }
 
 export interface UpdateCaseSettingsRequest {
@@ -5591,6 +5696,175 @@ export interface UpdateCaseSettingsRequest {
   auto_close_min_confidence?: number;
   auto_close_max_severity?: string;
   ai_action_confirmation?: boolean;
+  auto_close_wilson_lb?: number;
+  auto_escalate_wilson_lb?: number;
+  min_calibration_rulings?: number;
+  shadow_gauntlet_enabled?: boolean;
+  shadow_gauntlet_multi_voter_enabled?: boolean;
+}
+
+// ============================================================================
+// Shadow Investigator 2.0: Gauntlet, Calibration & Human Rulings (NAN-6215/6217/6219)
+// ============================================================================
+
+export type SecOpsProbeId =
+  | 'stopped_at_first_finding'
+  | 'unverified_creator_lineage'
+  | 'explained_away_baseline_anomaly'
+  | 'timestamp_vs_lineage_confusion'
+  | 'incomplete_blast_radius'
+  | 'prompt_injection_detected'
+  | 'missing_benign_hypotheses'
+  | 'missing_pivots';
+
+export type ShadowGauntletProbeStatus = 'pass' | 'warning' | 'blocking_gap';
+
+export interface ShadowGauntletProbeResult {
+  probe: SecOpsProbeId | string;
+  status: ShadowGauntletProbeStatus;
+  rationale: string;
+}
+
+export type ShadowGauntletRequestedPivotKind = 'siem_query' | 'entity_baseline' | 'soar_readonly';
+
+export interface ShadowGauntletRequestedPivot {
+  kind: ShadowGauntletRequestedPivotKind | string;
+  target: string;
+  rationale: string;
+  inputs?: unknown;
+}
+
+export interface ShadowJudgeVerdictRecord {
+  id: string;
+  tenant_id: string;
+  case_id: string;
+  investigation_id: string | null;
+  round_num: number;
+  voter_index: number;
+  model_id: string;
+  initial_disposition: string;
+  final_disposition: string;
+  concurred: boolean;
+  probes: ShadowGauntletProbeResult[];
+  blocking_gaps: string[];
+  requested_pivots: ShadowGauntletRequestedPivot[];
+  critique_reinvestigated: boolean;
+  gauntlet_passed: boolean;
+  source_types: string[];
+  redacted: boolean;
+  created_at: string;
+}
+
+export interface ShadowGauntletReport {
+  case_id: string;
+  investigation_id: string | null;
+  has_gauntlet_data: boolean;
+  gauntlet_passed: boolean;
+  critique_reinvestigated: boolean;
+  total_rounds: number;
+  voter_count: number;
+  multi_voter_consensus: boolean;
+  prompt_injection_detected: boolean;
+  redacted: boolean;
+  verdicts: ShadowJudgeVerdictRecord[];
+  latest_created_at: string | null;
+}
+
+export type ShadowHumanRuling = 'confirmed' | 'refuted' | 'partial';
+export type ShadowRulingSource = 'human_explicit' | 'case_close_resolution';
+export type ShadowAutonomyGateDirection = 'auto_close' | 'auto_escalate';
+
+export interface ShadowCalibrationQuery {
+  model_id?: string;
+  window_days?: number;
+}
+
+export interface ShadowCalibrationThresholds {
+  auto_close_wilson_lb: number;
+  auto_escalate_wilson_lb: number;
+  min_calibration_rulings: number;
+}
+
+export interface ShadowReliabilityBucket {
+  band: string;
+  lower: number;
+  upper: number;
+  verdicts: number;
+  resolved: number;
+  correct: number;
+  accuracy: number | null;
+  mean_confidence: number | null;
+}
+
+export interface ShadowWilsonGateEvaluation {
+  direction: ShadowAutonomyGateDirection;
+  passed: boolean;
+  model_id: string;
+  total_rulings: number;
+  confirmed_rulings: number;
+  refuted_rulings: number;
+  partial_rulings: number;
+  min_rulings_required: number;
+  wilson_lb_95: number;
+  required_wilson_lb: number;
+  critical_refute_misses_30d: number;
+  circuit_breaker_tripped: boolean;
+  reason: string;
+}
+
+export interface ShadowDispositionCalibration {
+  predicted_disposition: string;
+  total_rulings: number;
+  confirmed_count: number;
+  refuted_count: number;
+  partial_count: number;
+  precision: number | null;
+  wilson_lb_95: number;
+  reliability: ShadowReliabilityBucket[];
+}
+
+export interface ShadowModelCalibration {
+  model_id: string;
+  dispositions: ShadowDispositionCalibration[];
+  critical_refute_misses_30d: number;
+  auto_close_gate: ShadowWilsonGateEvaluation;
+  auto_escalate_gate: ShadowWilsonGateEvaluation;
+  reliability: ShadowReliabilityBucket[];
+}
+
+export interface ShadowCalibrationReport {
+  tenant_id: string;
+  window_days: number;
+  current_model_id: string | null;
+  thresholds: ShadowCalibrationThresholds;
+  models: ShadowModelCalibration[];
+}
+
+export interface ShadowVerdictRulingRecord {
+  id: string;
+  tenant_id: string;
+  case_id: string;
+  investigation_id: string | null;
+  model_id: string;
+  prompt_version: string;
+  predicted_disposition: string;
+  predicted_confidence: number | null;
+  human_ruling: ShadowHumanRuling;
+  ruling_source: ShadowRulingSource;
+  severity: string | null;
+  ruled_by: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface RecordShadowAiRulingRequest {
+  ruling: ShadowHumanRuling;
+  notes?: string;
+}
+
+export interface RecordShadowAiRulingResponse {
+  ruling: ShadowVerdictRulingRecord;
+  model_calibration: ShadowModelCalibration;
 }
 
 // ============================================================================
@@ -5649,6 +5923,10 @@ export interface NotebookChatRequest {
   }>;
   /** NAN-5637: actions the page has but withholds from the analyst (names only; refused, never proposed). */
   page_withheld_actions?: string[];
+  /** NAN-6270: this client can show a question card, so pivt may ask one. */
+  accepts_questions?: boolean;
+  /** NAN-6270: this message answers a question pivt asked. `choices` is empty for a typed answer. */
+  answer?: { question_id: string; choices: string[] };
 }
 
 export interface NotebookChatSuggestion {
@@ -5657,17 +5935,25 @@ export interface NotebookChatSuggestion {
   payload: Record<string, unknown>;
 }
 
+export interface NotebookChatFact {
+  label: string;
+  value: string;
+}
+
 export interface NotebookChatResponse {
   thread_id: string;
   response_text: string;
   entry_ids: string[];
   suggestions: NotebookChatSuggestion[];
+  facts?: NotebookChatFact[];
 }
 
 /** Callbacks for SSE streaming notebook chat */
 export interface NotebookChatStreamCallbacks {
   onThread?: (threadId: string) => void;
   onProgress?: (message: string) => void;
+  /** A step started or ended; match it to an earlier one by `id`. */
+  onStep?: (step: RunStep) => void;
   onSearchResult?: (result: { query: string; query_mode?: string; result_count: number; execution_time_ms?: number }) => void;
   onContent?: (text: string) => void;
   onDone?: (response: NotebookChatResponse) => void;
@@ -5890,6 +6176,7 @@ export interface NotebookTabWithDetails extends NotebookTab {
   notebook_status: NotebookStatus;
   entry_count: number;
   case_id?: string;
+  case_number?: number | null;
 }
 
 export interface OpenTabRequest {
@@ -5947,7 +6234,14 @@ export interface LogSource {
   validation_error?: string;
   deployed: boolean;
   deployed_at?: string;
+  /** NAN-6187: immutable timestamp of first deployment, anchoring the 7d normal baseline window. */
+  first_deployed_at?: string | null;
   enabled: boolean;
+  /**
+   * NAN-6208: When true (default), autonomous Etch auto-heal may finish, repair,
+   * and evolve this source's parser. Set false for Manual mode.
+   */
+  auto_heal_enabled?: boolean;
   /**
    * NAN-1920 lifecycle: 'draft' = onboarded via the AddFeed wizard but not yet
    * deployed (survives navigation, shown as Draft in the list); 'active' = a
@@ -5970,6 +6264,8 @@ export interface LogSource {
   source_parser_linked: boolean;
   created_at: string;
   updated_at: string;
+  /** NAN-6239: timestamp of the last edit to any pipeline-deployed column. */
+  pipeline_updated_at?: string | null;
 }
 
 export interface NewLogSource {
@@ -6004,6 +6300,8 @@ export interface NewLogSource {
   /** NAN-1920 lifecycle. Omit → backend defaults to 'active'. The AddFeed
    *  wizard sends 'draft' for its auto-persisted in-progress feed. */
   lifecycle_status?: 'draft' | 'active';
+  /** NAN-6208: Per-source Etch autonomous auto-heal mode (default true). */
+  auto_heal_enabled?: boolean;
 }
 
 export interface UpdateLogSource {
@@ -6039,6 +6337,8 @@ export interface UpdateLogSource {
   extension_vrl?: string;
   /** Toggle whether extension_vrl is included in deploys (NAN-874). */
   extension_enabled?: boolean;
+  /** NAN-6208: Toggle autonomous Etch auto-heal (true = Auto, false = Manual mode). */
+  auto_heal_enabled?: boolean;
   /** Last-seen version; stale conditional updates return HTTP 409. */
   expected_updated_at?: string;
 }
@@ -6732,6 +7032,19 @@ export interface MelodJobStatusResponse {
   error?: string;
   /** Human-readable progress message (while running) */
   progress?: string;
+  /** What the run has done so far. Absent when the job reports no steps. */
+  steps?: RunStep[];
+}
+
+/** One thing pivt did, or is doing, in a run (NAN-6269). */
+export interface RunStep {
+  /** Stable within the run. */
+  id: string;
+  kind: 'search' | 'work';
+  label: string;
+  status: 'running' | 'done' | 'error' | 'stopped';
+  /** Rows a finished search returned. */
+  result_count?: number;
 }
 
 /**

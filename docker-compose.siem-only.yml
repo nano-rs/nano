@@ -703,6 +703,16 @@ services:
             || { echo "nano: config/nginx/$${NANO_NGINX_CONF} not found" >&2; exit 1; }
           ln -sf "/etc/nano/nginx/$${NANO_NGINX_CONF}" /etc/nginx/nginx.conf
         fi
+        # BEGIN nano-http2
+        # The TLS config includes this file. HTTP/2 needs nginx 1.31.9 or later
+        # (CVE-2026-123007, CVE-2026-123633), so this script turns it on only
+        # when its own nginx is that new. A container from an older release does
+        # not have these lines and never turns it on (NAN-6183).
+        : > /etc/nginx/nano-http2.conf
+        if nginx -v 2>&1 | awk -F '[/.]' '/^nginx version/ { ok = $$2 * 1000000 + $$3 * 1000 + $$4 >= 1031009 } END { exit !ok }'; then
+          echo 'http2 on;' > /etc/nginx/nano-http2.conf
+        fi
+        # END nano-http2
         exec /docker-entrypoint.sh nginx -g 'daemon off;'
     volumes:
       - ./config/nginx:/etc/nano/nginx:ro

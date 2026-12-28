@@ -158,6 +158,12 @@ pub struct EngineConfig {
     pub clock: Clock,
     /// Engine ceilings; spec limits are clamped to these.
     pub ceilings: Limits,
+    /// When `true` (used exclusively by non-destructive pre-save live tests),
+    /// an oversized first page (`> limits.max_events` or `> limits.max_event_bytes`)
+    /// is truncated in-place and flushed to the sink before returning
+    /// `EngineError::Cap` so live tests still inspect real events instead of
+    /// failing with zero flushed rows. Production runs leave this `false`.
+    pub truncate_oversized_page_to_cap: bool,
 }
 
 impl EngineConfig {
@@ -211,6 +217,7 @@ impl EngineConfig {
             worker_address_space: 1024 * 1024 * 1024,
             clock: Arc::new(Utc::now),
             ceilings: default_ceilings(),
+            truncate_oversized_page_to_cap: false,
         }
     }
 }
@@ -589,6 +596,8 @@ struct Run {
     started: DateTime<Utc>,
     /// Identity users streams: the mode each one ran in.
     identity_modes: StdMutex<Vec<(String, IdentityMode)>>,
+    /// See [`EngineConfig::truncate_oversized_page_to_cap`].
+    truncate_oversized_page_to_cap: bool,
 }
 
 impl Run {
@@ -1302,8 +1311,14 @@ impl Run {
                 let step = match seq.stepper.next(&cx, &mut page_state).map_err(EngineError::Spec)? {
                     Step::Done => None,
                     Step::CapReached => {
-                        self.deliver(seq, &mut events, seen, wspec)?;
+                        let truncated = self.deliver(seq, &mut events, seen, wspec)?;
                         self.flush(seq, &events).await?;
+                        if truncated {
+                            return Err(EngineError::Cap(format!(
+                                "{} events (truncated)",
+                                self.compiled.limits.max_events
+                            )));
+                        }
                         let st = self.reduce_cursor(s, state, &events);
                         *state = st;
                         self.commit(seq, state, wspec.map(|_| &*sync_seen(wstate, seen))).await?;
@@ -1323,8 +1338,14 @@ impl Run {
                 (events, step, st, None)
             };
 
-            self.deliver(seq, &mut events, seen, wspec)?;
+            let truncated = self.deliver(seq, &mut events, seen, wspec)?;
             self.flush(seq, &events).await?;
+            if truncated {
+                return Err(EngineError::Cap(format!(
+                    "{} events (truncated)",
+                    self.compiled.limits.max_events
+                )));
+            }
             *state = new_state;
             // Acknowledged: now (and only now) the cursor may move.
             self.commit(seq, state, wspec.map(|_| &*sync_seen(wstate, seen))).await?;
@@ -1343,7 +1364,15 @@ impl Run {
     }
 
     /// Dedupe by uid (windowed streams) and count against caps.
-    fn deliver(&self, seq: &Seq<'_>, events: &mut Vec<Value>, seen: &mut BTreeMap<String, i64>, wspec: Option<&WindowSpec>) -> Result<(), EngineError> {
+    /// Returns `Ok(true)` when `truncate_oversized_page_to_cap` truncated an
+    /// oversized page in-place so the caller flushes the sample slice before stopping.
+    fn deliver(
+        &self,
+        seq: &Seq<'_>,
+        events: &mut Vec<Value>,
+        seen: &mut BTreeMap<String, i64>,
+        wspec: Option<&WindowSpec>,
+    ) -> Result<bool, EngineError> {
         if let Some(w) = wspec {
             let before = events.len();
             events.retain(|e| {
@@ -1367,7 +1396,56 @@ impl Run {
             }
         }
         let _ = seq;
-        self.count_events(events)
+        let mut truncated = false;
+        if self.truncate_oversized_page_to_cap && !events.is_empty() {
+            let rem_events = self
+                .compiled
+                .limits
+                .max_events
+                .saturating_sub(self.events.load(Ordering::SeqCst))
+                as usize;
+            let rem_bytes = self
+                .compiled
+                .limits
+                .max_event_bytes
+                .saturating_sub(self.event_bytes.load(Ordering::SeqCst));
+            if events.len() > rem_events && rem_events > 0 {
+                // Keep both the leading quarter and trailing three-quarters so
+                // both ascending and descending vendor pages retain their
+                // oldest and newest boundaries + freshest sample events.
+                let original_len = events.len();
+                let head_keep = (rem_events / 4).min(original_len);
+                let tail_keep = rem_events.saturating_sub(head_keep);
+                let mut kept = Vec::with_capacity(rem_events);
+                kept.extend(events[..head_keep].iter().cloned());
+                kept.extend(events[original_len - tail_keep..].iter().cloned());
+                *events = kept;
+                self.dropped
+                    .fetch_add((original_len - events.len()) as u64, Ordering::SeqCst);
+                truncated = true;
+            }
+            let total_bytes: u64 = events.iter().map(|e| e.to_string().len() as u64).sum();
+            if total_bytes > rem_bytes && rem_bytes > 0 {
+                let original_len = events.len();
+                let mut kept_rev = Vec::new();
+                let mut used = 0u64;
+                for ev in events.iter().rev() {
+                    let sz = ev.to_string().len() as u64;
+                    if used.saturating_add(sz) > rem_bytes {
+                        continue;
+                    }
+                    used = used.saturating_add(sz);
+                    kept_rev.push(ev.clone());
+                }
+                kept_rev.reverse();
+                *events = kept_rev;
+                self.dropped
+                    .fetch_add((original_len - events.len()) as u64, Ordering::SeqCst);
+                truncated = true;
+            }
+        }
+        self.count_events(events)?;
+        Ok(truncated)
     }
 
     async fn flush(&self, seq: &Seq<'_>, events: &[Value]) -> Result<(), EngineError> {
@@ -1760,6 +1838,7 @@ pub async fn run(
         secret_cache: StdMutex::new(None),
         started: (cfg.clock)(),
         identity_modes: StdMutex::new(Vec::new()),
+        truncate_oversized_page_to_cap: cfg.truncate_oversized_page_to_cap,
     });
     let limit = run.compiled.limits.max_run_secs;
 

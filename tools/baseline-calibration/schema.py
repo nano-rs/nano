@@ -2,7 +2,7 @@
 """OCSF 1.10.0 record builders, schema validator, and ground-truth manifest types.
 
 Strictly adheres to nano's OCSF schema conventions (CLAUDE.md &
-nanosiem-core/src/schema/ocsf_predicates.rs):
+nanosiem-query/src/schema/ocsf_predicates.rs):
 - Field placement is class-dependent:
   - Authentication (3002) carries the account in `user.name` (`actor.user.name` EMPTY).
   - Process (1007), API Activity (6003), Network (4001), DNS (4003) carry the actor
@@ -23,7 +23,7 @@ import hashlib
 
 OCSF_VERSION = "1.10.0"
 
-# Canonical OCSF class_uid constants (matching nanosiem-core/src/schema/ocsf_predicates.rs)
+# Canonical OCSF class_uid constants (matching nanosiem-query/src/schema/ocsf_predicates.rs)
 CLASS_FILE_SYSTEM = 1001
 CLASS_MODULE = 1005
 CLASS_PROCESS = 1007

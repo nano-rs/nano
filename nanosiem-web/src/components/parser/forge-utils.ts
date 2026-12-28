@@ -136,14 +136,24 @@ export function parseSampleLines(text: string): string[] {
     const trimmed = rawLine.trim();
 
     if (mode === 'json') {
-      buf.push(rawLine);
-      const res = scanJsonBraceDelta(rawLine, jsonInString);
-      jsonDepth += res.delta;
-      jsonInString = res.inString;
-      if (jsonDepth <= 0 && !jsonInString) {
+      // NAN-6185 / Fable P3: when a previous single-line JSON quarantine sample was
+      // truncated mid-object, the next column-0 `{` line starts a fresh NDJSON object.
+      // Preserve unindented pretty-printed JSON objects whose preceding line ended with
+      // a JSON container continuation token (`{`, `[`, `,`, or `:`).
+      const prevTrimmed = buf[buf.length - 1]?.trimEnd() ?? '';
+      const prevExpectsNestedValue = /[{[:,]$/.test(prevTrimmed);
+      if (rawLine.startsWith('{') && !prevExpectsNestedValue) {
         flush();
+      } else {
+        buf.push(rawLine);
+        const res = scanJsonBraceDelta(rawLine, jsonInString);
+        jsonDepth += res.delta;
+        jsonInString = res.inString;
+        if (jsonDepth <= 0 || jsonInString) {
+          flush();
+        }
+        continue;
       }
-      continue;
     }
 
     if (mode === 'xml') {
@@ -189,7 +199,9 @@ export function parseSampleLines(text: string): string[] {
     if (trimmed.startsWith('{')) {
       const res = scanJsonBraceDelta(rawLine, false);
       buf = [trimmed];
-      if (res.delta <= 0 && !res.inString) {
+      // Flush immediately if balanced OR if the line ended mid-string (truncated JSON
+      // sample — valid JSON strings never span a raw newline).
+      if (res.delta <= 0 || res.inString) {
         flush();
       } else {
         mode = 'json';

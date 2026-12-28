@@ -12,16 +12,19 @@
 //!   existing columnar stripe in **1 single contiguous stripe `read_range`** — ZERO duplicate
 //!   `raw_ocsf` storage (`0.00 B/ev`)!
 
+use crate::storage::clp_read::{
+    decode_clp_byte_view_append, decode_clp_selected_rows, decode_clp_strings,
+};
 use crate::storage::dremel::{
     insert_dotted, normalize_array_path, string_with_jtype_to_json, ArrayStructStripe, ColumnData,
     ColumnDtype, ColumnValues, PresenceBitmap, StripeBatch, COL_CLASS_UID, COL_EVENT_TIME_MS,
     COL_ID, COL_INGEST_TIME_MS, COL_JSON_META, COL_OCSF_VERSION, COL_SOURCE_TYPE,
-    COL_SOURCE_TYPE_ID, JTYPE_STRING, PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN,
-    UNMAPPED_TAIL_SPILLED_ROOT_KEY,
+    COL_SOURCE_TYPE_ID, JTYPE_STRING, PRIMITIVE_ELEM_LEAF, RESERVED_STRIPE_COLUMNS,
+    UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
 };
 use crate::storage::filter::{FuseFilter, StripeFilters};
 use crate::storage::writer::{
-    decode_bool_col, decode_clp_strings, decode_dict_single_row, decode_dict_strings,
+    decode_bool_col, decode_dict_single_row, decode_dict_strings,
     decode_f64_col, decode_fixed16_col, decode_fsst_byte_view_append, decode_fsst_selected_rows,
     decode_fsst_single_row, decode_fsst_strings, decode_hex_single_row, decode_hex_strings,
     decode_i64_col, decode_ipv4_single_row, decode_ipv4_strings, decode_plain_single_row,
@@ -40,7 +43,7 @@ use crate::storage::{
 };
 use crate::types::{EnrichmentProvenanceEntry, OcsfVersion, SegmentMeta};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -501,13 +504,30 @@ impl StripeFilterCache {
     where
         F: FnOnce() -> Result<Arc<StripeFilters>>,
     {
+        let quota = AtomicUsize::new(if cache_insert { usize::MAX } else { 0 });
+        self.get_or_load_within(reader_id, stripe_idx, &quota, load)
+    }
+
+    /// [`Self::get_or_load`] for a caller that may add only `quota` more bytes. An insert takes
+    /// from `quota` exactly what the cache counts for the entry, and a hit takes nothing. The first
+    /// entry that does not fit is returned without being cached and ends the quota.
+    pub fn get_or_load_within<F>(
+        &self,
+        reader_id: u64,
+        stripe_idx: u32,
+        quota: &AtomicUsize,
+        load: F,
+    ) -> Result<(Arc<StripeFilters>, bool)>
+    where
+        F: FnOnce() -> Result<Arc<StripeFilters>>,
+    {
         let key = (reader_id, stripe_idx);
         let shard = self.shard_for(reader_id, stripe_idx);
         if let Some(hit) = shard.get_and_touch(key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok((hit, false));
         }
-        if !cache_insert {
+        if quota.load(Ordering::Relaxed) == 0 {
             self.misses.fetch_add(1, Ordering::Relaxed);
             let loaded = load()?;
             return Ok((loaded, false));
@@ -522,6 +542,14 @@ impl StripeFilterCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let loaded = load()?;
         let bytes = loaded.estimated_heap_bytes().max(1);
+        let fits = quota
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes))
+            .is_ok();
+        if !fits {
+            // The caller's share is used up. Skip the per-stripe lock from here on.
+            quota.store(0, Ordering::Relaxed);
+            return Ok((loaded, false));
+        }
         let inserted = shard.insert(
             key,
             Arc::clone(&loaded),
@@ -1376,8 +1404,14 @@ pub struct MemoryByteReader {
 
 impl MemoryByteReader {
     pub fn new(bytes: Vec<u8>) -> Self {
+        Self::from_arc(Arc::new(bytes))
+    }
+
+    /// Zero-copy constructor sharing an immutable in-memory `.seg` byte buffer
+    /// (used by mirrored hot-tail chunks in `HotTailMirror`).
+    pub fn from_arc(bytes: Arc<Vec<u8>>) -> Self {
         Self {
-            bytes: Arc::new(bytes),
+            bytes,
             telemetry: IoTelemetry::new(),
             track_coalesced_gets: false,
         }
@@ -2747,6 +2781,16 @@ impl PrefetchedStripeRanges {
     }
 }
 
+/// Which rows of a text column have a value, and the text of all of them.
+pub type TextColumn = (PresenceBitmap, ByteViewColumn);
+
+/// One decompressed chunk of a text column, see [`SegmentReader::visit_stripe_text`].
+pub(crate) enum TextChunk<'a> {
+    Empty { rows: usize },
+    Fsst { raw: &'a [u8], sym_table: &'a [u8] },
+    Clp { raw: &'a [u8] },
+}
+
 /// Per-stripe list of physical column names to prefetch for [`SegmentReader::prefetch_multi_segment_stripe_column_ranges`].
 pub type StripeColumnPrefetchReq = (u32, Vec<String>);
 
@@ -3792,7 +3836,7 @@ impl SegmentReader {
             let (col, maybe_dedup) = match plan {
                 ColFetchPlan::SingleChunk { buf_idx } => {
                     verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[buf_idx])?;
-                    if meta.codec == ColumnCodec::FsstZstd
+                    if decodes_selected_rows(meta.codec)
                         && !meta.is_polymorphic
                         && rows.len().saturating_mul(2) < row_count
                     {
@@ -3800,17 +3844,18 @@ impl SegmentReader {
                             &raw_buffers[buf_idx],
                             meta.uncompressed_len as usize,
                         )?;
-                        let c = decode_fsst_selected_rows(&raw, &meta.fsst_sym_table, &rows)?;
+                        let (c, dedup) =
+                            decode_selected_rows(meta.codec, &raw, &meta.fsst_sym_table, &rows)?;
                         if c.len() != row_count {
                             return Err(StorageError::Corrupt {
                                 kind: "StripeColumnChunk",
                                 detail: format!(
-                                    "FSST column row_count {} does not match stripe row_count {row_count}",
+                                    "selected-row column row_count {} does not match stripe row_count {row_count}",
                                     c.len()
                                 ),
                             });
                         }
-                        (c, None)
+                        (c, dedup)
                     } else {
                         decode_column_chunk(
                             meta.codec,
@@ -3842,7 +3887,7 @@ impl SegmentReader {
                         )?;
                         let (p0, p1) = mcp.sel_span;
                         let sel_cnt = p1 - p0;
-                        let (c, d) = if mc.codec == ColumnCodec::FsstZstd
+                        let (c, d) = if decodes_selected_rows(mc.codec)
                             && !meta.is_polymorphic
                             && sel_cnt.saturating_mul(2) < mcp.mc_rows
                         {
@@ -3868,12 +3913,12 @@ impl SegmentReader {
                             local_rows_scratch.extend(
                                 rows[p0..p1].iter().map(|&r| r - mcp.mc_start as u32),
                             );
-                            let col_part = decode_fsst_selected_rows(
+                            decode_selected_rows(
+                                mc.codec,
                                 &raw,
                                 &meta.fsst_sym_table,
                                 &local_rows_scratch,
-                            )?;
-                            (col_part, None)
+                            )?
                         } else if mc.uses_stripe_dict && col_decompressor.is_some() {
                             decode_column_chunk(
                                 mc.codec,
@@ -4013,17 +4058,149 @@ impl SegmentReader {
         })
     }
 
-    /// Read a non-polymorphic `FsstZstd` scalar column directly into ONE contiguous 2-allocation
-    /// [`ByteViewColumn`] (`offsets` + `data`) (`T2.2`), avoiding `8,192` per-row `String` heap
-    /// allocations on full-stripe FSST hunt scans.
+    /// Read a text column (`FsstZstd` and `ClpZstd` chunks, not polymorphic) directly into ONE
+    /// contiguous 2-allocation [`ByteViewColumn`] (`offsets` + `data`) (`T2.2`), avoiding `8,192`
+    /// per-row `String` heap allocations on full-stripe hunt scans. `message` rows stored as
+    /// "equal to `raw_data`" are filled in.
     ///
-    /// Returns `Ok(None)` if `col_path` is absent, polymorphic, or has any non-`FsstZstd` chunk
-    /// (callers then fall back cleanly to [`Self::read_stripe_columns`]).
-    pub fn read_stripe_fsst_byte_view(
+    /// Returns `Ok(None)` when [`Self::is_text_column`] is false for `col_path` (callers then fall
+    /// back cleanly to [`Self::read_stripe_columns`]).
+    pub fn read_stripe_byte_view(
         &self,
         stripe_idx: u32,
         col_path: &str,
-    ) -> Result<Option<(PresenceBitmap, ByteViewColumn)>> {
+    ) -> Result<Option<TextColumn>> {
+        let mut views = self.read_stripe_byte_views(stripe_idx, &[col_path])?;
+        Ok(views.remove(col_path))
+    }
+
+    /// [`Self::read_stripe_byte_view`] for several columns, fetched together so that remote
+    /// storage costs one round trip. Columns that are not text columns are left out.
+    pub fn read_stripe_byte_views(
+        &self,
+        stripe_idx: u32,
+        col_paths: &[&str],
+    ) -> Result<HashMap<String, TextColumn>> {
+        let s_dir = self
+            .footer
+            .stripes
+            .get(stripe_idx as usize)
+            .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let text_cols: BTreeSet<&str> = col_paths
+            .iter()
+            .copied()
+            .filter(|c| Self::is_text_column(s_dir, c))
+            .collect();
+        let mut to_fetch = text_cols.clone();
+        if text_cols.iter().any(|c| s_dir.columns[*c].has_msg_eq_raw) {
+            to_fetch.insert("raw_data");
+        }
+        let fetched = if to_fetch.len() > 1 {
+            let names = to_fetch.iter().map(|c| c.to_string()).collect();
+            Some(self.prefetch_stripe_column_ranges(
+                &[(stripe_idx, names)],
+                DEFAULT_RANGE_COALESCE_GAP_BYTES,
+                DEFAULT_RANGE_COALESCE_MAX_SPAN_BYTES,
+            )?)
+        } else {
+            None
+        };
+        text_cols
+            .into_iter()
+            .map(|c| Ok((c.to_string(), self.read_text_column(s_dir, c, fetched.as_ref())?)))
+            .collect()
+    }
+
+    fn read_text_column(
+        &self,
+        s_dir: &StripeDirectory,
+        col_path: &str,
+        fetched: Option<&PrefetchedStripeRanges>,
+    ) -> Result<TextColumn> {
+        let stripe_idx = s_dir.stripe_idx;
+        let row_count = s_dir.row_count as usize;
+        let mut bv = ByteViewColumn::with_capacity(row_count, 0);
+        let mut pres_parts: Vec<PresenceBitmap> = Vec::new();
+        let mut dedup_parts: Vec<PresenceBitmap> = Vec::new();
+        self.visit_stripe_text(stripe_idx, col_path, fetched, |_, chunk| {
+            let (pres, dup) = match chunk {
+                TextChunk::Empty { rows } => {
+                    bv.push_empties(rows);
+                    (PresenceBitmap::new_all_false(rows), None)
+                }
+                TextChunk::Fsst { raw, sym_table } => {
+                    (decode_fsst_byte_view_append(raw, sym_table, &mut bv)?, None)
+                }
+                TextChunk::Clp { raw } => decode_clp_byte_view_append(raw, &mut bv)?,
+            };
+            let rows = pres.len;
+            dedup_parts.push(dup.unwrap_or_else(|| PresenceBitmap::new_all_false(rows)));
+            pres_parts.push(pres);
+            Ok(rows)
+        })?;
+        let presence = PresenceBitmap::concat(&pres_parts.iter().collect::<Vec<_>>());
+        let dedup = PresenceBitmap::concat(&dedup_parts.iter().collect::<Vec<_>>());
+        if dedup.any_true() {
+            // Only `message` may refer to `raw_data`, and then `is_text_column` has already
+            // required `raw_data` to be readable the same way.
+            if col_path != "message" || !s_dir.columns[col_path].has_msg_eq_raw {
+                return Err(StorageError::Corrupt {
+                    kind: "ClpZstd",
+                    detail: format!("unexpected rows deduplicated against raw_data in {col_path}"),
+                });
+            }
+            let (_, raw_bv) = self.read_text_column(s_dir, "raw_data", fetched)?;
+            let own = bv;
+            bv = ByteViewColumn::with_capacity(row_count, own.data.len());
+            for r in 0..own.len() {
+                let src = if dedup.get(r) { &raw_bv } else { &own };
+                bv.data.extend_from_slice(src.get(r).as_bytes());
+                let end = u32::try_from(bv.data.len()).map_err(|_| StorageError::Corrupt {
+                    kind: "StripeColumnChunk",
+                    detail: "decoded text exceeds 4 GiB".into(),
+                })?;
+                bv.offsets.push(end);
+            }
+        }
+        Ok((presence, bv))
+    }
+
+    /// Whether [`Self::read_stripe_byte_view`] and [`Self::visit_stripe_text`] can read the column.
+    ///
+    /// Never true for the encoder's own columns ([`RESERVED_STRIPE_COLUMNS`]), whatever their
+    /// codec. `unmapped_tail` and `_json_meta` hold JSON, so their stored text has key names and
+    /// escapes that are not event text, and the query engine looks up all of these columns only
+    /// among the decoded ones.
+    pub(crate) fn is_text_column(s_dir: &StripeDirectory, col_path: &str) -> bool {
+        let is_text_codec =
+            |c: ColumnCodec| matches!(c, ColumnCodec::FsstZstd | ColumnCodec::ClpZstd);
+        let Some(meta) = s_dir.columns.get(col_path) else {
+            return false;
+        };
+        !RESERVED_STRIPE_COLUMNS.contains(&col_path)
+            && !meta.is_polymorphic
+            && !meta.has_uid_eq_id
+            && if meta.mini_chunks.is_empty() {
+                is_text_codec(meta.codec)
+            } else {
+                meta.mini_chunks
+                    .iter()
+                    .all(|mc| mc.len == 0 || is_text_codec(mc.codec))
+            }
+            && (!meta.has_msg_eq_raw
+                || (col_path == "message" && Self::is_text_column(s_dir, "raw_data")))
+    }
+
+    /// Hand each decompressed chunk of a text column to `visit`, with the stripe-local index of
+    /// its first row. `visit` returns how many rows the chunk held, which is checked against the
+    /// footer. The caller must have checked [`Self::is_text_column`].
+    pub(crate) fn visit_stripe_text(
+        &self,
+        stripe_idx: u32,
+        col_path: &str,
+        prefetch: Option<&PrefetchedStripeRanges>,
+        mut visit: impl FnMut(usize, TextChunk<'_>) -> Result<usize>,
+    ) -> Result<()> {
         let s_dir = self
             .footer
             .stripes
@@ -4031,38 +4208,31 @@ impl SegmentReader {
             .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
         let row_count = s_dir.row_count as usize;
         let Some(meta) = s_dir.columns.get(col_path) else {
-            return Ok(None);
+            return Ok(());
         };
-        if meta.is_polymorphic || meta.has_msg_eq_raw || meta.has_uid_eq_id {
-            return Ok(None);
+        fn chunk<'c>(codec: ColumnCodec, raw: &'c [u8], sym_table: &'c [u8]) -> TextChunk<'c> {
+            if codec == ColumnCodec::ClpZstd {
+                TextChunk::Clp { raw }
+            } else {
+                TextChunk::Fsst { raw, sym_table }
+            }
         }
+        let check_rows = |kind: &'static str, got: usize, want: usize| {
+            if got == want {
+                return Ok(());
+            }
+            Err(StorageError::Corrupt {
+                kind,
+                detail: format!("text chunk rows {got} does not match metadata row_count {want}"),
+            })
+        };
         if meta.mini_chunks.is_empty() {
-            if meta.codec != ColumnCodec::FsstZstd {
-                return Ok(None);
-            }
-            let compressed = self.reader.read_range(meta.offset, meta.len as usize)?;
-            verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &compressed)?;
-            let raw = zstd_decompress_bounded(&compressed, meta.uncompressed_len as usize)?;
-            let mut bv = ByteViewColumn::with_capacity(row_count, 0);
-            let presence = decode_fsst_byte_view_append(&raw, &meta.fsst_sym_table, &mut bv)?;
-            if presence.len != row_count {
-                return Err(StorageError::Corrupt {
-                    kind: "StripeColumnChunk",
-                    detail: format!(
-                        "FSST ByteView rows {} does not match stripe row_count {row_count}",
-                        presence.len
-                    ),
-                });
-            }
-            return Ok(Some((presence, bv)));
-        }
-
-        if meta
-            .mini_chunks
-            .iter()
-            .any(|mc| mc.len > 0 && mc.codec != ColumnCodec::FsstZstd)
-        {
-            return Ok(None);
+            let range = [(meta.offset, meta.len as usize)];
+            let compressed = self.read_ranges_coalesced_parallel_with_prefetch(&range, prefetch)?;
+            verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &compressed[0])?;
+            let raw = zstd_decompress_bounded(&compressed[0], meta.uncompressed_len as usize)?;
+            let rows = visit(0, chunk(meta.codec, &raw, &meta.fsst_sym_table))?;
+            return check_rows("StripeColumnChunk", rows, row_count);
         }
 
         let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(meta.mini_chunks.len() + 1);
@@ -4123,7 +4293,7 @@ impl SegmentReader {
                 None
             };
 
-        let raw_buffers = self.read_ranges_coalesced_parallel(&ranges)?;
+        let raw_buffers = self.read_ranges_coalesced_parallel_with_prefetch(&ranges, prefetch)?;
 
         let stripe_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
             if let Some(cached) = cached_stripe_dict {
@@ -4137,12 +4307,6 @@ impl SegmentReader {
             } else {
                 None
             };
-        let mut stripe_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &stripe_dict_arc {
-            Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
-                dict.as_ref(),
-            )?),
-            None => None,
-        };
         let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
             if !meta.col_zstd_dict.is_empty() {
                 Some(self.get_or_build_col_zstd_dict(
@@ -4153,6 +4317,12 @@ impl SegmentReader {
             } else {
                 None
             };
+        let mut stripe_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &stripe_dict_arc {
+            Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                dict.as_ref(),
+            )?),
+            None => None,
+        };
         let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &col_dict_arc {
             Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
                 dict.as_ref(),
@@ -4160,52 +4330,39 @@ impl SegmentReader {
             None => None,
         };
 
-        let mut bv = ByteViewColumn::with_capacity(row_count, 0);
-        let mut pres_parts: Vec<PresenceBitmap> = Vec::with_capacity(meta.mini_chunks.len());
         let mut buf_cursor = 0usize;
+        let mut first_row = 0usize;
         for mc in &meta.mini_chunks {
             let mc_rows = mc.row_count as usize;
-            if mc.len == 0 {
-                bv.push_empties(mc_rows);
-                pres_parts.push(PresenceBitmap::new_all_false(mc_rows));
+            let rows = if mc.len == 0 {
+                visit(first_row, TextChunk::Empty { rows: mc_rows })?
             } else {
                 verify_xxh3_checksum("StripeMiniChunk", mc.xxh3_64, &raw_buffers[buf_cursor])?;
-                let raw = if mc.uses_stripe_dict && col_decompressor.is_some() {
-                    zstd_decompress_with_dict_bounded(
-                        col_decompressor.as_mut().unwrap(),
-                        &raw_buffers[buf_cursor],
-                        mc.uncompressed_len as usize,
-                    )?
-                } else if mc.uses_stripe_dict && stripe_decompressor.is_some() {
-                    zstd_decompress_with_dict_bounded(
-                        stripe_decompressor.as_mut().unwrap(),
-                        &raw_buffers[buf_cursor],
-                        mc.uncompressed_len as usize,
-                    )?
+                let decompressor = if !mc.uses_stripe_dict {
+                    None
+                } else if col_decompressor.is_some() {
+                    col_decompressor.as_mut()
                 } else {
-                    zstd_decompress_bounded(
+                    stripe_decompressor.as_mut()
+                };
+                let raw = match decompressor {
+                    Some(dec) => zstd_decompress_with_dict_bounded(
+                        dec,
                         &raw_buffers[buf_cursor],
                         mc.uncompressed_len as usize,
-                    )?
+                    )?,
+                    None => zstd_decompress_bounded(
+                        &raw_buffers[buf_cursor],
+                        mc.uncompressed_len as usize,
+                    )?,
                 };
                 buf_cursor += 1;
-                let part_pres =
-                    decode_fsst_byte_view_append(&raw, &meta.fsst_sym_table, &mut bv)?;
-                if part_pres.len != mc_rows {
-                    return Err(StorageError::Corrupt {
-                        kind: "StripeMiniChunk",
-                        detail: format!(
-                            "FSST mini_chunk rows {} does not match metadata row_count {mc_rows}",
-                            part_pres.len
-                        ),
-                    });
-                }
-                pres_parts.push(part_pres);
-            }
+                visit(first_row, chunk(mc.codec, &raw, &meta.fsst_sym_table))?
+            };
+            check_rows("StripeMiniChunk", rows, mc_rows)?;
+            first_row += mc_rows;
         }
-        let pres_refs: Vec<&PresenceBitmap> = pres_parts.iter().collect();
-        let presence = PresenceBitmap::concat(&pres_refs);
-        Ok(Some((presence, bv)))
+        Ok(())
     }
 
     /// Read ALL offset levels and ALL child leaf columns of a nested array-of-structs.
@@ -4518,6 +4675,16 @@ impl SegmentReader {
         self.read_stripe_filters_in_cache(stripe_idx, global_stripe_filter_cache(), cache_insert)
     }
 
+    /// Read `StripeFilters` through the process-wide cache, caching a miss only while it fits in
+    /// `quota` (see [`StripeFilterCache::get_or_load_within`]).
+    pub fn read_stripe_filters_within(
+        &self,
+        stripe_idx: u32,
+        quota: &AtomicUsize,
+    ) -> Result<Arc<StripeFilters>> {
+        self.read_stripe_filters_with_quota(stripe_idx, global_stripe_filter_cache(), quota)
+    }
+
     /// Read and deserialize `StripeFilters` for `stripe_idx` through an explicit
     /// [`StripeFilterCache`] instance (used by deterministic cache-cap tests and the global path).
     pub fn read_stripe_filters_in_cache(
@@ -4526,16 +4693,26 @@ impl SegmentReader {
         cache: &StripeFilterCache,
         cache_insert: bool,
     ) -> Result<Arc<StripeFilters>> {
+        let quota = AtomicUsize::new(if cache_insert { usize::MAX } else { 0 });
+        self.read_stripe_filters_with_quota(stripe_idx, cache, &quota)
+    }
+
+    fn read_stripe_filters_with_quota(
+        &self,
+        stripe_idx: u32,
+        cache: &StripeFilterCache,
+        quota: &AtomicUsize,
+    ) -> Result<Arc<StripeFilters>> {
         let idx = stripe_idx as usize;
         let s_dir = self
             .footer
             .stripes
             .get(idx)
             .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
-        let (filters, inserted) = cache.get_or_load(
+        let (filters, inserted) = cache.get_or_load_within(
             self.reader_instance_id,
             stripe_idx,
-            cache_insert,
+            quota,
             || {
                 let bytes = self
                     .reader
@@ -6096,7 +6273,7 @@ fn decode_single_row_value(
             (col.to_json_value(row_idx), false)
         }
         ColumnCodec::ClpZstd => {
-            let (col, dedup_bm) = decode_clp_strings(inner)?;
+            let (col, dedup_bm) = decode_clp_selected_rows(inner, &[row_idx as u32])?;
             let dedup = dedup_bm.map(|bm| bm.get(row_idx)).unwrap_or(false);
             (col.to_json_value(row_idx), dedup)
         }
@@ -6118,6 +6295,24 @@ fn decode_single_row_value(
         return Ok((string_with_jtype_to_json(s, tag), dedup));
     }
     Ok((opt_val, dedup))
+}
+
+/// Codecs that can build a few rows of a chunk without building all of them.
+fn decodes_selected_rows(codec: ColumnCodec) -> bool {
+    matches!(codec, ColumnCodec::FsstZstd | ColumnCodec::ClpZstd)
+}
+
+fn decode_selected_rows(
+    codec: ColumnCodec,
+    raw: &[u8],
+    fsst_sym_table: &[u8],
+    rows: &[u32],
+) -> Result<(ColumnData, Option<PresenceBitmap>)> {
+    if codec == ColumnCodec::ClpZstd {
+        decode_clp_selected_rows(raw, rows)
+    } else {
+        Ok((decode_fsst_selected_rows(raw, fsst_sym_table, rows)?, None))
+    }
 }
 
 fn decode_column_chunk(
@@ -7371,6 +7566,49 @@ mod tests {
         );
     }
 
+    /// NAN-6179: a quota counts what the cache counts, so even filters that hold nothing cost
+    /// something, and a quota of 0 caches nothing.
+    #[test]
+    fn stripe_filter_cache_quota_counts_empty_filters() {
+        let empty = Arc::new(StripeFilters::build_from_records(&[]));
+        let size = empty.estimated_heap_bytes();
+        assert!(size > 0);
+        let cache = StripeFilterCache::new(1 << 20);
+        let read = |stripe: u32, quota: &AtomicUsize| {
+            cache
+                .get_or_load_within(1, stripe, quota, || Ok(Arc::clone(&empty)))
+                .unwrap()
+                .1
+        };
+        assert!(!read(0, &AtomicUsize::new(0)));
+        assert!(!read(0, &AtomicUsize::new(size - 1)));
+        assert_eq!((cache.len(), cache.current_bytes()), (0, 0));
+
+        let quota = AtomicUsize::new(size * 2 + 1);
+        assert_eq!([0, 1, 0, 2, 3].map(|s| read(s, &quota)), [true, true, false, false, false]);
+        assert_eq!(quota.load(Ordering::Relaxed), 0);
+        assert_eq!((cache.len(), cache.current_bytes()), (2, size * 2));
+    }
+
+    /// NAN-6179: only `message` may have rows stored as "equal to `raw_data`". Such rows in
+    /// `raw_data` itself, or in a `message` whose footer does not announce them, are corruption.
+    #[test]
+    fn unexpected_dedup_rows_are_corrupt() {
+        let mut seg = crate::storage::clp_read::tests::clp_segment();
+        assert!(seg.read_stripe_byte_view(0, "message").unwrap().is_some());
+        let columns = &mut seg.footer.stripes[0].columns;
+        let mut unannounced = columns["message"].clone();
+        assert!(unannounced.has_msg_eq_raw);
+        unannounced.has_msg_eq_raw = false;
+        for col in ["raw_data", "message"] {
+            columns.insert(col.to_string(), unannounced.clone());
+        }
+        for col in ["raw_data", "message"] {
+            let err = seg.read_stripe_byte_view(0, col).unwrap_err();
+            assert!(matches!(err, StorageError::Corrupt { .. }), "{col}: {err}");
+        }
+    }
+
     #[test]
     fn ws6_fix3a_3b_frees_id_filter_bytes_and_single_pass_footer_preserves_newer_format_guard() {
         let dir = tempfile::tempdir().unwrap();
@@ -7941,9 +8179,9 @@ mod tests {
         let full_cmd_bytes = telemetry.bytes_read();
         let full_batch = reader.read_stripe_columns(0, &cols).unwrap();
 
-        // 2. `read_stripe_fsst_byte_view` matches full `read_stripe_columns` 1:1 on all 1,024 rows!
+        // 2. `read_stripe_byte_view` matches full `read_stripe_columns` 1:1 on all 1,024 rows!
         let (bv_pres, bv) = reader
-            .read_stripe_fsst_byte_view(0, "process.cmd_line")
+            .read_stripe_byte_view(0, "process.cmd_line")
             .unwrap()
             .expect("FsstZstd column must return Some(ByteViewColumn)");
         assert_eq!(bv.len(), 1024);
@@ -7953,8 +8191,8 @@ mod tests {
             assert_eq!(bv.get(i), full_cmd_only.get_str("process.cmd_line", i));
         }
         // Non-FSST and absent columns return Ok(None).
-        assert!(reader.read_stripe_fsst_byte_view(0, "status_id").unwrap().is_none());
-        assert!(reader.read_stripe_fsst_byte_view(0, "missing.col").unwrap().is_none());
+        assert!(reader.read_stripe_byte_view(0, "status_id").unwrap().is_none());
+        assert!(reader.read_stripe_byte_view(0, "missing.col").unwrap().is_none());
 
         // 3. `read_stripe_columns_for_rows` selecting 2 rows in mini-chunk 0 ONLY reads 1 of 4 mini-chunks!
         telemetry.reset();
@@ -8002,7 +8240,7 @@ mod tests {
         assert_eq!(empty_sel.row_count, 1024);
 
         // 6. CF4 corrupt mini-chunk cumulative row_count mismatch MUST fail closed in both
-        //    `read_stripe_columns_for_rows` AND `read_stripe_fsst_byte_view`!
+        //    `read_stripe_columns_for_rows` AND `read_stripe_byte_view`!
         let mut bad_footer = reader.footer().clone();
         bad_footer.stripes[0]
             .columns
@@ -8039,7 +8277,7 @@ mod tests {
             Err(StorageError::Corrupt { .. })
         ));
         assert!(matches!(
-            bad_reader.read_stripe_fsst_byte_view(0, "process.cmd_line"),
+            bad_reader.read_stripe_byte_view(0, "process.cmd_line"),
             Err(StorageError::Corrupt { .. })
         ));
     }
@@ -8451,13 +8689,13 @@ mod tests {
                 }
             }
 
-            // `read_stripe_fsst_byte_view`
+            // `read_stripe_byte_view`
             let bv2 = r2
-                .read_stripe_fsst_byte_view(s_idx, "process.cmd_line")
+                .read_stripe_byte_view(s_idx, "process.cmd_line")
                 .unwrap()
                 .expect("FSST ByteView on v2");
             let bv3 = r3
-                .read_stripe_fsst_byte_view(s_idx, "process.cmd_line")
+                .read_stripe_byte_view(s_idx, "process.cmd_line")
                 .unwrap()
                 .expect("FSST ByteView on v3");
             assert_eq!(bv2.0, bv3.0);

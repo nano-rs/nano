@@ -29,7 +29,7 @@ import { CONNECTOR_FEEDS_KEY, collectorState, isDirectoryCollector, type Collect
 import { Term } from '@/components/ui/term';
 import { LOG_SOURCES_MISSING, PULL_FEEDS_PATH, pullFixSetupPath, pullNewFeedPath, type FixSetupKind } from '@/components/connector-feeds/pull-links';
 
-const sectionLabel = 'font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground';
+const sectionLabel = 'text-[11px] font-medium text-muted-foreground';
 const labelCls = 'text-[12px] font-medium';
 const inputCls = 'h-8 font-mono text-[12px]';
 const helpCls = 'text-[11px] leading-[1.45] text-muted-foreground';
@@ -39,27 +39,27 @@ const textSecurity = typeof CSS !== 'undefined' && typeof CSS.supports === 'func
 const maskedText = textSecurity ? '[-webkit-text-security:disc]' : 'text-transparent caret-foreground selection:bg-transparent';
 
 function relative(iso: string | null): string {
-  return iso ? formatUTCCompact(iso) : '—';
+  return iso ? formatUTCCompact(iso) : '-';
 }
 
 function FeedRow({ feed, onAdopt }: { feed: ConnectorFeed; onAdopt?: () => void }) {
-  return <div className="border-b border-border/60 px-3 py-1.5 last:border-b-0 font-mono text-[10.5px]" data-testid={`collector-feed-${feed.id}`}>
+  return <div className="border-b border-border/60 py-2 last:border-b-0 text-[11px]" data-testid={`collector-feed-${feed.id}`}>
     <div className="flex items-center justify-between gap-3">
-      <span className="truncate text-[11px] text-foreground">{feed.name}</span>
+      <span className="truncate text-[12px] font-medium text-foreground">{feed.name}</span>
       <span className="flex items-center gap-2 text-muted-foreground">
-        {feed.spec_update_available && <span className="text-foreground" data-testid="collector-spec-update">update available</span>}
-        {feed.spec_update_available && onAdopt && <button type="button" className={`font-sans text-[11px] ${textAction}`}
+        {feed.spec_update_available && <span className="text-foreground" data-testid="collector-spec-update">Update available</span>}
+        {feed.spec_update_available && onAdopt && <button type="button" className={`text-[11px] ${textAction}`}
           aria-label={`Adopt spec update for ${feed.name}`} onClick={onAdopt}>Adopt update</button>}
-        {!feed.enabled ? 'disabled' : feed.running ? 'running' : feedRunStatusLabel(feed.last_status)}
+        {!feed.enabled ? 'Disabled' : feed.running ? 'Running' : feedRunStatusLabel(feed.last_status)}
       </span>
     </div>
     <div className="mt-0.5 grid grid-cols-2 gap-x-3 text-muted-foreground tabular-nums">
-      <span>lane {feed.source_type} · {feed.effective_schedule}</span>
-      <span className="text-right">next {feed.enabled ? relative(feed.next_run_at) : '—'}</span>
-      <span>last success {relative(feed.last_success_at)}</span>
+      <span className="flex gap-3"><span>Lane <span className="font-mono">{feed.source_type}</span></span><span className="font-mono">{feed.effective_schedule}</span></span>
+      <span className="text-right">Next {feed.enabled ? relative(feed.next_run_at) : '-'}</span>
+      <span>Last success {relative(feed.last_success_at)}</span>
       <span className="text-right">{feed.consecutive_failures > 0 ? `${feed.consecutive_failures} failed runs` : ''}</span>
     </div>
-    {feed.last_error && <p className="mt-0.5 text-[11px] font-sans text-destructive">{feed.last_error}</p>}
+    {feed.last_error && <p className="mt-0.5 text-[11px] text-destructive">{feed.last_error}</p>}
   </div>;
 }
 
@@ -131,41 +131,41 @@ export function CollectorCard({ spec, feeds, feedStatus, permissions }: Collecto
   const { installed, enabled, health } = collectorState(feeds, feedStatus);
   const installBlocked = !canOpenInstall || feedStatus.isError;
   const actionError = failure?.message ?? uninstall.error?.message;
-  const kind = isDirectoryCollector(spec) ? 'directory' : 'pull';
+  const kind = isDirectoryCollector(spec) ? 'Directory' : 'Pull';
   return <>
     <CatalogCard id={`collector:${spec.name}`} name={spec.display_name}
-      meta={<><MetaBadge>{kind}</MetaBadge> · {health}{updateAvailable && <> · <span className="text-foreground">update available</span></>}</>}
+      meta={<><MetaBadge>{kind}</MetaBadge><span className="inline-block first-letter:uppercase">{health}</span>{updateAvailable && <span className="text-foreground">Update available</span>}</>}
       body={feedStatus.isError ? <span role="alert" className="text-destructive">Could not load feed status</span>
         : isDirectoryCollector(spec) ? `Syncs users and groups from ${spec.display_name} into the identity directory on a schedule.`
         : `Pulls ${spec.display_name} audit events on a schedule into the ${spec.source_type} lane. A new feed starts at current activity.`}
       footerLabel={collectorDeliveryLabel({ slug: spec.name, name: spec.display_name })}
-      footerAction={<span className={installed || !installBlocked ? 'text-primary' : 'text-muted-foreground'}>{installed ? `Installed · ${enabled ? 'On' : 'Off'}` : 'Set up in Pull'}</span>}
+      footerAction={<span className={installed || !installBlocked ? 'text-primary' : 'text-muted-foreground'}>{installed ? `Installed, ${enabled ? 'on' : 'off'}` : 'Set up in Pull'}</span>}
       footerActionDisabled={!installed && installBlocked}
       disabled={!installed && installBlocked}
       onOpen={() => installed ? setManage(true) : navigate(pullNewFeedPath(spec.name))} />
     <DetailSheet open={manage && installed} onOpenChange={setManage} size="md" breadcrumb={['Marketplace', 'Pull collectors']}
-      title={spec.display_name} description={`Connector ${spec.name} · lane ${spec.source_type}`} meta={<span className="font-mono">{spec.name} · {health}</span>}
+      title={spec.display_name} description={`Connector ${spec.name}, lane ${spec.source_type}`} metaFont="sans" meta={<span className="inline-block first-letter:uppercase">{health}</span>}
       footer={<>
-        {canRemove && <Button size="sm" variant="outline" className="h-7 text-[11.5px] mr-auto" disabled={uninstall.isPending || toggle.isPending} onClick={() => setRemove(true)}>Uninstall</Button>}
-        {canRotate && needsCredential && boundCredentials.length > 0 && <Button size="sm" variant="outline" className="h-7 text-[11.5px]" disabled={toggle.isPending || uninstall.isPending} onClick={() => changeRotating(true)}>Rotate credential</Button>}
-        {canOpenInstall && <Button asChild size="sm" variant="outline" className="h-7 text-[11.5px]"><Link to={pullNewFeedPath(spec.name)}>Set up in Pull</Link></Button>}
-        {canToggle && <Button size="sm" variant="outline" className="h-7 text-[11.5px]" disabled={toggle.isPending || uninstall.isPending} onClick={() => toggle.mutate(!enabled)}>{enabled ? 'Disable' : 'Enable'}</Button>}
+        {canRemove && <Button size="sm" variant="outline" className="h-8 text-[12px] mr-auto" disabled={uninstall.isPending || toggle.isPending} onClick={() => setRemove(true)}>Uninstall</Button>}
+        {canRotate && needsCredential && boundCredentials.length > 0 && <Button size="sm" variant="outline" className="h-8 text-[12px]" disabled={toggle.isPending || uninstall.isPending} onClick={() => changeRotating(true)}>Rotate credential</Button>}
+        {canOpenInstall && <Button asChild size="sm" variant="outline" className="h-8 text-[12px]"><Link to={pullNewFeedPath(spec.name)}>Set up in Pull</Link></Button>}
+        {canToggle && <Button size="sm" variant="outline" className="h-8 text-[12px]" disabled={toggle.isPending || uninstall.isPending} onClick={() => toggle.mutate(!enabled)}>{enabled ? 'Disable' : 'Enable'}</Button>}
       </>}>
       <div className="space-y-2">
-        <div className={sectionLabel}>Feeds · {feeds.length}</div>
-        <div className="rounded border border-border">{feeds.map(feed => <FeedRow key={feed.id} feed={feed}
+        <div className={sectionLabel}>Feeds <span className="ml-1 tabular-nums">{feeds.length}</span></div>
+        <div className="border-y border-border">{feeds.map(feed => <FeedRow key={feed.id} feed={feed}
           onAdopt={canToggle && !adopt.isPending ? () => setAdoptTarget(feed) : undefined} />)}</div>
-        <p className="font-mono text-[10.5px] text-muted-foreground">{collectorDeliveryLabel({ slug: spec.name, name: spec.display_name })} → <Term id="hec">HEC</Term> → nano/spool</p>
+        <p className="text-[11px] text-muted-foreground">{collectorDeliveryLabel({ slug: spec.name, name: spec.display_name })} → <Term id="hec">HEC</Term> → nano/spool</p>
         <p className={helpCls}>Stream resets and run history live on <Link to={PULL_FEEDS_PATH} className={textAction}><Term nested id="pull-feed">Pull feeds</Term></Link>.</p>
         {(feedStatus.isError || actionError) && <p role="alert" className="text-[11px] text-destructive">{actionError ?? 'Could not load feed status'}</p>}
-        {failure?.fix && <Button asChild size="sm" variant="outline" className="h-7 text-[11.5px]"><Link to={pullFixSetupPath(failure.fix.feedId, failure.fix.kind)}>Fix setup</Link></Button>}
+        {failure?.fix && <Button asChild size="sm" variant="outline" className="h-8 text-[12px]"><Link to={pullFixSetupPath(failure.fix.feedId, failure.fix.kind)}>Fix setup</Link></Button>}
       </div>
     </DetailSheet>
     <Dialog open={rotating && installed} onOpenChange={changeRotating}>
       <DialogContent className="max-w-sm p-4 shadow-none">
         <DialogHeader>
-          <DialogTitle>Rotate credential · {spec.display_name}</DialogTitle>
-          <span className="font-mono text-[10.5px] text-muted-foreground">{spec.credential_provider} · {boundCredentials.length} bound</span>
+          <DialogTitle>Rotate {spec.display_name} credential</DialogTitle>
+          <span className="flex gap-3 text-[11px] text-muted-foreground"><span className="font-mono">{spec.credential_provider}</span><span>{boundCredentials.length} bound</span></span>
           <DialogDescription>Feeds keep their checkpoints and use the new secret on their next run.</DialogDescription>
         </DialogHeader>
         <form onSubmit={event => { event.preventDefault(); if (canRotate && connectorSecretsValid(rotationFields, rotationSecrets) && !rotation.isPending) rotation.mutate(); }}>

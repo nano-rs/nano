@@ -115,20 +115,25 @@ export function techniquesToOptions(techniques: MitreTechnique[]) {
  * `skip` holds the read for a role that cannot make it (needs `mitre:view`
  * AND `detections:view` server-side), so Home never fires a guaranteed 403.
  */
-export function useMitreCoverage(filters: CoverageFilters, options?: { skip?: boolean }) {
+export function useMitreCoverage(
+  filters: CoverageFilters,
+  options?: { skip?: boolean; view?: 'full' | 'summary' },
+) {
   const { user, isAuthenticated, isLoading: authLoading } = useAuth();
   const authScope = mitreAuthScope(user?.id, getAccessToken());
   const severities = normalizeMitreFilter(filters.severity);
   const modes = normalizeMitreFilter(filters.mode);
   const severityKey = severities.join(',');
   const modeKey = modes.join(',');
+  const view = options?.view ?? 'full';
 
   const query = useQuery({
-    queryKey: mitreQueryKeys.coverage(authScope, severityKey, modeKey),
+    queryKey: mitreQueryKeys.coverage(authScope, severityKey, modeKey, view),
     queryFn: ({ signal }) => {
       const params = new URLSearchParams();
       if (severityKey) params.set('severity', severityKey);
       if (modeKey) params.set('mode', modeKey);
+      if (view === 'summary') params.set('view', 'summary');
       const queryString = params.toString();
       return fetchJson<MitreCoverageResponse>(
         `/api/mitre/coverage${queryString ? `?${queryString}` : ''}`,

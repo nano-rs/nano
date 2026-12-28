@@ -230,6 +230,27 @@ pub struct CoverageQueryParams {
     pub severity: Option<String>,
     /// Comma-separated list of modes to filter by (e.g., "alerting,live")
     pub mode: Option<String>,
+    /// How much to return. `full` (the default) lists every technique with its
+    /// rules and data sources. `summary` returns the same `tactics` and
+    /// `summary` numbers with an empty `techniques` list; the number of
+    /// techniques without a rule is
+    /// `summary.total_techniques - summary.covered_techniques`.
+    #[param(inline)]
+    pub view: Option<CoverageView>,
+}
+
+/// How much of the coverage data to return.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageView {
+    #[default]
+    Full,
+    Summary,
+}
+
+/// Split a comma-separated filter, dropping blanks.
+fn comma_list(value: Option<&str>) -> Option<Vec<String>> {
+    value.map(|s| s.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect())
 }
 
 /// Get MITRE ATT&CK coverage data
@@ -262,6 +283,23 @@ pub async fn get_mitre_coverage(
         .map_err(|(status, json)| (status, json.0.message))?;
 
     let repo = MitreRepository::new(state.pool.clone());
+    let severity_filter = comma_list(params.severity.as_deref());
+    let mode_filter = comma_list(params.mode.as_deref());
+
+    // The summary carries no data-source readiness, so it needs no telemetry
+    // probe. It holds counts only, behind the same two permissions.
+    if params.view.unwrap_or_default() == CoverageView::Summary {
+        let summary = repo
+            .get_coverage_summary(severity_filter.as_deref(), mode_filter.as_deref())
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to get coverage data: {}", e),
+                )
+            })?;
+        return Ok(Json(summary));
+    }
 
     let configured_source_types = repo.configured_source_types().await.map_err(|e| {
         (
@@ -349,21 +387,6 @@ pub async fn get_mitre_coverage(
         }
     }
     .with_denied_source_types(&deny_set);
-
-    // Parse comma-separated filter values
-    let severity_filter: Option<Vec<String>> = params.severity.map(|s| {
-        s.split(',')
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect()
-    });
-
-    let mode_filter: Option<Vec<String>> = params.mode.map(|s| {
-        s.split(',')
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect()
-    });
 
     let coverage = repo
         .get_coverage(

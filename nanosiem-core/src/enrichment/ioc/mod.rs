@@ -24,19 +24,11 @@ use serde::Deserialize as SerdeDeserialize;
 use thiserror::Error;
 use tracing::instrument;
 
-/// Reserved namespace stem of code-free IOC list rows (enterprise
-/// `ioc_lists`). Each publication writes under its own storage namespace
-/// `ioc_list/<version>` ([`ioc_list_namespace`]); custom enrichments may not
-/// use any namespace starting with `ioc_list`.
-pub const IOC_LIST_NAMESPACE: &str = "ioc_list";
+pub use nanosiem_query::ioc_sql::{
+    commits_table_for, committed_rows_predicate, ioc_list_namespace, not_ioc_list_row,
+    IOC_LIST_COMMITS_TABLE, IOC_LIST_NAMESPACE,
+};
 
-/// Bare name of the IOC list publication commit-marker table (migration 182).
-pub const IOC_LIST_COMMITS_TABLE: &str = "ioc_list_commits";
-
-/// Storage namespace of one IOC list publication. Putting the version in the
-/// ReplacingMergeTree key means rows of different publications never collapse
-/// into each other: an uncommitted (failed) publication can never physically
-/// replace the committed one on insert or merge.
 /// Canonical form of a URL indicator for ingest-time IOC matching (NAN-4982).
 ///
 /// Trimmed of spaces; when it has a `scheme://`, only the scheme and host are
@@ -76,53 +68,6 @@ pub fn canonical_url(value: &str) -> String {
         &host_port[host_end..],
         &rest[end..]
     )
-}
-
-pub fn ioc_list_namespace(version: u32) -> String {
-    format!("{IOC_LIST_NAMESPACE}/{version}")
-}
-
-/// SQL predicate: the row is NOT an IOC list row.
-pub fn not_ioc_list_row() -> String {
-    format!("NOT startsWith(namespace, '{IOC_LIST_NAMESPACE}/')")
-}
-
-/// Row-level visibility predicate for `custom_enrichment_results`
-/// (NAN-4902 lane G, migration 182): an IOC list row exists for readers only
-/// if it belongs to its list's ACTIVE publication — the highest committed
-/// version per list in `ioc_list_commits`. A publication that failed
-/// part-way never becomes visible; a superseded one disappears the moment the
-/// next commits (a removed indicator needs no tombstone); a delete commits an
-/// empty withdrawal. Every reader applies it BEFORE the per-key collapse.
-/// `GLOBAL IN` keeps it valid when the outer read is a `_distributed`
-/// wrapper. `commits_table` is the fully-qualified (cluster-routed) table.
-///
-/// NAN-4948: the same predicate also hides platform feed bundle rows
-/// (`platform_feed/<feed>/<sequence>` namespaces) that are not their feed's
-/// active, committed generation (migration 184), so every reader that already
-/// applies IOC-list visibility gets platform-feed visibility with no change.
-/// The platform commits table is derived from `commits_table` (same database,
-/// same `_distributed` routing). NAN-4959: legacy marketplace IOC rows (a
-/// retired Deno ThreatFox / Tor install, an air-gap IOC import) stop being
-/// visible once the bundle has committed a ThreatFox / Tor generation
-/// (`ioc_visible_predicate`, CH migration 187).
-pub fn committed_rows_predicate(commits_table: &str) -> String {
-    let platform_commits = commits_table.replace(
-        IOC_LIST_COMMITS_TABLE,
-        crate::platform_enrichment::state::PLATFORM_FEED_COMMITS_TABLE,
-    );
-    format!(
-        "(({} OR version GLOBAL IN (SELECT max(version) FROM {commits_table} GROUP BY list_id)) AND {})",
-        not_ioc_list_row(),
-        crate::platform_enrichment::state::ioc_visible_predicate(&platform_commits)
-    )
-}
-
-/// The commits table matching a fully-qualified `custom_enrichment_results`
-/// reference (local or `_distributed`), for callers that only hold the table
-/// string.
-pub fn commits_table_for(results_table: &str) -> String {
-    results_table.replace("custom_enrichment_results", IOC_LIST_COMMITS_TABLE)
 }
 
 /// Row shape for the CH `custom_enrichment_results` aggregation. The

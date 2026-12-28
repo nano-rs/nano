@@ -31,8 +31,9 @@
 
 use crate::contract::OcsfContract;
 use crate::ir::{
-    ActivityRule, BranchMatch, BranchSpec, FieldBinding, FramingSpec, GoldenSample, HashAlgo,
-    HostPortPart, NamedRegexRule, OcsfParserIr, RouterSpec, StatusRule, TransformOp,
+    ActivityRule, BranchMatch, BranchSpec, DiscriminatorNormalize, FieldBinding, FramingSpec,
+    GoldenSample, HashAlgo, HostPortPart, NamedRegexRule, OcsfParserIr, RouterSpec, StatusRule,
+    TransformOp,
 };
 use crate::types::{DetectedFormat, EnvelopeKind};
 use anyhow::{anyhow, bail, Context, Result};
@@ -54,6 +55,8 @@ struct RecipeDoc {
     framing: RecipeFraming,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discriminator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discriminator_normalize: Option<DiscriminatorNormalize>,
     branches: Vec<RecipeBranch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     golden_samples: Vec<GoldenSample>,
@@ -148,6 +151,7 @@ pub fn ir_to_recipe_yaml(ir: &OcsfParserIr) -> Result<String> {
             .as_ref()
             .filter(|segs| !segs.is_empty())
             .map(|segs| join_path_segments(segs)),
+        discriminator_normalize: ir.router.discriminator_normalize.clone(),
         branches: ir
             .router
             .branches
@@ -204,6 +208,7 @@ pub fn recipe_yaml_to_ir(yaml: &str, contract: &OcsfContract) -> Result<OcsfPars
         },
         router: RouterSpec {
             discriminator_path,
+            discriminator_normalize: doc.discriminator_normalize,
             branches,
         },
         golden_samples: doc.golden_samples,
@@ -215,6 +220,7 @@ pub fn recipe_yaml_to_ir(yaml: &str, contract: &OcsfContract) -> Result<OcsfPars
 fn format_to_recipe(fmt: &DetectedFormat) -> (String, Vec<String>) {
     match fmt {
         DetectedFormat::Json => ("json".to_string(), Vec::new()),
+        DetectedFormat::NativeOcsf => ("native_ocsf".to_string(), Vec::new()),
         DetectedFormat::Xml => ("xml".to_string(), Vec::new()),
         DetectedFormat::ApacheCombined => ("apache_combined".to_string(), Vec::new()),
         DetectedFormat::ApacheCommon => ("apache_common".to_string(), Vec::new()),
@@ -234,6 +240,7 @@ fn format_to_recipe(fmt: &DetectedFormat) -> (String, Vec<String>) {
 fn recipe_to_format(name: &str, csv_headers: Vec<String>) -> Result<DetectedFormat> {
     match name.trim().to_ascii_lowercase().as_str() {
         "" | "json" => Ok(DetectedFormat::Json),
+        "native_ocsf" => Ok(DetectedFormat::NativeOcsf),
         "xml" => Ok(DetectedFormat::Xml),
         "apache_combined" | "apache" => Ok(DetectedFormat::ApacheCombined),
         "apache_common" => Ok(DetectedFormat::ApacheCommon),
@@ -843,6 +850,7 @@ branches:
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".to_string(),
                     match_values: vec![],

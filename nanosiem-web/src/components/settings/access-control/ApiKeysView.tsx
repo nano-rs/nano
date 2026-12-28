@@ -20,7 +20,6 @@ import { useSearchParams } from 'react-router-dom';
 import {
   Search as SearchIcon,
   Plus,
-  KeyRound,
   Copy,
   RefreshCw,
   AlertCircle,
@@ -44,16 +43,6 @@ import {
   type PermissionInfo,
 } from '@/lib/api';
 import { Button } from '@/components/ui/button';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { formatUTC, formatRelativeCompact } from '@/lib/date-utils';
 import { CreateApiKeyDialog } from './CreateApiKeyDialog';
@@ -61,14 +50,17 @@ import { EditApiKeyDialog } from './EditApiKeyDialog';
 import { CallVolumeChart } from './CallVolumeChart';
 import { Term } from '@/components/ui/term';
 import { isAdminKey } from './admin-preset';
+import { Notice } from '@/components/ui/notice';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import { copyText } from '@/lib/clipboard';
 
 type DerivedStatus = 'active' | 'expiring' | 'unused' | 'revoked';
 
-const STATUS_PILL: Record<DerivedStatus, { label: string; cls: string }> = {
-  active: { label: 'Active', cls: 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30' },
-  expiring: { label: 'Expiring', cls: 'bg-yellow-500/12 text-yellow-500 border-yellow-500/30' },
-  unused: { label: 'Unused', cls: 'bg-foreground/10 text-muted-foreground border-border' },
-  revoked: { label: 'Revoked', cls: 'bg-red-500/12 text-red-500 border-red-500/30' },
+const STATUS_PILL: Record<DerivedStatus, { label: string; tone: StatusTone }> = {
+  active: { label: 'Active', tone: 'success' },
+  expiring: { label: 'Expiring', tone: 'warning' },
+  unused: { label: 'Unused', tone: 'neutral' },
+  revoked: { label: 'Revoked', tone: 'danger' },
 };
 
 function deriveStatus(k: ApiKeySummary): DerivedStatus {
@@ -85,16 +77,19 @@ function deriveStatus(k: ApiKeySummary): DerivedStatus {
 function StatusPill({ status }: { status: DerivedStatus }) {
   const def = STATUS_PILL[status];
   return (
-    <span className={cn('inline-flex items-center h-5 px-1.5 rounded-sm border text-[10.5px] font-medium', def.cls)}>
+    <StatusText
+      tone={def.tone}
+      className={cn('shrink-0', def.tone === 'success' && 'font-normal text-foreground')}
+    >
       {def.label}
-    </span>
+    </StatusText>
   );
 }
 
 function Labeled({ label, mono, children }: { label: string; mono?: boolean; children: React.ReactNode }) {
   return (
     <div>
-      <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">{label}</div>
+      <div className="text-[11.5px] text-muted-foreground mb-1">{label}</div>
       <div className={cn('text-[12px] text-foreground', mono && 'font-mono')}>{children}</div>
     </div>
   );
@@ -106,7 +101,7 @@ function AdminKeyPill() {
     <span
       data-testid="admin-key-pill"
       title="This key holds every permission. It can do anything an admin can."
-      className="inline-flex items-center h-4 px-1 rounded-sm border text-[9.5px] font-medium shrink-0 border-yellow-500/40 text-yellow-500 bg-yellow-500/5"
+      className="text-[11px] font-medium shrink-0 text-warning"
     >
       Admin
     </span>
@@ -119,7 +114,7 @@ function AgentLaneKeyPill() {
     <span
       data-testid="agent-lane-key-pill"
       title="Queries using this key automatically route through the isolated Agent Lane pool."
-      className="inline-flex items-center gap-1 h-4 px-1.5 rounded-sm border text-[9.5px] font-medium shrink-0 border-emerald-500/40 text-emerald-600 dark:text-emerald-400 bg-emerald-500/5"
+      className="inline-flex items-center gap-1 text-[11px] shrink-0 text-muted-foreground"
     >
       <Route className="w-[10px] h-[10px]" strokeWidth={1.5} />
       Agent Lane
@@ -142,24 +137,26 @@ function CopySnippetRow({
   return (
     <div className="space-y-1" data-testid={testId}>
       <div className="flex items-center justify-between gap-2">
-        <div className="text-[10.5px] font-medium text-foreground/85">
+        <div className="text-[11px] font-medium text-foreground/85">
           {label}
           {hint && <span className="text-muted-foreground font-normal ml-1.5">{hint}</span>}
         </div>
         <button
           type="button"
           onClick={() => {
-            navigator.clipboard?.writeText(command);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1800);
+            void copyText(command).then((ok) => {
+              if (!ok) return;
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1800);
+            });
           }}
-          className="inline-flex items-center gap-1 text-[10.5px] text-primary hover:text-primary/90 shrink-0"
+          className="inline-flex items-center gap-1 text-[11px] text-primary hover:text-primary/90 shrink-0"
         >
           {copied ? <Check className="w-[11px] h-[11px]" strokeWidth={1.5} /> : <Copy className="w-[11px] h-[11px]" strokeWidth={1.5} />}
           {copied ? 'Copied' : 'Copy'}
         </button>
       </div>
-      <pre className="rounded-sm border border-border bg-background/60 px-2.5 py-1.5 font-mono text-[10.5px] text-foreground/90 overflow-x-auto whitespace-pre-wrap break-all">
+      <pre className="rounded-sm border border-border bg-background/60 px-2.5 py-1.5 font-mono text-[11px] text-foreground/90 overflow-x-auto whitespace-pre-wrap break-all">
         {command}
       </pre>
     </div>
@@ -186,15 +183,14 @@ function AgentLaneConnectCard({ secretKey }: { secretKey?: string }) {
 
   return (
     <div
-      className="rounded-md border border-emerald-500/35 bg-emerald-500/5 p-3.5 space-y-2.5"
+      className="space-y-2.5"
       data-testid="agent-lane-connect-card"
     >
       <div className="flex items-start gap-2">
-        <Route className="w-[14px] h-[14px] text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" strokeWidth={1.5} />
         <div className="min-w-0 flex-1">
-          <div className="text-[12px] font-medium text-foreground">Connect your AI agent</div>
-          <div className="text-[11px] text-muted-foreground mt-0.5">
-            Live <Term id="ocsf">OCSF</Term> 1.10.0 <span className="font-mono text-[10.5px]">SKILL.md</span> for Claude Code, Codex, or MCP — queries automatically run inside the isolated Agent Lane pool on nano/spool.
+          <div className="text-[12.5px] font-semibold text-foreground">Connect your AI agent</div>
+          <div className="text-[12px] text-muted-foreground mt-0.5">
+            Live <Term id="ocsf">OCSF</Term> 1.10.0 <span className="font-mono text-[11px]">SKILL.md</span> for Claude Code, Codex, or MCP. Queries automatically run inside the isolated Agent Lane pool on nano/spool.
           </div>
         </div>
       </div>
@@ -228,13 +224,12 @@ function AgentLaneUnavailableNotice({ storageEngine }: { storageEngine?: string 
       ? 'Native nano/spool Agent Lane endpoints are unavailable on ClickHouse deployments.'
       : 'Agent Lane is currently paused or unavailable on this deployment.';
   return (
-    <div
+    <Notice
       data-testid="agent-lane-unavailable-notice"
-      className="rounded-md border border-border bg-muted/30 px-3 py-2 flex items-center gap-2 text-[11.5px] text-muted-foreground"
+      icon={<AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} />}
     >
-      <AlertCircle className="w-[13px] h-[13px] shrink-0" strokeWidth={1.5} />
-      <span>{message}</span>
-    </div>
+      {message}
+    </Notice>
   );
 }
 
@@ -254,32 +249,21 @@ function ApiKeyListItem({ apiKey, isAdmin = false, selected, onSelect }: ApiKeyL
       onClick={() => onSelect(apiKey.id)}
       className={cn(
         'w-full text-left px-3 py-2.5 border-b border-border/60 flex items-start gap-2.5 transition-colors',
-        selected ? 'bg-foreground/[0.04]' : 'hover:bg-foreground/[0.025]',
+        selected ? 'bg-foreground/[0.04]' : 'hover:bg-card/50',
       )}
     >
-      <div className="w-6 h-6 rounded-md bg-card border border-border flex items-center justify-center shrink-0">
-        <KeyRound className="w-[12px] h-[12px] text-muted-foreground" />
-      </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <div className="text-[12.5px] text-foreground font-medium truncate leading-tight">{apiKey.name}</div>
-          <span className={cn(
-            'inline-flex items-center h-4 px-1 rounded-sm border text-[9.5px] font-medium shrink-0',
-            STATUS_PILL[status].cls,
-          )}>
-            {STATUS_PILL[status].label}
-          </span>
+          <StatusPill status={status} />
           {apiKey.agent_lane && <AgentLaneKeyPill />}
           {isAdmin && <AdminKeyPill />}
         </div>
-        <div className="font-mono text-[10.5px] text-muted-foreground truncate mt-0.5">{apiKey.key_prefix}…</div>
-        <div className="flex items-center gap-2 mt-1 text-[10.5px] text-muted-foreground">
-          <span className="font-mono">used {apiKey.last_used_at ? formatRelativeCompact(apiKey.last_used_at) : 'never'}</span>
+        <div className="font-mono text-[11px] text-muted-foreground truncate mt-0.5">{apiKey.key_prefix}…</div>
+        <div className="flex items-center gap-3 mt-1 text-[11px] text-muted-foreground">
+          <span>used {apiKey.last_used_at ? formatRelativeCompact(apiKey.last_used_at) : 'never'}</span>
           {apiKey.expires_at && (
-            <>
-              <span>·</span>
-              <span className="font-mono">expires {formatRelativeCompact(apiKey.expires_at)}</span>
-            </>
+              <span>expires {formatRelativeCompact(apiKey.expires_at)}</span>
           )}
         </div>
       </div>
@@ -321,12 +305,9 @@ function ApiKeyDetail({
     <div className="flex-1 overflow-y-auto scrollbar-thin">
       <div className="px-6 pt-5 pb-4 border-b border-border">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-card border border-border flex items-center justify-center">
-            <KeyRound className="w-[15px] h-[15px] text-muted-foreground" />
-          </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <div className="text-[17px] font-semibold text-foreground tracking-tight leading-none">{apiKey.name}</div>
+              <div className="text-[16px] font-semibold text-foreground leading-tight">{apiKey.name}</div>
               <StatusPill status={status} />
               {apiKey.agent_lane && <AgentLaneKeyPill />}
             </div>
@@ -335,29 +316,21 @@ function ApiKeyDetail({
               <button
                 className="text-muted-foreground hover:text-foreground"
                 title="Copy prefix"
-                onClick={() => navigator.clipboard?.writeText(apiKey.key_prefix)}
+                onClick={() => void copyText(apiKey.key_prefix)}
               >
                 <Copy className="w-[11px] h-[11px]" />
               </button>
-              <span>·</span>
-              <span>created {formatUTC(apiKey.created_at)}</span>
-              {apiKey.expires_at && (
-                <>
-                  <span>·</span>
-                  <span>expires {formatUTC(apiKey.expires_at)}</span>
-                </>
-              )}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {canEdit && (
-              <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={onEdit}>
+              <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={onEdit}>
                 <Pencil className="w-[11px] h-[11px]" />
                 Edit
               </Button>
             )}
             {canEdit && apiKey.enabled && (
-              <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={onRotate}>
+              <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={onRotate}>
                 <RefreshCw className="w-[11px] h-[11px]" />
                 Rotate
               </Button>
@@ -366,31 +339,31 @@ function ApiKeyDetail({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-7 text-[11.5px] px-2.5 text-yellow-500 hover:text-yellow-500/90"
+                className="h-8 text-[12px] px-2.5 text-warning hover:text-warning/90"
                 onClick={onRevoke}
               >
                 <ShieldOff className="w-[11px] h-[11px]" />
                 Revoke
               </Button>
             ) : (
-              <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={onEnable}>
+              <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={onEnable}>
                 Enable
               </Button>
             ))}
           </div>
         </div>
         {apiKey.description && (
-          <div className="text-[12px] text-muted-foreground mt-2 max-w-[640px]">{apiKey.description}</div>
+          <div className="text-[12px] text-muted-foreground mt-2">{apiKey.description}</div>
         )}
       </div>
 
-      <div className="px-6 py-5 flex flex-col gap-6">
-        <div className="grid grid-cols-4 gap-6">
+      <div className="px-6 pt-5 pb-6 flex flex-col gap-6">
+        <div className="flex flex-wrap gap-x-10 gap-y-4">
           <Labeled label="Last used" mono>
-            {apiKey.last_used_at ? formatUTC(apiKey.last_used_at) : '—'}
+            {apiKey.last_used_at ? formatUTC(apiKey.last_used_at) : '-'}
           </Labeled>
           <Labeled label="Rate limit" mono>
-            {apiKey.rate_limit ? `${apiKey.rate_limit}/min` : '—'}
+            {apiKey.rate_limit ? `${apiKey.rate_limit}/min` : '-'}
           </Labeled>
           <Labeled label="Created" mono>{formatUTC(apiKey.created_at)}</Labeled>
           <Labeled label="Expires" mono>{apiKey.expires_at ? formatUTC(apiKey.expires_at) : 'Never'}</Labeled>
@@ -407,20 +380,20 @@ function ApiKeyDetail({
         {/* Scopes */}
         <div>
           <div className="flex items-center gap-2 mb-2">
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium"><Term id="api-key-scope">Scopes</Term></div>
-            <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{apiKey.permissions.length}</span>
+            <div className="text-[12.5px] font-semibold text-foreground"><Term id="api-key-scope">Scopes</Term></div>
+            <span className="text-[11px] text-muted-foreground tabular-nums">{apiKey.permissions.length}</span>
             {isAdminKey(apiKey.permissions, permissions) && <AdminKeyPill />}
           </div>
           {apiKey.permissions.length === 0 ? (
             <div className="text-[11.5px] text-muted-foreground">No scopes, so this key cannot call anything.</div>
           ) : (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
               {apiKey.permissions.map(p => {
                 const info = permissionMap.get(p);
                 return (
                   <span
                     key={p}
-                    className="inline-flex items-center h-6 px-2 rounded-sm border border-border bg-card text-[11px] text-foreground/80 font-mono"
+                    className="text-[11.5px] text-foreground font-mono"
                     title={info?.description}
                   >
                     {p}
@@ -438,33 +411,26 @@ function ApiKeyDetail({
 
         {/* NAN-5044: legacy key without an owner */}
         {apiKey.created_by === null && (
-          <div className="rounded-md border border-yellow-500/25 bg-yellow-500/5 p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-yellow-500 shrink-0" />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
+          <Notice tone="warning" icon={<AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} />}>
               This older key has no owner, so its scopes do not change when roles change. Keys with no owner
               stop working in v2.1. Replace it with a key made by the person who should own it.
-            </div>
-          </div>
+            </Notice>
         )}
 
         {/* Unused warning */}
         {status === 'unused' && (
-          <div className="rounded-md border border-yellow-500/25 bg-yellow-500/5 p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-yellow-500 shrink-0" />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
+          <Notice tone="warning" icon={<AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} />}>
               Never used. Consider revoking it.
-            </div>
-          </div>
+            </Notice>
         )}
 
         {/* Danger zone */}
         {canDelete && (
-          <div className="rounded-md border border-red-500/25 bg-red-500/5 p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-red-500 shrink-0" />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
+          <div className="border-t border-border pt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
+            <div className="text-[12px] text-muted-foreground">
               Deleting a key removes it permanently. Active sessions using it will fail their next request.
             </div>
-            <button onClick={onDelete} className="text-[11px] text-red-500 hover:underline shrink-0">
+            <button onClick={onDelete} className="text-[12px] text-destructive hover:underline shrink-0">
               Delete key
             </button>
           </div>
@@ -515,27 +481,25 @@ function OwnerClampNotice({ withheld }: { withheld: string[] }) {
 
   const enforced = mode !== 'audit';
   return (
-    <div className="rounded-md border border-yellow-500/25 bg-yellow-500/5 p-3 flex items-start gap-3">
-      <AlertCircle className="w-[13px] h-[13px] text-yellow-500 shrink-0 mt-0.5" />
-      <div className="flex-1 min-w-0 text-[11.5px] text-foreground/80">
+    <Notice tone="warning" icon={<AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} />}>
         <div>
           {withheld.length} scope{withheld.length === 1 ? '' : 's'}{' '}
           {enforced ? 'turned off' : 'still allowed for now (audit mode)'}: the key&apos;s owner no longer
           has {withheld.length === 1 ? 'that permission' : 'those permissions'}.
         </div>
-        <div className="mt-1.5 flex flex-wrap gap-1.5">
+        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1">
           {withheld.map(p => (
             <span
               key={p}
-              className="inline-flex items-center h-5 px-1.5 rounded-sm border border-border bg-card text-[10.5px] font-mono text-muted-foreground line-through"
+              className="text-[11.5px] font-mono text-muted-foreground line-through"
             >
               {p}
             </span>
           ))}
         </div>
         {canSwitch && mode && (
-          <div className="mt-2 flex items-center gap-2 text-[10.5px] text-muted-foreground">
-            <span className="font-mono" title="A key never gets more than its owner has. Audit mode only logs it.">owner limit: {mode}</span>
+          <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
+            <span title="A key never gets more than its owner has. Audit mode only logs it.">owner limit: {mode}</span>
             <button
               type="button"
               onClick={toggle}
@@ -546,8 +510,7 @@ function OwnerClampNotice({ withheld }: { withheld: string[] }) {
             </button>
           </div>
         )}
-      </div>
-    </div>
+    </Notice>
   );
 }
 
@@ -559,11 +522,12 @@ interface RevealOnceCardProps {
 }
 
 function RevealOnceCard({ secret, agentLaneAvailable, storageEngine, onDismiss }: RevealOnceCardProps) {
+  const { toast } = useToast();
   const [copied, setCopied] = useState(false);
   return (
-    <div className="m-5 rounded-md border border-yellow-500/40 bg-yellow-500/5 p-4" data-testid="api-key-reveal-card">
+    <div className="mx-6 my-4 rounded-md border border-warning/30 bg-warning/10 p-4" data-testid="api-key-reveal-card">
       <div className="flex items-start gap-3">
-        <AlertCircle className="w-[14px] h-[14px] text-yellow-500 shrink-0 mt-0.5" />
+        <AlertCircle className="w-[14px] h-[14px] text-warning shrink-0 mt-0.5" />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
             <div className="text-[13px] font-medium text-foreground">New API key: copy it now</div>
@@ -576,11 +540,16 @@ function RevealOnceCard({ secret, agentLaneAvailable, storageEngine, onDismiss }
             <span className="flex-1" data-testid="api-key-reveal">{secret.key}</span>
             <button
               onClick={() => {
-                navigator.clipboard?.writeText(secret.key);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1800);
+                void copyText(secret.key).then((ok) => {
+                  if (!ok) {
+                    toast({ title: 'Copy failed', description: 'Select the text and copy it by hand before you close this.', variant: 'destructive' });
+                    return;
+                  }
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1800);
+                });
               }}
-              className="shrink-0 inline-flex items-center gap-1 text-[10.5px] text-primary hover:text-primary/90"
+              className="shrink-0 inline-flex items-center gap-1 text-[11px] text-primary hover:text-primary/90"
             >
               {copied ? <Check className="w-[11px] h-[11px]" /> : <Copy className="w-[11px] h-[11px]" />}
               {copied ? 'Copied' : 'Copy'}
@@ -594,7 +563,7 @@ function RevealOnceCard({ secret, agentLaneAvailable, storageEngine, onDismiss }
             </div>
           )}
           <div className="mt-3 flex items-center gap-2">
-            <Button size="sm" className="h-7 text-[11.5px] px-2.5" onClick={onDismiss}>
+            <Button size="sm" className="h-8 text-[12px] px-2.5" onClick={onDismiss}>
               I've stored it. Dismiss.
             </Button>
           </div>
@@ -771,19 +740,19 @@ export function ApiKeysView() {
           style={{ background: 'var(--panel)' }}
         >
           <div className="shrink-0 px-3 py-3 flex items-center gap-2 border-b border-border">
-            <div className="h-7 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
+            <div className="h-8 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
               <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
               <input
                 value={query}
                 onChange={e => setQuery(e.target.value)}
                 placeholder="Filter keys…"
-                className="flex-1 bg-transparent outline-none text-[11.5px] text-foreground placeholder:text-muted-foreground/70"
+                className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
               />
             </div>
             {canCreate && (
               <button
                 onClick={() => setShowCreate(true)}
-                className="h-7 w-7 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
+                className="h-8 w-8 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
                 title="New API key"
               >
                 <Plus className="w-[12px] h-[12px]" />
@@ -811,8 +780,9 @@ export function ApiKeysView() {
               ))
             )}
           </div>
-          <div className="shrink-0 h-8 px-3 border-t border-border flex items-center font-mono text-[10.5px] text-muted-foreground">
-            {keys.length} keys · {keys.filter(k => !k.enabled).length} revoked
+          <div className="shrink-0 h-8 px-3 border-t border-border flex items-center gap-3 text-[11px] tabular-nums text-muted-foreground">
+            <span>{keys.length} keys</span>
+            <span>{keys.filter(k => !k.enabled).length} revoked</span>
           </div>
         </div>
 
@@ -895,33 +865,21 @@ export function ApiKeysView() {
         onConfirm={handleDelete}
       />
 
-      <AlertDialog open={!!pendingRotate} onOpenChange={(open) => !open && setPendingRotate(null)}>
-        <AlertDialogContent className="max-w-[440px] p-0 gap-0 overflow-hidden">
-          <AlertDialogHeader className="px-5 py-3.5 border-b border-border flex flex-row items-center gap-3 space-y-0">
-            <div className="w-8 h-8 rounded-md bg-primary/12 text-primary flex items-center justify-center shrink-0">
-              <RefreshCw className="w-[14px] h-[14px]" />
-            </div>
-            <div className="flex-1 min-w-0 text-left">
-              <AlertDialogTitle className="text-[14px] font-semibold leading-none">Rotate API key</AlertDialogTitle>
-              <AlertDialogDescription className="text-[11px] text-muted-foreground mt-1">
-                Issues a new secret for this key.
-              </AlertDialogDescription>
-            </div>
-          </AlertDialogHeader>
-          <div className="px-5 py-4 text-[11.5px] text-foreground/80 leading-relaxed">
+      <ConfirmDialog
+        open={!!pendingRotate}
+        onOpenChange={(open) => !open && setPendingRotate(null)}
+        title="Rotate API key"
+        description={
+          <>
             A new secret will be issued for{' '}
             <span className="text-foreground font-medium">{pendingRotate?.name}</span>.
             {' '}The old secret stops working immediately. The new one is shown once; copy it before dismissing.
-          </div>
-          <AlertDialogFooter className="border-t border-border px-5 py-3 flex flex-row items-center gap-2 sm:justify-end space-x-0">
-            <AlertDialogCancel className="h-7 text-[11.5px] mt-0">Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleRotate} disabled={actionLoading} className="h-7 text-[11.5px]">
-              {actionLoading && <LoadingIcon className="w-3 h-3" />}
-              Rotate
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+          </>
+        }
+        confirmLabel="Rotate"
+        loading={actionLoading}
+        onConfirm={handleRotate}
+      />
     </>
   );
 }

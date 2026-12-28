@@ -1,7 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
+    # NAN-6170: open-core nPL parser, AST, schema profiles & ClickHouse SQL gen (layer 0).
+    "nanosiem-query",
     "nanosiem-core",
+    # NAN-6172: open-core continuous behavioral modeling, canonicalization, scoring & packets (layer 2).
+    "nanosiem-behavior",
+    # NAN-6142: rule and detection engine, one layer above core & behavior.
+    "nanosiem-rules",
+    # NAN-6171: VRL parser compiler, OCSF normalizers & parser pipeline, one layer above core (open core).
+    "nanosiem-parsers",
+    # Case management domain (enterprise only, NAN-6145)
+    # Active Hunter / threat hunts domain (enterprise only, NAN-6144)
+    # SOAR response automation engine (enterprise only, NAN-6173)
+    # Risk analytics domain (enterprise only, NAN-6175)
+    # meloD/pivt AI engine & Agent Lane control plane (enterprise only, NAN-6174)
     "nanosiem-api",
     "nanosiem-api-lib",
     "nanosiem-search",
@@ -28,7 +41,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.7.3"
+version = "2.7.6"
 edition = "2021"
 authors = ["NanoSIEM Team"]
 license = "AGPL-3.0-or-later"
@@ -44,14 +57,14 @@ rust_decimal = { version = "1.36", features = ["serde"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde_yaml = "0.9"
 
 # Date/Time
 chrono = { version = "0.4", features = ["serde"] }
 
 # UUID
-uuid = { version = "1.19", features = ["v7", "serde"] }
+uuid = { version = "1.19", features = ["v4", "v7", "serde"] }
 
 # Error handling
 thiserror = "2.0"
@@ -87,3 +100,6 @@ utoipa-swagger-ui = { version = "10", features = ["axum"] }
 # NAN-4949 / NAN-4955: opt-in client TCP keepalive (NANO_SQLX_TCP_KEEPALIVE_SECS,
 # unset = upstream behaviour). See vendor/README.md.
 sqlx-core = { path = "vendor/sqlx-core" }
+# NAN-6180: VRL compiles parsers with many locals 6 to 12 times faster; same
+# results and diagnostics. MPL-2.0. See vendor/README.md.
+vrl = { path = "vendor/vrl" }

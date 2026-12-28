@@ -99,7 +99,7 @@ export function FolderIconPickerPopover({
       <PopoverAnchor asChild>{children}</PopoverAnchor>
       <PopoverContent className="w-[208px] p-2" align="start" sideOffset={4}>
         {title && (
-          <div className="px-1 pb-1.5 font-mono text-[9.5px] tracking-[0.12em] uppercase text-muted-foreground/70">
+          <div className="px-1 pb-1.5 text-[11px] text-muted-foreground">
             {title}
           </div>
         )}

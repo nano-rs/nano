@@ -52,7 +52,7 @@ export function AccessSubnav({ activeTab, counts = {} }: AccessSubnavProps) {
   };
 
   return (
-    <div className="flex items-center gap-1 border-b border-border px-5 shrink-0">
+    <div className="flex items-center gap-1 border-b border-border px-6 shrink-0">
       {visibleTabs.map(t => {
         const Icon = t.icon;
         const active = activeTab === t.id;
@@ -66,10 +66,10 @@ export function AccessSubnav({ activeTab, counts = {} }: AccessSubnavProps) {
               active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground/80',
             )}
           >
-            <Icon className={cn('w-[12px] h-[12px]', active ? 'text-primary' : 'text-muted-foreground')} />
+            <Icon className={cn('w-[12px] h-[12px]', active ? 'text-foreground' : 'text-muted-foreground')} />
             <span className="font-medium">{t.label}</span>
             {count !== undefined && (
-              <span className={cn('font-mono text-[10px] tabular-nums', active ? 'text-muted-foreground' : 'text-muted-foreground/70')}>
+              <span className={cn('text-[11px] tabular-nums', active ? 'text-muted-foreground' : 'text-muted-foreground/70')}>
                 {count}
               </span>
             )}

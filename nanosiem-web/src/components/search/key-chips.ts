@@ -7,6 +7,7 @@
  */
 
 import type { SchemaFieldMap, SemanticField } from '@/lib/schema-fields';
+import { isOcsfInapplicableDefault } from './event-row-line';
 
 export interface KeyChipSpec {
   /** Chip tag when no candidate column carries a value. */
@@ -64,6 +65,7 @@ export function readKeyChip(
   for (const col of spec.candidates) {
     const v = row?.[col];
     if (!isBlank(v)) {
+      if (row && isOcsfInapplicableDefault(col, v, row)) continue;
       // `action` is the legacy alias of event_type (keep the event_type tag and
       // filter field); under OCSF `source_type` is shown and filtered on as
       // `metadata.log_source`. Otherwise the column found is the tag.

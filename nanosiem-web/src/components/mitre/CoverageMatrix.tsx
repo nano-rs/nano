@@ -11,6 +11,7 @@ import { memo, useCallback, useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
+import { orderTactics } from '@/lib/mitre-tactics';
 import type { Density, TacticCoverage, TechniqueCoverage } from './types';
 import {
   type CoverageView,
@@ -23,21 +24,6 @@ import {
   viewDims,
 } from './layers';
 import { DetectionTick, HuntTick, TelemetryDot } from './Legend';
-
-// MITRE Enterprise tactic order (kill chain). ATT&CK v19 adds TA0112 Defense
-// Impairment next to TA0005 Stealth. Unknown tactics are appended.
-export const TACTIC_ORDER = [
-  'TA0043', 'TA0042', 'TA0001', 'TA0002', 'TA0003', 'TA0004', 'TA0005', 'TA0112',
-  'TA0006', 'TA0007', 'TA0008', 'TA0009', 'TA0011', 'TA0010', 'TA0040',
-];
-
-export function orderTactics(tactics: readonly TacticCoverage[]): TacticCoverage[] {
-  const rank = (id: string) => {
-    const i = TACTIC_ORDER.indexOf(id);
-    return i === -1 ? TACTIC_ORDER.length : i;
-  };
-  return [...tactics].sort((a, b) => rank(a.tactic_id) - rank(b.tactic_id) || a.tactic_id.localeCompare(b.tactic_id));
-}
 
 /** D ticks (one per live rule, max 3; an outline for staging-only), H tick, T dot. */
 export function LayerStrip({ facts, huntLayer }: { facts: TechniqueLayers; huntLayer: boolean }) {
@@ -56,7 +42,7 @@ export function LayerStrip({ facts, huntLayer }: { facts: TechniqueLayers; huntL
 function cellTitle(t: TechniqueCoverage, f: TechniqueLayers, huntLayer: boolean, days: number): string {
   const lines = [
     `${t.technique_id} ${t.technique_name}`,
-    `${f.live} live rule${f.live === 1 ? '' : 's'}${huntLayer ? ` · hunt: ${f.h}` : ''} · telemetry: ${telemetryLabel(f.t)}`,
+    `${f.live} live rule${f.live === 1 ? '' : 's'}${huntLayer ? `, hunt: ${f.h}` : ''}, telemetry: ${telemetryLabel(f.t)}`,
   ];
   if (huntLayer) lines.push(`findings ${days}d: ${f.findings}`);
   if (f.noTelemetry) lines.push('Rule, no telemetry: the rule cannot fire');
@@ -130,7 +116,7 @@ const Cell = memo(function Cell({
   const unmappedEdge = facts.cls === 'unmapped' && (view === 'both' || view === 'gaps');
   const sweeps = facts.layer?.sweeps_window ?? 0;
   const title = [
-    cellTitle(technique, facts, huntLayer, days) + (huntLayer ? ` · sweeps ${sweeps}` : ''),
+    cellTitle(technique, facts, huntLayer, days) + (huntLayer ? `, sweeps ${sweeps}` : ''),
     regressed ? 'Regressed to blind since the last recon' : null,
     subRollup ?? null,
   ].filter(Boolean).join('\n');
@@ -201,10 +187,10 @@ const Cell = memo(function Cell({
           <span className="font-mono text-[10px] shrink-0" style={{ color: COVERAGE_COLOR.warn }}>!</span>
         )}
         <LayerStrip facts={facts} huntLayer={huntLayer} />
-        {/* findings·sweeps in the window; sweeps only on wide cells so the name keeps its room. */}
+        {/* findings/sweeps in the window; sweeps only on wide cells so the name keeps its room. */}
         {huntLayer && (facts.findings > 0 || sweeps > 0) && density !== 'compact' && (
           <span className="font-mono text-[9.5px] text-muted-foreground tabular-nums shrink-0">
-            {compact(facts.findings)}{wide ? `·${compact(sweeps)}` : ''}
+            {compact(facts.findings)}{wide ? `/${compact(sweeps)}` : ''}
           </span>
         )}
       </button>

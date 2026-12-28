@@ -95,7 +95,6 @@ fn the_one_alias_table_covers_every_vocabulary() {
     ] {
         assert_eq!(canonical(alias), Some(want), "{alias}");
         assert!(is_fetch(alias), "{alias}");
-        assert!(crate::parsers::is_fetch_source_type(alias), "{alias}");
         assert!(dispatch_compatible(alias, want), "{alias} config feeding {want}");
         assert!(dispatch_compatible(want, alias), "{want} config feeding {alias}");
     }
@@ -105,8 +104,9 @@ fn the_one_alias_table_covers_every_vocabulary() {
         assert_eq!(canonical_config_type(alias), Some(parsed.as_str()), "{alias}");
     }
     // Every fetch type the parser vocabulary accepts is a fetch here too.
+    // (Parser-side `parsers::SourceType::from_str` parity is verified in
+    // `nanosiem-parsers`.)
     for alias in ["kafka", "aws_s3", "s3", "aws_sqs", "sqs", "crowdstrike_fdr", "fdr", "gcp_pubsub", "pubsub", "azure_event_hubs"] {
-        assert!(crate::parsers::SourceType::from_str(alias).is_some(), "{alias}");
         assert!(is_fetch(alias), "{alias}");
     }
     for push in ["routed", "http", "vector", "otlp", "splunk_hec", "file", "syslog", "stdin", "nonsense"] {

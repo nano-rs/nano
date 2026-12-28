@@ -797,3 +797,196 @@ fn r2_14_effective_enrichment_views_access_fails_closed_for_scheduled_and_manual
         "R2-14: enrichments:view authorization and task-local binding must precede execution"
     );
 }
+
+#[test]
+fn nan_6252_report_render_formats_scalar_arrays_and_epoch_ms_time_columns() {
+    // 1. Scalar JSON arrays join cleanly; non-scalar arrays/objects stay JSON.
+    assert_eq!(cell_to_string(&json!(["a", "b"])), "a, b");
+    assert_eq!(cell_to_string(&json!([1, 2, null, ""])), "1, 2");
+    assert_eq!(cell_to_string(&json!([])), "");
+    assert_eq!(cell_to_string(&json!([{"a": 1}])), r#"[{"a":1}]"#);
+    assert_eq!(cell_to_string(&json!({"a": 1})), r#"{"a":1}"#);
+
+    // 2. Plausible epoch-ms / epoch-s values in time columns render as UTC datetime.
+    let ms: i64 = 1_767_323_045_000; // 2026-01-02 03:04:05 UTC
+    assert_eq!(format_cell(&json!(ms), "first_seen"), "2026-01-02 03:04:05 UTC");
+    assert_eq!(format_cell(&json!(ms.to_string()), "last_seen"), "2026-01-02 03:04:05 UTC");
+    assert_eq!(format_cell(&json!(ms / 1000), "_time"), "2026-01-02 03:04:05 UTC");
+    // Non-time numeric columns and implausibly small numbers stay raw.
+    assert_eq!(format_cell(&json!(ms), "count"), ms.to_string());
+    assert_eq!(format_cell(&json!(443), "latest"), "443");
+    assert_eq!(format_cell(&json!("n/a"), "latest"), "n/a");
+
+    // 3. CSV + HTML tables + single_value + SVG chart format both arrays & times and hide `_time_bucket_ms`.
+    let rows = vec![json!({
+        "_time_bucket_ms": ms,
+        "first_seen": ms,
+        "hosts": ["wkstn-01", "wkstn-02"],
+        "count": 12
+    })];
+    let cols = vec![
+        "_time_bucket_ms".to_string(),
+        "first_seen".to_string(),
+        "hosts".to_string(),
+        "count".to_string(),
+    ];
+    let (csv_bytes, _) = render_csv(&rows, &cols, 100_000);
+    let csv = String::from_utf8(csv_bytes).unwrap();
+    assert!(!csv.contains("_time_bucket_ms"), "internal bucket column must be hidden: {csv}");
+    assert!(csv.contains("2026-01-02 03:04:05 UTC"), "CSV must format epoch-ms time: {csv}");
+    assert!(csv.contains("\"wkstn-01, wkstn-02\""), "CSV must join scalar arrays: {csv}");
+    assert!(!csv.contains(r#"["wkstn-01""#), "raw JSON array leaked in CSV: {csv}");
+
+    let now = chrono::Utc::now();
+    let panels = vec![
+        PanelOutput {
+            title: "Activity Table".into(),
+            viz_type: "table".into(),
+            columns: cols,
+            rows,
+            error: None,
+            unsupported: None,
+        },
+        PanelOutput {
+            title: "Latest Seen".into(),
+            viz_type: "single_value".into(),
+            columns: vec!["last_seen".into()],
+            rows: vec![json!({"last_seen": ms})],
+            error: None,
+            unsupported: None,
+        },
+        PanelOutput {
+            title: "Trend".into(),
+            viz_type: "line".into(),
+            columns: vec!["_time".into(), "count".into()],
+            rows: vec![
+                json!({"_time": ms, "count": 4}),
+                json!({"_time": ms + 3_600_000, "count": 9}),
+            ],
+            error: None,
+            unsupported: None,
+        },
+    ];
+    let (html_bytes, _) = render_dashboard_html(
+        "SOC",
+        "SOC Board",
+        now - chrono::Duration::hours(1),
+        now,
+        now,
+        &panels,
+        1_000_000,
+    );
+    let html = String::from_utf8(html_bytes).unwrap();
+    assert!(html.contains("<td>wkstn-01, wkstn-02</td>"), "HTML table must join arrays: {html}");
+    assert!(html.contains("<td>2026-01-02 03:04:05 UTC</td>"), "HTML table must format epoch-ms: {html}");
+    assert!(html.contains("<div class=\"single\">2026-01-02 03:04:05 UTC</div>"), "single_value must format epoch-ms: {html}");
+    assert!(html.contains("2026-01-02 03:04:05 UTC"), "SVG chart X labels must not clip 23-char UTC timestamps: {html}");
+    assert!(!html.contains("2026-01-02 03:04:05 U…"), "SVG chart X label was clipped: {html}");
+    assert!(!html.contains(&ms.to_string()), "raw epoch-ms leaked into HTML: {html}");
+    assert!(!html.contains("_time_bucket_ms"), "hidden column leaked into HTML: {html}");
+}
+
+#[test]
+fn nan_6252_fable_r1_render_stringified_arrays_csv_formulas_time_parity_and_single_value() {
+    let ms: i64 = 1_767_323_045_000; // 2026-01-02 03:04:05 UTC
+
+    // P1-5: nano/spool stringified JSON scalar arrays unbox cleanly on normal columns,
+    // stay verbatim on raw-text columns, and preserve invalid/non-scalar JSON.
+    assert_eq!(
+        format_cell(&json!(r#"["wkstn-01", "wkstn-02"]"#), "hosts"),
+        "wkstn-01, wkstn-02"
+    );
+    assert_eq!(
+        format_cell(&json!(r#"[1, 2, null, ""]"#), "ports"),
+        "1, 2"
+    );
+    assert_eq!(
+        format_cell(&json!(r#"["wkstn-01", "wkstn-02"]"#), "message"),
+        r#"["wkstn-01", "wkstn-02"]"#
+    );
+    assert_eq!(
+        format_cell(&json!(r#"["wkstn-01", "wkstn-02"]"#), "_raw"),
+        r#"["wkstn-01", "wkstn-02"]"#
+    );
+    assert_eq!(format_cell(&json!("[not valid json]"), "hosts"), "[not valid json]");
+    assert_eq!(format_cell(&json!(r#"[{"a":1}]"#), "hosts"), r#"[{"a":1}]"#);
+
+    // P1-5: CSV formula neutralization still protects both native arrays and stringified arrays!
+    let formula_rows = vec![
+        json!({ "hosts": ["=cmd|'/c calc'!A0", "b"] }),
+        json!({ "hosts": r#"["=cmd|'/c calc'!A0", "b"]"# }),
+    ];
+    let (csv_bytes, _) = render_csv(&formula_rows, &["hosts".to_string()], 100_000);
+    let csv = String::from_utf8(csv_bytes).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
+    for row_line in &lines[1..] {
+        assert!(
+            !row_line.starts_with("\"=") && !row_line.starts_with('='),
+            "CSV formula must be neutralized: {row_line}"
+        );
+        assert!(
+            row_line.contains("'=cmd"),
+            "expected leading single-quote formula neutralization: {row_line}"
+        );
+    }
+
+    // P2-1: `is_time_column` parity with `result-cell-format.ts` and `i64::MIN` overflow guard.
+    for time_col in [
+        "first_seen",
+        "last_seen",
+        "created_at",
+        "updated_at",
+        "event_time",
+        "host_first_seen",
+        "user_last_seen",
+        "logged_at",
+    ] {
+        assert!(is_time_column(time_col), "expected time column: {time_col}");
+        assert_eq!(format_cell(&json!(ms), time_col), "2026-01-02 03:04:05 UTC");
+    }
+    for non_time_col in [
+        "response_time",
+        "p95_time",
+        "query_time",
+        "http.round_trip_time",
+        "elapsed_time",
+        "router_id",
+        "count",
+    ] {
+        assert!(
+            !is_time_column(non_time_col),
+            "duration/non-time column must NOT be treated as timestamp: {non_time_col}"
+        );
+        assert_eq!(format_cell(&json!(ms), non_time_col), ms.to_string());
+    }
+    // `i64::MIN` must never panic with abs() overflow!
+    assert_eq!(format_cell(&json!(i64::MIN), "first_seen"), i64::MIN.to_string());
+    assert_eq!(format_cell(&json!(-1_000_000_000_000_i64), "_time"), "-1000000000000");
+
+    // P2-1: `single_value` skips hidden `_time_bucket_ms` and renders the first visible column!
+    let now = chrono::Utc::now();
+    let single_panel = PanelOutput {
+        title: "Total".into(),
+        viz_type: "single_value".into(),
+        columns: vec!["_time_bucket_ms".into(), "total_events".into()],
+        rows: vec![json!({ "_time_bucket_ms": ms, "total_events": 42 })],
+        error: None,
+        unsupported: None,
+    };
+    let (html_bytes, _) = render_dashboard_html(
+        "SOC",
+        "SOC Board",
+        now - chrono::Duration::hours(1),
+        now,
+        now,
+        &[single_panel],
+        1_000_000,
+    );
+    let html = String::from_utf8(html_bytes).unwrap();
+    assert!(
+        html.contains("<div class=\"single\">42</div>"),
+        "single_value must skip hidden _time_bucket_ms: {html}"
+    );
+    assert!(!html.contains(&ms.to_string()));
+}

@@ -12,21 +12,25 @@ import {
   Edit,
   GitCommit,
   History,
-  Play,
+  MoreHorizontal,
   Power,
   Rocket,
   RotateCcw,
   Rss,
   Save,
-  Terminal,
   Upload,
   X,
-  XCircle,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import { enclaveStorageKey } from '@/lib/enclave-isolation';
 
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { MetaRow } from '@/components/ui/page-header';
 import { SectionLabel } from '@/components/ui/section-label';
@@ -40,16 +44,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Notice } from '@/components/ui/notice';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -62,7 +58,6 @@ import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import {
   useDiscardLogSourceDraft,
   useDeployLogSource,
-  useIngestionHistory,
   useLogSource,
   useLogSourceDeployments,
   useLogSourceDraftStatus,
@@ -82,30 +77,32 @@ import { useVrlHighlight } from '@/components/editor/use-vrl-highlight';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { useDefaultLayout } from 'react-resizable-panels';
 import {
-  deployActionPresentation,
   deployDialogDescription,
   saveVrlDialogDescription,
 } from '@/lib/log-source-deploy-copy';
+import {
+  effectiveSourceType,
+  effectiveSourceTypes,
+  hasLiveNonPassthroughParser,
+} from '@/lib/log-source-lanes';
 import { useVrlDraftGuard } from '@/hooks/use-vrl-draft-guard';
-import { computeDiff, type DiffLine, type VrlUpdateInfo } from '@/lib/parser-diff';
 import { showInitialLoader } from '@/lib/detail-initial-loader';
-import { ParserTestLab } from '@/components/parser/ParserTestLab';
+import {
+  ParserTestLab,
+  type ParserTestLabContextSummary,
+  type ParserTestLabTab,
+} from '@/components/parser/ParserTestLab';
 import { OcsfForgePanel } from '@/components/parser/OcsfForgePanel';
 import {
   EMPTY_OCSF_GATE,
   OcsfAttestationBadge,
   OcsfGateFields,
+  ocsfGateCanSubmit,
   ocsfGateNeeded,
   ocsfGateRequest,
   type OcsfGateDraft,
 } from '@/components/log-sources/OcsfGate';
-import { Markdown } from '@/components/ui/markdown';
-import { PARSER_JOB_MAX_WAIT_MS, useMelodJob } from '@/enterprise/hooks/use-melod-job';
-import { useMelodStatus } from '@/hooks/use-api';
-import type { CollectorError, MelodEditParserResponse } from '@/lib/api';
-import { Send } from 'lucide-react';
-import { PivtIcon } from '@/components/icons/PivtIcon';
-import { useParserSidePanelTabs } from '@/components/log-sources/parserSidePanelTabs';
+import type { CollectorError } from '@/lib/api';
 
 import { api, ApiClientError } from '@/lib/api';
 import {
@@ -117,31 +114,35 @@ import { toastDeployResult } from '@/lib/deploy-delivery';
 import type {
   LogSource,
   LogSourceDeployment,
+  LogSourceWithDraftStatus,
   LogSourceVersion,
   SourceConfiguration,
   UpdateLogSource,
 } from '@/lib/api';
-import { formatUTCCompact } from '@/lib/date-utils';
-import {
-  SOURCE_TYPE_LABELS,
-  logSourceTransportLabel,
-} from '@/lib/log-source-transports';
-import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
+import { formatRelativeCompact, formatUTCCompact } from '@/lib/date-utils';
+import { SOURCE_TYPE_LABELS } from '@/lib/log-source-transports';
 import { SourceWritersCard } from '@/components/add-data/SourceWritersCard';
 import { LogSourceDelivery } from '@/components/log-sources/LogSourceDelivery';
 import { LogSourceHealthPanel } from '@/components/log-sources/LogSourceHealthChart';
+import { SourceDeliveryStrip } from '@/components/log-sources/SourceDeliveryStrip';
+import { SourceHealthAlertsPanel } from '@/components/log-sources/SourceHealthAlertsPanel';
+import { SourceLatestEventsCard } from '@/components/log-sources/SourceLatestEventsCard';
+import {
+  connectDetailQueryKey,
+  type LogSourceConnectDetail,
+} from '@/lib/api/log-source-connect';
 import { PublishDraftButton, SAVE_DRAFT_TOOLTIP } from '@/components/log-sources/PublishDraftButton';
-import type { LogSourceHealth } from '@/lib/api/types';
+import type {
+  LogSourceHealth,
+  LogSourceVrlValidationResult,
+  OcsfAttestationStatus,
+} from '@/lib/api/types';
 import { cn } from '@/lib/utils';
 import { nplFieldEquals } from '@/lib/npl-quote';
 import { fallbackRate, fallbackWarns, formatShare } from '@/lib/parse-health';
-import {
-  buildLogSourceParserPrompt,
-  extractRecentParserSamples,
-  isRawPassThroughVrl,
-} from '@/lib/log-source-pivt-context';
+import { isRawPassThroughVrl } from '@/lib/log-source-pivt-context';
+import { extractRawLogSample } from '@/lib/raw-log-sample';
 import { useQuery } from '@tanstack/react-query';
-import { descriptionSummary } from '@/lib/description-summary';
 import { vrlErrorToastDescription } from '@/lib/vrl-error-toast';
 import { TimezonePicker } from '@/components/log-sources/TimezonePicker';
 import { DEFAULT_SOURCE_TIMEZONE, SOURCE_TIMEZONE_HELP, timezoneDisplay } from '@/lib/source-timezones';
@@ -172,33 +173,9 @@ function isTabId(value: string | null): value is TabId {
   return value !== null && (TAB_IDS as readonly string[]).includes(value);
 }
 
-function canonicalLogSourceSlug(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length > 5 && trimmed.slice(-5).toLowerCase() === '_ocsf') {
-    return trimmed.slice(0, -5);
-  }
-  return trimmed;
-}
+export { effectiveSourceType, effectiveSourceTypes };
 
-// `LogSource.source_type` is overloaded: for routed parsers it stores the transport
-// sentinel `'routed'`, with the actual parsed identifier (what events get tagged with
-// in storage, e.g. `apache_http_server`) living in `match_values[0]`. Use this when
-// you mean "the canonical metadata.log_source slug that incoming events carry" — never
-// the legacy `*_ocsf` parser name.
-function effectiveSourceType(source: LogSource): string {
-  return effectiveSourceTypes(source)[0];
-}
-
-/** Every canonical `metadata.log_source` slug the source's events carry: one
- *  per match value (a multi-alias source receives under all of them), else
- *  its `source_type`. De-duplicated, first match value first. */
-function effectiveSourceTypes(source: Pick<LogSource, 'match_values' | 'source_type'>): string[] {
-  const values = (source.match_values ?? []).map((v) => v.trim()).filter((v) => v.length > 0);
-  const slugs = (values.length ? values : [source.source_type]).map(canonicalLogSourceSlug);
-  return [...new Set(slugs)];
-}
-
-type ValidationResult = { valid: boolean; errors: string[] } | null;
+type ValidationResult = LogSourceVrlValidationResult | null;
 
 export function LogSourceDetail() {
   const { id } = useParams<{ id: string }>();
@@ -218,12 +195,19 @@ export function LogSourceDetail() {
   const { data: health, refetch: refetchHealth } = useLogSourceHealth(id);
   const { data: draftStatus, refetch: refetchDraftStatus } = useLogSourceDraftStatus(id);
   const { data: versions, refetch: refetchVersions } = useLogSourceVersions(id);
-  const { data: ingestionHistory } = useIngestionHistory(24);
+  const { data: connectDetail } = useQuery<LogSourceConnectDetail>({
+    queryKey: connectDetailQueryKey(id ?? ''),
+    queryFn: () => api.logSourceConnect.getStatus(id!),
+    enabled: Boolean(id),
+    staleTime: 30_000,
+    retry: 0,
+  });
 
   const { mutate: updateLogSource, loading: updating } = useUpdateLogSource();
   const { mutate: toggleLogSource } = useToggleLogSource();
   const { mutate: validateLogSource, loading: validating } = useValidateLogSource();
-  const { mutate: validateVrl } = useValidateLogSourceVrl();
+  const { mutate: validateVrl, loading: validatingVrl } = useValidateLogSourceVrl();
+  const isValidating = validating || validatingVrl;
   const { mutate: deployLogSource, loading: deploying } = useDeployLogSource();
   const { mutate: undeployLogSource, loading: undeploying } = useUndeployLogSource();
   const { mutate: publishLogSource, loading: publishing } = usePublishLogSource();
@@ -241,6 +225,7 @@ export function LogSourceDetail() {
   // NAN-6107: historical slow-lane back-parse status (nanostore deployments).
   const [startingBackparse, setStartingBackparse] = useState(false);
   const [cancellingBackparse, setCancellingBackparse] = useState(false);
+  const [updatingAutoHeal, setUpdatingAutoHeal] = useState(false);
   const { data: backparseStatus } = useQuery<BackparseJobSnapshot | null>({
     queryKey: logSourceBackparseQueryKey(id ?? ''),
     enabled: Boolean(id && logSource?.deployed),
@@ -292,6 +277,8 @@ export function LogSourceDetail() {
   // VRL editor state
   const [isEditingVrl, setIsEditingVrl] = useState(false);
   const [editedVrl, setEditedVrl] = useState('');
+  const [vrlCodeView, setVrlCodeView] = useState<'file' | 'changes'>('file');
+  const [previousUnsavedVrl, setPreviousUnsavedVrl] = useState<string | null>(null);
   // NAN-5323: leave-page warning + local draft restore for the VRL editor.
   const vrlDraft = useVrlDraftGuard({
     id: logSource?.id,
@@ -302,12 +289,22 @@ export function LogSourceDetail() {
   const [validationResult, setValidationResult] = useState<ValidationResult>(null);
   const [validatedJustNow, setValidatedJustNow] = useState(false);
 
-  // AI diff state (pivt proposes edits, we render them inline in the editor)
-  const [currentDiff, setCurrentDiff] = useState<DiffLine[] | null>(null);
-  const [vrlHistory, setVrlHistory] = useState<string[]>([]);
-
-  // VRL side-panel tab (AI / Test events / Diagnostics)
-  const [sidePanelTab, setSidePanelTab] = useState<'ai' | 'test' | 'diag'>('test');
+  // VRL side-panel tab (Parsed events / Diagnostics) + interactive line highlight + live test context for global pivt
+  const [sidePanelTab, setSidePanelTab] = useState<ParserTestLabTab>('events');
+  const [highlightedVrlTarget, setHighlightedVrlTarget] = useState<{ line: number; seq: number } | null>(null);
+  const handleSelectVrlLine = (line: number | null) => {
+    setHighlightedVrlTarget((prev) =>
+      line === null ? null : { line, seq: (prev?.seq ?? 0) + 1 },
+    );
+  };
+  const [testLabSummary, setTestLabSummary] = useState<ParserTestLabContextSummary | null>(null);
+  const [testLabRevision, setTestLabRevision] = useState(0);
+  const prevRouteIdRef = useRef(id);
+  // P2-8: fail-closed fresh draft status fetched immediately before opening Publish from Review and deploy.
+  const [draftStatusOverride, setDraftStatusOverride] = useState<LogSourceWithDraftStatus | null>(null);
+  useEffect(() => {
+    setDraftStatusOverride(null);
+  }, [draftStatus]);
 
   // Versions tab state
   const [openVersion, setOpenVersion] = useState<number | null>(null);
@@ -316,29 +313,43 @@ export function LogSourceDetail() {
   const [deployDialogOpen, setDeployDialogOpen] = useState(false);
   const [undeployDialogOpen, setUndeployDialogOpen] = useState(false);
   const [saveVrlDialogOpen, setSaveVrlDialogOpen] = useState(false);
-  const [acceptDiffDialogOpen, setAcceptDiffDialogOpen] = useState(false);
+  const [savingVrl, setSavingVrl] = useState(false);
   const [publishDialogOpen, setPublishDialogOpen] = useState(false);
   // NAN-5079: OCSF sample / unattested acknowledgement for publish and a first deploy.
   const [ocsfGate, setOcsfGate] = useState<OcsfGateDraft>(EMPTY_OCSF_GATE);
+  const [loadingRecentOcsfSample, setLoadingRecentOcsfSample] = useState(false);
+  const [recentOcsfSampleError, setRecentOcsfSampleError] = useState<string | null>(null);
+  const recentSampleReqRef = useRef(0);
   const [discardDraftDialogOpen, setDiscardDraftDialogOpen] = useState(false);
   const [revertVersionTarget, setRevertVersionTarget] = useState<LogSourceVersion | null>(null);
-
-  // Per-source ingestion sparkline points (filtered from the global history endpoint).
-  // The history endpoint keys rows by the source_type value events actually carry
-  // (e.g. `apache_http_server`), which for routed parsers lives in `match_values[0]`,
-  // not in `LogSource.source_type` (which is just the `'routed'` transport sentinel).
-  // A multi-alias source sums every alias per bucket.
-  const sparklinePoints = useMemo(() => {
-    if (!ingestionHistory?.length || !logSource) return [] as number[];
-    const want = new Set(effectiveSourceTypes(logSource).map((s) => s.toLowerCase()));
-    const byBucket = new Map<number, number>();
-    for (const p of ingestionHistory) {
-      if (!want.has(p.source_type.toLowerCase())) continue;
-      const t = new Date(p.timestamp).getTime();
-      byBucket.set(t, (byBucket.get(t) ?? 0) + p.count);
+  // P2-4: reset all editing, form, and dialog state when navigating to a different log source :id.
+  useEffect(() => {
+    recentSampleReqRef.current += 1;
+    setLoadingRecentOcsfSample(false);
+    setRecentOcsfSampleError(null);
+    setIsEditingVrl(false);
+    setEditedVrl('');
+    setVrlCodeView('file');
+    setPreviousUnsavedVrl(null);
+    setValidationResult(null);
+    setValidatedJustNow(false);
+    setIsEditingConfig(false);
+    setFormData({});
+    setDeployDialogOpen(false);
+    setUndeployDialogOpen(false);
+    setSaveVrlDialogOpen(false);
+    setPublishDialogOpen(false);
+    setDiscardDraftDialogOpen(false);
+    setRevertVersionTarget(null);
+    setOcsfGate(EMPTY_OCSF_GATE);
+    setHighlightedVrlTarget(null);
+    setTestLabSummary(null);
+    setDraftStatusOverride(null);
+    if (prevRouteIdRef.current !== id) {
+      prevRouteIdRef.current = id;
+      setTestLabRevision((n) => n + 1);
     }
-    return [...byBucket.entries()].sort((a, b) => a[0] - b[0]).map(([, count]) => count);
-  }, [ingestionHistory, logSource]);
+  }, [id]);
 
   const pivtActions = useMemo(
     () => [
@@ -377,6 +388,7 @@ export function LogSourceDetail() {
       const vrlText = isEditingVrl ? editedVrl : logSource.parser_vrl;
       const sourceSlugs = effectiveSourceTypes(logSource);
       const latestDeploy = deployments?.[0] ?? null;
+      const hasUnsaved = isEditingVrl && editedVrl !== logSource.parser_vrl;
       return {
         pageKey: 'log-source',
         title: `Log Source: ${logSource.name}`,
@@ -385,7 +397,15 @@ export function LogSourceDetail() {
           { label: 'source_type', value: sourceSlugs.join(', ') },
           { label: 'status', value: `${logSource.deployed ? 'deployed' : 'undeployed'}, ${logSource.enabled ? 'enabled' : 'paused'}` },
           { label: 'tab', value: activeTab },
-          ...(draftStatus?.has_draft_changes ? [{ label: 'draft', value: 'unpublished changes' }] : []),
+          ...(health?.parse_success_rate_24h != null
+            ? [{ label: 'parsed (24h)', value: formatShare(health.parse_success_rate_24h) }]
+            : []),
+          ...(hasUnsaved
+            ? [{ label: 'draft', value: 'unsaved edits' }]
+            : effectiveDraftStatus?.has_draft_changes
+              ? [{ label: 'draft', value: 'unpublished changes' }]
+              : []),
+          ...(testLabSummary ? [{ label: 'test lab', value: testLabSummary.summaryText }] : []),
           ...(validationResult ? [{ label: 'vrl check', value: validationResult.valid ? 'valid' : `${validationResult.errors.length} error(s)` }] : []),
         ],
         data: {
@@ -401,11 +421,13 @@ export function LogSourceDetail() {
             namespace: logSource.namespace ?? null,
             enabled: logSource.enabled,
             deployed: logSource.deployed,
-            has_draft_changes: draftStatus?.has_draft_changes ?? false,
+            has_draft_changes: effectiveDraftStatus?.has_draft_changes ?? false,
             is_raw_passthrough: isRawPassThroughVrl(vrlText),
           },
           vrl: {
             editing: isEditingVrl,
+            has_unsaved_edits: hasUnsaved,
+            line_count: vrlText.split('\n').length,
             length: vrlText.length,
             snippet: vrlText.slice(0, 500),
             validation_valid: validationResult?.valid ?? null,
@@ -414,8 +436,22 @@ export function LogSourceDetail() {
           health: health
             ? {
                 total_events: health.total_events,
+                parse_success_rate_24h: health.parse_success_rate_24h ?? null,
                 fallback_rate: fallbackRate(health),
                 parse_errors_24h: health.parse_errors_24h ?? null,
+              }
+            : null,
+          test_lab: testLabSummary
+            ? {
+                source_mode: testLabSummary.sourceMode,
+                total: testLabSummary.total,
+                matched: testLabSummary.matched,
+                fallback: testLabSummary.fallback,
+                errored: testLabSummary.errored,
+                summary: testLabSummary.summaryText,
+                unmatched_samples: testLabSummary.unmatchedSamples,
+                recent_samples: testLabSummary.recentSamples,
+                ocsf_errors: testLabSummary.ocsfErrors,
               }
             : null,
           latest_deployment: latestDeploy
@@ -438,10 +474,15 @@ export function LogSourceDetail() {
     },
     actions: logSource ? pivtActions : [],
     suggestions: logSource
-      ? [
-          'Review this VRL parser for OCSF mapping gaps or errors',
-          'Why might events from this log source hit fallback or fail parsing?',
-        ]
+      ? testLabSummary && testLabSummary.fallback > 0
+        ? [
+            `Draft a VRL rule for the ${testLabSummary.fallback} unmatched event${testLabSummary.fallback === 1 ? '' : 's'}`,
+            'Review this VRL parser for OCSF mapping gaps or errors',
+          ]
+        : [
+            'Review this VRL parser for OCSF mapping gaps or errors',
+            'Why might events from this log source hit fallback or fail parsing?',
+          ]
       : undefined,
   });
 
@@ -471,13 +512,14 @@ export function LogSourceDetail() {
 
   // ----- derived state -----
 
+  const effectiveDraftStatus = draftStatusOverride ?? draftStatus;
   const currentVrl = isEditingVrl ? editedVrl : logSource.parser_vrl;
   const vrlDirty = isEditingVrl && editedVrl !== logSource.parser_vrl;
-  const hasDraft = draftStatus?.has_draft_changes ?? false;
+  const hasDraft = effectiveDraftStatus?.has_draft_changes ?? false;
   // NAN-5079: a source with no published version is going live for the first
   // time; only then may the OCSF sample be skipped (audited).
-  const firstGoLive = !draftStatus?.active_version_number;
-  const ocsfAttestation = draftStatus?.ocsf_attestation;
+  const firstGoLive = !effectiveDraftStatus?.active_version_number;
+  const ocsfAttestation = effectiveDraftStatus?.ocsf_attestation;
   const publishNeedsOcsf = ocsfGateNeeded(ocsfAttestation);
   const deployNeedsOcsf = publishNeedsOcsf && firstGoLive && !logSource?.deployed;
 
@@ -542,6 +584,59 @@ export function LogSourceDetail() {
     }
   };
 
+  const handleLoadRecentOcsfSample = async () => {
+    if (loadingRecentOcsfSample) return;
+    const reqId = ++recentSampleReqRef.current;
+    setLoadingRecentOcsfSample(true);
+    setRecentOcsfSampleError(null);
+    try {
+      const slugs = effectiveSourceTypes(logSource);
+      const clauses = slugs.map((slug) => nplFieldEquals(searchSourceField, slug));
+      const baseFilter = clauses.length > 1 ? `(${clauses.join(' OR ')})` : clauses[0];
+      const now = new Date();
+      const start = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+      const response = await api.search({
+        query: `${baseFilter} | fields raw_data, message`,
+        time_range: { start: start.toISOString(), end: now.toISOString() },
+        limit: 3,
+        skip_histogram: true,
+        skip_field_stats: true,
+      });
+      if (recentSampleReqRef.current !== reqId) return;
+      let picked: string | null = null;
+      for (const row of response.results ?? []) {
+        const rawCandidate = extractRawLogSample(row as Record<string, unknown>);
+        if (rawCandidate) {
+          // OCSF gate splits samples by newline; compact JSON or collapse CR/LF into 1 line.
+          if (/[\r\n]/.test(rawCandidate)) {
+            try {
+              picked = JSON.stringify(JSON.parse(rawCandidate));
+            } catch {
+              picked = rawCandidate.replace(/[\r\n]+/g, ' ').trim();
+            }
+          } else {
+            picked = rawCandidate;
+          }
+          break;
+        }
+      }
+      if (!picked) {
+        setRecentOcsfSampleError('No recent raw events found in the last 24 hours. Paste a raw sample manually.');
+        return;
+      }
+      setOcsfGate((prev) => ({ ...prev, sample: picked }));
+    } catch (err) {
+      if (recentSampleReqRef.current !== reqId) return;
+      setRecentOcsfSampleError(
+        err instanceof Error ? err.message : 'Could not load a recent sample event.',
+      );
+    } finally {
+      if (recentSampleReqRef.current === reqId) {
+        setLoadingRecentOcsfSample(false);
+      }
+    }
+  };
+
   const handleDeploy = async () => {
     // NAN-5132: the progress strip follows the job; the dialog need not.
     setDeployDialogOpen(false);
@@ -598,6 +693,10 @@ export function LogSourceDetail() {
         ocsf: publishNeedsOcsf ? ocsfGateRequest(ocsfGate, firstGoLive) : undefined,
       });
       if (result.success) {
+        setDraftStatusOverride(null);
+        setVrlCodeView('file');
+        setPreviousUnsavedVrl(null);
+        setTestLabRevision((n) => n + 1);
         toast({
           title: 'Published & deployed',
           description: `Version created and "${logSource.name}" deployed.`,
@@ -640,8 +739,23 @@ export function LogSourceDetail() {
   };
 
   const handleDiscardDraft = async () => {
+    if (!hasDraft) {
+      handleCancelEditVrl();
+      setDiscardDraftDialogOpen(false);
+      toast({ title: 'Draft discarded', description: 'Unsaved editor changes were cleared.' });
+      return;
+    }
     try {
       await discardDraft(logSource.id);
+      vrlDraft.clear();
+      setIsEditingVrl(false);
+      setEditedVrl('');
+      setVrlCodeView('file');
+      setPreviousUnsavedVrl(null);
+      setValidationResult(null);
+      setValidatedJustNow(false);
+      setDraftStatusOverride(null);
+      setTestLabRevision((n) => n + 1);
       toast({ title: 'Draft discarded', description: 'Working copy reset to active deployed version.' });
       setDiscardDraftDialogOpen(false);
       refetch();
@@ -677,6 +791,51 @@ export function LogSourceDetail() {
         description: err instanceof Error ? err.message : 'Failed to revert',
         variant: 'destructive',
       });
+    }
+  };
+
+  const handleAutoHealChange = async (nextEnabled: boolean) => {
+    const currentEnabled = logSource.auto_heal_enabled ?? true;
+    if (currentEnabled === nextEnabled || updatingAutoHeal) {
+      return;
+    }
+    setUpdatingAutoHeal(true);
+    try {
+      await updateLogSource({
+        id: logSource.id,
+        data: {
+          auto_heal_enabled: nextEnabled,
+          expected_updated_at: logSource.updated_at,
+        },
+      });
+      toast({
+        title: nextEnabled ? 'Auto-heal enabled' : 'Manual mode',
+        description: nextEnabled
+          ? 'Auto-heal enabled — etch keeps this parser up to date'
+          : "Manual mode — etch won't auto-update this parser",
+      });
+      refetch();
+      refetchDraftStatus();
+      void queryClient.invalidateQueries({ queryKey: ['log-sources'] });
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        refetch();
+        refetchDraftStatus();
+        void queryClient.invalidateQueries({ queryKey: ['log-sources'] });
+        toast({
+          title: 'Source updated elsewhere',
+          description: 'Refreshed the latest source version. Please try toggling auto-heal again.',
+          variant: 'destructive',
+        });
+      } else {
+        toast({
+          title: 'Error',
+          description: err instanceof Error ? err.message : 'Failed to update auto-heal setting',
+          variant: 'destructive',
+        });
+      }
+    } finally {
+      setUpdatingAutoHeal(false);
     }
   };
 
@@ -744,19 +903,54 @@ export function LogSourceDetail() {
   const handleStartEditVrl = () => {
     setEditedVrl(logSource.parser_vrl);
     setIsEditingVrl(true);
+    setVrlCodeView('file');
+    setPreviousUnsavedVrl(null);
     setValidationResult(null);
     setValidatedJustNow(false);
+  };
+
+  const handleApplyEtchDraft = (newVrl: string) => {
+    const baselineVrl = effectiveDraftStatus?.active_parser_vrl ?? logSource.parser_vrl;
+    if (isEditingVrl && vrlDirty && editedVrl !== newVrl) {
+      setPreviousUnsavedVrl(editedVrl);
+    } else {
+      setPreviousUnsavedVrl(null);
+    }
+    setEditedVrl(newVrl);
+    setIsEditingVrl(true);
+    setVrlCodeView(newVrl !== baselineVrl ? 'changes' : 'file');
+    setValidationResult(null);
+    setValidatedJustNow(false);
+  };
+
+  const handleRestorePreviousVrl = () => {
+    if (previousUnsavedVrl === null) return;
+    setEditedVrl(previousUnsavedVrl);
+    setIsEditingVrl(true);
+    setVrlCodeView('file');
+    setPreviousUnsavedVrl(null);
+    setValidationResult(null);
+    setValidatedJustNow(false);
+    setTestLabRevision((n) => n + 1);
+    toast({
+      title: 'Previous edits restored',
+      description: 'Your earlier unsaved VRL changes are back in the editor.',
+    });
   };
 
   const handleCancelEditVrl = () => {
     vrlDraft.clear();
     setIsEditingVrl(false);
     setEditedVrl('');
+    setVrlCodeView('file');
+    setPreviousUnsavedVrl(null);
     setValidationResult(null);
     setValidatedJustNow(false);
+    setTestLabRevision((n) => n + 1);
   };
 
   const handleValidate = async () => {
+    if (isValidating || updating || publishing) return;
     try {
       const vrl = isEditingVrl ? editedVrl : logSource.parser_vrl;
       const syntaxResult = await validateVrl(vrl);
@@ -793,6 +987,7 @@ export function LogSourceDetail() {
   };
 
   const handleSaveVrlClick = async () => {
+    if (isValidating || updating || publishing) return;
     try {
       const syntaxResult = await validateVrl(editedVrl);
       setValidationResult(syntaxResult);
@@ -816,8 +1011,9 @@ export function LogSourceDetail() {
   };
 
   const handleSaveVrlConfirmed = async () => {
+    if (savingVrl || updating) return;
+    setSavingVrl(true);
     try {
-      setVrlHistory((prev) => [...prev, logSource.parser_vrl]);
       await updateLogSource({
         id: logSource.id,
         data: {
@@ -826,74 +1022,152 @@ export function LogSourceDetail() {
         },
       });
       vrlDraft.clear();
-      toast({ title: 'Draft saved', description: 'Publish to apply the change to live parsing.' });
+      // Await fresh source + draft status before exiting edit mode so `hasDraft`
+      // is already true and the draft footer / "Draft, not live" never flickers off.
+      await Promise.all([refetch(), refetchDraftStatus()]);
       setIsEditingVrl(false);
+      setPreviousUnsavedVrl(null);
       setSaveVrlDialogOpen(false);
       setValidatedJustNow(false);
-      refetch();
-      refetchDraftStatus();
+      setDraftStatusOverride(null);
+      toast({ title: 'Draft saved', description: 'Publish to apply the change to live parsing.' });
     } catch (err) {
       toast({
         title: 'Error',
         description: err instanceof Error ? err.message : 'Failed to save',
         variant: 'destructive',
       });
+    } finally {
+      setSavingVrl(false);
     }
   };
 
-  const handleAiVrlUpdate = (info: VrlUpdateInfo) => {
-    setVrlHistory((prev) => [...prev, currentVrl]);
-    if (info.diff) setCurrentDiff(info.diff);
-    setEditedVrl(info.newVrl);
-    setIsEditingVrl(true);
-    toast({ title: 'VRL updated', description: 'Review the changes and click Accept to save.' });
-  };
-
-  const handleAiUndo = () => {
-    if (vrlHistory.length === 0) return;
-    const previousVrl = vrlHistory[vrlHistory.length - 1];
-    setVrlHistory((prev) => prev.slice(0, -1));
-    setEditedVrl(previousVrl);
-    setCurrentDiff(null);
-  };
-
-  const handleAcceptDiffConfirmed = async () => {
-    try {
-      setVrlHistory((prev) => [...prev, logSource.parser_vrl || '']);
-      await updateLogSource({
-        id: logSource.id,
-        data: {
-          parser_vrl: editedVrl,
-          expected_updated_at: logSource.updated_at,
-        },
-      });
-      vrlDraft.clear();
-      setCurrentDiff(null);
-      setAcceptDiffDialogOpen(false);
-      setIsEditingVrl(false);
-      toast({ title: 'Draft saved', description: 'Publish when ready to apply changes.' });
-      refetch();
-      refetchDraftStatus();
-    } catch (err) {
-      toast({
-        title: 'Error',
-        description: err instanceof Error ? err.message : 'Failed to save',
-        variant: 'destructive',
-      });
+  const handleReviewAndDeploy = async () => {
+    if (isValidating || updating || publishing) return;
+    if (isEditingVrl && vrlDirty) {
+      try {
+        const syntaxResult = await validateVrl(editedVrl);
+        setValidationResult(syntaxResult);
+        if (!syntaxResult.valid) {
+          setSidePanelTab('diag');
+          toast({
+            title: 'VRL invalid',
+            description: vrlErrorToastDescription(syntaxResult.errors),
+            variant: 'destructive',
+          });
+          return;
+        }
+        await updateLogSource({
+          id: logSource.id,
+          data: {
+            parser_vrl: editedVrl,
+            expected_updated_at: logSource.updated_at,
+          },
+        });
+        vrlDraft.clear();
+        setIsEditingVrl(false);
+        setPreviousUnsavedVrl(null);
+        setValidatedJustNow(false);
+        void refetch();
+        void refetchDraftStatus();
+        // P2-8: fail closed if the fresh draft/OCSF attestation status cannot be fetched
+        // so stale `ocsf_attestation: 'current'` can never open an un-gated Publish dialog.
+        const freshDraftStatus = await api.getLogSourceDraftStatus(logSource.id);
+        setDraftStatusOverride(freshDraftStatus);
+        setPublishDialogOpen(true);
+      } catch (err) {
+        toast({
+          title: 'Could not prepare deployment',
+          description: err instanceof Error ? err.message : 'Failed to save draft before publishing',
+          variant: 'destructive',
+        });
+      }
+      return;
     }
+
+    if (hasDraft) {
+      if (!logSource.validated) {
+        try {
+          const result = await validateLogSource(logSource.id);
+          setValidationResult(result);
+          if (!result.valid) {
+            setSidePanelTab('diag');
+            toast({
+              title: 'VRL invalid',
+              description: vrlErrorToastDescription(result.errors),
+              variant: 'destructive',
+            });
+            return;
+          }
+          await refetch();
+        } catch (err) {
+          toast({
+            title: 'Validation error',
+            description: err instanceof Error ? err.message : 'Failed to validate',
+            variant: 'destructive',
+          });
+          return;
+        }
+      }
+      try {
+        const freshDraftStatus = await api.getLogSourceDraftStatus(logSource.id);
+        setDraftStatusOverride(freshDraftStatus);
+        void refetchDraftStatus();
+        setPublishDialogOpen(true);
+      } catch (err) {
+        toast({
+          title: 'Could not prepare deployment',
+          description: err instanceof Error ? err.message : 'Failed to refresh draft status before publishing',
+          variant: 'destructive',
+        });
+      }
+      return;
+    }
+
+    if (!logSource.deployed) {
+      if (!logSource.validated) {
+        try {
+          const result = await validateLogSource(logSource.id);
+          setValidationResult(result);
+          if (!result.valid) {
+            setSidePanelTab('diag');
+            toast({
+              title: 'VRL invalid',
+              description: vrlErrorToastDescription(result.errors),
+              variant: 'destructive',
+            });
+            return;
+          }
+          await refetch();
+        } catch (err) {
+          toast({
+            title: 'Validation error',
+            description: err instanceof Error ? err.message : 'Failed to validate',
+            variant: 'destructive',
+          });
+          return;
+        }
+      }
+      setDeployDialogOpen(true);
+      return;
+    }
+
+    setIsEditingVrl(false);
+    toast({ title: 'No changes to deploy', description: 'This parser is already live.' });
   };
 
   // ----- render -----
 
   return (
     <TooltipProvider delayDuration={200}>
-      <div className="flex flex-col min-h-0 -m-3 bg-background h-[calc(100%+1.5rem)]">
+      <div className="flex h-full min-h-0 w-full flex-col px-6 pt-5">
         <LogSourceHero
           source={logSource}
-          ocsfAttestation={ocsfAttestation}
+          connectDetail={connectDetail ?? null}
           dirty={vrlDirty}
           hasDraft={hasDraft}
-          activeVersion={draftStatus?.active_version_number}
+          ocsfAttestation={ocsfAttestation}
+          activeVersion={effectiveDraftStatus?.active_version_number}
           health={health}
           deploying={deploying}
           undeploying={undeploying}
@@ -909,13 +1183,13 @@ export function LogSourceDetail() {
           } : undefined}
         />
         {deployJob && (
-          <div className="px-4 pt-1.5">
+          <div className="pt-3">
             <DeployJobProgress job={deployJob} />
           </div>
         )}
         <DraftBanner
-          show={hasDraft}
-          activeVersion={draftStatus?.active_version_number}
+          show={hasDraft && activeTab !== 'vrl'}
+          activeVersion={effectiveDraftStatus?.active_version_number}
           publishing={publishing}
           discarding={discarding}
           validated={logSource.validated}
@@ -923,15 +1197,11 @@ export function LogSourceDetail() {
           onDiscard={() => setDiscardDraftDialogOpen(true)}
         />
         {vrlDraft.restorable !== null && (
-          <div
-            className="shrink-0 flex items-center justify-between gap-3 px-5 py-2 border-b border-border bg-muted/40"
+          <Notice
+            className="mt-3 shrink-0"
             data-testid="vrl-draft-restore"
-          >
-            <span className="text-[11.5px] text-foreground">
-              <span className="font-medium">Unsaved <Term id="vrl">VRL</Term> edits</span>
-              <span className="text-muted-foreground ml-2">from earlier in this tab were kept.</span>
-            </span>
-            <div className="flex items-center gap-2 shrink-0">
+            actions={
+              <>
               <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={vrlDraft.clear}>
                 Discard
               </Button>
@@ -949,28 +1219,61 @@ export function LogSourceDetail() {
               >
                 Restore edits
               </Button>
-            </div>
-          </div>
+              </>
+            }
+          >
+            <span className="font-medium">Unsaved <Term id="vrl">VRL</Term> edits</span>
+            <span className="text-muted-foreground ml-2">from earlier in this tab were kept.</span>
+          </Notice>
         )}
         <TabNav active={activeTab} onChange={setActiveTab} />
 
-        <div className="flex-1 min-h-0 overflow-auto">
+        <div
+          className={cn(
+            'flex-1 min-h-0',
+            activeTab === 'vrl' ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-auto',
+          )}
+        >
           {activeTab === 'overview' && (
             <OverviewTab
               source={logSource}
+              connectDetail={connectDetail ?? null}
+              activeVersion={effectiveDraftStatus?.active_version_number}
               health={health}
-              sparklinePoints={sparklinePoints}
               canIssueToken={hasPermission('settings:system')}
+              canEditSource={hasPermission('log_sources:edit')}
+              canListWebhooks={hasPermission('settings:webhooks')}
+              canSearch={hasPermission('search:execute')}
               searchField={searchSourceField}
               backparseStatus={backparseStatus ?? null}
               startingBackparse={startingBackparse}
               cancellingBackparse={cancellingBackparse}
               onStartBackparse={handleStartBackparse}
               onCancelBackparse={handleCancelBackparse}
+              updatingAutoHeal={updatingAutoHeal}
+              onAutoHealChange={handleAutoHealChange}
+              onOpenParserTab={() => setActiveTab('vrl')}
+              onOpenConfigTab={() => setActiveTab('config')}
             />
           )}
           {activeTab === 'forge' && (
-            <OcsfForgePanel initialSourceHint={effectiveSourceType(logSource)} />
+            <div className="pb-6">
+              <OcsfForgePanel
+                logSourceId={logSource.id}
+                initialSourceHint={effectiveSourceType(logSource)}
+                scopeToSource={effectiveSourceType(logSource)}
+                sourceSlugs={effectiveSourceTypes(logSource)}
+                searchField={searchSourceField}
+                onPromoted={() => {
+                  refetch();
+                  refetchDraftStatus();
+                  refetchVersions();
+                  refetchHealth();
+                  void queryClient.invalidateQueries({ queryKey: ['log-sources'] });
+                  void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(logSource.id) });
+                }}
+              />
+            </div>
           )}
           {activeTab === 'config' && (
             <ConfigurationTab
@@ -985,6 +1288,9 @@ export function LogSourceDetail() {
               }}
               onSave={handleSaveConfig}
               updating={updating}
+              canEditSource={hasPermission('log_sources:edit')}
+              updatingAutoHeal={updatingAutoHeal}
+              onAutoHealChange={handleAutoHealChange}
               availableSourceTypes={availableSourceTypes}
             />
           )}
@@ -992,25 +1298,48 @@ export function LogSourceDetail() {
             <VrlEditorTab
               source={logSource}
               currentVrl={currentVrl}
+              baselineVrl={effectiveDraftStatus?.active_parser_vrl ?? logSource.parser_vrl}
+              searchField={searchSourceField}
+              codeView={vrlCodeView}
+              onCodeViewChange={setVrlCodeView}
               isEditing={isEditingVrl}
+              hasDraft={hasDraft}
               editedVrl={editedVrl}
-              setEditedVrl={setEditedVrl}
+              setEditedVrl={(next) => {
+                setEditedVrl(next);
+                if (validatedJustNow) setValidatedJustNow(false);
+              }}
               dirty={vrlDirty}
-              currentDiff={currentDiff}
-              vrlHistory={vrlHistory}
-              validating={validating}
+              validating={isValidating}
               updating={updating}
+              publishing={publishing}
+              discarding={discarding}
               validatedJustNow={validatedJustNow}
               validationResult={validationResult}
               sidePanelTab={sidePanelTab}
               onSidePanelTabChange={setSidePanelTab}
+              highlightedLine={highlightedVrlTarget?.line ?? null}
+              highlightSeq={highlightedVrlTarget?.seq ?? 0}
+              onHighlightLine={handleSelectVrlLine}
+              resultsRevision={testLabRevision}
+              onTestSummaryChange={setTestLabSummary}
+              canEdit={hasPermission('log_sources:edit')}
+              canDeploy={hasPermission('log_sources:deploy')}
               onStartEdit={handleStartEditVrl}
-              onCancelEdit={handleCancelEditVrl}
+              onApplyEtchDraft={handleApplyEtchDraft}
+              hasPreviousUnsavedVrl={previousUnsavedVrl !== null}
+              onRestorePreviousVrl={handleRestorePreviousVrl}
+              onDismissPreviousVrl={() => setPreviousUnsavedVrl(null)}
+              onDiscardDraft={() => {
+                if (hasDraft || vrlDirty) {
+                  setDiscardDraftDialogOpen(true);
+                } else {
+                  handleCancelEditVrl();
+                }
+              }}
               onValidate={handleValidate}
               onSaveVrl={handleSaveVrlClick}
-              onAcceptDiff={() => setAcceptDiffDialogOpen(true)}
-              onUndo={handleAiUndo}
-              onAiVrlUpdate={handleAiVrlUpdate}
+              onReviewAndDeploy={() => void handleReviewAndDeploy()}
             />
           )}
           {activeTab === 'extension' && (
@@ -1050,9 +1379,17 @@ export function LogSourceDetail() {
         {/* Confirmation dialogs */}
         <ConfirmDialog
           open={deployDialogOpen}
-          onOpenChange={setDeployDialogOpen}
+          onOpenChange={(open) => {
+            setDeployDialogOpen(open);
+            if (!open) {
+              recentSampleReqRef.current += 1;
+              setLoadingRecentOcsfSample(false);
+              setOcsfGate(EMPTY_OCSF_GATE);
+              setRecentOcsfSampleError(null);
+            }
+          }}
           title={logSource.deployed ? 'Redeploy log source' : 'Deploy log source'}
-          description={deployDialogDescription(logSource.name, draftStatus?.active_version_number, hasDraft)}
+          description={deployDialogDescription(logSource.name, effectiveDraftStatus?.active_version_number, hasDraft)}
           confirmLabel={
             deploying
               ? logSource.deployed
@@ -1064,9 +1401,21 @@ export function LogSourceDetail() {
           }
           confirmIcon={deploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Rocket className="w-3.5 h-3.5" />}
           onConfirm={handleDeploy}
-          disabled={deploying}
+          confirmDisabled={deploying || (deployNeedsOcsf && !ocsfGateCanSubmit(ocsfGate, true))}
         >
-          {deployNeedsOcsf && <OcsfGateFields draft={ocsfGate} onChange={setOcsfGate} firstGoLive />}
+          {deployNeedsOcsf ? (
+            <OcsfGateFields
+              draft={ocsfGate}
+              onChange={(next) => {
+                setOcsfGate(next);
+                if (recentOcsfSampleError) setRecentOcsfSampleError(null);
+              }}
+              firstGoLive
+              onLoadRecentSample={hasPermission('search:execute') ? () => void handleLoadRecentOcsfSample() : undefined}
+              loadingRecentSample={loadingRecentOcsfSample}
+              recentSampleError={recentOcsfSampleError}
+            />
+          ) : null}
         </ConfirmDialog>
         <ConfirmDialog
           open={undeployDialogOpen}
@@ -1075,9 +1424,9 @@ export function LogSourceDetail() {
           description={`Remove "${logSource.name}" from the ingest pipeline. Incoming logs for this source type will no longer be parsed until you redeploy.`}
           confirmLabel={undeploying ? 'Undeploying…' : 'Undeploy'}
           confirmIcon={undeploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Power className="w-3.5 h-3.5" />}
-          confirmTone="warn"
+          variant="warning"
           onConfirm={handleUndeploy}
-          disabled={undeploying}
+          confirmDisabled={undeploying}
         />
         <ConfirmDialog
           open={saveVrlDialogOpen}
@@ -1085,48 +1434,64 @@ export function LogSourceDetail() {
           title="Save VRL changes?"
           description={saveVrlDialogDescription(
             logSource.name,
-            draftStatus?.active_version_number,
+            effectiveDraftStatus?.active_version_number,
             logSource.deployed,
           )}
-          confirmLabel={updating ? 'Saving…' : 'Save changes'}
-          confirmIcon={updating ? <LoadingIcon className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+          confirmLabel={updating || savingVrl ? 'Saving…' : 'Save changes'}
+          confirmIcon={updating || savingVrl ? <LoadingIcon className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
           onConfirm={handleSaveVrlConfirmed}
-          disabled={updating}
+          confirmDisabled={updating || savingVrl}
         />
         <ConfirmDialog
           open={publishDialogOpen}
-          onOpenChange={setPublishDialogOpen}
+          onOpenChange={(open) => {
+            setPublishDialogOpen(open);
+            if (!open) {
+              recentSampleReqRef.current += 1;
+              setLoadingRecentOcsfSample(false);
+              setOcsfGate(EMPTY_OCSF_GATE);
+              setRecentOcsfSampleError(null);
+            }
+          }}
           title="Publish log source?"
           description="Creates a version from the draft and deploys it to the ingest pipeline. The previous version stays in history."
           confirmLabel={publishing ? 'Publishing…' : 'Publish'}
           confirmIcon={publishing ? <LoadingIcon className="w-3.5 h-3.5" /> : <Rocket className="w-3.5 h-3.5" />}
           onConfirm={handlePublish}
-          disabled={publishing}
+          confirmDisabled={publishing || (publishNeedsOcsf && !ocsfGateCanSubmit(ocsfGate, firstGoLive))}
         >
-          {publishNeedsOcsf && <OcsfGateFields draft={ocsfGate} onChange={setOcsfGate} firstGoLive={firstGoLive} />}
+          {publishNeedsOcsf ? (
+            <OcsfGateFields
+              draft={ocsfGate}
+              onChange={(next) => {
+                setOcsfGate(next);
+                if (recentOcsfSampleError) setRecentOcsfSampleError(null);
+              }}
+              firstGoLive={firstGoLive}
+              onLoadRecentSample={hasPermission('search:execute') ? () => void handleLoadRecentOcsfSample() : undefined}
+              loadingRecentSample={loadingRecentOcsfSample}
+              recentSampleError={recentOcsfSampleError}
+            />
+          ) : null}
         </ConfirmDialog>
         <ConfirmDialog
           open={discardDraftDialogOpen}
           onOpenChange={setDiscardDraftDialogOpen}
           title="Discard draft changes?"
-          description={`Reset your working copy to the active deployed version${
-            draftStatus?.active_version_number ? ` (v${draftStatus.active_version_number})` : ''
-          }. Any unsaved edits will be lost.`}
+          description={
+            hasDraft
+              ? `Reset your working copy to the active deployed version${
+                  effectiveDraftStatus?.active_version_number
+                    ? ` (v${effectiveDraftStatus.active_version_number})`
+                    : ''
+                }. Any unsaved edits will be lost.`
+              : 'Discard your unsaved VRL editor changes? This cannot be undone.'
+          }
           confirmLabel={discarding ? 'Discarding…' : 'Discard draft'}
           confirmIcon={discarding ? <LoadingIcon className="w-3.5 h-3.5" /> : <RotateCcw className="w-3.5 h-3.5" />}
-          confirmTone="warn"
+          variant="warning"
           onConfirm={handleDiscardDraft}
-          disabled={discarding}
-        />
-        <ConfirmDialog
-          open={acceptDiffDialogOpen}
-          onOpenChange={setAcceptDiffDialogOpen}
-          title="Save parser changes?"
-          description="Saves the AI-edited parser as a draft to review and publish."
-          confirmLabel={updating ? 'Saving…' : 'Save draft'}
-          confirmIcon={updating ? <LoadingIcon className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
-          onConfirm={handleAcceptDiffConfirmed}
-          disabled={updating}
+          confirmDisabled={discarding}
         />
         <ConfirmDialog
           open={!!revertVersionTarget}
@@ -1139,11 +1504,11 @@ export function LogSourceDetail() {
           }
           confirmLabel={updating ? 'Reverting…' : 'Revert to draft'}
           confirmIcon={updating ? <LoadingIcon className="w-3.5 h-3.5" /> : <RotateCcw className="w-3.5 h-3.5" />}
-          confirmTone="warn"
+          variant="warning"
           onConfirm={() => {
             if (revertVersionTarget) handleRevertVersion(revertVersionTarget);
           }}
-          disabled={updating}
+          confirmDisabled={updating}
         />
       </div>
     </TooltipProvider>
@@ -1151,15 +1516,120 @@ export function LogSourceDetail() {
 }
 
 // ============================================================================
-// Hero
+// Hero (NAN-6192 Screen 5)
 // ============================================================================
+
+function heroStatusSummary(
+  source: LogSource,
+  connectDetail: LogSourceConnectDetail | null | undefined,
+  health: { last_event_at?: string } | null | undefined,
+  dirty: boolean,
+  hasDraft: boolean,
+): { lead: string; leadClass: string; rest: string } {
+  const lastEventIso = connectDetail?.last_seen ?? health?.last_event_at ?? null;
+  const lastEventSentence = lastEventIso
+    ? `Last event ${formatRelativeCompact(lastEventIso)}.`
+    : 'Never received events.';
+
+  if (!source.enabled) {
+    return {
+      lead: 'Paused.',
+      leadClass: 'text-muted-foreground font-medium',
+      rest: lastEventSentence,
+    };
+  }
+  if (!source.deployed) {
+    return {
+      lead: 'Not deployed yet.',
+      leadClass: 'text-warning font-medium',
+      rest: source.validation_error
+        ? `Validation failed: ${source.validation_error}`
+        : source.validated
+          ? 'Ready to deploy to start receiving.'
+          : 'Validate and deploy to start receiving.',
+    };
+  }
+  if (connectDetail?.health_state === 'silent_unexpected') {
+    return {
+      lead: 'Silent.',
+      leadClass: 'text-destructive font-medium',
+      rest: connectDetail.health_reason || lastEventSentence,
+    };
+  }
+  if (connectDetail?.health_state === 'volume_dropped') {
+    return {
+      lead: 'Volume dropped.',
+      leadClass: 'text-warning font-medium',
+      rest: connectDetail.health_reason || lastEventSentence,
+    };
+  }
+  if (connectDetail?.health_state === 'not_parsed') {
+    if (hasLiveNonPassthroughParser(source)) {
+      const pct = connectDetail.recent_parsed_pct ?? connectDetail.parsed_pct;
+      return {
+        lead: 'Low parse rate.',
+        leadClass: 'text-warning font-medium',
+        rest:
+          connectDetail.health_reason ||
+          (pct != null && Number.isFinite(pct)
+            ? `Only ${pct.toFixed(1)}% of events parsed cleanly.`
+            : 'Review unmapped or failing sample events in the parser.'),
+      };
+    }
+    return {
+      lead: 'Not parsed.',
+      leadClass: 'text-warning font-medium',
+      rest: connectDetail.health_reason || 'Events are arriving without an active OCSF parser.',
+    };
+  }
+  if (connectDetail?.health_state === 'quiet_normal') {
+    return {
+      lead: 'Quiet, normal here.',
+      leadClass: 'text-muted-foreground font-medium',
+      rest: lastEventSentence,
+    };
+  }
+  if (connectDetail?.state === 'no_recent_data') {
+    return {
+      lead: 'No recent events.',
+      leadClass: 'text-warning font-medium',
+      rest: lastEventSentence,
+    };
+  }
+  if (connectDetail?.health_state === 'receiving' || connectDetail?.state === 'receiving') {
+    return {
+      lead: 'Receiving.',
+      leadClass: 'text-success font-medium',
+      rest: lastEventSentence,
+    };
+  }
+  if (!connectDetail) {
+    return {
+      lead: 'Deployed.',
+      leadClass: 'text-muted-foreground font-medium',
+      rest: lastEventSentence,
+    };
+  }
+  if (dirty || hasDraft) {
+    return {
+      lead: 'Live.',
+      leadClass: 'text-success font-medium',
+      rest: 'Unpublished edits pending.',
+    };
+  }
+  return {
+    lead: 'Live.',
+    leadClass: 'text-success font-medium',
+    rest: 'Waiting for first event.',
+  };
+}
 
 export function LogSourceHero({
   source,
-  ocsfAttestation,
+  connectDetail,
   dirty,
   hasDraft = false,
-  activeVersion,
+  ocsfAttestation,
   health,
   deploying,
   undeploying,
@@ -1170,9 +1640,10 @@ export function LogSourceHero({
   onViewLogs,
 }: {
   source: LogSource;
-  ocsfAttestation?: import('@/lib/api/types').OcsfAttestationStatus;
+  connectDetail?: LogSourceConnectDetail | null;
   dirty: boolean;
   hasDraft?: boolean;
+  ocsfAttestation?: OcsfAttestationStatus;
   activeVersion?: number | null;
   health: { events_last_24h?: number; events_last_hour?: number; last_event_at?: string } | null | undefined;
   deploying: boolean;
@@ -1181,184 +1652,135 @@ export function LogSourceHero({
   onDeploy: () => void;
   onUndeploy: () => void;
   onClone: () => void;
-  /** Absent when the role cannot search: the View logs action is hidden. */
+  /** Absent when the role cannot search: the Search these events action is hidden. */
   onViewLogs?: () => void;
 }) {
-  const transportLabel = logSourceTransportLabel(source);
-  const deployAction = deployActionPresentation({
-    deployed: source.deployed,
-    validated: source.validated,
-    hasDraft,
-    dirty,
-    activeVersion,
-  });
+  const statusLine = heroStatusSummary(source, connectDetail, health, dirty, hasDraft);
   return (
-    <div className="shrink-0 border-b border-border bg-card/40">
-      {/* Top band */}
-      <div className="px-5 pt-4 pb-3 flex items-start gap-4">
-        <div className="flex-1 min-w-0">
-          <h1 className="text-[20px] font-semibold leading-tight tracking-tight text-foreground truncate">
+    <div className="shrink-0">
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div className="min-w-0 space-y-1">
+          <h1 className="text-[22px] leading-[28px] font-semibold tracking-tight text-foreground truncate">
             {source.name}
           </h1>
-          {source.description && (
-            <div
-              className="text-[12px] text-muted-foreground mt-1 leading-relaxed max-w-[820px] line-clamp-2"
-              title={descriptionSummary(source.description)}
-            >
-              {descriptionSummary(source.description)}
-            </div>
-          )}
-          <MetaRow className="mt-2 gap-x-3 gap-y-1">
-            <span>{transportLabel}</span>
-            <span className="font-mono text-[10.5px] text-foreground/80">{effectiveSourceType(source)}</span>
-            {source.namespace && source.namespace !== 'default' && (
-              <span className="font-mono text-[10.5px] text-foreground/80">{source.namespace}</span>
-            )}
-            {!source.deployed && (
-              <StatusText tone="neutral">Ready to deploy</StatusText>
-            )}
-            {!source.validated && (
-              <StatusText tone="warning">Not validated</StatusText>
-            )}
-            <OcsfAttestationBadge attestation={ocsfAttestation} />
-            {dirty && (
-              <StatusText tone="warning">Unsaved VRL changes</StatusText>
-            )}
-            {source.validation_error && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span tabIndex={0} className="inline-flex cursor-help focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-                    <StatusText tone="danger">Validation failed</StatusText>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" className="max-w-[420px] text-[11px]">
-                  {source.validation_error}
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </MetaRow>
-        </div>
-
-        {/* Live telemetry */}
-        <div className="hidden md:flex items-stretch gap-5 shrink-0">
-          <HeroStat value={fmtCount(health?.events_last_24h)} label="Events / 24h" />
-          <div className="w-px bg-border" />
-          <HeroStat value={fmtCount(health?.events_last_hour)} label="Events / 1h" />
-          <div className="w-px bg-border" />
-          <HeroStat
-            value={health?.last_event_at ? formatUTCCompact(health.last_event_at) : '—'}
-            label="Last event"
-          />
-        </div>
-      </div>
-
-      {/* Bottom action bar */}
-      <div className="flex items-center gap-2 px-5 py-2 border-t border-border">
-        <div className="flex items-center gap-2">
-          <EnabledToggle checked={source.enabled} onClick={onToggleEnabled} />
-          <span
-            className={cn(
-              'text-[11px] font-medium',
-              source.enabled ? 'text-foreground/80' : 'text-muted-foreground',
-            )}
-          >
-            {source.enabled ? 'Enabled' : 'Disabled'}
-          </span>
-        </div>
-        <div className="w-px h-4 bg-border mx-2" />
-        {onViewLogs && (
-        <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-foreground/80" onClick={onViewLogs}>
-          <Terminal className="w-3.5 h-3.5" />
-          View logs
-        </Button>
-        )}
-        <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-foreground/80" onClick={onClone}>
-          <Copy className="w-3.5 h-3.5" />
-          Clone
-        </Button>
-        <div className="flex-1" />
-        {deployAction.statusHint && (
-          <span
-            className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-muted-foreground mr-1 whitespace-nowrap"
-            data-testid="deploy-status-hint"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-success shrink-0" />
-            {deployAction.statusHint}
-          </span>
-        )}
-        {source.deployed && (
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={undeploying}
-            onClick={onUndeploy}
-            className="h-7 gap-1.5 text-warning hover:text-warning hover:bg-warning/10"
-          >
-            {undeploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
-            Undeploy
-          </Button>
-        )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="inline-flex" tabIndex={!source.validated || deploying ? 0 : undefined}>
-              <Button
-                variant={deployAction.variant}
-                size="sm"
-                disabled={!source.validated || deploying}
-                onClick={onDeploy}
-                className={cn(
-                  'h-7 gap-1.5',
-                  deployAction.variant === 'outline' && 'text-muted-foreground hover:text-foreground',
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground">
+            <p data-testid="source-status-summary">
+              <span className={statusLine.leadClass}>{statusLine.lead}</span>{' '}
+              <span>{statusLine.rest}</span>
+            </p>
+            {(ocsfAttestation || dirty || source.validation_error) && (
+              <MetaRow className="text-[11.5px]">
+                <OcsfAttestationBadge attestation={ocsfAttestation} />
+                {dirty && <StatusText tone="warning">Unsaved VRL changes</StatusText>}
+                {source.validation_error && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span
+                        tabIndex={0}
+                        className="inline-flex cursor-help focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <StatusText tone="danger">Validation failed</StatusText>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" className="max-w-[420px] text-[11px]">
+                      {source.validation_error}
+                    </TooltipContent>
+                  </Tooltip>
                 )}
+              </MetaRow>
+            )}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-9 px-3.5 text-[13px] font-medium"
+            onClick={onToggleEnabled}
+            data-testid="source-pause-resume-btn"
+          >
+            {source.enabled ? 'Pause' : 'Resume'}
+          </Button>
+
+          {!source.deployed && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={!source.validated || deploying}
+              onClick={onDeploy}
+              className="h-9 gap-1.5 px-4 text-[13px] font-medium"
+              data-testid="source-deploy-btn"
+            >
+              {deploying && <LoadingIcon className="w-3.5 h-3.5" />}
+              Deploy
+            </Button>
+          )}
+
+          {onViewLogs && (
+            <Button
+              type="button"
+              variant={source.deployed ? 'default' : 'outline'}
+              size="sm"
+              className="h-9 px-4 text-[13px] font-medium"
+              onClick={onViewLogs}
+              data-testid="source-search-events-btn"
+            >
+              Search these events
+            </Button>
+          )}
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label="More source actions"
+                className="h-9 w-9 p-0 text-muted-foreground hover:text-foreground"
+                data-testid="source-more-actions-btn"
               >
-                {deploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
-                {deployAction.label}
+                <MoreHorizontal className="h-4 w-4" />
               </Button>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" align="end" className="max-w-[320px] text-[11px] leading-snug">
-            {deployAction.tooltip}
-          </TooltipContent>
-        </Tooltip>
-      </div>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="bg-card border-border">
+              {source.deployed && (
+                <DropdownMenuItem
+                  className="cursor-pointer"
+                  disabled={!source.validated || deploying}
+                  onClick={onDeploy}
+                >
+                  <Upload className="w-3.5 h-3.5 mr-2" />
+                  Redeploy
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem className="cursor-pointer" onClick={onClone}>
+                <Copy className="w-3.5 h-3.5 mr-2" />
+                Clone source
+              </DropdownMenuItem>
+              {source.deployed && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="cursor-pointer text-warning focus:text-warning focus:bg-warning/10"
+                    disabled={undeploying}
+                    onClick={onUndeploy}
+                  >
+                    <X className="w-3.5 h-3.5 mr-2" />
+                    Undeploy
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </header>
     </div>
   );
 }
 
-function HeroStat({ value, label }: { value: string; label: string }) {
-  return (
-    <div className="flex flex-col items-end justify-center">
-      <div className="font-mono text-[14px] text-foreground tabular-nums whitespace-nowrap">{value}</div>
-      <SectionLabel as="div" className="whitespace-nowrap">
-        {label}
-      </SectionLabel>
-    </div>
-  );
-}
-
-function EnabledToggle({ checked, onClick }: { checked: boolean; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={checked}
-      className={cn(
-        'w-[30px] h-[17px] rounded-full flex items-center transition-colors relative shrink-0',
-        checked ? 'bg-primary' : 'bg-foreground/[0.05] border border-border',
-      )}
-    >
-      <span
-        className={cn(
-          'absolute w-[13px] h-[13px] rounded-full bg-white shadow transition-all',
-          checked ? 'left-[15px]' : 'left-[2px]',
-        )}
-      />
-    </button>
-  );
-}
-
-// Visual-only sibling of EnabledToggle for read-only contexts. Avoids the focusable
-// no-op button that visually looks interactive but does nothing.
+// Visual-only toggle for read-only Configuration tab summaries.
 function ReadOnlyToggle({ checked }: { checked: boolean }) {
   return (
     <div
@@ -1370,8 +1792,8 @@ function ReadOnlyToggle({ checked }: { checked: boolean }) {
     >
       <span
         className={cn(
-          'absolute w-[13px] h-[13px] rounded-full bg-white/80 shadow',
-          checked ? 'left-[15px]' : 'left-[2px]',
+          'absolute w-[13px] h-[13px] rounded-full',
+          checked ? 'left-[15px] bg-background' : 'left-[2px] bg-muted-foreground',
         )}
       />
     </div>
@@ -1379,7 +1801,7 @@ function ReadOnlyToggle({ checked }: { checked: boolean }) {
 }
 
 function fmtCount(n: number | null | undefined): string {
-  if (n == null) return '—';
+  if (n == null) return '-';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString();
@@ -1408,37 +1830,38 @@ function DraftBanner({
 }) {
   if (!show) return null;
   return (
-    <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-2 border-b border-border bg-warning/10">
-      <div className="flex items-start gap-2 min-w-0">
-        <AlertTriangle className="w-3.5 h-3.5 text-warning shrink-0 mt-0.5" />
-        <div className="text-[11.5px] text-warning leading-snug">
-          <span className="font-medium"><Term id="publish">Unpublished</Term> changes</span>
-          <span className="text-warning/80 ml-2">
-            Differs from deployed version
-            {activeVersion ? ` (v${activeVersion})` : ''}; not live until published.
-          </span>
-        </div>
-      </div>
-      <div className="flex items-center gap-2 shrink-0">
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-7 text-[11.5px]"
-          disabled={discarding}
-          onClick={onDiscard}
-        >
-          {discarding ? <LoadingIcon className="w-3 h-3" /> : <RotateCcw className="w-3 h-3" />}
-          Discard draft
-        </Button>
-        <PublishDraftButton
-          label="Publish"
-          className="bg-warning hover:bg-warning/90 text-warning-foreground"
-          publishing={publishing}
-          validated={validated}
-          onPublish={onPublish}
-        />
-      </div>
-    </div>
+    <Notice
+      tone="warning"
+      className="mt-3 shrink-0"
+      icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}
+      actions={
+        <>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-[11.5px]"
+            disabled={discarding}
+            onClick={onDiscard}
+          >
+            {discarding ? <LoadingIcon className="w-3 h-3" /> : <RotateCcw className="w-3 h-3" />}
+            Discard draft
+          </Button>
+          <PublishDraftButton
+            label="Publish"
+            className="bg-warning hover:bg-warning/90 text-warning-foreground"
+            publishing={publishing}
+            validated={validated}
+            onPublish={onPublish}
+          />
+        </>
+      }
+    >
+      <span className="font-medium"><Term id="publish">Unpublished</Term> changes</span>
+      <span className="ml-2 text-muted-foreground">
+        Differs from deployed version
+        {activeVersion ? ` (v${activeVersion})` : ''}; not live until published.
+      </span>
+    </Notice>
   );
 }
 
@@ -1457,7 +1880,7 @@ function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => 
     { id: 'versions', label: 'Versions' },
   ];
   return (
-    <div className="shrink-0 flex items-center gap-0 px-4 border-b border-border bg-card/40">
+    <div className="mt-4 shrink-0 flex items-center gap-1 overflow-x-auto border-b border-border">
       {tabs.map((t) => (
         <button
           key={t.id}
@@ -1466,7 +1889,7 @@ function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => 
           aria-pressed={active === t.id}
           onClick={() => onChange(t.id)}
           className={cn(
-            'relative h-9 px-3 text-[12px] font-medium transition-colors',
+            'relative h-9 shrink-0 px-2.5 text-[12px] font-medium transition-colors',
             active === t.id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground/80',
           )}
         >
@@ -1479,7 +1902,7 @@ function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => 
 }
 
 // ============================================================================
-// LSCard / LSRow primitives
+// LSCard / LSRow primitives (open sections, no box)
 // ============================================================================
 
 function LSCard({
@@ -1494,26 +1917,78 @@ function LSCard({
   className?: string;
 }) {
   return (
-    <div className={cn('rounded-md border border-border bg-card overflow-hidden', className)}>
-      <div className="flex items-center gap-2 px-4 py-2.5 border-b border-border">
-        <SectionLabel as="h2" className="text-[12px] text-foreground">
-          {title}
-        </SectionLabel>
-        <div className="flex-1" />
+    <section className={cn('min-w-0', className)}>
+      <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1 border-b border-border pb-1.5">
+        <h2 className="text-[12.5px] font-semibold leading-5 text-foreground">{title}</h2>
         {action}
       </div>
       <div>{children}</div>
-    </div>
+    </section>
   );
 }
 
 function LSRow({ label, children, mono }: { label: string; children: ReactNode; mono?: boolean }) {
   return (
-    <div className="flex items-start gap-4 px-4 py-2.5 border-b border-border last:border-b-0">
-      <SectionLabel as="div" className="w-[140px] shrink-0 pt-[1px]">
+    <div className="flex items-start gap-4 py-2 border-b border-border/60 last:border-b-0">
+      <SectionLabel as="div" className="w-[140px] shrink-0 pt-[1px] text-[11.5px]">
         {label}
       </SectionLabel>
       <div className={cn('flex-1 text-[12px]', mono ? 'font-mono text-foreground' : 'text-foreground')}>{children}</div>
+    </div>
+  );
+}
+
+// ============================================================================
+// Etch auto-heal mode control (NAN-6208)
+// ============================================================================
+
+function AutoHealModeControl({
+  enabled,
+  disabled,
+  onChange,
+}: {
+  enabled: boolean;
+  disabled: boolean;
+  onChange: (nextEnabled: boolean) => void;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Etch auto-heal mode"
+      className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5"
+    >
+      <button
+        type="button"
+        role="radio"
+        aria-checked={enabled}
+        disabled={disabled}
+        data-testid="auto-heal-mode-auto"
+        onClick={() => onChange(true)}
+        className={cn(
+          'px-2.5 py-1 text-[12px] font-medium rounded-sm transition-colors disabled:opacity-50',
+          enabled
+            ? 'bg-background text-foreground border border-border'
+            : 'text-muted-foreground hover:text-foreground border border-transparent',
+        )}
+      >
+        Auto
+      </button>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={!enabled}
+        disabled={disabled}
+        data-testid="auto-heal-mode-manual"
+        onClick={() => onChange(false)}
+        className={cn(
+          'px-2.5 py-1 text-[12px] font-medium rounded-sm transition-colors disabled:opacity-50',
+          !enabled
+            ? 'bg-background text-foreground border border-border'
+            : 'text-muted-foreground hover:text-foreground border border-transparent',
+        )}
+      >
+        Manual
+      </button>
     </div>
   );
 }
@@ -1524,18 +1999,31 @@ function LSRow({ label, children, mono }: { label: string; children: ReactNode; 
 
 function OverviewTab({
   source,
+  connectDetail,
+  activeVersion,
   health,
-  sparklinePoints,
   canIssueToken,
+  canEditSource,
+  canListWebhooks,
+  canSearch,
   searchField,
   backparseStatus,
   startingBackparse,
   cancellingBackparse,
   onStartBackparse,
   onCancelBackparse,
+  updatingAutoHeal,
+  onAutoHealChange,
+  onOpenParserTab,
+  onOpenConfigTab,
 }: {
   source: LogSource;
+  connectDetail: LogSourceConnectDetail | null;
+  activeVersion?: number | null;
   canIssueToken: boolean;
+  canEditSource: boolean;
+  canListWebhooks: boolean;
+  canSearch: boolean;
   /** The field Search scopes a source by (`metadata.log_source` on OCSF). */
   searchField: string;
   backparseStatus: BackparseJobSnapshot | null;
@@ -1543,6 +2031,10 @@ function OverviewTab({
   cancellingBackparse: boolean;
   onStartBackparse: () => void;
   onCancelBackparse: () => void;
+  updatingAutoHeal: boolean;
+  onAutoHealChange: (nextEnabled: boolean) => void;
+  onOpenParserTab: () => void;
+  onOpenConfigTab: () => void;
   health:
     | {
         health_status?: string;
@@ -1562,23 +2054,16 @@ function OverviewTab({
       }
     | null
     | undefined;
-  sparklinePoints: number[];
 }) {
+  const parseSuccessRate = health?.parse_success_rate_24h;
   const parseErrors = health?.parse_errors_24h ?? 0;
   const parseAttempts = health?.parse_attempts_24h ?? 0;
-  const parseSuccessRate = health?.parse_success_rate_24h;
-  // NAN-5264: fallbacks (the parser's unmapped.parse_fallback marker) are degraded parses.
   const parseFallbacks = health?.parse_fallbacks_24h ?? 0;
   const parseFallbackRate = fallbackRate(health);
-  const fallbackWarning = source.deployed && fallbackWarns(health);
+  const fallbackWarning = fallbackWarns(health);
   const claimsIgnored = health?.source_claims_ignored_24h ?? 0;
-  // NAN-2196. A failing collector produces no events, so every volume-derived
-  // status reads it as "quiet" — the state this outranks below.
+
   const collectorErrors = health?.collector_errors ?? [];
-  // Errors cover a 24h window, so their mere presence does NOT mean the
-  // collector is failing *now*: a source that broke this morning and recovered
-  // would otherwise be labelled broken while actively ingesting. Data arriving
-  // after the most recent error is the evidence of recovery.
   const newestErrorAt = collectorErrors[0]?.timestamp;
   const collectorRecovered =
     Boolean(newestErrorAt) &&
@@ -1586,9 +2071,127 @@ function OverviewTab({
     new Date(health!.last_event_at!).getTime() > new Date(newestErrorAt!).getTime();
   const collectorFailing = collectorErrors.length > 0 && !collectorRecovered;
   return (
-    <div className="p-4 space-y-4">
-      {/* NAN-4922 (main's NAN-2597): the tokens that can write this source, with inline issuance. */}
-      <SourceWritersCard logSourceId={source.id} canRevoke={canIssueToken} canIssue={canIssueToken} searchField={searchField} />
+    <div className="space-y-7 pt-5 pb-8">
+      {source.validation_error && (
+        <Notice
+          tone="danger"
+          icon={<AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} />}
+          data-testid="source-validation-error-banner"
+        >
+          <span className="font-medium">Validation error:</span>{' '}
+          <span className="font-mono text-[12px] break-words">{source.validation_error}</span>
+        </Notice>
+      )}
+
+      {/* Screen 5: 4 numbered delivery cards (1. Pull/Push, 2. Credential, 3. Parser, 4. Used by) */}
+      <SourceDeliveryStrip
+        source={source}
+        connect={connectDetail}
+        activeVersion={activeVersion}
+        parseSuccessRate={parseSuccessRate}
+        onOpenParserTab={onOpenParserTab}
+        onOpenConfigTab={onOpenConfigTab}
+      />
+
+      {/* Screen 5: Events, last 24 hours vertical bar chart with shaded normal band */}
+      <LogSourceHealthPanel
+        logSourceId={source.id}
+        firstDeployedAt={source.first_deployed_at ?? source.deployed_at ?? null}
+        normalRangeReady={connectDetail?.normal_range_ready}
+        baselineDaysObserved={connectDetail?.baseline_days_observed}
+      />
+
+      {/* Screen 5: Bottom 2-column split (Latest events left, Tell me when right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-[1.55fr_1fr] gap-8 items-start">
+        <SourceLatestEventsCard
+          sourceSlugs={effectiveSourceTypes(source)}
+          searchField={searchField}
+          canSearch={canSearch}
+        />
+        <SourceHealthAlertsPanel
+          logSourceId={source.id}
+          canEdit={canEditSource}
+          canListChannels={canListWebhooks}
+        />
+      </div>
+
+      {/* Operational parser diagnostics preserved for quick-start docs & NAN-5264 / NAN-2196 */}
+      <LSCard title="Parser diagnostics">
+        {collectorFailing && (
+          <LSRow label="Collector">
+            <StatusText tone="danger" className="text-[12px]">
+              Collector failing: not receiving data
+            </StatusText>
+          </LSRow>
+        )}
+        <LSRow label="Failures (24h)" mono>
+          <div>
+            <span className={parseErrors > 0 ? 'text-warning' : 'text-foreground'}>
+              {fmtCount(parseErrors)}
+            </span>
+            {parseAttempts > 0 && (
+              <div className="mt-0.5 text-[11px] font-sans text-muted-foreground">
+                of {fmtCount(parseAttempts)} production events
+              </div>
+            )}
+          </div>
+        </LSRow>
+        <LSRow label="Fallbacks (24h)" mono>
+          <div>
+            <span className={fallbackWarning ? 'text-warning' : 'text-foreground'}>
+              {fmtCount(parseFallbacks)}
+            </span>
+            {parseFallbackRate != null && parseFallbacks > 0 && (
+              <span className="ml-1.5 text-[11px] text-muted-foreground">{formatShare(parseFallbackRate)}</span>
+            )}
+            <div className="mt-0.5 text-[11px] font-sans text-muted-foreground">
+              Parser marked the event as a fallback
+            </div>
+          </div>
+        </LSRow>
+        {claimsIgnored > 0 && (
+          <LSRow label="Ignored claims (24h)" mono>
+            <div>
+              <span className="text-warning">{fmtCount(claimsIgnored)}</span>
+              <div className="mt-0.5 text-[11px] font-sans text-muted-foreground">
+                Sender declared another <span className="font-mono">X-Source-Type</span>; the token decides
+              </div>
+            </div>
+          </LSRow>
+        )}
+        <LSRow label="Etch auto-heal">
+          <div className="space-y-1.5">
+            <AutoHealModeControl
+              enabled={source.auto_heal_enabled ?? true}
+              disabled={!canEditSource || updatingAutoHeal}
+              onChange={onAutoHealChange}
+            />
+            <div className="text-[11px] text-muted-foreground">
+              {(source.auto_heal_enabled ?? true)
+                ? 'Etch keeps this parser up to date as new log shapes arrive.'
+                : 'Manual mode. Etch will not auto-update or overwrite this parser.'}
+            </div>
+          </div>
+        </LSRow>
+        <LSRow label="Deployed" mono>
+          <span className="text-foreground/80">
+            {source.deployed_at ? formatUTCCompact(source.deployed_at) : '-'}
+          </span>
+        </LSRow>
+        {fallbackWarning && parseFallbackRate != null && (
+          <div className="py-2.5 text-[11.5px] leading-relaxed text-warning border-b border-border">
+            {formatShare(parseFallbackRate)} of events in the last 24h fell back (
+            <code className="font-mono">unmapped.parse_fallback</code>); the input likely doesn&apos;t match this
+            parser, for example a JSON envelope. Compare a stored event&apos;s{' '}
+            <code className="font-mono">raw_data</code> with the parser&apos;s samples.
+          </div>
+        )}
+        <div className="py-2.5 text-[11px] leading-relaxed text-muted-foreground">
+          Failures are searchable in <code className="font-mono text-foreground/70">metadata.parse_error</code>.
+          Success excludes fallbacks.
+        </div>
+      </LSCard>
+
       {backparseStatus && (backparseStatus.remaining_rows > 0 || backparseStatus.status !== 'idle') && (
         <HistoricalBackparseCard
           status={backparseStatus}
@@ -1598,164 +2201,14 @@ function OverviewTab({
           onCancel={onCancelBackparse}
         />
       )}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <LSCard title="Feed details">
-          <LSRow label="Description">
-            <div className="text-foreground/80 leading-relaxed whitespace-pre-line">{source.description || '—'}</div>
-          </LSRow>
-          <LSRow label="Category" mono>
-            <span className="text-foreground">{source.category || '—'}</span>
-          </LSRow>
-          <LSRow label="Source type" mono>
-            <span className="text-primary">{effectiveSourceType(source)}</span>
-          </LSRow>
-          <LSRow label="Vendor">
-            <div className="flex flex-wrap items-center gap-x-2">
-              <span className="text-foreground">{source.vendor || '—'}</span>
-              {source.product && (
-                <span className="text-muted-foreground">{source.product}</span>
-              )}
-            </div>
-          </LSRow>
-          <LSRow label="Namespace" mono>
-            <span className="text-foreground/80">{source.namespace || 'default'}</span>
-          </LSRow>
-          <LSRow label="Created" mono>
-            <span className="text-foreground/80">{formatUTCCompact(source.created_at)}</span>
-          </LSRow>
-          <LSRow label="Updated" mono>
-            <span className="text-foreground/80">{formatUTCCompact(source.updated_at)}</span>
-          </LSRow>
-        </LSCard>
 
-        <LSCard title="Feed health">
-          <LSRow label="Status">
-            {/*
-              NAN-2196: collector failure outranks everything below it. The
-              statuses that follow are all derived from event volume, and a
-              collector that cannot reach its queue produces no volume — so
-              without this branch a hard failure renders as "No data yet" or
-              "Stale", which is exactly how the original bug stayed invisible.
-            */}
-            {collectorFailing ? (
-              <StatusText tone="danger" className="text-[12px]">
-                Collector failing: not receiving data
-              </StatusText>
-            ) : health?.health_status === 'error' ? (
-              <StatusText tone="danger" className="text-[12px]">
-                Errors detected
-              </StatusText>
-            ) : source.deployed && (parseErrors > 0 || fallbackWarning) ? (
-              <StatusText tone="warning" className="text-[12px]">
-                Parsing degraded
-              </StatusText>
-            ) : health?.health_status === 'healthy' ? (
-              <StatusText tone="success" className="text-[12px]">
-                Healthy
-              </StatusText>
-            ) : health?.health_status === 'stale' ? (
-              <StatusText tone="warning" className="text-[12px]">
-                Stale: no recent events
-              </StatusText>
-            ) : !source.deployed ? (
-              <span className="text-foreground/80 text-[12px]">Ready to <Term id="deploy">deploy</Term></span>
-            ) : (
-              <span className="text-muted-foreground text-[12px]">No data yet</span>
-            )}
-          </LSRow>
-          <LSRow label="Parse success" mono>
-            {parseSuccessRate == null ? (
-              <span className="text-muted-foreground">—</span>
-            ) : (
-              <span
-                className={cn(
-                  parseSuccessRate < 0.99
-                    ? 'text-destructive'
-                    : parseSuccessRate < 1
-                      ? 'text-warning'
-                      : 'text-success',
-                )}
-              >
-                {(parseSuccessRate * 100).toFixed(2)}%
-              </span>
-            )}
-          </LSRow>
-          <LSRow label="Failures (24h)" mono>
-            <div>
-              <span className={parseErrors > 0 ? 'text-warning' : 'text-foreground'}>
-                {fmtCount(parseErrors)}
-              </span>
-              {parseAttempts > 0 && (
-                <div className="mt-0.5 text-[10.5px] font-sans text-muted-foreground">
-                  of {fmtCount(parseAttempts)} production events
-                </div>
-              )}
-            </div>
-          </LSRow>
-          <LSRow label="Fallbacks (24h)" mono>
-            <div>
-              <span className={fallbackWarning ? 'text-warning' : 'text-foreground'}>
-                {fmtCount(parseFallbacks)}
-              </span>
-              {parseFallbackRate != null && parseFallbacks > 0 && (
-                <span className="ml-1.5 text-[10.5px] text-muted-foreground">{formatShare(parseFallbackRate)}</span>
-              )}
-              <div className="mt-0.5 text-[10.5px] font-sans text-muted-foreground">
-                Parser marked the event as a fallback
-              </div>
-            </div>
-          </LSRow>
-          {claimsIgnored > 0 && (
-            <LSRow label="Ignored claims (24h)" mono>
-              <div>
-                <span className="text-warning">{fmtCount(claimsIgnored)}</span>
-                <div className="mt-0.5 text-[10.5px] font-sans text-muted-foreground">
-                  Sender declared another <span className="font-mono">X-Source-Type</span>; the token decides
-                </div>
-              </div>
-            </LSRow>
-          )}
-          <LSRow label="Events (24h)" mono>
-            <span className="text-foreground">{fmtCount(health?.events_last_24h)}</span>
-          </LSRow>
-          <LSRow label="Events (1h)" mono>
-            <span className="text-foreground">{fmtCount(health?.events_last_hour)}</span>
-          </LSRow>
-          <LSRow label="Last event" mono>
-            <span className="text-foreground/80">
-              {health?.last_event_at ? formatUTCCompact(health.last_event_at) : '—'}
-            </span>
-          </LSRow>
-          <LSRow label="Deployed" mono>
-            <span className="text-foreground/80">{source.deployed_at ? formatUTCCompact(source.deployed_at) : '—'}</span>
-          </LSRow>
-          {fallbackWarning && parseFallbackRate != null && (
-            <div className="px-4 py-2.5 text-[11.5px] leading-relaxed text-warning border-b border-border">
-              {formatShare(parseFallbackRate)} of events in the last 24h fell back
-              (<code className="font-mono">unmapped.parse_fallback</code>); the input likely doesn&apos;t match this parser,
-              for example a JSON envelope. Compare a stored event&apos;s <code className="font-mono">raw_data</code> with the
-              parser&apos;s samples.
-            </div>
-          )}
-          <div className="px-4 py-2.5 text-[10.5px] leading-relaxed text-muted-foreground">
-            Failures are searchable in <code className="font-mono text-foreground/70">metadata.parse_error</code>. Success
-            excludes fallbacks.
-          </div>
-        </LSCard>
-      </div>
-
-      {/*
-        NAN-2196. Rendered only when the collector has actually reported a
-        failure, so a healthy source gains no empty panel. Placed above the
-        sparkline: when a source is broken, "why" outranks "how much".
-      */}
       {collectorErrors.length > 0 && (
         <LSCard
           title="Recent collector errors"
           action={
             <span
               className={cn(
-                'text-[10.5px] font-mono tabular-nums',
+                'text-[11px] font-mono tabular-nums',
                 collectorFailing ? 'text-destructive' : 'text-muted-foreground',
               )}
             >
@@ -1763,7 +2216,7 @@ function OverviewTab({
             </span>
           }
         >
-          <div className="px-4 py-3 text-[11.5px] leading-relaxed text-foreground/80 border-b border-border">
+          <div className="py-3 text-[11.5px] leading-relaxed text-foreground/80 border-b border-border">
             {collectorRecovered ? (
               <>
                 The collector reported these errors, then recovered. Data has arrived since the last
@@ -1777,9 +2230,8 @@ function OverviewTab({
             )}
           </div>
 
-          {/* A diagnosis for a feed that has since recovered would misdirect. */}
           {collectorFailing && health?.collector_error_hint && (
-            <div className="px-4 py-3 text-[11.5px] leading-relaxed text-warning border-b border-border">
+            <div className="py-3 text-[11.5px] leading-relaxed text-warning border-b border-border">
               {health.collector_error_hint}
             </div>
           )}
@@ -1787,27 +2239,27 @@ function OverviewTab({
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px]">
               <thead>
-                <tr className="text-[11px] font-medium text-muted-foreground">
-                  <th className="text-left font-medium px-4 py-1.5">Time</th>
-                  <th className="text-left font-medium px-4 py-1.5">Level</th>
-                  <th className="text-left font-medium px-4 py-1.5">Message</th>
-                  <th className="text-left font-medium px-4 py-1.5">Code</th>
+                <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
+                  <th className="text-left font-medium pr-4 py-1.5">Time</th>
+                  <th className="text-left font-medium pr-4 py-1.5">Level</th>
+                  <th className="text-left font-medium pr-4 py-1.5">Message</th>
+                  <th className="text-left font-medium pr-4 py-1.5">Code</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-border/60">
                 {collectorErrors.map((e, i) => (
-                  <tr key={`${e.timestamp}-${i}`} className="border-t border-border align-top">
-                    <td className="px-4 py-1.5 font-mono text-[10.5px] text-foreground/70 whitespace-nowrap">
+                  <tr key={`${e.timestamp}-${i}`} className="align-top hover:bg-card/50">
+                    <td className="py-1.5 font-mono text-[11px] text-foreground/70 whitespace-nowrap">
                       {formatUTCCompact(e.timestamp)}
                     </td>
-                    <td className="px-4 py-1.5 font-mono text-[10.5px] whitespace-nowrap">
+                    <td className="py-1.5 font-mono text-[11px] whitespace-nowrap">
                       <span className={e.level === 'ERROR' ? 'text-destructive' : 'text-warning'}>
-                        {e.level || '—'}
+                        {e.level || '-'}
                       </span>
                     </td>
-                    <td className="px-4 py-1.5 text-foreground/90">{e.message || '—'}</td>
-                    <td className="px-4 py-1.5 font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
-                      {e.error_code || '—'}
+                    <td className="py-1.5 text-foreground/90">{e.message || '-'}</td>
+                    <td className="py-1.5 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                      {e.error_code || '-'}
                       {e.stage && (
                         <div className="mt-0.5 text-foreground/50">{e.stage}</div>
                       )}
@@ -1819,7 +2271,7 @@ function OverviewTab({
           </div>
 
           {(health?.collector_errors_24h ?? 0) > collectorErrors.length && (
-            <div className="px-4 py-2 text-[10.5px] text-muted-foreground border-t border-border">
+            <div className="py-2 text-[11px] text-muted-foreground border-t border-border">
               Showing the {collectorErrors.length} most recent of{' '}
               {fmtCount(health?.collector_errors_24h)} in the last 24 hours.
             </div>
@@ -1827,10 +2279,11 @@ function OverviewTab({
         </LSCard>
       )}
 
-      <Sparkline points={sparklinePoints} sourceDeployed={source.deployed} />
-      {/* NAN-4922 (main's NAN-3661 / NAN-3207): delivery paths, then volume vs the expected band. */}
-      <LogSourceDelivery logSourceId={source.id} dispatchSourceConfigId={source.dispatch_source_config_id} matchValues={source.match_values} health={health as LogSourceHealth | null | undefined} />
-      <LogSourceHealthPanel logSourceId={source.id} />
+      {/* Below-the-fold delivery paths & inline ingest token controls */}
+      <div className="border-t border-border/70 pt-6 space-y-6">
+        <SourceWritersCard logSourceId={source.id} canRevoke={canIssueToken} canIssue={canIssueToken} searchField={searchField} />
+        <LogSourceDelivery logSourceId={source.id} dispatchSourceConfigId={source.dispatch_source_config_id} matchValues={source.match_values} health={health as LogSourceHealth | null | undefined} />
+      </div>
     </div>
   );
 }
@@ -1884,7 +2337,7 @@ function HistoricalBackparseCard({
   return (
     <div data-testid="log-source-backparse-card">
       <LSCard title="Historical back-parse" action={statusBadge}>
-        <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="py-3 flex flex-col sm:flex-row sm:items-center gap-x-8 gap-y-3">
           <div className="space-y-1.5 min-w-0">
             <div className="text-[12px] text-muted-foreground tabular-nums">
               {status.remaining_rows > 0 ? (
@@ -1930,11 +2383,11 @@ function HistoricalBackparseCard({
             )}
 
             {status.error && (
-              <div className="font-mono text-[10.5px] text-destructive">{status.error}</div>
+              <div className="font-mono text-[11px] text-destructive">{status.error}</div>
             )}
 
             <div className="text-[11px] text-muted-foreground">
-              Runs in a throttled slow lane without impacting live ingest — may take a while.
+              Runs in a throttled slow lane without impacting live ingest. May take a while.
             </div>
           </div>
 
@@ -1944,7 +2397,7 @@ function HistoricalBackparseCard({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 text-[11.5px] shadow-none"
+                className="h-8 text-[12px]"
                 data-testid="log-source-cancel-backparse-btn"
                 disabled={cancelling}
                 onClick={onCancel}
@@ -1961,7 +2414,7 @@ function HistoricalBackparseCard({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 text-[11.5px] shadow-none"
+                className="h-8 text-[12px]"
                 data-testid="log-source-start-backparse-btn"
                 disabled={starting}
                 onClick={onStart}
@@ -1981,79 +2434,6 @@ function HistoricalBackparseCard({
   );
 }
 
-function Sparkline({
-  points,
-  sourceDeployed,
-}: {
-  points: number[];
-  sourceDeployed: boolean;
-}) {
-  // Empty state when there's no data — the chart slot still renders so the page doesn't reflow.
-  if (points.length < 2) {
-    return (
-      <LSCard title="Event volume">
-        <div className="flex flex-col items-center justify-center py-10 gap-2 text-muted-foreground">
-          <Rss className="w-5 h-5 opacity-40" />
-          <div className="text-[11.5px]">No event volume recorded yet.</div>
-          <div className="text-[10.5px] text-muted-foreground/70">
-            {sourceDeployed
-              ? 'Event volume chart will appear once ingestion resumes.'
-              : 'Deploy this feed to start receiving events.'}
-          </div>
-        </div>
-      </LSCard>
-    );
-  }
-
-  const max = Math.max(1, ...points);
-  const W = 1360;
-  const H = 110;
-  const PAD_L = 44;
-  const PAD_R = 12;
-  const PAD_T = 6;
-  const PAD_B = 22;
-  const innerW = W - PAD_L - PAD_R;
-  const innerH = H - PAD_T - PAD_B;
-  const xAt = (i: number) => PAD_L + (i / (points.length - 1)) * innerW;
-  const yAt = (v: number) => PAD_T + innerH - (v / max) * innerH;
-  const d = points.map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
-  const dFill = `${d} L${xAt(points.length - 1).toFixed(1)},${yAt(0).toFixed(1)} L${xAt(0).toFixed(1)},${yAt(0).toFixed(1)} Z`;
-
-  return (
-    <LSCard
-      title="Event volume"
-      action={
-        <span className="text-[11px] text-muted-foreground">
-          Peak <span className="font-mono text-[10.5px] tabular-nums text-foreground">{max.toLocaleString()}</span>{' '}
-          <span className="text-muted-foreground/70">/ bucket</span>
-        </span>
-      }
-    >
-      <div className="p-2">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-[110px]" preserveAspectRatio="none">
-          {[0, 0.5, 1].map((f, i) => {
-            const y = PAD_T + innerH - f * innerH;
-            return (
-              <line
-                key={i}
-                x1={PAD_L}
-                x2={W - PAD_R}
-                y1={y}
-                y2={y}
-                stroke="var(--border)"
-                strokeWidth="1"
-                strokeDasharray={i === 0 ? '' : '2,3'}
-              />
-            );
-          })}
-          <path d={dFill} fill="var(--primary)" fillOpacity="0.18" />
-          <path d={d} fill="none" stroke="var(--primary)" strokeWidth="1.5" strokeOpacity="0.9" />
-        </svg>
-      </div>
-    </LSCard>
-  );
-}
-
 // ============================================================================
 // Configuration tab
 // ============================================================================
@@ -2067,6 +2447,9 @@ function ConfigurationTab({
   onCancel,
   onSave,
   updating,
+  canEditSource,
+  updatingAutoHeal,
+  onAutoHealChange,
   availableSourceTypes,
 }: {
   source: LogSource;
@@ -2077,6 +2460,9 @@ function ConfigurationTab({
   onCancel: () => void;
   onSave: () => void;
   updating: boolean;
+  canEditSource: boolean;
+  updatingAutoHeal: boolean;
+  onAutoHealChange: (nextEnabled: boolean) => void;
   availableSourceTypes: Array<{ value: string; label: string }>;
 }) {
   const sourceType = formData.source_type ?? source.source_type;
@@ -2091,22 +2477,22 @@ function ConfigurationTab({
     : source.stale_threshold_minutes ?? 15;
 
   return (
-    <div className="p-4 space-y-4">
+    <div className="space-y-8 pt-5 pb-6">
       <LSCard
         title="Source configuration"
         action={
           isEditing ? (
             <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={onCancel}>
+              <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={onCancel}>
                 Cancel
               </Button>
-              <Button size="sm" className="h-7 text-[11.5px] gap-1.5" onClick={onSave} disabled={updating}>
+              <Button size="sm" className="h-8 text-[12px] gap-1.5" onClick={onSave} disabled={updating}>
                 {updating ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
                 Save changes
               </Button>
             </div>
           ) : (
-            <Button variant="outline" size="sm" className="h-7 text-[11.5px] gap-1.5" onClick={onStartEdit}>
+            <Button variant="outline" size="sm" className="h-8 text-[12px] gap-1.5" onClick={onStartEdit}>
               <Edit className="w-3 h-3" />
               Edit
             </Button>
@@ -2135,7 +2521,7 @@ function ConfigurationTab({
               </SelectTrigger>
               <SelectContent>
                 {availableSourceTypes.map((t) => (
-                  <SelectItem key={t.value} value={t.value} className="text-[12px]">
+                  <SelectItem key={t.value} value={t.value}>
                     {t.label}
                   </SelectItem>
                 ))}
@@ -2158,7 +2544,7 @@ function ConfigurationTab({
               rows={2}
             />
           ) : (
-            <div className="text-foreground/80 leading-relaxed whitespace-pre-line">{source.description || '—'}</div>
+            <div className="text-foreground/80 leading-relaxed whitespace-pre-line">{source.description || '-'}</div>
           )}
         </LSRow>
         <LSRow label="Category" mono>
@@ -2172,14 +2558,14 @@ function ConfigurationTab({
               </SelectTrigger>
               <SelectContent>
                 {CATEGORY_OPTIONS.map((c) => (
-                  <SelectItem key={c.value} value={c.value} className="text-[12px]">
+                  <SelectItem key={c.value} value={c.value}>
                     {c.label}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           ) : (
-            <span className="text-foreground">{source.category || '—'}</span>
+            <span className="text-foreground">{source.category || '-'}</span>
           )}
         </LSRow>
         <LSRow label="Vendor">
@@ -2190,7 +2576,7 @@ function ConfigurationTab({
               className="h-8 text-[12px] bg-card"
             />
           ) : (
-            <span className="text-foreground">{source.vendor || '—'}</span>
+            <span className="text-foreground">{source.vendor || '-'}</span>
           )}
         </LSRow>
         <LSRow label="Product">
@@ -2201,7 +2587,7 @@ function ConfigurationTab({
               className="h-8 text-[12px] bg-card"
             />
           ) : (
-            <span className="text-foreground">{source.product || '—'}</span>
+            <span className="text-foreground">{source.product || '-'}</span>
           )}
         </LSRow>
         <LSRow label="Transport" mono>
@@ -2210,10 +2596,10 @@ function ConfigurationTab({
       </LSCard>
 
       <LSCard title="Source timezone">
-        <div className="flex items-start gap-4 px-4 py-3">
+        <div className="flex items-start gap-4 py-3">
           <div className="flex-1 min-w-0">
             <div className="text-[12px] text-foreground"><Term id="source-timezone">Time zone</Term> of the device clock</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed max-w-[560px]">
+            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
               {SOURCE_TIMEZONE_HELP} Events are always stored in UTC. A change takes effect for events
               ingested after the next deploy.
             </div>
@@ -2232,13 +2618,38 @@ function ConfigurationTab({
       </LSCard>
 
       <LSCard
+        title="Etch auto-heal"
+        action={
+          <span className="text-[11px] text-muted-foreground">
+            {(source.auto_heal_enabled ?? true) ? 'Auto' : 'Manual'}
+          </span>
+        }
+      >
+        <div className="flex items-start gap-4 py-3">
+          <div className="flex-1 min-w-0">
+            <div className="text-[12px] text-foreground">Autonomous parser maintenance</div>
+            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+              {(source.auto_heal_enabled ?? true)
+                ? 'Etch automatically finishes unpublished parsers and evolves them additively when unseen log shapes arrive.'
+                : 'Manual mode opts this source out of all autonomous Etch synthesis, drift repair, and rare-shape updates.'}
+            </div>
+          </div>
+          <AutoHealModeControl
+            enabled={source.auto_heal_enabled ?? true}
+            disabled={!canEditSource || updatingAutoHeal}
+            onChange={onAutoHealChange}
+          />
+        </div>
+      </LSCard>
+
+      <LSCard
         title="Staleness monitoring"
         action={!staleEnabled ? <span className="text-[11px] text-muted-foreground">Disabled</span> : undefined}
       >
-        <div className="flex items-start gap-4 px-4 py-3 border-b border-border">
+        <div className="flex items-start gap-4 py-3 border-b border-border/60">
           <div className="flex-1 min-w-0">
             <div className="text-[12px] text-foreground">Alert when this feed goes <Term id="stale-source">stale</Term></div>
-            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed max-w-[560px]">
+            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
               Platform alert when no events arrive within the threshold.
             </div>
           </div>
@@ -2253,7 +2664,7 @@ function ConfigurationTab({
         </div>
         <div
           className={cn(
-            'flex items-center gap-4 px-4 py-3 transition-opacity',
+            'flex items-center gap-4 py-3 transition-opacity',
             staleEnabled ? '' : 'opacity-40 pointer-events-none',
           )}
         >
@@ -2284,10 +2695,10 @@ function ConfigurationTab({
         title="Event sampling"
         action={samplingPct != null ? <span className="font-mono text-[11px] text-foreground tabular-nums">{samplingPct}%</span> : undefined}
       >
-        <div className="flex items-start gap-4 px-4 py-3 border-b border-border">
+        <div className="flex items-start gap-4 py-3 border-b border-border/60">
           <div className="flex-1 min-w-0">
             <div className="text-[12px] text-foreground"><Term id="source-sampling">Sample</Term> a percentage of incoming events</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed max-w-[560px]">
+            <div className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
               Randomly drops events before storage. Lossy and irreversible; avoid on audit logs.
             </div>
           </div>
@@ -2303,7 +2714,7 @@ function ConfigurationTab({
           )}
         </div>
         {samplingPct != null && (
-          <div className="flex items-center gap-4 px-4 py-3 border-b border-border">
+          <div className="flex items-center gap-4 py-3 border-b border-border/60">
             <SectionLabel as="div" className="w-[140px] shrink-0">
               Sampling rate
             </SectionLabel>
@@ -2329,7 +2740,7 @@ function ConfigurationTab({
           </div>
         )}
         {samplingPct != null && samplingPct > 0 && samplingPct < 100 && (
-          <div className="flex items-start gap-4 px-4 py-3">
+          <div className="flex items-start gap-4 py-3">
             <SectionLabel as="div" className="w-[140px] shrink-0 pt-[1px]">
               Exclude condition
             </SectionLabel>
@@ -2348,10 +2759,10 @@ function ConfigurationTab({
                 />
               ) : (
                 <span className="font-mono text-[12px] text-foreground">
-                  {source.sampling_exclude_condition || '—'}
+                  {source.sampling_exclude_condition || '-'}
                 </span>
               )}
-              <div className="text-[10.5px] text-muted-foreground/70 mt-1">
+              <div className="text-[11px] text-muted-foreground/70 mt-1">
                 Events matching this VRL condition are never dropped.
               </div>
             </div>
@@ -2363,257 +2774,580 @@ function ConfigurationTab({
 }
 
 // ============================================================================
-// VRL editor tab
+// VRL editor tab (NAN-6202)
 // ============================================================================
 
-function VrlEditorTab({
-  source,
-  currentVrl,
-  isEditing,
-  editedVrl,
-  setEditedVrl,
-  dirty,
-  currentDiff,
-  vrlHistory,
-  validating,
-  updating,
-  validatedJustNow,
-  validationResult,
-  sidePanelTab,
-  onSidePanelTabChange,
-  onStartEdit,
-  onCancelEdit,
-  onValidate,
-  onSaveVrl,
-  onAcceptDiff,
-  onUndo,
-  onAiVrlUpdate,
+function ReadOnlyVrlViewer({
+  code,
+  highlightedLine,
+  highlightSeq = 0,
+  onSelectLine,
 }: {
-  source: LogSource;
-  currentVrl: string;
-  isEditing: boolean;
-  editedVrl: string;
-  setEditedVrl: (v: string) => void;
-  dirty: boolean;
-  currentDiff: DiffLine[] | null;
-  vrlHistory: string[];
-  validating: boolean;
-  updating: boolean;
-  validatedJustNow: boolean;
-  validationResult: ValidationResult;
-  sidePanelTab: 'ai' | 'test' | 'diag';
-  onSidePanelTabChange: (id: 'ai' | 'test' | 'diag') => void;
-  onStartEdit: () => void;
-  onCancelEdit: () => void;
-  onValidate: () => void;
-  onSaveVrl: () => void;
-  onAcceptDiff: () => void;
-  onUndo: () => void;
-  onAiVrlUpdate: (info: VrlUpdateInfo) => void;
+  code: string;
+  highlightedLine: number | null;
+  highlightSeq?: number;
+  onSelectLine: (line: number | null) => void;
 }) {
-  // NAN-4132: no pivt tab without AI (open core); a stale 'ai' falls back to Test events.
-  const sidePanel = useParserSidePanelTabs(sidePanelTab);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const highlighted = useVrlHighlight(code);
+  const lines = useMemo(() => (code || '').split('\n'), [code]);
+
+  useEffect(() => {
+    if (highlightedLine == null || !containerRef.current) return;
+    const row = containerRef.current.querySelector(`[data-vrl-line="${highlightedLine}"]`);
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [highlightedLine, highlightSeq]);
+
   return (
-    <div className="flex flex-col h-full min-h-0">
-      {/* Toolbar */}
-      <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border bg-card/40">
-        <div className="flex items-center gap-2 min-w-0">
-          <PivtIcon className="w-3.5 h-3.5 text-muted-foreground" />
-          <span className="text-[11.5px] font-mono text-foreground truncate">{effectiveSourceType(source)}.vrl</span>
-          {dirty && <StatusText tone="warning">Unsaved</StatusText>}
-        </div>
-        <div className="flex-1" />
-
-        {currentDiff ? (
-          <>
-            <Button size="sm" className="h-7 text-[11.5px] gap-1.5" onClick={onAcceptDiff}>
-              <Check className="w-3 h-3" />
-              Accept changes
-            </Button>
-            {vrlHistory.length > 0 && (
-              <Button variant="outline" size="sm" className="h-7 text-[11.5px] gap-1.5" onClick={onUndo}>
-                <RotateCcw className="w-3 h-3" />
-                Undo
-              </Button>
+    <div
+      ref={containerRef}
+      tabIndex={0}
+      role="region"
+      aria-label="Parser code"
+      data-testid="vrl-readonly-viewer"
+      className="h-full min-h-0 flex-1 overflow-auto bg-background py-3 font-mono text-[12.5px] leading-[23px] text-foreground"
+    >
+      {lines.map((line, idx) => {
+        const lineNo = idx + 1;
+        const isHighlighted = highlightedLine === lineNo;
+        return (
+          <div
+            key={lineNo}
+            data-vrl-line={lineNo}
+            data-highlighted={isHighlighted ? 'true' : undefined}
+            className={cn(
+              'flex min-w-max transition-colors duration-150',
+              isHighlighted ? 'bg-primary/15' : 'hover:bg-foreground/[0.025]',
             )}
-          </>
-        ) : isEditing ? (
-          <>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex" tabIndex={!dirty || updating || validating ? 0 : undefined}>
-                  <Button
-                    size="sm"
-                    className="h-7 text-[11.5px] gap-1.5"
-                    onClick={onSaveVrl}
-                    disabled={!dirty || updating || validating}
-                  >
-                    {updating ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
-                    Save VRL
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent className="text-[11px]">
-                {!dirty ? 'No unsaved VRL changes.' : SAVE_DRAFT_TOOLTIP}
-              </TooltipContent>
-            </Tooltip>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 text-[11.5px] gap-1.5"
-              onClick={onValidate}
-              disabled={validating}
+          >
+            <button
+              type="button"
+              onClick={() => onSelectLine(isHighlighted ? null : lineNo)}
+              aria-label={`Line ${lineNo}`}
+              className={cn(
+                'w-[54px] shrink-0 select-none pr-4 text-right text-[11.5px] tabular-nums transition-colors',
+                isHighlighted
+                  ? 'font-medium text-primary'
+                  : 'text-muted-foreground/70 hover:text-foreground',
+              )}
             >
-              {validating ? <LoadingIcon className="w-3 h-3" /> : <Check className="w-3 h-3" />}
-              Validate
-            </Button>
-            <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={onCancelEdit}>
-              Cancel
-            </Button>
-          </>
-        ) : (
-          <>
-            <Button variant="outline" size="sm" className="h-7 text-[11.5px] gap-1.5" onClick={onStartEdit}>
-              <Edit className="w-3 h-3" />
-              Edit VRL
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 text-[11.5px] gap-1.5"
-              onClick={onValidate}
-              disabled={validating}
-            >
-              {validating ? <LoadingIcon className="w-3 h-3" /> : <Check className="w-3 h-3" />}
-              Validate
-            </Button>
-          </>
-        )}
+              {lineNo}
+            </button>
+            <span className="whitespace-pre pr-5">
+              {line.length > 0 ? (
+                <VrlLine segments={highlighted[idx]} text={line} />
+              ) : (
+                ' '
+              )}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
-        {validatedJustNow && !validating && (
-          <StatusText tone="success" className="ml-1">
-            Validated
-          </StatusText>
-        )}
+function VrlChangesDiffView({
+  baselineVrl,
+  draftVrl,
+  onSwitchToWholeFile,
+}: {
+  baselineVrl: string;
+  draftVrl: string;
+  onSwitchToWholeFile: () => void;
+}) {
+  const diff = useMemo(() => lineDiff(baselineVrl, draftVrl), [baselineVrl, draftVrl]);
+  const oldHl = useVrlHighlight(baselineVrl);
+  const newHl = useVrlHighlight(draftVrl);
+  const stats = useMemo(() => diffStats(diff), [diff]);
+
+  // Show only changed lines plus 3 lines of surrounding context so large
+  // parsers surface draft hunks immediately without scrolling through hundreds
+  // of unchanged lines.
+  const visibleRows = useMemo(() => {
+    const CONTEXT = 3;
+    const include = new Array<boolean>(diff.length).fill(false);
+    for (let i = 0; i < diff.length; i++) {
+      if (diff[i].kind !== 'eq') {
+        const start = Math.max(0, i - CONTEXT);
+        const end = Math.min(diff.length - 1, i + CONTEXT);
+        for (let k = start; k <= end; k++) include[k] = true;
+      }
+    }
+    const items: Array<{ kind: 'gap'; skipped: number } | { kind: 'row'; entry: DiffEntry; index: number }> = [];
+    let skipped = 0;
+    for (let i = 0; i < diff.length; i++) {
+      if (include[i]) {
+        if (skipped > 0) {
+          items.push({ kind: 'gap', skipped });
+          skipped = 0;
+        }
+        items.push({ kind: 'row', entry: diff[i], index: i });
+      } else {
+        skipped++;
+      }
+    }
+    if (skipped > 0 && items.length > 0) {
+      items.push({ kind: 'gap', skipped });
+    }
+    return items;
+  }, [diff]);
+
+  if (stats.added === 0 && stats.removed === 0) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-2.5 p-6 text-center">
+        <p className="text-[13px] font-medium text-foreground">No changes from live parser yet</p>
+        <p className="text-[12px] text-muted-foreground">
+          Edit the VRL in <span className="font-medium text-foreground">Whole file</span> to see line-by-line changes here.
+        </p>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-1 h-8 text-[12.5px]"
+          onClick={onSwitchToWholeFile}
+        >
+          Open whole file
+        </Button>
       </div>
+    );
+  }
 
-      {/* 60/40 split */}
-      <div className="flex-1 min-h-0 grid grid-cols-[minmax(0,1fr)_480px] divide-x divide-border">
-        {/* Editor */}
-        <div className="flex flex-col min-h-0 bg-background">
-          {currentDiff ? (
-            <VrlAiDiffView
-              prevVrl={vrlHistory[vrlHistory.length - 1] ?? source.parser_vrl ?? ''}
-              newVrl={editedVrl}
-            />
-          ) : isEditing ? (
-            <VrlEditor value={editedVrl} onChange={setEditedVrl} className="h-full" />
-          ) : (
-            <VrlEditor value={currentVrl} onChange={() => undefined} readOnly className="h-full" />
-          )}
-        </div>
-
-        {/* Side panel */}
-        <div className="flex flex-col min-h-0 bg-card/40">
-          <div className="shrink-0 flex items-center gap-1 px-3 py-1.5 border-b border-border">
-            {sidePanel.tabs.map((t) => {
-              const Icon = t.Icon;
-              const isActive = sidePanel.active === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => onSidePanelTabChange(t.id)}
-                  className={cn(
-                    'h-7 px-2.5 rounded text-[11px] flex items-center gap-1.5 transition-colors whitespace-nowrap',
-                    isActive ? 'text-foreground bg-foreground/[0.06]' : 'text-muted-foreground hover:text-foreground/80',
-                  )}
-                >
-                  <Icon className="w-3 h-3" />
-                  {t.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex-1 min-h-0 overflow-hidden">
-            {/* Each panel mounts unconditionally so chat history and test-event state
-                survive tab switches; we toggle visibility via `hidden` instead of
-                conditional rendering to avoid losing scroll/typing state. */}
-            <div className={cn('h-full', sidePanel.active === 'ai' ? 'block' : 'hidden')}>
-              <LogSourceAiPanel
-                parserId={source.id}
-                sourceName={source.name}
-                sourceType={effectiveSourceType(source)}
-                currentVrl={currentVrl}
-                onVrlUpdate={onAiVrlUpdate}
-                onUndo={onUndo}
-                canUndo={vrlHistory.length > 0}
-              />
+  return (
+    <div
+      tabIndex={0}
+      role="region"
+      aria-label="Parser diff"
+      data-testid="vrl-changes-diff-view"
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 py-2 text-[12px] text-muted-foreground">
+        <span>Draft changes compared to live parser</span>
+        <span className="inline-flex items-center gap-2.5 font-mono text-[11.5px] tabular-nums">
+          <span className="text-success">+{stats.added}</span>
+          <span className="text-destructive">−{stats.removed}</span>
+        </span>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto py-3 font-mono text-[12.5px] leading-[23px]">
+        {visibleRows.map((item, idx) => {
+          if (item.kind === 'gap') {
+            return (
+              <div
+                key={`gap-${idx}`}
+                className="flex items-center gap-3 px-4 py-1 text-[11.5px] text-muted-foreground/70 select-none"
+              >
+                <span className="w-[38px] text-right">…</span>
+                <span>{item.skipped} unchanged {item.skipped === 1 ? 'line' : 'lines'}</span>
+              </div>
+            );
+          }
+          const d = item.entry;
+          const rowBg =
+            d.kind === 'add'
+              ? 'bg-success/[0.11]'
+              : d.kind === 'del'
+                ? 'bg-destructive/[0.11]'
+                : '';
+          const sign = d.kind === 'add' ? '+' : d.kind === 'del' ? '−' : ' ';
+          const signColor =
+            d.kind === 'add'
+              ? 'text-success'
+              : d.kind === 'del'
+                ? 'text-destructive'
+                : 'text-muted-foreground/60';
+          return (
+            <div key={item.index} className={cn('flex min-w-max', rowBg)}>
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'w-[54px] shrink-0 select-none pr-4 text-right font-mono',
+                  signColor,
+                )}
+              >
+                {sign}
+              </span>
+              <span className="whitespace-pre pr-5 text-foreground">
+                {d.text.length > 0 ? (
+                  <VrlLine
+                    segments={d.kind === 'del' ? oldHl[(d.l ?? 0) - 1] : newHl[(d.r ?? 0) - 1]}
+                    text={d.text}
+                  />
+                ) : (
+                  ' '
+                )}
+              </span>
             </div>
-            <div className={cn('h-full overflow-auto', sidePanel.active === 'test' ? 'block' : 'hidden')}>
-              <ParserTestLab
-                logSourceId={source.id}
-                vrlCode={editedVrl || source.parser_vrl}
-                // The canonical metadata.log_source slug events carry (never
-                // the `routed` transport sentinel or a legacy `*_ocsf` name).
-                sourceType={effectiveSourceType(source)}
-                currentDeployedVrl={source.parser_vrl}
-              />
-            </div>
-            <div className={cn('h-full overflow-auto', sidePanel.active === 'diag' ? 'block' : 'hidden')}>
-              <DiagnosticsPanel result={validationResult} />
-            </div>
-          </div>
-        </div>
+          );
+        })}
       </div>
     </div>
   );
 }
 
-function DiagnosticsPanel({ result }: { result: ValidationResult }) {
-  if (!result) {
-    return (
-      <div className="p-3">
-        <div className="rounded-md bg-foreground/[0.03] border border-border p-3">
-          <div className="text-[11.5px] text-foreground">No diagnostics yet</div>
-          <div className="text-[10.5px] text-muted-foreground mt-1 leading-relaxed">
-            Run <span className="font-mono">Validate</span> to see diagnostics.
-          </div>
-        </div>
-      </div>
-    );
-  }
-  if (result.valid) {
-    return (
-      <div className="p-3">
-        <div className="rounded-md bg-success/10 border border-success/30 p-3">
-          <div className="flex items-start gap-2">
-            <Check className="w-3.5 h-3.5 text-success shrink-0 mt-0.5" />
-            <div className="text-[11.5px] text-success">
-              <div className="font-medium">All validator checks passed.</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
+function VrlEditorTab({
+  source,
+  currentVrl,
+  baselineVrl,
+  searchField,
+  codeView,
+  onCodeViewChange,
+  isEditing,
+  hasDraft,
+  editedVrl,
+  setEditedVrl,
+  dirty,
+  validating,
+  updating,
+  publishing,
+  discarding,
+  validatedJustNow,
+  validationResult,
+  sidePanelTab,
+  onSidePanelTabChange,
+  highlightedLine,
+  highlightSeq,
+  onHighlightLine,
+  resultsRevision,
+  onTestSummaryChange,
+  canEdit,
+  canDeploy,
+  onStartEdit,
+  onApplyEtchDraft,
+  hasPreviousUnsavedVrl,
+  onRestorePreviousVrl,
+  onDismissPreviousVrl,
+  onDiscardDraft,
+  onValidate,
+  onSaveVrl,
+  onReviewAndDeploy,
+}: {
+  source: LogSource;
+  currentVrl: string;
+  baselineVrl: string;
+  searchField: string;
+  codeView: 'file' | 'changes';
+  onCodeViewChange: (view: 'file' | 'changes') => void;
+  isEditing: boolean;
+  hasDraft: boolean;
+  editedVrl: string;
+  setEditedVrl: (v: string) => void;
+  dirty: boolean;
+  validating: boolean;
+  updating: boolean;
+  publishing: boolean;
+  discarding: boolean;
+  validatedJustNow: boolean;
+  validationResult: ValidationResult;
+  sidePanelTab: ParserTestLabTab;
+  onSidePanelTabChange: (id: ParserTestLabTab) => void;
+  highlightedLine: number | null;
+  highlightSeq: number;
+  onHighlightLine: (line: number | null) => void;
+  resultsRevision: number;
+  onTestSummaryChange: (summary: ParserTestLabContextSummary | null) => void;
+  canEdit: boolean;
+  canDeploy: boolean;
+  onStartEdit: () => void;
+  onApplyEtchDraft: (vrl: string) => void;
+  hasPreviousUnsavedVrl: boolean;
+  onRestorePreviousVrl: () => void;
+  onDismissPreviousVrl: () => void;
+  onDiscardDraft: () => void;
+  onValidate: () => void;
+  onSaveVrl: () => void;
+  onReviewAndDeploy: () => void;
+}) {
+  const isDraftState = isEditing || hasDraft;
+  const hasDiffFromLive = currentVrl !== baselineVrl;
+  const effectiveCodeView: 'file' | 'changes' =
+    isDraftState && codeView === 'changes' ? 'changes' : 'file';
+
+  // Reset to Whole file when leaving draft state (e.g., after Discard or Publish).
+  useEffect(() => {
+    if (!isDraftState && codeView !== 'file') {
+      onCodeViewChange('file');
+    }
+  }, [isDraftState, codeView, onCodeViewChange]);
+
+  const handleHighlightLine = (line: number | null) => {
+    if (line !== null && effectiveCodeView === 'changes') {
+      onCodeViewChange('file');
+    }
+    onHighlightLine(line);
+  };
+
   return (
-    <div className="p-3">
-      <SectionLabel as="div" className="mb-2">
-        {result.errors.length} error{result.errors.length === 1 ? '' : 's'}
-      </SectionLabel>
-      <div className="space-y-2">
-        {result.errors.map((err, i) => (
-          <div key={i} className="rounded-md bg-destructive/10 border border-destructive/30 p-2.5">
-            <div className="flex items-start gap-2">
-              <XCircle className="w-3.5 h-3.5 text-destructive shrink-0 mt-0.5" />
-              <pre className="font-mono text-[11px] text-destructive whitespace-pre-wrap leading-relaxed flex-1 min-w-0">
-                {err}
-              </pre>
+    <div className="flex h-full min-h-0 flex-col">
+      {hasPreviousUnsavedVrl && isEditing && (
+        <Notice
+          className="mt-3 shrink-0"
+          data-testid="vrl-etch-previous-edits-notice"
+          actions={
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px]"
+                onClick={onDismissPreviousVrl}
+                data-testid="vrl-etch-dismiss-previous-btn"
+              >
+                Dismiss
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 text-[11.5px]"
+                onClick={onRestorePreviousVrl}
+                data-testid="vrl-etch-restore-previous-btn"
+              >
+                Restore previous edits
+              </Button>
+            </>
+          }
+        >
+          <span className="font-medium">Etch replaced your unsaved <Term id="vrl">VRL</Term> edits</span>
+          <span className="text-muted-foreground ml-2">Your earlier changes can be restored before saving.</span>
+        </Notice>
+      )}
+      {/* Side-by-side cards: Parser VRL (left) + Parsed output & Diagnostics (right) */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 py-4 lg:grid-cols-2">
+        {/* Left card: VRL editor / read-only viewer / changes diff */}
+        <section
+          aria-label="Parser"
+          className="flex min-h-[420px] flex-col overflow-hidden rounded-md border border-border bg-background"
+        >
+          <div className="flex min-h-[56px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
+              <h2 className="truncate font-mono text-[13.5px] font-medium text-foreground">
+                {effectiveSourceType(source)}.vrl
+              </h2>
+              <span
+                data-testid="vrl-editor-status"
+                className={cn(
+                  'text-[12.5px]',
+                  isDraftState ? 'text-warning' : 'text-muted-foreground',
+                )}
+              >
+                {isDraftState ? 'Draft, not live' : 'Live, read only'}
+              </span>
+              {validatedJustNow && !validating && validationResult?.valid && (
+                <span className="text-[12px] text-success">Validated</span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {isDraftState && (
+                <div
+                  role="group"
+                  aria-label="Code view"
+                  className="inline-flex items-center gap-0.5"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={effectiveCodeView === 'changes'}
+                    onClick={() => onCodeViewChange('changes')}
+                    data-testid="vrl-view-changes-btn"
+                    className={cn(
+                      'h-8 rounded-md px-2.5 text-[12.5px] font-medium transition-colors',
+                      effectiveCodeView === 'changes'
+                        ? 'bg-muted text-foreground'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    Changes
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={effectiveCodeView === 'file'}
+                    onClick={() => onCodeViewChange('file')}
+                    data-testid="vrl-view-whole-btn"
+                    className={cn(
+                      'h-8 rounded-md px-2.5 text-[12.5px] font-medium transition-colors',
+                      effectiveCodeView === 'file'
+                        ? 'bg-muted text-foreground'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    Whole file
+                  </button>
+                </div>
+              )}
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 px-3 text-[12.5px] font-medium"
+                onClick={onValidate}
+                disabled={validating}
+                data-testid="vrl-validate-btn"
+              >
+                {validating && <LoadingIcon className="h-3.5 w-3.5" />}
+                Validate
+              </Button>
+
+              {!isEditing && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex" tabIndex={!canEdit ? 0 : undefined}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-8 px-3.5 text-[12.5px] font-semibold"
+                        onClick={onStartEdit}
+                        disabled={!canEdit}
+                        data-testid="vrl-edit-btn"
+                      >
+                        Edit VRL
+                      </Button>
+                    </span>
+                  </TooltipTrigger>
+                  {!canEdit && (
+                    <TooltipContent className="text-[11px]">
+                      Requires log_sources:edit permission.
+                    </TooltipContent>
+                  )}
+                </Tooltip>
+              )}
             </div>
           </div>
-        ))}
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {effectiveCodeView === 'changes' && (
+              <VrlChangesDiffView
+                baselineVrl={baselineVrl}
+                draftVrl={currentVrl}
+                onSwitchToWholeFile={() => onCodeViewChange('file')}
+              />
+            )}
+            {isEditing ? (
+              <VrlEditor
+                value={editedVrl}
+                onChange={setEditedVrl}
+                highlightedLine={highlightedLine}
+                highlightSeq={highlightSeq}
+                className={cn(
+                  'h-full rounded-none',
+                  effectiveCodeView === 'changes' && 'hidden',
+                )}
+              />
+            ) : (
+              effectiveCodeView !== 'changes' && (
+                <ReadOnlyVrlViewer
+                  code={currentVrl}
+                  highlightedLine={highlightedLine}
+                  highlightSeq={highlightSeq}
+                  onSelectLine={onHighlightLine}
+                />
+              )
+            )}
+          </div>
+        </section>
+
+        {/* Right card: Redesigned ParserTestLab (Parsed events + Diagnostics + Etch + Ask pivt) */}
+        <div className="flex min-h-[420px] flex-col overflow-hidden rounded-md border border-border bg-card">
+          <ParserTestLab
+            logSourceId={source.id}
+            vrlCode={currentVrl}
+            sourceType={effectiveSourceType(source)}
+            sourceSlugs={effectiveSourceTypes(source)}
+            searchField={searchField}
+            sourceName={source.name}
+            currentDeployedVrl={isDraftState && hasDiffFromLive ? baselineVrl : undefined}
+            deployedBaselineVrl={baselineVrl}
+            validationResult={validationResult}
+            activeTab={sidePanelTab}
+            onActiveTabChange={onSidePanelTabChange}
+            highlightedLine={highlightedLine}
+            onHighlightLine={handleHighlightLine}
+            isDraftMode={isDraftState && hasDiffFromLive}
+            resultsRevision={resultsRevision}
+            onTestSummaryChange={onTestSummaryChange}
+            onApplyEtchDraft={onApplyEtchDraft}
+          />
+        </div>
       </div>
+
+      {/* Sticky Draft Action Footer (shown when editing or an unpublished draft exists) */}
+      {isDraftState && (
+        <footer
+          aria-label="Draft actions"
+          data-testid="vrl-draft-footer"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border bg-background py-3"
+        >
+          <button
+            type="button"
+            onClick={onDiscardDraft}
+            disabled={discarding || updating || (hasDraft && !canEdit)}
+            data-testid="vrl-discard-draft-btn"
+            className="min-h-[36px] text-[13px] font-medium text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {discarding ? 'Discarding…' : 'Discard draft'}
+          </button>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {isEditing && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    className="inline-flex"
+                    tabIndex={!dirty || updating || validating || !canEdit ? 0 : undefined}
+                  >
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={onSaveVrl}
+                      disabled={!dirty || updating || validating || !canEdit}
+                      data-testid="vrl-save-draft-btn"
+                      className="h-9 gap-1.5 px-4 text-[13px] font-medium"
+                    >
+                      {updating && <LoadingIcon className="h-3.5 w-3.5" />}
+                      Save draft
+                    </Button>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent className="text-[11px]">
+                  {!canEdit
+                    ? 'Requires log_sources:edit permission.'
+                    : !dirty
+                      ? 'No unsaved VRL changes.'
+                      : SAVE_DRAFT_TOOLTIP}
+                </TooltipContent>
+              </Tooltip>
+            )}
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  className="inline-flex"
+                  tabIndex={!canDeploy || publishing || updating || validating ? 0 : undefined}
+                >
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={onReviewAndDeploy}
+                    disabled={!canDeploy || publishing || updating || validating}
+                    data-testid="vrl-review-deploy-btn"
+                    className="h-9 gap-1.5 px-4 text-[13px] font-semibold"
+                  >
+                    {(publishing || updating) && <LoadingIcon className="h-3.5 w-3.5" />}
+                    Review and deploy
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              {!canDeploy && (
+                <TooltipContent className="text-[11px]">
+                  Requires log_sources:deploy permission.
+                </TooltipContent>
+              )}
+            </Tooltip>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }
@@ -2625,7 +3359,7 @@ function DiagnosticsPanel({ result }: { result: ValidationResult }) {
 function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | null }) {
   if (!deployments || deployments.length === 0) {
     return (
-      <div className="p-4">
+      <div className="pt-5 pb-6">
         <LSCard title="Deployment history">
           <div className="flex flex-col items-center justify-center py-12 gap-2 text-muted-foreground">
             <Upload className="w-5 h-5 opacity-40" />
@@ -2640,7 +3374,7 @@ function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | 
   }
 
   return (
-    <div className="p-4">
+    <div className="pt-5 pb-6">
       <LSCard
         title="Deployment history"
         action={
@@ -2654,8 +3388,8 @@ function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | 
             const isLast = i === deployments.length - 1;
             const ok = d.status === 'success';
             return (
-              <div key={d.id} className="relative flex items-start gap-3 px-4 py-3 border-b border-border last:border-b-0">
-                {!isLast && <div className="absolute left-[26px] top-[30px] bottom-[-12px] w-px bg-border" />}
+              <div key={d.id} className="relative flex items-start gap-3 py-3 border-b border-border/60 last:border-b-0">
+                {!isLast && <div className="absolute left-[10px] top-[34px] bottom-[-12px] w-px bg-border" />}
                 <div
                   className={cn(
                     'w-5 h-5 rounded-full border flex items-center justify-center shrink-0 mt-0.5',
@@ -2734,7 +3468,7 @@ function VersionsTab({
 }) {
   if (!versions || versions.length === 0) {
     return (
-      <div className="p-4">
+      <div className="pt-5 pb-6">
         <LSCard title="Version history">
           <div className="flex flex-col items-center justify-center py-12 gap-2 text-muted-foreground">
             <GitCommit className="w-5 h-5 opacity-40" />
@@ -2752,7 +3486,7 @@ function VersionsTab({
   }
 
   return (
-    <div className="p-4">
+    <div className="pt-5 pb-6">
       <LSCard
         title="Version history"
         action={
@@ -2774,19 +3508,19 @@ function VersionsTab({
         <table className="w-full">
           <thead>
             <tr className="border-b border-border">
-              <th className="text-left px-4 py-2 w-[110px] text-[11px] font-medium text-muted-foreground">
+              <th className="text-left pr-4 py-2 w-[110px] text-[11.5px] font-medium text-muted-foreground">
                 Version
               </th>
-              <th className="text-left px-4 py-2 w-[160px] text-[11px] font-medium text-muted-foreground">
+              <th className="text-left pr-4 py-2 w-[160px] text-[11.5px] font-medium text-muted-foreground">
                 Reason
               </th>
-              <th className="text-left px-4 py-2 w-[200px] text-[11px] font-medium text-muted-foreground">
+              <th className="text-left pr-4 py-2 w-[200px] text-[11.5px] font-medium text-muted-foreground">
                 Date
               </th>
-              <th className="text-right px-4 py-2 w-[180px] text-[11px] font-medium text-muted-foreground">
+              <th className="text-right pl-4 py-2 w-[180px] text-[11.5px] font-medium text-muted-foreground">
                 Change
               </th>
-              <th className="text-right px-4 py-2 w-[120px] text-[11px] font-medium text-muted-foreground">
+              <th className="text-right pl-4 py-2 w-[120px] text-[11.5px] font-medium text-muted-foreground">
                 Actions
               </th>
             </tr>
@@ -2837,12 +3571,12 @@ function VersionRow({
     <>
       <tr
         className={cn(
-          'border-b border-border hover:bg-foreground/[0.03] cursor-pointer transition-colors',
-          open && 'bg-foreground/[0.03]',
+          'border-b border-border/60 hover:bg-card/50 cursor-pointer transition-colors',
+          open && 'bg-card/50',
         )}
         onClick={onToggleOpen}
       >
-        <td className="px-4 py-2.5">
+        <td className="pr-4 py-2">
           <div className="flex items-center gap-2">
             <ChevronRight className={cn('w-3 h-3 text-muted-foreground/70 transition-transform', open && 'rotate-90')} />
             <span className="font-mono text-[11.5px] text-foreground">v{v.version_number}</span>
@@ -2854,16 +3588,16 @@ function VersionRow({
             )}
           </div>
         </td>
-        <td className="px-4 py-2.5">
+        <td className="pr-4 py-2">
           <ReasonBadge reason={v.change_reason} />
           {v.reverted_from_version != null && (
             <span className="text-[11px] text-muted-foreground ml-2">from v{v.reverted_from_version}</span>
           )}
         </td>
-        <td className="px-4 py-2.5">
+        <td className="pr-4 py-2">
           <span className="font-mono text-[10.5px] text-muted-foreground">{formatUTCCompact(v.created_at)}</span>
         </td>
-        <td className="px-4 py-2.5 text-right">
+        <td className="pl-4 py-2 text-right">
           {stats ? (
             <span className="inline-flex items-center gap-2 font-mono text-[10.5px] tabular-nums">
               <span className="text-success">+{stats.added}</span>
@@ -2871,10 +3605,10 @@ function VersionRow({
               <DiffBar added={stats.added} removed={stats.removed} />
             </span>
           ) : (
-            <span className="font-mono text-[10.5px] text-muted-foreground/70">—</span>
+            <span className="font-mono text-[10.5px] text-muted-foreground/70">-</span>
           )}
         </td>
-        <td className="px-4 py-2.5 text-right">
+        <td className="pl-4 py-2 text-right">
           {!v.is_active && (
             <Button
               variant="outline"
@@ -2932,7 +3666,7 @@ function VersionDiffPanel({ v, prev }: { v: LogSourceVersion; prev: LogSourceVer
     // First version — show the code as a plain listing with + markers
     const lines = v.parser_vrl.split('\n');
     return (
-      <div className="bg-foreground/[0.02] border-t border-border px-5 py-3">
+      <div className="py-3">
         <div className="flex items-center gap-2 mb-2">
           <SectionLabel as="div">Initial VRL</SectionLabel>
           <span className="text-[10.5px] font-mono text-muted-foreground">v{v.version_number}</span>
@@ -2960,7 +3694,7 @@ function VersionDiffPanel({ v, prev }: { v: LogSourceVersion; prev: LogSourceVer
   const stats = diffStats(diff);
 
   return (
-    <div className="bg-foreground/[0.02] border-t border-border px-5 py-3">
+    <div className="py-3">
       <div className="flex items-center gap-2 mb-3 flex-wrap">
         <SectionLabel as="div">VRL diff</SectionLabel>
         <span className="font-mono text-[10.5px] text-muted-foreground">v{prev.version_number}</span>
@@ -2997,93 +3731,103 @@ function VersionDiffPanel({ v, prev }: { v: LogSourceVersion; prev: LogSourceVer
   );
 }
 
-// Inline diff shown inside the VRL editor pane after pivt applies an edit.
-// Uses the same density / coloring as VersionDiffPanel on the Versions tab.
-function VrlAiDiffView({ prevVrl, newVrl }: { prevVrl: string; newVrl: string }) {
-  const diff = lineDiff(prevVrl, newVrl);
-  const oldHl = useVrlHighlight(prevVrl);
-  const newHl = useVrlHighlight(newVrl);
-  const stats = diffStats(diff);
-  return (
-    <div className="flex flex-col h-full min-h-0">
-      <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border bg-foreground/[0.02]">
-        <SectionLabel as="div">pivt diff</SectionLabel>
-        <span className="text-[10.5px] font-mono text-muted-foreground">current</span>
-        <ChevronRight className="w-3 h-3 text-muted-foreground/70" />
-        <span className="text-[10.5px] font-mono text-foreground">proposed</span>
-        <div className="flex-1" />
-        <span className="font-mono text-[10.5px] text-success">+{stats.added}</span>
-        <span className="font-mono text-[10.5px] text-destructive">−{stats.removed}</span>
-      </div>
-      <div className="flex-1 min-h-0 overflow-auto bg-background">
-        <pre className="font-mono text-[11px] leading-[1.6] p-0 m-0">
-          {diff.map((d, i) => {
-            const rowBg =
-              d.kind === 'add' ? 'bg-success/[0.08]' : d.kind === 'del' ? 'bg-destructive/[0.08]' : '';
-            const sign = d.kind === 'add' ? '+' : d.kind === 'del' ? '−' : ' ';
-            const signColor =
-              d.kind === 'add'
-                ? 'text-success'
-                : d.kind === 'del'
-                  ? 'text-destructive'
-                  : 'text-muted-foreground/70';
-            return (
-              <div key={i} className={cn('flex', rowBg)}>
-                <span className="w-9 pr-1 text-right shrink-0 text-muted-foreground/70 select-none">
-                  {d.l || ''}
-                </span>
-                <span className="w-9 pr-1 text-right shrink-0 text-muted-foreground/70 select-none border-r border-border">
-                  {d.r || ''}
-                </span>
-                <span className={cn('w-5 text-center shrink-0 select-none', signColor)}>{sign}</span>
-                <span className="pr-4 flex-1 text-foreground/80 whitespace-pre">
-                  <VrlLine segments={d.kind === 'del' ? oldHl[(d.l ?? 0) - 1] : newHl[(d.r ?? 0) - 1]} text={d.text} />
-                </span>
-              </div>
-            );
-          })}
-        </pre>
-      </div>
-    </div>
-  );
-}
-
 // ----- diff helpers -----
 
 type DiffEntry = { kind: 'eq' | 'add' | 'del'; text: string; l?: number; r?: number };
 
-// LCS-based line diff. Same algorithm as design-ref/shadcn/log-source-tabs.jsx.
+// LCS-based line diff with common prefix/suffix trimming and matrix-size guard
+// so large VRL parsers stay responsive without excessive allocation (P3-4).
+const MAX_DIFF_DP_CELLS = 2_000_000;
+
 function lineDiff(oldText: string, newText: string): DiffEntry[] {
   const a = (oldText || '').split('\n');
   const b = (newText || '').split('\n');
   const n = a.length;
   const m = b.length;
-  const dp: Int32Array[] = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
+
+  let prefix = 0;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix]) {
+    prefix++;
   }
+
+  let suffix = 0;
+  while (
+    suffix < n - prefix &&
+    suffix < m - prefix &&
+    a[n - 1 - suffix] === b[m - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
   const out: DiffEntry[] = [];
-  let i = 0;
-  let j = 0;
-  let l = 1;
-  let r = 1;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      out.push({ kind: 'eq', text: a[i], l: l++, r: r++ });
+  for (let k = 0; k < prefix; k++) {
+    out.push({ kind: 'eq', text: a[k], l: k + 1, r: k + 1 });
+  }
+
+  const midN = n - prefix - suffix;
+  const midM = m - prefix - suffix;
+
+  if (midN === 0) {
+    for (let j = 0; j < midM; j++) {
+      out.push({ kind: 'add', text: b[prefix + j], r: prefix + j + 1 });
+    }
+  } else if (midM === 0) {
+    for (let i = 0; i < midN; i++) {
+      out.push({ kind: 'del', text: a[prefix + i], l: prefix + i + 1 });
+    }
+  } else if (midN * midM > MAX_DIFF_DP_CELLS) {
+    for (let i = 0; i < midN; i++) {
+      out.push({ kind: 'del', text: a[prefix + i], l: prefix + i + 1 });
+    }
+    for (let j = 0; j < midM; j++) {
+      out.push({ kind: 'add', text: b[prefix + j], r: prefix + j + 1 });
+    }
+  } else {
+    const dp: Int32Array[] = Array.from({ length: midN + 1 }, () => new Int32Array(midM + 1));
+    for (let i = midN - 1; i >= 0; i--) {
+      for (let j = midM - 1; j >= 0; j--) {
+        dp[i][j] =
+          a[prefix + i] === b[prefix + j]
+            ? dp[i + 1][j + 1] + 1
+            : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < midN && j < midM) {
+      if (a[prefix + i] === b[prefix + j]) {
+        out.push({
+          kind: 'eq',
+          text: a[prefix + i],
+          l: prefix + i + 1,
+          r: prefix + j + 1,
+        });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        out.push({ kind: 'del', text: a[prefix + i], l: prefix + i + 1 });
+        i++;
+      } else {
+        out.push({ kind: 'add', text: b[prefix + j], r: prefix + j + 1 });
+        j++;
+      }
+    }
+    while (i < midN) {
+      out.push({ kind: 'del', text: a[prefix + i], l: prefix + i + 1 });
       i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      out.push({ kind: 'del', text: a[i], l: l++ });
-      i++;
-    } else {
-      out.push({ kind: 'add', text: b[j], r: r++ });
+    }
+    while (j < midM) {
+      out.push({ kind: 'add', text: b[prefix + j], r: prefix + j + 1 });
       j++;
     }
   }
-  while (i < n) out.push({ kind: 'del', text: a[i++], l: l++ });
-  while (j < m) out.push({ kind: 'add', text: b[j++], r: r++ });
+
+  for (let k = 0; k < suffix; k++) {
+    const ai = n - suffix + k;
+    const bi = m - suffix + k;
+    out.push({ kind: 'eq', text: a[ai], l: ai + 1, r: bi + 1 });
+  }
+
   return out;
 }
 
@@ -3092,448 +3836,6 @@ function diffStats(diff: DiffEntry[]) {
     added: diff.filter((d) => d.kind === 'add').length,
     removed: diff.filter((d) => d.kind === 'del').length,
   };
-}
-
-// ============================================================================
-// AI panel (inline)
-// ============================================================================
-
-type AiChatMessage = {
-  role: 'user' | 'assistant';
-  content: string;
-  hasChanges?: boolean;
-  validation?: { valid: boolean; errors: string[] };
-};
-
-const AI_QUICK_ACTIONS = [
-  'Explain this parser',
-  'Add a field for user agent',
-  'Redact sensitive fields',
-  'Find redundant logic',
-];
-
-// Inline pivt chat sized to match the dense redesign tokens (text-[11.5px], h-6 chips,
-// rounded-md cards). Uses the same useMelodJob + api.melodEditParser plumbing as the
-// shared ParserEditChat, but renders without the Card chrome and at the smaller text
-// scale called for in design-ref/shadcn/log-source-vrl.jsx (AIAssistPanel, lines 294+).
-function LogSourceAiPanel({
-  parserId,
-  sourceName,
-  sourceType,
-  currentVrl,
-  onVrlUpdate,
-  onUndo,
-  canUndo,
-  mode = 'parser',
-  baseParserVrl,
-}: {
-  parserId: string;
-  sourceName: string;
-  sourceType: string;
-  currentVrl: string;
-  onVrlUpdate: (info: VrlUpdateInfo) => void;
-  onUndo?: () => void;
-  canUndo?: boolean;
-  /**
-   * NAN-874: when 'extension', the panel edits a parser EXTENSION overlay
-   * instead of the parser. The agent is given the OOTB parser as read-only
-   * context via `baseParserVrl` so it targets the right field names.
-   */
-  mode?: 'parser' | 'extension';
-  baseParserVrl?: string;
-}) {
-  const { toast } = useToast();
-  const sourceField = useSchemaFieldMap().field('logSource');
-  const { data: melodStatus, loading: melodStatusLoading } = useMelodStatus();
-  const editParserJob = useMelodJob<MelodEditParserResponse>();
-  const loading = editParserJob.loading;
-  const rawPassThrough = mode === 'parser' && isRawPassThroughVrl(currentVrl);
-
-  const [messages, setMessages] = useState<AiChatMessage[]>([]);
-  const [input, setInput] = useState('');
-  // Optional sample-log input (Play-icon toggles visibility). When non-empty,
-  // each non-blank line is passed to melodEditParser as `sample_logs` so the
-  // agent sees actual event shapes AND the runtime-retry loop validates the
-  // proposed VRL against them.
-  const [sampleLogs, setSampleLogs] = useState('');
-  const [showSampleInput, setShowSampleInput] = useState(false);
-  const [fetchingSamples, setFetchingSamples] = useState(false);
-  const [autoSampleCount, setAutoSampleCount] = useState(0);
-  const autoSamplesRef = useRef<{ parserId: string; sourceType: string; samples: string[] } | null>(null);
-  const storageKey = enclaveStorageKey(`melod-session-${mode}-${parserId}`);
-  const [sessionId, setSessionId] = useState<string | undefined>(
-    () => localStorage.getItem(storageKey) ?? undefined,
-  );
-  const scrollRef = useState<HTMLDivElement | null>(null);
-  const [scrollEl, setScrollEl] = scrollRef;
-  const busy = loading || fetchingSamples;
-  const hasAutoSampleContext = autoSamplesRef.current?.parserId === parserId
-    && autoSamplesRef.current.sourceType === sourceType;
-
-  // Auto-scroll to bottom when messages change.
-  useEffect(() => {
-    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
-  }, [messages, loading, scrollEl]);
-
-  const send = async (text: string) => {
-    const userMessage = text.trim();
-    if (!userMessage || busy) return;
-    const vrlBefore = currentVrl;
-    let messageAdded = false;
-    let sampleFetchAttempted = false;
-
-    try {
-      let sampleLogsArray = sampleLogs
-        .split('\n')
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0);
-      const shouldAutoFetch = mode === 'parser'
-        && sampleLogsArray.length === 0
-        && (rawPassThrough || hasAutoSampleContext);
-
-      if (shouldAutoFetch) {
-        const cached = autoSamplesRef.current;
-        if (cached?.parserId === parserId && cached.sourceType === sourceType) {
-          sampleLogsArray = cached.samples;
-        } else {
-          sampleFetchAttempted = true;
-          setFetchingSamples(true);
-          const now = new Date();
-          const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-          const response = await api.search({
-            query: nplFieldEquals(sourceField, sourceType),
-            time_range: { start: yesterday.toISOString(), end: now.toISOString() },
-            limit: 5,
-            skip_field_stats: true,
-          });
-          sampleLogsArray = extractRecentParserSamples(response.results ?? []);
-          if (sampleLogsArray.length === 0) {
-            throw new Error(`No recent events found for ${sourceField}="${sourceType}". Wait for the collector to run or paste a sample with the play button.`);
-          }
-          autoSamplesRef.current = { parserId, sourceType, samples: sampleLogsArray };
-          setAutoSampleCount(sampleLogsArray.length);
-        }
-      }
-
-      const modelMessage = mode === 'parser' && (rawPassThrough || hasAutoSampleContext || shouldAutoFetch)
-        ? buildLogSourceParserPrompt({
-            userMessage,
-            sourceName,
-            sourceType,
-            isRawPassThrough: rawPassThrough,
-          })
-        : userMessage;
-
-      setInput('');
-      setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
-      messageAdded = true;
-      const response = await editParserJob.start(() =>
-        api.melodEditParser({
-          parser_id: parserId,
-          current_vrl: currentVrl,
-          message: modelMessage,
-          session_id: sessionId,
-          ...(sampleLogsArray.length > 0
-            ? { sample_logs: sampleLogsArray }
-            : {}),
-          // NAN-874: only send base_parser_vrl when editing an extension overlay.
-          ...(mode === 'extension' && baseParserVrl
-            ? { base_parser_vrl: baseParserVrl }
-            : {}),
-        }),
-        { maxWaitMs: PARSER_JOB_MAX_WAIT_MS }, // NAN-4778: 25-min edit jobs
-      );
-      if (response.session_id) {
-        setSessionId(response.session_id);
-        localStorage.setItem(storageKey, response.session_id);
-      }
-      const hasChanges = !!response.updated_vrl;
-      if (response.updated_vrl) {
-        onVrlUpdate({
-          newVrl: response.updated_vrl,
-          previousVrl: vrlBefore,
-          diff: computeDiff(vrlBefore, response.updated_vrl),
-        });
-      }
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: response.message,
-          hasChanges,
-          validation: response.validation,
-        },
-      ]);
-    } catch (err) {
-      toast({
-        title: sampleFetchAttempted ? 'Could not load recent samples' : 'Error',
-        description: err instanceof Error ? err.message : 'Failed to process request',
-        variant: 'destructive',
-      });
-      if (messageAdded) setMessages((prev) => prev.slice(0, -1));
-    } finally {
-      setFetchingSamples(false);
-    }
-  };
-
-  if (melodStatusLoading) {
-    return (
-      <div className="flex items-center justify-center h-full">
-        <PivtIcon className="w-4 h-4 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-  if (!melodStatus?.connected) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full p-4 text-center">
-        <PivtIcon className="w-6 h-6 text-muted-foreground mb-2" />
-        <div className="text-[12px] text-foreground">pivt not configured</div>
-        <div className="text-[10.5px] text-muted-foreground mt-1 max-w-[280px]">
-          Configure pivt in Settings.
-        </div>
-      </div>
-    );
-  }
-
-  const lineCount = currentVrl.split('\n').length;
-  const quickActions = rawPassThrough
-    ? [
-        'Build a complete parser from recent events',
-        'Explain the raw event shape',
-        'Map the most useful security fields',
-        'Generate parser test cases',
-      ]
-    : AI_QUICK_ACTIONS;
-
-  return (
-    <div className="flex flex-col h-full min-h-0 overflow-hidden">
-      {/* Scrollable conversation */}
-      <div ref={setScrollEl} className="flex-1 min-h-0 overflow-auto px-3 py-3 space-y-3">
-        <div className="rounded-md bg-primary/[0.06] border border-primary/20 p-2.5 flex items-start gap-2">
-          <PivtIcon className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
-          <div className="text-[11px] text-foreground/80 leading-relaxed">
-            {mode === 'extension' ? (
-              <>
-                <span className="font-medium text-foreground">pivt is editing your <Term id="parser-extension">parser extension</Term></span>:{' '}
-                <span className="font-mono text-[10.5px]">{lineCount}</span> lines. pivt can read the built-in parser
-                but only changes the extension.
-              </>
-            ) : rawPassThrough ? (
-              <>
-                <span className="font-medium text-foreground">pivt sees this source is <Term id="raw-passthrough">not parsed</Term> yet</span>:{' '}
-                <span className="font-mono text-[10.5px]">{sourceField}={sourceType}</span>. Recent events are fetched
-                automatically when you ask it to build the parser.
-              </>
-            ) : (
-              <>
-                <span className="font-medium text-foreground">pivt can read this whole parser</span>:{' '}
-                <span className="font-mono text-[10.5px]">{lineCount}</span> lines. Ask for edits, explanations, or
-                test cases.
-              </>
-            )}
-          </div>
-        </div>
-
-        {messages.map((msg, i) => (
-          <AiMessage key={i} message={msg} />
-        ))}
-
-        {loading && (
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-            <PivtIcon className="w-3.5 h-3.5 animate-spin text-primary" />
-            <span>pivt is thinking…</span>
-          </div>
-        )}
-        {fetchingSamples && (
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-            <LoadingIcon className="w-3.5 h-3.5 text-primary" />
-            <span>Fetching recent events for <span className="font-mono">{sourceType}</span>…</span>
-          </div>
-        )}
-      </div>
-
-      {/* Quick actions + input */}
-      <div className="shrink-0 px-3 py-2 border-t border-border">
-        <div className="flex items-center gap-1.5 flex-wrap mb-2">
-          {quickActions.map((a) => (
-            <button
-              key={a}
-              type="button"
-              onClick={() => send(a)}
-              disabled={busy}
-              className="h-6 px-2 rounded-full border border-border bg-card text-[10.5px] text-foreground/80 hover:text-foreground hover:border-primary/40 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {a}
-            </button>
-          ))}
-        </div>
-        {showSampleInput && (
-          <div className="mb-2">
-            <SectionLabel as="label" className="mb-1 block">
-              Sample logs (one per line)
-            </SectionLabel>
-            <Textarea
-              value={sampleLogs}
-              onChange={(e) => setSampleLogs(e.target.value)}
-              placeholder="Paste 1–5 raw events. pivt sees these and the retry loop validates against them."
-              rows={3}
-              className="resize-none min-h-[64px] max-h-[160px] px-2.5 py-1.5 rounded-md border border-border bg-card font-mono text-[11px] focus:border-primary focus:outline-none focus-visible:ring-0"
-            />
-          </div>
-        )}
-        {autoSampleCount > 0 && !showSampleInput && (
-          <div className="mb-2 text-[11px] text-muted-foreground">
-            {autoSampleCount} recent event{autoSampleCount === 1 ? '' : 's'} loaded automatically for{' '}
-            <span className="font-mono text-[10.5px]">{sourceField}={sourceType}</span>
-          </div>
-        )}
-        <div className="flex items-end gap-2">
-          <button
-            type="button"
-            onClick={() => setShowSampleInput((v) => !v)}
-            title={showSampleInput ? 'Hide sample logs' : 'Add sample logs for pivt'}
-            className={cn(
-              'h-[34px] w-[34px] shrink-0 flex items-center justify-center rounded-md border transition-colors',
-              showSampleInput
-                ? 'border-primary/40 bg-primary/15 text-primary'
-                : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-primary/40',
-            )}
-          >
-            <Play className="w-3.5 h-3.5" />
-          </button>
-          <Textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void send(input);
-              }
-            }}
-            rows={2}
-            placeholder="Ask pivt to modify, explain, or generate tests…"
-            className="flex-1 resize-none min-h-[56px] max-h-[160px] px-2.5 py-1.5 rounded-md border border-border bg-card text-[12px] focus:border-primary focus:outline-none focus-visible:ring-0"
-          />
-          <Button
-            size="sm"
-            className="h-[34px] gap-1.5 shrink-0"
-            onClick={() => void send(input)}
-            disabled={!input.trim() || busy}
-          >
-            {busy ? <LoadingIcon className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
-          </Button>
-        </div>
-        {canUndo && onUndo && (
-          <div className="mt-2 flex justify-end">
-            <button
-              type="button"
-              onClick={onUndo}
-              className="text-[10.5px] font-mono text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Undo last AI edit
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function AiMessage({ message }: { message: AiChatMessage }) {
-  if (message.role === 'user') {
-    return (
-      <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-md bg-foreground/[0.05] border border-border px-2.5 py-1.5 text-[11.5px] text-foreground whitespace-pre-wrap">
-          {message.content}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="flex items-start gap-2">
-      <div className="shrink-0 w-5 h-5 rounded-full bg-primary/15 border border-primary/30 flex items-center justify-center mt-0.5">
-        <PivtIcon className="w-2.5 h-2.5 text-primary" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="text-[11.5px] text-foreground/80 leading-[1.55]">
-          <Markdown className="prose dark:prose-invert prose-sm max-w-none [&_p]:text-[11.5px] [&_p]:my-1 [&_code]:text-[10.5px] [&_pre]:text-[10.5px]">
-            {message.content}
-          </Markdown>
-        </div>
-        {message.hasChanges && (
-          <div className="mt-1.5">
-            <StatusText tone="success">Changes applied. See the diff in the editor.</StatusText>
-          </div>
-        )}
-        {message.validation && (
-          <div className="mt-1.5">
-            <StatusText tone={message.validation.valid ? 'success' : 'danger'}>
-              {message.validation.valid
-                ? 'VRL valid'
-                : `${message.validation.errors.length} error${message.validation.errors.length === 1 ? '' : 's'}`}
-            </StatusText>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ============================================================================
-// Confirm dialog
-// ============================================================================
-
-function ConfirmDialog({
-  open,
-  onOpenChange,
-  title,
-  description,
-  confirmLabel,
-  confirmIcon,
-  confirmTone = 'default',
-  onConfirm,
-  disabled,
-  children,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  title: string;
-  description: string;
-  confirmLabel: string;
-  confirmIcon?: ReactNode;
-  confirmTone?: 'default' | 'warn' | 'danger';
-  onConfirm: () => void;
-  disabled?: boolean;
-  children?: ReactNode;
-}) {
-  return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
-        <AlertDialogHeader className="border-b border-border px-5 py-4">
-          <AlertDialogTitle className="text-[14px] font-semibold">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="text-[12px] text-muted-foreground">
-            {description}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        {children != null && children !== false && <div className="px-5 py-3">{children}</div>}
-        <AlertDialogFooter className="border-t border-border px-5 py-3">
-          <AlertDialogCancel className="h-8 text-[11.5px]">Cancel</AlertDialogCancel>
-          <AlertDialogAction
-            className={cn(
-              'h-8 text-[11.5px] gap-1.5',
-              confirmTone === 'warn' && 'bg-warning hover:bg-warning/90 text-warning-foreground',
-              confirmTone === 'danger' && 'bg-destructive hover:bg-destructive/90 text-destructive-foreground',
-            )}
-            disabled={disabled}
-            onClick={onConfirm}
-          >
-            {confirmIcon}
-            {confirmLabel}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  );
 }
 
 // ============================================================================
@@ -3553,9 +3855,13 @@ function ExtensionTab({
   const initialExt = source.extension_vrl ?? '';
   const [editedExt, setEditedExt] = useState(initialExt);
   const [enabled, setEnabled] = useState<boolean>(source.extension_enabled ?? false);
-  const [sidePanelTab, setSidePanelTab] = useState<'ai' | 'test' | 'diag'>('test');
-  // NAN-4132: no pivt tab without AI (open core); a stale 'ai' falls back to Test events.
-  const sidePanel = useParserSidePanelTabs(sidePanelTab);
+  const [sidePanelTab, setSidePanelTab] = useState<ParserTestLabTab>('events');
+  const [highlightedTarget, setHighlightedTarget] = useState<{ line: number; seq: number } | null>(null);
+  const handleSelectExtLine = (line: number | null) => {
+    setHighlightedTarget((prev) =>
+      line === null ? null : { line, seq: (prev?.seq ?? 0) + 1 },
+    );
+  };
   const [validationResult, setValidationResult] = useState<ValidationResult>(null);
   const [validating, setValidating] = useState(false);
   const [validatedJustNow, setValidatedJustNow] = useState(false);
@@ -3573,6 +3879,7 @@ function ExtensionTab({
     setEnabled(source.extension_enabled ?? false);
     setValidationResult(null);
     setValidatedJustNow(false);
+    setHighlightedTarget(null);
   }, [source.id, source.extension_vrl, source.extension_enabled]);
 
   const dirty =
@@ -3584,7 +3891,7 @@ function ExtensionTab({
     setValidatedJustNow(false);
     try {
       const result = await api.validateLogSourceVrl(editedExt);
-      setValidationResult({ valid: result.valid, errors: result.errors });
+      setValidationResult(result);
       setValidatedJustNow(true);
       setTimeout(() => setValidatedJustNow(false), 3000);
       if (!result.valid) {
@@ -3621,11 +3928,10 @@ function ExtensionTab({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* Toolbar — same shape as VrlEditorTab */}
-      <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border bg-card/40">
+      {/* Toolbar */}
+      <div className="shrink-0 flex flex-wrap items-center gap-2 py-2 border-b border-border">
         <div className="flex items-center gap-2 min-w-0">
-          <PivtIcon className="w-3.5 h-3.5 text-muted-foreground" />
-          <span className="text-[11.5px] font-mono text-foreground truncate">
+          <span className="text-[12px] font-mono text-foreground truncate">
             {effectiveSourceType(source)}.ext.vrl
           </span>
           {isStub && (
@@ -3676,59 +3982,33 @@ function ExtensionTab({
         >
           <ResizablePanel id="extension-editor" defaultSize="58%" minSize="30%">
             <div className="flex flex-col min-h-0 h-full bg-background">
-              <VrlEditor value={editedExt} onChange={setEditedExt} className="h-full" />
+              <VrlEditor
+                value={editedExt}
+                onChange={setEditedExt}
+                highlightedLine={highlightedTarget?.line ?? null}
+                highlightSeq={highlightedTarget?.seq ?? 0}
+                className="h-full rounded-none"
+              />
             </div>
           </ResizablePanel>
 
           <ResizableHandle withHandle />
 
           <ResizablePanel id="extension-side-panel" defaultSize="42%" minSize="22%">
-            <div className="flex flex-col min-h-0 h-full bg-card/40">
-              <div className="shrink-0 flex items-center gap-1 px-3 py-1.5 border-b border-border">
-                {sidePanel.tabs.map((t) => {
-                  const Icon = t.Icon;
-                  const isActive = sidePanel.active === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setSidePanelTab(t.id)}
-                      className={cn(
-                        'h-7 px-2.5 rounded text-[11px] flex items-center gap-1.5 transition-colors whitespace-nowrap',
-                        isActive ? 'text-foreground bg-foreground/[0.06]' : 'text-muted-foreground hover:text-foreground/80',
-                      )}
-                    >
-                      <Icon className="w-3 h-3" />
-                      {t.label}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="flex-1 min-h-0 overflow-hidden">
-                {/* Each panel mounts unconditionally so chat/test state survives tab switches. */}
-                <div className={cn('h-full', sidePanel.active === 'ai' ? 'block' : 'hidden')}>
-                  <LogSourceAiPanel
-                    parserId={source.id}
-                    sourceName={source.name}
-                    sourceType={effectiveSourceType(source)}
-                    currentVrl={editedExt}
-                    mode="extension"
-                    baseParserVrl={source.parser_vrl}
-                    onVrlUpdate={(info) => setEditedExt(info.newVrl)}
-                  />
-                </div>
-                <div className={cn('h-full overflow-auto', sidePanel.active === 'test' ? 'block' : 'hidden')}>
-                  <ParserTestLab
-                    logSourceId={source.id}
-                    vrlCode={source.parser_vrl}
-                    sourceType={effectiveSourceType(source)}
-                    extensionVrl={editedExt}
-                  />
-                </div>
-                <div className={cn('h-full overflow-auto', sidePanel.active === 'diag' ? 'block' : 'hidden')}>
-                  <DiagnosticsPanel result={validationResult} />
-                </div>
-              </div>
+            <div className="flex flex-col min-h-0 h-full">
+              <ParserTestLab
+                logSourceId={source.id}
+                vrlCode={source.parser_vrl}
+                sourceType={effectiveSourceType(source)}
+                sourceSlugs={effectiveSourceTypes(source)}
+                sourceName={source.name}
+                extensionVrl={editedExt}
+                validationResult={validationResult}
+                activeTab={sidePanelTab}
+                onActiveTabChange={setSidePanelTab}
+                highlightedLine={highlightedTarget?.line ?? null}
+                onHighlightLine={handleSelectExtLine}
+              />
             </div>
           </ResizablePanel>
         </ResizablePanelGroup>

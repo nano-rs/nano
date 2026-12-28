@@ -157,7 +157,7 @@ async fn health_series_nano_ocsf_reads_segment_headers_and_enforces_rbac() {
     };
     use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
     use nanosiem_core::auth::ScopeSet;
-    use nanosiem_core::log_sources::LogSource;
+    use nanosiem_parsers::log_sources::LogSource;
     use serde_json::json;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -242,7 +242,9 @@ async fn health_series_nano_ocsf_reads_segment_headers_and_enforces_rbac() {
             validation_error: None,
             deployed: true,
             deployed_at: Some(now),
+            first_deployed_at: Some(now),
             enabled: true,
+            auto_heal_enabled: true,
             lifecycle_status: "active".to_string(),
             stale_alert_enabled: false,
             stale_threshold_minutes: 60,
@@ -258,6 +260,7 @@ async fn health_series_nano_ocsf_reads_segment_headers_and_enforces_rbac() {
             source_parser_linked: false,
             created_at: now,
             updated_at: now,
+            pipeline_updated_at: None,
         }
     };
     let sources = vec![
@@ -271,16 +274,16 @@ async fn health_series_nano_ocsf_reads_segment_headers_and_enforces_rbac() {
     assert_eq!(sysmon_health.events_last_24h, 2);
     assert_eq!(
         sysmon_health.health_status,
-        nanosiem_core::log_sources::HealthStatus::Healthy
+        nanosiem_parsers::log_sources::HealthStatus::Healthy
     );
     let secret_health = nano.log_source_health(&sources[1], &restricted, now);
     assert_eq!(secret_health.total_events, 0);
     assert_eq!(
         secret_health.health_status,
-        nanosiem_core::log_sources::HealthStatus::NoData
+        nanosiem_parsers::log_sources::HealthStatus::NoData
     );
 
-    let series = health_series_nano_ocsf(&nano, &sources, 24, &restricted, now)
+    let series = health_series_nano_ocsf(&nano, &sources, 24, &restricted, now, &HashMap::new())
         .await
         .unwrap();
     assert_eq!(series.len(), 2);
@@ -289,11 +292,317 @@ async fn health_series_nano_ocsf_reads_segment_headers_and_enforces_rbac() {
     let sysmon_sum: i64 = sysmon_s.points.iter().map(|p| p.events).sum();
     assert_eq!(sysmon_sum, 2);
     assert!(sysmon_s.last_event_at.is_some());
+    assert_eq!(sysmon_s.hourly_24h.len(), 24);
+    assert_eq!(sysmon_s.parsed_pct, Some(100.0));
+    assert_eq!(sysmon_s.health_state, SmartSourceHealthState::Receiving);
 
     let secret_s = series.iter().find(|s| s.log_source_id == secret_id).unwrap();
     let secret_sum: i64 = secret_s.points.iter().map(|p| p.events).sum();
     assert_eq!(secret_sum, 0, "denied hr_payroll must read 0 events in health series");
     assert!(secret_s.last_event_at.is_none());
+    assert_eq!(secret_s.parsed_pct, None, "denied hr_payroll must not leak parse rate");
+    assert_eq!(secret_s.health_state, SmartSourceHealthState::NeverSent);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn nan_6193_source_health_cache_tenant_scope_isolation_and_singleflight() {
+    use chrono::Utc;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use nanosiem_core::auth::ScopeSet;
+    use nanosiem_parsers::log_sources::LogSource;
+
+    let cache = Arc::new(ScopedTtlSingleflightCache::<
+        SourceHealthCacheKey,
+        String,
+        &'static str,
+    >::new(StdDuration::from_secs(15), 4));
+
+    let unrestricted = ScopeSet::unrestricted();
+    let denied_hr = ScopeSet::from_denied(BTreeSet::from(["hr_payroll".to_string()]));
+    let row_only_hr = ScopeSet::with_row_filter_only(
+        BTreeSet::new(),
+        BTreeSet::from(["hr_payroll".to_string()]),
+    );
+    let no_signals = ScopeSet::unrestricted().with_signals_denied(true);
+    let watch_acme = ScopeSet::unrestricted().with_watch_tenant(Some("acme".to_string()));
+
+    let mk_key = |tenant: Option<&str>, scope: &ScopeSet, hours: i64, hour_bucket: i64| {
+        SourceHealthCacheKey::from_parts(
+            tenant.map(str::to_string),
+            scope,
+            hours,
+            hour_bucket,
+            vec!["sysmon".to_string()],
+        )
+    };
+
+    // 1. Strict fail-closed isolation across tenants, ScopeSet components, hours, and hour buckets.
+    let k_none = mk_key(None, &unrestricted, 24, 1_780_000_000);
+    let k_default = mk_key(Some("default"), &unrestricted, 24, 1_780_000_000);
+    let k_acme = mk_key(Some("acme"), &unrestricted, 24, 1_780_000_000);
+    let k_beta = mk_key(Some("beta"), &unrestricted, 24, 1_780_000_000);
+    let k_denied = mk_key(Some("acme"), &denied_hr, 24, 1_780_000_000);
+    let k_row_only = mk_key(Some("acme"), &row_only_hr, 24, 1_780_000_000);
+    let k_nosig = mk_key(Some("acme"), &no_signals, 24, 1_780_000_000);
+    let k_watch = mk_key(Some("acme"), &watch_acme, 24, 1_780_000_000);
+    let k_168h = mk_key(Some("acme"), &unrestricted, 168, 1_780_000_000);
+    let k_next_hr = mk_key(Some("acme"), &unrestricted, 24, 1_780_003_600);
+
+    let all_keys = [
+        &k_none, &k_default, &k_acme, &k_beta, &k_denied, &k_row_only, &k_nosig, &k_watch,
+        &k_168h, &k_next_hr,
+    ];
+    for (i, a) in all_keys.iter().enumerate() {
+        for (j, b) in all_keys.iter().enumerate() {
+            if i == j {
+                assert_eq!(a, b);
+            } else {
+                assert_ne!(a, b, "cache keys {i} and {j} must never collide");
+            }
+        }
+    }
+
+    // 1b. P1-3: Unclamped `?hours=...` values clamp to `1..=MAX_SERIES_HOURS` BEFORE keying so
+    //     `?hours=1000001..1000064` cannot evict the bounded 64-entry cache!
+    assert_eq!(clamp_series_hours(None), DEFAULT_SERIES_HOURS);
+    assert_eq!(clamp_series_hours(Some(-50)), 1);
+    assert_eq!(clamp_series_hours(Some(0)), 1);
+    assert_eq!(clamp_series_hours(Some(1_000_001)), MAX_SERIES_HOURS);
+    assert_eq!(clamp_series_hours(Some(1_000_064)), MAX_SERIES_HOURS);
+    assert_eq!(
+        mk_key(
+            Some("acme"),
+            &unrestricted,
+            read_hours(clamp_series_hours(Some(1_000_001))),
+            1_780_000_000
+        ),
+        mk_key(
+            Some("acme"),
+            &unrestricted,
+            read_hours(clamp_series_hours(Some(1_000_064))),
+            1_780_000_000
+        ),
+        "out-of-range query hours must collapse to the same clamped cache key"
+    );
+
+    // 1c. P1-3: Route keys are bound per-source via `\0`, so swapping routes between two sources
+    //     MUST produce distinct keys, while policy/display edits (`stale_threshold_minutes`,
+    //     `first_deployed_at`, source order) & live token counters do NOT bust raw telemetry!
+    let now = Utc::now();
+    let mk_src = |id: Uuid, name: &str, route: &str| LogSource {
+        id,
+        name: name.to_string(),
+        description: None,
+        namespace: "default".to_string(),
+        timezone: "UTC".to_string(),
+        source_type: "routed".to_string(),
+        dispatch_source_config_id: None,
+        dispatch_source_config_type: None,
+        parser_vrl: ".".to_string(),
+        output_fields: None,
+        extension_vrl: None,
+        extension_enabled: false,
+        category: None,
+        vendor: None,
+        product: None,
+        icon: None,
+        color: None,
+        match_field: None,
+        match_pattern: None,
+        match_values: Some(vec![route.to_string()]),
+        validated: true,
+        validation_error: None,
+        deployed: true,
+        deployed_at: Some(now),
+        first_deployed_at: Some(now),
+        enabled: true,
+        auto_heal_enabled: true,
+        lifecycle_status: "active".to_string(),
+        stale_alert_enabled: false,
+        stale_threshold_minutes: 60,
+        sampling_ratio: None,
+        sampling_exclude_condition: None,
+        kind: "log".to_string(),
+        enrich_kind: None,
+        enrich_source: None,
+        target_table: None,
+        normalize_vrl: None,
+        source_parser_repository_id: None,
+        source_parser_path: None,
+        source_parser_linked: false,
+        created_at: now,
+        updated_at: now,
+        pipeline_updated_at: None,
+    };
+    let mut src_a = mk_src(Uuid::from_u128(1), "src-a", "sysmon");
+    let mut src_b = mk_src(Uuid::from_u128(2), "src-b", "okta");
+    let keys_ab = bound_source_cache_keys(&[src_a.clone(), src_b.clone()], false);
+    assert_eq!(
+        keys_ab,
+        bound_source_cache_keys(&[src_b.clone(), src_a.clone()], false),
+        "reordering sources must reuse raw telemetry cache"
+    );
+    let mut src_a_edited = src_a.clone();
+    src_a_edited.stale_threshold_minutes = 180;
+    src_a_edited.first_deployed_at = Some(now - chrono::Duration::days(3));
+    assert_eq!(
+        keys_ab,
+        bound_source_cache_keys(&[src_a_edited, src_b.clone()], false),
+        "stale_threshold_minutes / first_deployed_at edits apply outside the cache and must not bust it"
+    );
+    // Swapping match_values (route keys) between src_a and src_b MUST produce a distinct key!
+    std::mem::swap(&mut src_a.match_values, &mut src_b.match_values);
+    let keys_swapped = bound_source_cache_keys(&[src_a.clone(), src_b.clone()], false);
+    assert_ne!(
+        keys_ab, keys_swapped,
+        "swapping route keys between two sources must produce distinct bound cache keys"
+    );
+    assert_ne!(
+        bound_source_cache_keys(&[src_a.clone(), src_b.clone()], true),
+        bound_source_cache_keys(
+            &[
+                {
+                    let mut s = src_a.clone();
+                    s.deployed = false;
+                    s
+                },
+                src_b.clone()
+            ],
+            true
+        ),
+        "toggling deployed must invalidate bound cache keys"
+    );
+
+    // 2. Concurrent singleflight coalescing: 10 simultaneous callers compute ONCE and all share value.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let c = Arc::clone(&cache);
+        let k = k_acme.clone();
+        let calls_cl = Arc::clone(&calls);
+        let gate_cl = Arc::clone(&gate);
+        handles.push(tokio::spawn(async move {
+            c.get_or_try_compute(k, || async move {
+                calls_cl.fetch_add(1, Ordering::SeqCst);
+                gate_cl.notified().await;
+                Ok("acme-unrestricted-data".to_string())
+            })
+            .await
+        }));
+    }
+    tokio::time::sleep(StdDuration::from_millis(25)).await;
+    gate.notify_waiters();
+    for h in handles {
+        assert_eq!(h.await.unwrap().unwrap(), "acme-unrestricted-data");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "10 concurrent callers for the same tenant+scope must coalesce to 1 computation"
+    );
+
+    // 3. Different tenant or restricted scope NEVER receives acme's cached entry!
+    let beta_val = cache
+        .get_or_try_compute(k_beta.clone(), || async {
+            Ok("beta-data".to_string())
+        })
+        .await
+        .unwrap();
+    assert_eq!(beta_val, "beta-data");
+    let denied_val = cache
+        .get_or_try_compute(k_denied.clone(), || async {
+            Ok("acme-restricted-data".to_string())
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied_val, "acme-restricted-data");
+
+    // 4. P2-6: Failing leader shares error with ALL already-coalesced concurrent followers (1
+    //    compute call, zero N-way retry storm), while NEVER negative-caching so a subsequent
+    //    caller after completion retries fresh and succeeds!
+    let err_key = k_nosig.clone();
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let err_gate = Arc::new(tokio::sync::Notify::new());
+    let mut err_handles = Vec::new();
+    for _ in 0..8 {
+        let c = Arc::clone(&cache);
+        let k = err_key.clone();
+        let ec = Arc::clone(&err_calls);
+        let eg = Arc::clone(&err_gate);
+        err_handles.push(tokio::spawn(async move {
+            c.get_or_try_compute(k, || async move {
+                ec.fetch_add(1, Ordering::SeqCst);
+                eg.notified().await;
+                Err("transient-503")
+            })
+            .await
+        }));
+    }
+    tokio::time::sleep(StdDuration::from_millis(25)).await;
+    err_gate.notify_waiters();
+    for h in err_handles {
+        assert_eq!(h.await.unwrap(), Err("transient-503"));
+    }
+    assert_eq!(
+        err_calls.load(Ordering::SeqCst),
+        1,
+        "8 concurrent callers during an outage must coalesce onto 1 failing leader call"
+    );
+    let ok_after_err = cache
+        .get_or_try_compute(err_key, || async {
+            Ok("recovered".to_string())
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_after_err, "recovered");
+
+    // 5. Cancelled leader cleanly wakes waiting follower via RAII drop guard (zero deadlock!).
+    let cancel_key = k_168h.clone();
+    let leader_entered = Arc::new(tokio::sync::Notify::new());
+    let le_cl = Arc::clone(&leader_entered);
+    let c_leader = Arc::clone(&cache);
+    let k_leader = cancel_key.clone();
+    let leader = tokio::spawn(async move {
+        c_leader
+            .get_or_try_compute(k_leader, || async move {
+                le_cl.notify_one();
+                std::future::pending::<Result<String, &'static str>>().await
+            })
+            .await
+    });
+    leader_entered.notified().await;
+    let c_follower = Arc::clone(&cache);
+    let k_follower = cancel_key.clone();
+    let follower = tokio::spawn(async move {
+        c_follower
+            .get_or_try_compute(k_follower, || async {
+                Ok("follower-took-over".to_string())
+            })
+            .await
+    });
+    tokio::time::sleep(StdDuration::from_millis(15)).await;
+    leader.abort();
+    let follower_res = tokio::time::timeout(StdDuration::from_secs(2), follower)
+        .await
+        .expect("follower must wake immediately when leader is cancelled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(follower_res, "follower-took-over");
+
+    // 6. TTL expiry + bounded capacity eviction.
+    let tiny = ScopedTtlSingleflightCache::<usize, usize, ()>::new(StdDuration::from_millis(20), 2);
+    assert_eq!(tiny.get_or_try_compute(1, || async { Ok(10) }).await, Ok(10));
+    assert_eq!(tiny.get_or_try_compute(2, || async { Ok(20) }).await, Ok(20));
+    assert_eq!(tiny.get_or_try_compute(3, || async { Ok(30) }).await, Ok(30));
+    assert!(tiny.inner.lock().unwrap().entries.len() <= 2);
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+    assert_eq!(
+        tiny.get_or_try_compute(3, || async { Ok(300) }).await,
+        Ok(300),
+        "expired entry must recompute after TTL"
+    );
 }

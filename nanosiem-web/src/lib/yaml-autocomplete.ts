@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { findFrontmatterBounds } from './detection-metadata';
+
 /**
  * YAML autocomplete for detection rule metadata
  * Provides suggestions for field values in YAML frontmatter
@@ -146,13 +148,14 @@ export function getAutocompleteSuggestions(
   const column = lines[lines.length - 1].length;
   const currentLine = lines[line];
   
-  // Check if we're in the YAML frontmatter (between --- markers)
-  const beforeCursor = text.substring(0, cursorPosition);
-  const frontmatterStart = beforeCursor.indexOf('---');
-  const frontmatterEnd = beforeCursor.indexOf('---', frontmatterStart + 3);
-  
-  if (frontmatterStart === -1 || (frontmatterEnd !== -1 && frontmatterEnd < cursorPosition)) {
-    return null; // Not in frontmatter
+  // Check if we're in the YAML frontmatter (between column-0 --- markers)
+  const bounds = findFrontmatterBounds(text);
+  if (bounds) {
+    if (cursorPosition < bounds.openEnd || cursorPosition > bounds.closeStart) {
+      return null; // Not in frontmatter
+    }
+  } else if (!/^---[ \t]*\r?\n/.test(text) || cursorPosition < 3) {
+    return null; // No frontmatter
   }
   
   // Match pattern: "field: value" - cursor anywhere on the line

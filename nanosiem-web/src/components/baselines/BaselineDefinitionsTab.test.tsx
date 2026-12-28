@@ -653,6 +653,13 @@ describe('BaselineDefinitionsTab', () => {
 
     await selectRadixOption(within(sheet).getByLabelText('Family'), 'Identity');
     fireEvent.click(within(sheet).getByTestId('definition-advanced-toggle'));
+
+    // Subject kind uses themed SuggestionInput (NAN-6258) instead of native <datalist>.
+    const subjectKindInput = within(sheet).getByLabelText(/Subject kind/i) as HTMLInputElement;
+    fireEvent.change(subjectKindInput, { target: { value: 'iam' } });
+    fireEvent.click(await screen.findByRole('option', { name: 'iam_role' }));
+    expect(subjectKindInput.value).toBe('iam_role');
+
     await selectRadixOption(within(sheet).getByLabelText('Subject normalizer'), 'lower');
     await selectRadixOption(within(sheet).getByLabelText('Object normalizer'), 'trim');
 

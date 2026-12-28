@@ -81,7 +81,7 @@ function BaseFlowNode({ data }: NodeProps) {
       <div
         ref={nodeRef}
         onContextMenu={handleContextMenu}
-        className="bg-card border border-border rounded-lg px-3 py-2.5 w-[260px] shadow-sm hover:shadow-md transition-shadow"
+        className="bg-card border border-border rounded-md px-3 py-2.5 w-[260px]"
         style={{ borderLeftWidth: 3, borderLeftColor: config.color }}
       >
         <div className="flex items-center gap-2 mb-1">
@@ -92,7 +92,7 @@ function BaseFlowNode({ data }: NodeProps) {
             <Icon className="w-3 h-3" style={{ color: config.color }} />
           </div>
           <span
-            className="text-[10px] font-medium uppercase tracking-wider"
+            className="text-[11px] font-medium"
             style={{ color: config.color }}
           >
             {config.label}
@@ -110,7 +110,7 @@ function BaseFlowNode({ data }: NodeProps) {
       {open && createPortal(
         <div
           ref={detailRef}
-          className="fixed z-[9999] max-w-[400px] p-3 bg-popover border border-border rounded-lg shadow-lg"
+          className="fixed z-[9999] max-w-[400px] p-3 bg-popover border border-border rounded-md shadow-lg"
           style={{ top: detailPos.top, left: detailPos.left }}
         >
           <div className="flex items-center gap-2 mb-2">

@@ -2,7 +2,7 @@
 
 //! Request/response DTOs for detection-as-code push target endpoints.
 
-use nanosiem_core::detection_code_target::DetectionCodeTarget;
+use nanosiem_rules::detection_code_target::DetectionCodeTarget;
 use serde::{Deserialize, Serialize};
 
 /// Response wrapping the list of configured push targets.

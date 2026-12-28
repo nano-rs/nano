@@ -118,7 +118,7 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen 
             <Clock className="w-[12px] h-[12px] text-muted-foreground" />
             <span>Recent changes</span>
             {auditCount > 0 && (
-              <span className="font-mono text-[10px] text-muted-foreground/60 tabular-nums">{auditCount}</span>
+              <span className="font-mono text-[11px] text-muted-foreground/60 tabular-nums">{auditCount}</span>
             )}
           </button>
 

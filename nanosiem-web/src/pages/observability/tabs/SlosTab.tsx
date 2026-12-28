@@ -14,7 +14,7 @@ import { TelemetrySetupHint } from '@/components/observability/TelemetrySetupHin
 // presents them. Each SLO's service links into the Service detail drill-in.
 
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, AlertTriangle } from 'lucide-react';
+import { Plus, Pencil, Trash2 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { api } from '@/lib/api';
@@ -29,6 +29,9 @@ import { fmtAgo } from '@/components/observability/format';
 import { useAuth } from '@/contexts/AuthContext';
 import type { ObservabilityTabProps } from '../types';
 import { Term } from '@/components/ui/term';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import { Notice } from '@/components/ui/notice';
+import { Empty } from '@/components/ui/empty';
 
 // O17 (NAN-1721): the backend now returns a distinct "no_data" status when a
 // SLO'd service has zero traffic in the window (a hard-down service must NOT
@@ -36,14 +39,17 @@ import { Term } from '@/components/ui/term';
 // shared `SloStatus` api type carries it (Contract #2).
 type SloStatusExt = SloStatus | 'no_data';
 
-// Status → tone classes (mirrors the design's HEALTH map onto nano tokens).
-const STATUS_TONE: Record<SloStatusExt, { dot: string; text: string; border: string; bg: string; label: string }> = {
-  ok: { dot: 'bg-good', text: 'text-good', border: 'border-border', bg: 'bg-good/10', label: 'Healthy' },
-  at_risk: { dot: 'bg-warn', text: 'text-warn', border: 'border-warn/30', bg: 'bg-warn/10', label: 'Burning' },
-  breaching: { dot: 'bg-danger', text: 'text-danger', border: 'border-danger/30', bg: 'bg-danger/10', label: 'Breaching' },
-  partial: { dot: 'bg-border-2', text: 'text-fg-4', border: 'border-border', bg: 'bg-foreground/5', label: 'Partial' },
-  no_data: { dot: 'bg-border-2', text: 'text-fg-4', border: 'border-border', bg: 'bg-foreground/5', label: 'No data' },
+// Status → tone and label.
+const STATUS_TONE: Record<SloStatusExt, { tone: StatusTone; label: string }> = {
+  ok: { tone: 'success', label: 'Healthy' },
+  at_risk: { tone: 'warning', label: 'Burning' },
+  breaching: { tone: 'danger', label: 'Breaching' },
+  partial: { tone: 'neutral', label: 'Partial' },
+  no_data: { tone: 'neutral', label: 'No data' },
 };
+
+const SLO_COLS =
+  'grid grid-cols-[minmax(260px,1.6fr)_90px_80px_90px_80px_minmax(150px,1fr)_130px] gap-4 items-center';
 
 const fmtPct = (v: number, digits = 2): string => `${v.toFixed(digits)}%`;
 
@@ -123,27 +129,26 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
   }).length;
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className="flex flex-col gap-4">
       {slos.some((s) => s.status === 'no_data' || s.status === 'partial') && (
-        <div className="border border-border px-3 py-2 text-[11px] text-fg-3">
+        <div className="text-[11.5px] text-muted-foreground">
           No data means no matching spans arrived yet. Partial means the SLO window is not full yet.
           <TelemetrySetupHint />
         </div>
       )}
       {/* header / meta row */}
       <div className="flex items-center gap-2">
-        <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-fg-3">
-          {slos.length} <Term id="slo">{slos.length === 1 ? 'SLO' : 'SLOs'}</Term>
+        <span className="text-[11.5px] text-muted-foreground">
+          {slos.length} <Term id="slo">{slos.length === 1 ? 'SLO' : 'SLOs'}</Term>, sorted by budget consumed
         </span>
         {burning > 0 && (
-          <span className="font-mono text-[11px] text-warn">
+          <span className="text-[11.5px] text-warning">
             {burning} <Term id="burn-rate">burning budget</Term>
           </span>
         )}
-        <span className="text-[11px] text-fg-4">· sorted by budget consumed</span>
         <div className="flex-1" />
         {canManage && (
-          <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+          <Button size="sm" className="h-8 gap-1.5 text-[12px]" onClick={openCreate}>
             <Plus className="h-[13px] w-[13px]" />
             New SLO
           </Button>
@@ -151,32 +156,47 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
       </div>
 
       {error != null && (
-        <div className="flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/[0.06] px-3.5 py-2.5 text-[12px] text-danger">
-          <AlertTriangle className="h-[14px] w-[14px] shrink-0" />
-          <span className="flex-1">{error}</span>
-          <button onClick={() => void load()} className="text-[11px] underline hover:no-underline">
-            retry
-          </button>
-        </div>
+        <Notice
+          tone="danger"
+          role="alert"
+          actions={
+            <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={() => void load()}>
+              Retry
+            </Button>
+          }
+        >
+          {error}
+        </Notice>
       )}
 
       {loading ? (
-        <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
-          <LoadingIcon className="h-[14px] w-[14px]" />
+        <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-muted-foreground">
+          <LoadingIcon variant="stripes" className="h-[14px] w-[14px]" />
           Loading SLOs…
         </div>
       ) : sorted.length === 0 && error == null ? (
-        <div className="flex flex-col items-center gap-3 py-12 text-center">
-          <span className="text-[12.5px] text-fg-3">No SLOs defined yet.</span>
+        <Empty title="No SLOs defined yet.">
           {canManage && (
-            <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+            <Button size="sm" className="h-8 gap-1.5 text-[12px]" onClick={openCreate}>
               <Plus className="h-[13px] w-[13px] " />
               Define your first SLO
             </Button>
           )}
-        </div>
+        </Empty>
       ) : (
-        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+        <div className="overflow-x-auto">
+        <div className="min-w-[980px]">
+          <div className={cn(SLO_COLS, 'h-8 border-b border-border text-[11.5px] font-medium text-muted-foreground')}>
+            <span>Name</span>
+            <span>Status</span>
+            <span className="text-right">Current</span>
+            <span className="text-right">Budget left</span>
+            <span className="text-right">Burn rate</span>
+            <span>
+              <Term id="error-budget">Error budget</Term> consumed
+            </span>
+            <span />
+          </div>
           {sorted.map((s) => {
             const tone = STATUS_TONE[s.status];
             // O17: a no-data SLO has no meaningful budget/burn — render the
@@ -191,129 +211,91 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
             const currentPct = (s.current ?? 0) * 100;
             const metPlan = s.current != null && s.current >= s.target;
             return (
-              <div
-                key={s.id}
-                className={cn(
-                  'flex flex-col gap-3 rounded-lg border bg-card p-3.5',
-                  tone.border,
-                )}
-              >
-                {/* title row */}
-                <div className="flex items-start gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium leading-tight text-fg">
-                      {s.name}
-                    </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-fg-4">
-                      <button
-                        onClick={() => onOpenService(s.service)}
-                        className="truncate text-fg-3 hover:text-brand"
-                        title={`View ${s.service} detail`}
-                      >
-                        {s.service}
-                      </button>
-                      <span>·</span>
-                      <span>target {fmtPct(targetPct, 2)}</span>
-                      <span>·</span>
-                      <span>{s.window_days}d</span>
-                      {s.sli_kind === 'latency' && s.latency_threshold_ms != null && (
-                        <>
-                          <span>·</span>
-                          <span>&lt;{s.latency_threshold_ms}ms</span>
-                        </>
-                      )}
-                      {s.evaluated_at && (
-                        <>
-                          <span>·</span>
-                          <span title={`Last scheduled evaluation ${s.evaluated_at}`}>eval {fmtAgo(s.evaluated_at)}</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <span
-                    className={cn(
-                      'inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[9.5px] font-medium',
-                      tone.border,
-                      tone.bg,
-                      tone.text,
+              <div key={s.id} className={cn(SLO_COLS, 'border-b border-border/60 py-2 hover:bg-card/50')}>
+                <div className="min-w-0">
+                  <div className="truncate text-[12.5px] font-medium text-foreground">{s.name}</div>
+                  <div className="mt-0.5 flex items-center gap-3 whitespace-nowrap text-[11px] text-muted-foreground">
+                    <button
+                      onClick={() => onOpenService(s.service)}
+                      className="truncate font-mono hover:text-primary"
+                      title={`View ${s.service} detail`}
+                    >
+                      {s.service}
+                    </button>
+                    <span>target {fmtPct(targetPct, 2)}</span>
+                    <span>{s.window_days}d</span>
+                    {s.sli_kind === 'latency' && s.latency_threshold_ms != null && (
+                      <span>&lt;{s.latency_threshold_ms}ms</span>
                     )}
-                  >
-                    <span className={cn('h-1.5 w-1.5 rounded-full', tone.dot)} />
-                    {tone.label}
-                  </span>
+                    {s.evaluated_at && (
+                      <span title={`Last scheduled evaluation ${s.evaluated_at}`}>checked {fmtAgo(s.evaluated_at)}</span>
+                    )}
+                  </div>
                 </div>
-
-                {/* metrics */}
-                <div className="grid grid-cols-3 gap-2">
-                  <Metric
-                    label="current"
-                    value={noData ? '–' : fmtPct(currentPct, 2)}
-                    cls={noData ? 'text-fg-4' : metPlan ? 'text-good' : 'text-danger'}
-                  />
-                  <Metric
-                    label="budget left"
-                    value={noData ? '–' : fmtPct(remaining, 0)}
-                    cls={
-                      noData
-                        ? 'text-fg-4'
-                        : budget <= 0
-                          ? 'text-danger'
-                          : budget < 25
-                            ? 'text-warn'
-                            : 'text-fg'
-                    }
-                  />
-                  <Metric
-                    label="burn rate"
-                    value={noData ? '–' : `${burn.toFixed(1)}×`}
-                    cls={
-                      noData
-                        ? 'text-fg-4'
-                        : burn >= 5
-                          ? 'text-danger'
-                          : burn >= 2
-                            ? 'text-warn'
-                            : 'text-fg-2'
-                    }
-                  />
-                </div>
+                <StatusText tone={tone.tone} className="text-[12px]">{tone.label}</StatusText>
+                <Metric
+                  value={noData ? '–' : fmtPct(currentPct, 2)}
+                  cls={noData ? 'text-muted-foreground' : metPlan ? 'text-foreground' : 'text-destructive'}
+                />
+                <Metric
+                  value={noData ? '–' : fmtPct(remaining, 0)}
+                  cls={
+                    noData
+                      ? 'text-muted-foreground'
+                      : budget <= 0
+                        ? 'text-destructive'
+                        : budget < 25
+                          ? 'text-warning'
+                          : 'text-foreground'
+                  }
+                />
+                <Metric
+                  value={noData ? '–' : `${burn.toFixed(1)}×`}
+                  cls={
+                    noData
+                      ? 'text-muted-foreground'
+                      : burn >= 5
+                        ? 'text-destructive'
+                        : burn >= 2
+                          ? 'text-warning'
+                          : 'text-foreground'
+                  }
+                />
 
                 {/* error budget bar */}
-                <div>
-                  <div className="mb-1 flex items-center justify-between font-mono text-[9.5px] text-fg-4">
-                    <span>
-                      <Term id="error-budget">error budget</Term> consumed
-                    </span>
+                <div className="flex items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <BudgetBar consumedPct={noData ? 0 : consumedPct} />
+                  </div>
                     <span
                       className={cn(
+                        'w-10 text-right text-[11px] tabular-nums',
                         noData
-                          ? 'text-fg-4'
+                          ? 'text-muted-foreground'
                           : consumedPct >= 100
-                            ? 'text-danger'
+                            ? 'text-destructive'
                             : consumedPct >= 75
-                              ? 'text-warn'
-                              : 'text-fg-3',
+                              ? 'text-warning'
+                              : 'text-muted-foreground',
                       )}
                     >
                       {noData ? '–' : fmtPct(Math.max(0, consumedPct), 0)}
                     </span>
-                  </div>
-                  <BudgetBar consumedPct={noData ? 0 : consumedPct} />
                 </div>
 
                 {/* actions */}
                 {canManage && (
-                  <div className="flex items-center justify-end gap-1 border-t border-border/50 pt-2">
+                  <div className="flex items-center justify-end gap-1">
                     <button
                       onClick={() => openEdit(s)}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[10.5px] text-fg-3 hover:bg-fg/5 hover:text-fg"
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
                     >
                       <Pencil className="h-[11px] w-[11px]" />
                       Edit
                     </button>
                     <button
                       onClick={() => setDeleting(s)}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[10.5px] text-fg-3 hover:bg-danger/10 hover:text-danger"
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                     >
                       <Trash2 className="h-[11px] w-[11px]" />
                       Delete
@@ -323,6 +305,7 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
               </div>
             );
           })}
+        </div>
         </div>
       )}
 
@@ -360,15 +343,8 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
   );
 }
 
-function Metric({ label, value, cls }: { label: string; value: string; cls: string }) {
-  return (
-    <div className="flex flex-col">
-      <span className="text-[9px] uppercase tracking-wider text-fg-4">{label}</span>
-      <span className={cn('mt-0.5 font-mono text-[15px] leading-none tabular-nums', cls)}>
-        {value}
-      </span>
-    </div>
-  );
+function Metric({ value, cls }: { value: string; cls: string }) {
+  return <span className={cn('text-right text-[12px] tabular-nums', cls)}>{value}</span>;
 }
 
 export default SlosTab;

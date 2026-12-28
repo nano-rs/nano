@@ -713,7 +713,7 @@ async fn test_git_checkout(repo: &EnrichmentMarketplaceRepo, repo_dir: &PathBuf)
 
 /// `(owner, repo)` of a first-party catalog URL (`nano-rs` only, NAN-5954).
 fn first_party_repo(url: &str) -> Option<(String, String)> {
-    let (owner, name) = crate::rule_repository::GitHubClient::parse_url(url).ok()?;
+    let (owner, name) = crate::github_client::GitHubClient::parse_url(url).ok()?;
     let lowered = url.trim().to_ascii_lowercase();
     let on_github = lowered.starts_with("https://github.com/") || lowered.starts_with("https://www.github.com/");
     (on_github && crate::content_bundle::source::is_first_party(&owner)).then_some((owner, name))

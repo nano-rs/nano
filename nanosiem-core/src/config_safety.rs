@@ -16,11 +16,11 @@
 
 /// Maximum nesting depth walked before refusing to validate — bounds stack use
 /// on a malicious deeply-nested payload (NAN-946).
-pub(crate) const MAX_CONFIG_DEPTH: usize = 32;
+pub const MAX_CONFIG_DEPTH: usize = 32;
 
 /// True for characters that must never appear in a config string scalar:
 /// newlines, CR, NUL, all other C0 controls, and DEL. Tab is allowed.
-pub(crate) fn is_unsafe_scalar_char(c: char) -> bool {
+pub fn is_unsafe_scalar_char(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\0' | '\x7f') || (c.is_control() && c != '\t')
 }
 
@@ -28,7 +28,7 @@ pub(crate) fn is_unsafe_scalar_char(c: char) -> bool {
 /// comment header, so reject empty and any control character at the API
 /// boundary rather than relying solely on generator-level escaping. Returns the
 /// human-readable error message on violation.
-pub(crate) fn validate_config_name(name: &str) -> Result<(), String> {
+pub fn validate_config_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("name must not be empty".to_string());
     }
@@ -49,7 +49,7 @@ pub(crate) fn validate_config_name(name: &str) -> Result<(), String> {
 ///
 /// `path` is used to produce a helpful error. Returns the human-readable error
 /// message on the first violation; callers wrap it in their own error type.
-pub(crate) fn validate_safe_config_strings(
+pub fn validate_safe_config_strings(
     v: &serde_json::Value,
     path: &str,
     exempt_keys: &[&str],

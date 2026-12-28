@@ -162,7 +162,7 @@ export function StepRules({
         )}
       </div>
 
-      <div className="overflow-x-auto rounded-lg border border-border bg-card">
+      <div className="overflow-x-auto rounded-md border border-border bg-card">
         <table className="w-full min-w-[620px] text-left border-collapse">
           <thead>
             <tr className="border-b border-border bg-muted/25 text-[12px] text-muted-foreground">

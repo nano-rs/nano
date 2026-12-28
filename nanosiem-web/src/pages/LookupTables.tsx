@@ -7,13 +7,14 @@
 
 import { Term } from '@/components/ui/term';
 import { queryReferencesLookupTable } from './lookup-table-helpers';
-import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   ChevronRight,
   Database,
   MoreHorizontal,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -26,7 +27,7 @@ import { useDeleteLookupTable, useLookupTables } from '@/hooks/use-api';
 import { useToast } from '@/hooks/use-toast';
 import { api, type LookupTable } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { formatUTC } from '@/lib/date-utils';
+import { formatUTC, formatUTCCompact } from '@/lib/date-utils';
 
 import { SourceTag, type LookupSource } from '@/components/lookup/shared';
 import {
@@ -36,7 +37,17 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import {
+  InspectorCard,
+  InspectorFactGrid,
+  InspectorField,
+  MasterDetailLayout,
+} from '@/components/ui/inspector-card';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { InputGroup } from '@/components/ui/input-group';
 
 type Scope = 'all' | 'used' | 'unused' | 'mine';
 type SortKey = 'updated' | 'name' | 'rows' | 'used';
@@ -49,6 +60,7 @@ const SCOPES: Array<{ id: Scope; label: string }> = [
 ];
 
 const SORT_KEYS: SortKey[] = ['updated', 'name', 'rows', 'used'];
+const SORT_LABELS: Record<SortKey, string> = { updated: 'Updated', name: 'Name', rows: 'Rows', used: 'Used by' };
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -64,7 +76,9 @@ export function LookupTables() {
   const { toast } = useToast();
   const { user, hasPermission } = useAuth();
   const canCreate = hasPermission('lookup:create');
+  const canEdit = hasPermission('lookup:edit');
   const canDelete = hasPermission('lookup:delete');
+  const canReplace = canCreate && canEdit;
   const canViewDetections = hasPermission('detections:view');
   const { data: tables, loading, refetch } = useLookupTables();
   const { mutate: deleteTable } = useDeleteLookupTable();
@@ -72,9 +86,26 @@ export function LookupTables() {
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<Scope>('all');
   const [sort, setSort] = useState<SortKey>('updated');
+  const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [tableToDelete, setTableToDelete] = useState<LookupTable | null>(null);
   const [usageCounts, setUsageCounts] = useState<Map<string, number> | null>(null);
   const [sourceByTable, setSourceByTable] = useState<Map<string, LookupSource>>(new Map());
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+
+  const registerRowRef = useCallback((id: string, el: HTMLTableRowElement | null) => {
+    if (el) rowRefs.current.set(id, el);
+    else rowRefs.current.delete(id);
+  }, []);
+
+  const handleKeyboardSelect = useCallback((nextId: string) => {
+    const active = document.activeElement;
+    const focusInTableRow =
+      active instanceof HTMLElement && Boolean(active.closest('[data-testid="lookup-table-row"]'));
+    setSelectedTableId(nextId);
+    if (focusInTableRow) {
+      rowRefs.current.get(nextId)?.focus();
+    }
+  }, []);
 
   const all = useMemo<LookupTable[]>(() => tables ?? [], [tables]);
 
@@ -121,13 +152,13 @@ export function LookupTables() {
     Promise.allSettled(
       toProbe.map(async (t) => {
         const job = await api.getLookupIngestion(t.name);
-        return [t.name.toLowerCase(), job ? ('url' as LookupSource) : ('upload' as LookupSource)] as const;
+        return [t.name.toLowerCase(), job ? ('url' as LookupSource) : null] as const;
       }),
     ).then((results) => {
       if (cancelled) return;
       const next = new Map<string, LookupSource>();
       for (const res of results) {
-        if (res.status === 'fulfilled') {
+        if (res.status === 'fulfilled' && res.value[1]) {
           next.set(res.value[0], res.value[1]);
         }
       }
@@ -138,12 +169,15 @@ export function LookupTables() {
     };
   }, [all]);
 
-  const isOwnedByCurrentUser = (t: LookupTable): boolean => {
-    if (!user || !t.created_by) return false;
-    if (user.id && t.created_by.id === user.id) return true;
-    if (user.email && t.created_by.email?.toLowerCase() === user.email.toLowerCase()) return true;
-    return false;
-  };
+  const isOwnedByCurrentUser = useCallback(
+    (t: LookupTable): boolean => {
+      if (!user || !t.created_by) return false;
+      if (user.id && t.created_by.id === user.id) return true;
+      if (user.email && t.created_by.email?.toLowerCase() === user.email.toLowerCase()) return true;
+      return false;
+    },
+    [user],
+  );
 
   const hasUsageData = canViewDetections && usageCounts !== null;
   const visibleScopes = useMemo(
@@ -187,7 +221,20 @@ export function LookupTables() {
       );
     } else list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return list;
-  }, [all, effectiveScope, effectiveSort, query, usageCounts, user]);
+  }, [all, effectiveScope, effectiveSort, query, usageCounts, isOwnedByCurrentUser]);
+
+  const visibleTableIds = useMemo(() => filtered.map((t) => t.id), [filtered]);
+  const selectedTable = useMemo(
+    () => (selectedTableId ? filtered.find((t) => t.id === selectedTableId) ?? null : null),
+    [filtered, selectedTableId],
+  );
+
+  // Clear selection cleanly whenever the selected table is deleted or filtered out.
+  useEffect(() => {
+    if (selectedTableId && !filtered.some((t) => t.id === selectedTableId)) {
+      setSelectedTableId(null);
+    }
+  }, [filtered, selectedTableId]);
 
   const totalRows = useMemo(() => all.reduce((acc, t) => acc + t.row_count, 0), [all]);
 
@@ -217,10 +264,14 @@ export function LookupTables() {
     getContext: () => ({
       pageKey: 'lookup-tables',
       title: 'Lookup Tables',
+      entity: selectedTable
+        ? { kind: 'lookup_table', id: selectedTable.id, name: selectedTable.name }
+        : undefined,
       facts: [
         { label: 'showing', value: `${filtered.length} of ${all.length} tables` },
         { label: 'total rows', value: totalRows.toLocaleString() },
         { label: 'filter', value: `${effectiveScope} · sort:${effectiveSort}${query ? ` · "${query}"` : ''}` },
+        ...(selectedTable ? [{ label: 'selected', value: selectedTable.name }] : []),
       ],
       data: {
         filters: { scope: effectiveScope, sort: effectiveSort, query: query || null },
@@ -228,7 +279,7 @@ export function LookupTables() {
         tables: filtered.slice(0, 15).map((t) => ({
           name: t.name,
           row_count: t.row_count,
-          source: sourceByTable.get(t.name.toLowerCase()) ?? 'upload',
+          source: sourceByTable.get(t.name.toLowerCase()) ?? null,
           rule_usage: usageCounts?.get(t.name.toLowerCase()) ?? null,
           description: t.description ?? null,
         })),
@@ -253,13 +304,16 @@ export function LookupTables() {
       }
     }
     return { all: all.length, used, unused, mine };
-  }, [all, usageCounts, user]);
+  }, [all, usageCounts, isOwnedByCurrentUser]);
 
   const handleDelete = async () => {
     if (!tableToDelete) return;
+    const deletedId = tableToDelete.id;
+    const deletedName = tableToDelete.name;
     try {
-      await deleteTable(tableToDelete.name);
-      toast({ title: 'Lookup table deleted', description: tableToDelete.name });
+      await deleteTable(deletedName);
+      toast({ title: 'Lookup table deleted', description: deletedName });
+      setSelectedTableId((prev) => (prev === deletedId ? null : prev));
       setTableToDelete(null);
       refetch();
     } catch (err) {
@@ -272,24 +326,16 @@ export function LookupTables() {
   };
 
   return (
-    <div
-      className="-m-3 flex h-[calc(100%+1.5rem)] overflow-hidden min-h-0 flex-col bg-background"
-      style={{ containerType: 'inline-size' }}
-    >
+    <div className="flex w-full flex-col px-6 pt-5 pb-6">
       {/* Header — global TopBar (AppBreadcrumbs) renders the breadcrumb */}
       <PageHeader
-        className="shrink-0 px-6 pt-6 pb-3"
         title={<Term id="lookup-table">Lookup tables</Term>}
         description="Manage reference datasets used to enrich events and match assets in nPL queries and rules."
         meta={
           <MetaRow
             items={[
-              <span key="tables">
-                <span className="font-mono tabular-nums text-foreground">{all.length.toLocaleString()}</span>{' '}
-                table{all.length === 1 ? '' : 's'}
-              </span>,
-              <span key="rows">
-                <span className="font-mono tabular-nums text-foreground">{totalRows.toLocaleString()}</span>{' '}
+              <span key="rows" className="tabular-nums">
+                {totalRows.toLocaleString()}{' '}
                 row{totalRows === 1 ? '' : 's'} total
               </span>,
             ]}
@@ -297,117 +343,130 @@ export function LookupTables() {
         }
         actions={
           <>
-            <div className="relative w-[240px]">
-              <Search className="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" strokeWidth={2} />
-              <input
+            <InputGroup icon={Search} size="sm" className="w-[240px]">
+              <Input
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="search tables…"
-                className="h-[30px] w-full pl-7 pr-2 rounded-md border border-border bg-card text-[12px] text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/50 font-mono"
+                placeholder="Search tables…"
+                className="h-8 text-[12px]"
               />
-            </div>
+            </InputGroup>
             {canCreate && (
-              <button
-                type="button"
-                onClick={() => navigate('/rules/lookup-tables/new')}
-                className="h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 flex items-center gap-1.5 text-[12px] font-semibold"
-              >
-                <Plus className="w-[13px] h-[13px]" strokeWidth={2} />
+              <Button size="sm" onClick={() => navigate('/rules/lookup-tables/new')}>
+                <Plus className="w-[13px] h-[13px]" strokeWidth={1.5} />
                 New lookup table
-              </button>
+              </Button>
             )}
           </>
         }
       />
 
       {/* Toolbar — scope filters + sort */}
-      <div className="shrink-0 px-6 pb-3 flex items-center gap-2 flex-wrap">
-        {visibleScopes.map((s) => {
-          const active = effectiveScope === s.id;
-          return (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => setScope(s.id)}
-              className={cn(
-                'h-[26px] px-2.5 rounded-md flex items-center gap-1.5 text-[11.5px] font-mono border transition-colors',
-                active
-                  ? 'bg-primary/10 text-primary border-primary/40'
-                  : 'border-border text-muted-foreground hover:text-foreground hover:border-border/80',
-              )}
-            >
-              {s.label}
-              <span
-                className={cn(
-                  'text-[10px] tabular-nums',
-                  active ? 'text-primary/70' : 'text-muted-foreground/60',
-                )}
-              >
-                {counts[s.id]}
-              </span>
-            </button>
-          );
-        })}
-        <span className="flex-1" />
-        <div className="flex items-center gap-1 text-[10.5px] font-mono text-muted-foreground/70">
-          <span>sort</span>
+      <div className="mt-4 flex items-center gap-x-4 gap-y-2 flex-wrap">
+        <FilterTabs
+          aria-label="Lookup tables shown"
+          value={effectiveScope}
+          onValueChange={setScope}
+          options={visibleScopes.map((s) => ({ value: s.id, label: s.label, count: counts[s.id] }))}
+        />
+        <div className="flex items-center gap-1 text-[12px] text-muted-foreground">
+          <span className="mr-1">Sort by</span>
           {visibleSortKeys.map((s) => (
             <button
               key={s}
               type="button"
+              aria-pressed={effectiveSort === s}
               onClick={() => setSort(s)}
               className={cn(
-                'px-1.5 py-0.5 rounded-sm transition-colors',
-                effectiveSort === s ? 'bg-primary/10 text-primary' : 'hover:text-foreground',
+                'h-7 rounded-md px-2 transition-colors',
+                effectiveSort === s ? 'bg-muted text-foreground' : 'hover:text-foreground',
               )}
             >
-              {s}
+              {SORT_LABELS[s]}
             </button>
           ))}
         </div>
       </div>
 
-      {/* List */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-6">
+      {/* List + inline adjacent InspectorCard */}
+      <div className="mt-3">
         {loading ? (
-          <div className="rounded-lg border border-border bg-card p-12 flex items-center justify-center">
-            <LoadingIcon className="w-5 h-5 text-muted-foreground" strokeWidth={2} />
+          <div className="p-12 flex items-center justify-center">
+            <LoadingIcon variant="stripes" className="w-5 h-5 text-muted-foreground" strokeWidth={1.5} />
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="py-16 text-center text-[12.5px] text-muted-foreground border-t border-border">
+            {all.length === 0 ? 'No lookup tables yet.' : 'No tables match.'}
           </div>
         ) : (
-          <div className="rounded-lg border border-border bg-card overflow-hidden">
-            {/* Column headers */}
-            <div className="h-[28px] px-4 flex items-center gap-3 border-b border-border text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground/70">
-              <span className="w-[13px]" />
-              <span className="flex-1">name</span>
-              <span className="w-[80px] text-right">rows</span>
-              <span className="w-[60px] text-right">size</span>
-              <span className="w-[80px]">source</span>
-              <span className="w-[90px]">owner</span>
-              <span className="w-[72px] text-right">used by</span>
-              <span className="w-[76px] text-right">updated</span>
-              <span className="w-[24px]" />
-            </div>
-
-            {filtered.length === 0 ? (
-              <div className="py-16 text-center text-[11.5px] font-mono text-muted-foreground">
-                {all.length === 0 ? 'No lookup tables yet.' : 'No tables match.'}
-              </div>
-            ) : (
-              filtered.map((t, i) => (
-                <LookupRow
-                  key={t.id}
-                  table={t}
-                  source={sourceByTable.get(t.name.toLowerCase()) ?? 'upload'}
-                  usedByCount={usageCounts ? (usageCounts.get(t.name.toLowerCase()) ?? 0) : null}
+          <MasterDetailLayout
+            itemIds={visibleTableIds}
+            selectedId={selectedTable?.id ?? null}
+            onSelectId={handleKeyboardSelect}
+            onCloseInspector={() => setSelectedTableId(null)}
+            keyboardEnabled={!tableToDelete}
+            inspector={
+              selectedTable ? (
+                <LookupTableInspectorCard
+                  table={selectedTable}
+                  source={sourceByTable.get(selectedTable.name.toLowerCase()) ?? null}
+                  usedByCount={
+                    usageCounts ? (usageCounts.get(selectedTable.name.toLowerCase()) ?? 0) : null
+                  }
+                  canViewDetections={canViewDetections}
+                  canReplace={canReplace}
                   canDelete={canDelete}
-                  isLast={i === filtered.length - 1}
-                  onOpen={() => navigate(`/rules/lookup-tables/${encodeURIComponent(t.name)}`)}
-                  onDelete={() => setTableToDelete(t)}
+                  onClose={() => setSelectedTableId(null)}
+                  onOpen={() =>
+                    navigate(`/rules/lookup-tables/${encodeURIComponent(selectedTable.name)}`)
+                  }
+                  onDelete={() => setTableToDelete(selectedTable)}
                 />
-              ))
-            )}
-          </div>
+              ) : null
+            }
+          >
+            <div className="@container/table min-w-0 overflow-x-auto">
+              <table className="w-full min-w-[460px] table-fixed text-[12px]">
+                <thead>
+                  <tr className="h-8 border-b border-border text-left text-[11.5px] font-medium text-muted-foreground">
+                    <th className="py-1.5 pr-3 font-medium">Name</th>
+                    <th className="w-[80px] py-1.5 pr-3 text-right font-medium">Rows</th>
+                    <th className="w-[68px] py-1.5 pr-3 text-right font-medium @max-[760px]/table:hidden">Size</th>
+                    <th className="w-[80px] py-1.5 pr-3 font-medium @max-[680px]/table:hidden">Source</th>
+                    <th className="w-[96px] py-1.5 pr-3 font-medium @max-[840px]/table:hidden">Owner</th>
+                    <th className="w-[76px] py-1.5 pr-3 text-right font-medium">Used by</th>
+                    <th className="w-[80px] py-1.5 pr-2 text-right font-medium">Updated</th>
+                    <th className="w-[28px] py-1.5 font-medium" aria-label="Actions" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {filtered.map((t) => (
+                    <LookupRow
+                      key={t.id}
+                      table={t}
+                      source={sourceByTable.get(t.name.toLowerCase()) ?? null}
+                      usedByCount={usageCounts ? (usageCounts.get(t.name.toLowerCase()) ?? 0) : null}
+                      isSelected={selectedTable?.id === t.id}
+                      canReplace={canReplace}
+                      canDelete={canDelete}
+                      rowRef={(el) => registerRowRef(t.id, el)}
+                      onSelect={() =>
+                        setSelectedTableId((prev) => (prev === t.id ? null : t.id))
+                      }
+                      onOpen={() =>
+                        navigate(`/rules/lookup-tables/${encodeURIComponent(t.name)}`)
+                      }
+                      onReplace={() =>
+                        navigate(`/rules/lookup-tables/new?update=${encodeURIComponent(t.name)}`)
+                      }
+                      onDelete={() => setTableToDelete(t)}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </MasterDetailLayout>
         )}
       </div>
 
@@ -431,106 +490,321 @@ export function LookupTables() {
 }
 
 // ------------------------------------------------------------------
+// Inline InspectorCard
+// ------------------------------------------------------------------
+
+interface LookupTableInspectorCardProps {
+  table: LookupTable;
+  source: LookupSource | null;
+  usedByCount: number | null;
+  canViewDetections: boolean;
+  canReplace: boolean;
+  canDelete: boolean;
+  onClose: () => void;
+  onOpen: () => void;
+  onDelete: () => void;
+}
+
+function LookupTableInspectorCard({
+  table,
+  source,
+  usedByCount,
+  canViewDetections,
+  canReplace,
+  canDelete,
+  onClose,
+  onOpen,
+  onDelete,
+}: LookupTableInspectorCardProps) {
+  const replaceHref = `/rules/lookup-tables/new?update=${encodeURIComponent(table.name)}`;
+  const ownerLabel = table.created_by?.name || table.created_by?.email || '-';
+  const updatedUtc = formatUTC(table.updated_at);
+  const updatedCompact = formatUTCCompact(table.updated_at);
+  const usedByLabel =
+    usedByCount === null
+      ? '-'
+      : usedByCount === 0
+        ? '0 rules'
+        : `${usedByCount} rule${usedByCount === 1 ? '' : 's'}`;
+
+  return (
+    <InspectorCard
+      title={table.name}
+      titleMono
+      titleTooltip={table.name}
+      icon={<Database className="w-3.5 h-3.5" strokeWidth={1.5} />}
+      badge={
+        table.primary_key ? (
+          <span className="font-mono text-[11px] text-muted-foreground">
+            pk: {table.primary_key}
+          </span>
+        ) : undefined
+      }
+      subtitle={
+        table.description?.trim() ? (
+          <span className="line-clamp-2">{table.description.trim()}</span>
+        ) : undefined
+      }
+      onClose={onClose}
+      closeTestId="lookup-inspector-close"
+      data-testid="lookup-inspector-card"
+      footer={
+        <div className="flex w-full flex-col gap-2">
+          {(canReplace || canDelete) && (
+            <div className="flex items-center gap-1.5">
+              {canReplace && (
+                <Button asChild size="sm" variant="outline" className="h-8 flex-1 text-[12px]">
+                  <Link to={replaceHref} data-testid="lookup-inspector-replace-link">
+                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    Replace data
+                  </Link>
+                </Button>
+              )}
+              {canDelete && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="lookup-inspector-delete-btn"
+                  onClick={onDelete}
+                  className={cn(
+                    'h-8 text-[12px] text-destructive hover:bg-destructive/10 hover:text-destructive',
+                    !canReplace && 'flex-1',
+                  )}
+                  aria-label={`Delete ${table.name}`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  {!canReplace && 'Delete'}
+                </Button>
+              )}
+            </div>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            data-testid="lookup-inspector-open-btn"
+            onClick={onOpen}
+            className="h-8 w-full text-[12px]"
+          >
+            Open table
+          </Button>
+        </div>
+      }
+    >
+      <InspectorFactGrid>
+        <InspectorField
+          label="Rows"
+          mono
+          valueTestId="lookup-inspector-rows"
+          value={table.row_count.toLocaleString()}
+        />
+        <InspectorField
+          label="Size"
+          mono
+          valueTestId="lookup-inspector-size"
+          value={formatBytes(table.size_bytes)}
+        />
+        <InspectorField
+          hidden={!table.columns?.length}
+          label="Columns"
+          mono
+          value={String(table.columns?.length ?? 0)}
+        />
+        <InspectorField
+          label="Source"
+          valueTestId="lookup-inspector-source"
+          value={source ? <SourceTag source={source} /> : 'Local'}
+        />
+        <InspectorField
+          label="Owner"
+          truncate
+          title={table.created_by?.email}
+          valueTestId="lookup-inspector-owner"
+          value={ownerLabel}
+        />
+        <InspectorField
+          hidden={!canViewDetections}
+          label="Used by"
+          tabular
+          valueTestId="lookup-inspector-usage"
+          value={usedByLabel}
+        />
+        <InspectorField
+          label="Updated"
+          mono
+          title={updatedUtc}
+          valueTestId="lookup-inspector-updated"
+          value={updatedCompact}
+        />
+      </InspectorFactGrid>
+    </InspectorCard>
+  );
+}
+
+// ------------------------------------------------------------------
 // Row
 // ------------------------------------------------------------------
 
 interface LookupRowProps {
   table: LookupTable;
-  source: LookupSource;
+  source: LookupSource | null;
   usedByCount: number | null;
+  isSelected: boolean;
+  canReplace: boolean;
   canDelete: boolean;
-  isLast: boolean;
+  rowRef: (el: HTMLTableRowElement | null) => void;
+  onSelect: () => void;
   onOpen: () => void;
+  onReplace: () => void;
   onDelete: () => void;
 }
 
-function LookupRow({ table, source, usedByCount, canDelete, isLast, onOpen, onDelete }: LookupRowProps) {
+function LookupRow({
+  table,
+  source,
+  usedByCount,
+  isSelected,
+  canReplace,
+  canDelete,
+  rowRef,
+  onSelect,
+  onOpen,
+  onReplace,
+  onDelete,
+}: LookupRowProps) {
+  const detailHref = `/rules/lookup-tables/${encodeURIComponent(table.name)}`;
+
   return (
-    <div
+    <tr
+      ref={rowRef}
+      data-testid="lookup-table-row"
+      data-lookup-row-id={table.id}
+      data-table-name={table.name}
+      data-selected={isSelected ? 'true' : 'false'}
+      tabIndex={0}
+      onClick={onSelect}
+      onDoubleClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
       className={cn(
-        'group w-full flex items-center gap-3 px-4 py-[10px] hover:bg-primary/[0.04] transition-colors',
-        !isLast && 'border-b border-border/40',
+        'group cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
+        isSelected ? 'bg-primary/[0.08] hover:bg-primary/[0.10]' : 'hover:bg-card/50',
       )}
     >
-      <Database className="w-[13px] h-[13px] text-muted-foreground shrink-0" strokeWidth={2} />
-      <button
-        type="button"
-        onClick={onOpen}
-        className="flex-1 min-w-0 text-left"
-      >
-        <div className="flex items-center gap-2">
-          <span className="text-[12.5px] font-mono text-foreground truncate group-hover:text-primary transition-colors">
-            {table.name}
-          </span>
-          {table.primary_key && (
-            <span className="font-mono text-[9.5px] text-muted-foreground/70">
-              pk: <span className="text-foreground/80">{table.primary_key}</span>
-            </span>
-          )}
-        </div>
-        {table.description && (
-          <div className="text-[10.5px] text-muted-foreground truncate mt-0.5">
-            {table.description}
+      <td className="py-2 pr-3 align-middle min-w-0">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <Database
+            className="mt-0.5 w-[13px] h-[13px] text-muted-foreground shrink-0"
+            strokeWidth={1.5}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 min-w-0">
+              <Link
+                to={detailHref}
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="truncate text-[12.5px] font-mono text-foreground hover:text-primary transition-colors"
+                title={table.name}
+              >
+                {table.name}
+              </Link>
+              {table.primary_key && (
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                  pk: <span>{table.primary_key}</span>
+                </span>
+              )}
+            </div>
+            {table.description && (
+              <div className="text-[11px] text-muted-foreground truncate mt-0.5">
+                {table.description}
+              </div>
+            )}
           </div>
-        )}
-      </button>
-      <span className="w-[80px] text-[11px] font-mono text-foreground/80 text-right tabular-nums">
+        </div>
+      </td>
+      <td className="py-2 pr-3 align-middle text-right font-mono text-[11px] text-foreground/80 tabular-nums">
         {table.row_count.toLocaleString()}
-      </span>
-      <span className="w-[60px] text-[10.5px] font-mono text-muted-foreground text-right">
+      </td>
+      <td className="py-2 pr-3 align-middle text-right font-mono text-[11px] tabular-nums text-muted-foreground @max-[760px]/table:hidden">
         {formatBytes(table.size_bytes)}
-      </span>
-      <div className="w-[80px]">
-        <SourceTag source={source} />
-      </div>
-      <span
+      </td>
+      <td className="py-2 pr-3 align-middle @max-[680px]/table:hidden">
+        {source ? (
+          <SourceTag source={source} />
+        ) : (
+          <span className="text-[11px] text-muted-foreground">Local</span>
+        )}
+      </td>
+      <td
         className={cn(
-          'w-[90px] text-[10.5px] font-mono truncate',
+          'py-2 pr-3 align-middle text-[11px] truncate @max-[840px]/table:hidden',
           table.created_by ? 'text-foreground/80' : 'text-muted-foreground/60',
         )}
         title={table.created_by?.email}
       >
-        {table.created_by?.name || table.created_by?.email || '—'}
-      </span>
-      <span
+        {table.created_by?.name || table.created_by?.email || '-'}
+      </td>
+      <td
         className={cn(
-          'w-[72px] text-[11px] font-mono text-right tabular-nums',
+          'py-2 pr-3 align-middle text-right text-[11px] tabular-nums',
           usedByCount && usedByCount > 0 ? 'text-foreground/80' : 'text-muted-foreground/60',
         )}
       >
-        {usedByCount === null ? '—' : usedByCount === 0 ? '0' : `${usedByCount} rule${usedByCount === 1 ? '' : 's'}`}
-      </span>
-      <span className="w-[76px] text-[10.5px] font-mono text-muted-foreground text-right truncate">
+        {usedByCount === null ? '-' : usedByCount === 0 ? '0' : `${usedByCount} rule${usedByCount === 1 ? '' : 's'}`}
+      </td>
+      <td
+        className="py-2 pr-2 align-middle text-right text-[11px] tabular-nums text-muted-foreground truncate"
+        title={formatUTC(table.updated_at)}
+      >
         {formatRelativeUpdated(table.updated_at)}
-      </span>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            onClick={(e) => e.stopPropagation()}
-            className="w-[24px] h-[24px] flex items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-foreground/5 opacity-0 group-hover:opacity-100 transition-opacity"
-            aria-label="Row actions"
-          >
-            <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={2} />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={onOpen}>
-            <ChevronRight className="w-3.5 h-3.5 mr-2" strokeWidth={2} />
-            Open
-          </DropdownMenuItem>
-          {canDelete && (
-            <DropdownMenuItem
-              onClick={onDelete}
-              className="text-destructive focus:text-destructive focus:bg-destructive/10"
+      </td>
+      <td
+        className="py-2 align-middle"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="w-[24px] h-[24px] flex items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-foreground/5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 transition-opacity"
+              aria-label="Row actions"
             >
-              <Trash2 className="w-3.5 h-3.5 mr-2" strokeWidth={2} />
-              Delete
+              <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={1.5} />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={onOpen}>
+              <ChevronRight className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} />
+              Open
             </DropdownMenuItem>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
+            {canReplace && (
+              <DropdownMenuItem onClick={onReplace}>
+                <RefreshCw className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} />
+                Replace data
+              </DropdownMenuItem>
+            )}
+            {canDelete && (
+              <DropdownMenuItem
+                onClick={onDelete}
+                className="text-destructive focus:text-destructive focus:bg-destructive/10"
+              >
+                <Trash2 className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} />
+                Delete
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </td>
+    </tr>
   );
 }
 

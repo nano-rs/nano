@@ -1,159 +1,113 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-504 — header strip, toolbar, table, row, and per-row action.
-// Port of design-ref/shadcn/repos-view.jsx (header) and repos-table.jsx.
+// NAN-6165: calibrated header, inline bulk bar, and clean 6-column table for
+// /rules/repositories.
 
-import { Term } from '@/components/ui/term';
 import type { ReactNode } from 'react';
-import {
-  Download,
-  GitCommit,
-  Search as SearchIcon,
-} from 'lucide-react';
-import { cn } from '@/lib/utils';
-import { BetaBadge } from '@/components/ui/beta-badge';
-import { PageHeader } from '@/components/ui/page-header';
+import { Term } from '@/components/ui/term';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 import { PermissionAction } from './PermissionAction';
-import { Chk, FilterPills, SeverityDot, StatusChip } from './chips';
-import type { CategoryCount, RepoRuleView } from './helpers';
+import { Chk, SeverityDot, StatusChip } from './chips';
+import type { RepoRuleView } from './helpers';
 import type { ActionAccess } from './repository-action-policy';
 
 // ------------------------------------------------------------------
-// Header strip — title + push-targets + air-gap import slot
+// Header: calm title, single-line description, right-aligned actions
 // ------------------------------------------------------------------
 
 interface HeaderProps {
-  /**
-   * Air-gap mode (NAN-1226): offline bundle-sync affordance.
-   */
+  /** Link back to /rules (passed from page so ReposHeader stays router-independent). */
+  rulesLinkSlot?: ReactNode;
+  /** Air-gap mode (NAN-1226): offline bundle-sync affordance. */
   airgapSlot?: ReactNode;
-  /**
-   * Detection-as-Code push-target control (NAN-1745).
-   */
+  /** Detection-as-Code push-target control (NAN-1745). */
   pushTargetsSlot?: ReactNode;
+  /** Optional description override for offline / empty states. */
+  description?: ReactNode;
 }
 
-export function ReposHeader({ airgapSlot, pushTargetsSlot }: HeaderProps) {
+export function ReposHeader({
+  rulesLinkSlot,
+  airgapSlot,
+  pushTargetsSlot,
+  description,
+}: HeaderProps) {
   return (
-    <PageHeader
-      className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5"
-      title="Rule repositories"
-      badge={<BetaBadge />}
-      description={
-        <>
-          Sync rules from Git. Your local edits are kept, and rules that differ from the repo show as{' '}
-          <Term id="rule-drift">drift</Term>.
-        </>
-      }
-      actions={
-        pushTargetsSlot || airgapSlot ? (
-          <>
-            {pushTargetsSlot}
-            {airgapSlot}
-          </>
-        ) : undefined
-      }
-    />
+    <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2.5">
+      <div className="min-w-0 flex-1 basis-[280px]">
+        <h1 className="m-0 text-[20px] leading-[26px] font-semibold tracking-tight text-foreground">
+          Rule repositories
+        </h1>
+        <p className="mt-1 mb-0 text-[13px] leading-5 text-muted-foreground">
+          {description ?? (
+            <>
+              Sync detection rules from a <Term id="rule-repository">rule repository</Term>. Local
+              edits stay intact and show as <Term id="rule-drift">drift</Term>.
+            </>
+          )}
+        </p>
+      </div>
+      {(rulesLinkSlot || pushTargetsSlot || airgapSlot) && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {rulesLinkSlot}
+          {pushTargetsSlot}
+          {airgapSlot}
+        </div>
+      )}
+    </header>
   );
 }
 
 // ------------------------------------------------------------------
-// Middle pane toolbar — search, bulk-select summary
+// Inline bulk selection bar (shown only when rows are selected)
 // ------------------------------------------------------------------
 
-interface ToolbarProps {
+interface BulkBarProps {
   selectedCount: number;
-  totalShown: number;
-  query: string;
-  onQueryChange: (q: string) => void;
   onBulkImport: () => void;
   onBulkClear: () => void;
   bulkImportAccess: ActionAccess;
 }
 
-export function ReposToolbar({
+export function ReposBulkBar({
   selectedCount,
-  totalShown,
-  query,
-  onQueryChange,
   onBulkImport,
   onBulkClear,
   bulkImportAccess,
-}: ToolbarProps) {
+}: BulkBarProps) {
   return (
-    <div className="flex items-center gap-2 px-3.5 h-[42px] border-b border-border bg-card/30 shrink-0">
-      {selectedCount > 0 ? (
-        <>
-          <span className="text-[12px] text-foreground font-medium">
-            <span className="font-mono tabular-nums">{selectedCount}</span> selected
-          </span>
-          <span className="text-[11px] text-muted-foreground">of {totalShown}</span>
-          <PermissionAction access={bulkImportAccess}>
-            <button
-              type="button"
-              onClick={onBulkImport}
-              disabled={!bulkImportAccess.allowed}
-              className="h-[26px] px-2.5 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              <Download className="w-[11px] h-[11px]" strokeWidth={2} />
-              Import {selectedCount}
-            </button>
-          </PermissionAction>
-          <button
-            type="button"
-            onClick={onBulkClear}
-            className="h-[26px] px-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[11.5px]"
-          >
-            Clear
-          </button>
-        </>
-      ) : (
-        <>
-          <span className="text-[12px] text-foreground font-medium">Rules</span>
-          <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
-            {totalShown}
-          </span>
-        </>
-      )}
-
-      <span className="flex-1" />
-
-      <div className="relative">
-        <SearchIcon className="w-[12px] h-[12px] text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
-        <input
-          value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
-          placeholder="Search rules, MITRE, author…"
-          className="h-[26px] pl-6 pr-2 rounded-md border border-border bg-card text-[12px] placeholder:text-muted-foreground focus:outline-none focus:border-primary w-[220px]"
-        />
-      </div>
+    <div
+      role="toolbar"
+      aria-label="Bulk repository rule actions"
+      className="mt-3 min-h-9 px-3 py-1 rounded-md bg-secondary border border-border flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[13px]"
+    >
+      <span className="flex-1 font-medium text-foreground tabular-nums">
+        {selectedCount} selected
+      </span>
+      <PermissionAction access={bulkImportAccess}>
+        <button
+          type="button"
+          onClick={onBulkImport}
+          disabled={!bulkImportAccess.allowed}
+          className="min-h-[24px] text-[13px] font-medium text-primary hover:underline underline-offset-2 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+        >
+          Import {selectedCount}
+        </button>
+      </PermissionAction>
+      <button
+        type="button"
+        onClick={onBulkClear}
+        className="min-h-[24px] text-[13px] text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+      >
+        Clear selection
+      </button>
     </div>
   );
 }
 
 // ------------------------------------------------------------------
-// Filter pills row
-// ------------------------------------------------------------------
-
-export function FilterRow({
-  categories,
-  activeId,
-  onActivate,
-}: {
-  categories: CategoryCount[];
-  activeId: CategoryCount['id'];
-  onActivate: (id: CategoryCount['id']) => void;
-}) {
-  return (
-    <div className="px-3.5 py-2 border-b border-border bg-card/30 flex items-center gap-2">
-      <FilterPills categories={categories} activeId={activeId} onActivate={onActivate} />
-    </div>
-  );
-}
-
-// ------------------------------------------------------------------
-// Main rule table
+// Main 6-column rule table
 // ------------------------------------------------------------------
 
 interface TableProps {
@@ -165,25 +119,32 @@ interface TableProps {
   onSelectRule: (id: string) => void;
   onAction: (rule: RepoRuleView) => void;
   getActionAccess: (rule: RepoRuleView) => ActionAccess;
-  /** NAN-974 — current category tab, used for tab-specific empty-state copy. */
+  /** NAN-974: current category tab, used for tab-specific empty-state copy. */
   activeCat?: 'all' | 'new' | 'updated' | 'imported' | 'drift' | 'deleted';
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
 }
 
-/** NAN-974 — tab-specific empty-state copy. */
 function emptyStateCopy(activeCat: TableProps['activeCat']): { title: string; hint: string } {
   switch (activeCat) {
     case 'new':
       return { title: 'No new upstream rules', hint: 'All upstream rules are already imported.' };
     case 'updated':
-      return { title: 'No upstream updates', hint: 'Your imported rules match the upstream HEAD.' };
+      return { title: 'No upstream updates', hint: 'Your imported rules match upstream HEAD.' };
     case 'imported':
-      return { title: 'No rules imported yet', hint: 'Import a rule above to add it here.' };
+      return { title: 'No rules imported yet', hint: 'Import a rule from the catalog to add it here.' };
     case 'drift':
       return { title: 'No local drift', hint: 'All imported rules match their upstream version.' };
     case 'deleted':
-      return { title: 'No deletions tracked', hint: 'No upstream rules have been removed since the last sync.' };
+      return {
+        title: 'No removals tracked',
+        hint: 'No upstream rules have been removed since the last sync.',
+      };
     default:
-      return { title: 'No rules match these filters', hint: 'Try a different category, source, or clear your search.' };
+      return {
+        title: 'No rules match these filters',
+        hint: 'Try another category, source type, or search query.',
+      };
   }
 }
 
@@ -197,6 +158,8 @@ export function ReposTable({
   onAction,
   getActionAccess,
   activeCat,
+  hasActiveFilters,
+  onClearFilters,
 }: TableProps) {
   const eligible = rules.filter((r) => r.status !== 'DELETED');
   const allSel = eligible.length > 0 && eligible.every((r) => selected.has(r.id));
@@ -205,13 +168,13 @@ export function ReposTable({
 
   return (
     <div
-      className="flex-1 min-h-0 overflow-auto"
+      className="w-full overflow-x-auto"
       style={{ containerType: 'inline-size' }}
     >
-      <table className="w-full text-[12px] tabular-nums" style={{ tableLayout: 'fixed' }}>
-        <thead className="sticky top-0 bg-card border-b border-border z-10">
-          <tr className="text-[10px] uppercase tracking-wider text-muted-foreground">
-            <th className="py-2 pl-3 w-[28px]">
+      <table className="w-full border-collapse tabular-nums" style={{ tableLayout: 'fixed' }}>
+        <thead className="border-b border-input-border">
+          <tr className="text-[12px] font-medium text-muted-foreground">
+            <th scope="col" className="py-2.5 pl-1.5 pr-1 w-[34px] text-left align-middle">
               <Chk
                 checked={allSel}
                 indeterminate={someSel}
@@ -219,13 +182,24 @@ export function ReposTable({
                 ariaLabel="Select all rules"
               />
             </th>
-            <th className="py-2 pl-1 text-left font-medium w-[82px]">Status</th>
-            <th className="py-2 pl-1 text-left font-medium">Rule</th>
-            <th className="py-2 pl-1 text-left font-medium w-[140px] @max-[820px]:hidden">Source</th>
-            <th className="py-2 pl-1 text-left font-medium w-[78px] @max-[640px]:hidden">Sev</th>
-            <th className="py-2 pl-1 text-left font-medium w-[110px] @max-[980px]:hidden">MITRE</th>
-            <th className="py-2 pl-1 text-left font-medium w-[100px] @max-[1140px]:hidden">Commit</th>
-            <th className="py-2 pl-1 pr-3 w-[80px]" />
+            <th scope="col" className="py-2.5 pr-4 text-left font-medium align-middle">
+              Rule
+            </th>
+            <th
+              scope="col"
+              className="py-2.5 pr-4 text-left font-medium w-[150px] align-middle @max-[680px]:hidden"
+            >
+              Source
+            </th>
+            <th scope="col" className="py-2.5 pr-4 text-left font-medium w-[86px] align-middle">
+              Severity
+            </th>
+            <th scope="col" className="py-2.5 pr-4 text-left font-medium w-[96px] align-middle">
+              Status
+            </th>
+            <th scope="col" className="py-2.5 pr-1.5 text-right font-medium w-[76px] align-middle">
+              <span className="sr-only">Action</span>
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -243,12 +217,20 @@ export function ReposTable({
           ))}
           {rules.length === 0 && (
             <tr>
-              <td colSpan={8} className="py-8 text-center">
-                <div className="flex flex-col items-center gap-1.5 text-muted-foreground">
-                  <SearchIcon className="w-5 h-5" strokeWidth={1.5} />
-                  <div className="text-[12.5px] font-medium text-foreground">{empty.title}</div>
-                  <div className="text-[11px]">{empty.hint}</div>
-                </div>
+              <td colSpan={6} className="py-10 text-left">
+                <p className="m-0 text-[13.5px] font-medium text-foreground">{empty.title}</p>
+                <p className="mt-1 mb-0 text-[13px] text-muted-foreground">
+                  {empty.hint}{' '}
+                  {hasActiveFilters && onClearFilters && (
+                    <button
+                      type="button"
+                      onClick={onClearFilters}
+                      className="text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </p>
               </td>
             </tr>
           )}
@@ -279,23 +261,26 @@ function RepoRuleRow({
 }: RowProps) {
   const deleted = rule.status === 'DELETED';
   const remapped = rule.source !== rule.destSource;
+  const hasDesc = Boolean(rule.desc && rule.desc !== '-');
+
   return (
     <tr
       onClick={onSelect}
       data-testid="repo-rule-row"
       data-path={rule.raw.file_path}
       data-status={rule.status}
+      data-selected={active ? 'true' : undefined}
       className={cn(
-        'border-b border-border/60 cursor-pointer transition',
+        'border-b border-border cursor-pointer transition-colors',
         active
-          ? 'bg-primary/[0.06]'
+          ? 'bg-card'
           : selected
-            ? 'bg-foreground/[0.03]'
-            : 'hover:bg-foreground/[0.02]',
+            ? 'bg-primary/5'
+            : 'hover:bg-card/50',
         deleted && 'opacity-70',
       )}
     >
-      <td className="py-2 pl-3" onClick={(e) => e.stopPropagation()}>
+      <td className="py-2.5 pl-1.5 pr-1 align-middle" onClick={(e) => e.stopPropagation()}>
         <Chk
           checked={selected}
           onChange={onToggleSelect}
@@ -303,58 +288,41 @@ function RepoRuleRow({
           ariaLabel={`Select ${rule.name}`}
         />
       </td>
-      <td className="py-2 pl-1">
-        <StatusChip status={rule.status} />
+      <td className="py-2.5 pr-4 min-w-0 align-middle">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect();
+          }}
+          className="block w-full text-left bg-transparent border-0 p-0 font-mono text-[12.5px] leading-[18px] text-foreground truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+        >
+          {rule.name}
+        </button>
+        {hasDesc && (
+          <div className="mt-0.5 text-[12px] leading-[17px] text-muted-foreground truncate">
+            {rule.desc}
+          </div>
+        )}
       </td>
-      <td className="py-2 pl-1 pr-3 min-w-0">
-        <div className="flex items-center gap-1.5">
-          <span className="hidden @max-[640px]:inline-block shrink-0">
-            <SeverityDot sev={rule.severity} />
-          </span>
-          <div className="font-mono text-[12px] text-foreground truncate">{rule.name}</div>
-        </div>
-        <div className="text-[10.5px] text-muted-foreground truncate">{rule.desc}</div>
-      </td>
-      <td className="py-2 pl-1 min-w-0 @max-[820px]:hidden">
+      <td className="py-2.5 pr-4 min-w-0 align-middle @max-[680px]:hidden">
         <span
+          title={rule.source}
           className={cn(
-            'font-mono text-[10.5px] rounded px-1.5 py-[2px] border inline-block max-w-full truncate align-middle',
-            remapped
-              ? 'border-warning/40 text-warning bg-warning/5'
-              : 'border-border text-foreground/70 bg-background',
+            'block font-mono text-[12px] leading-[18px] truncate',
+            remapped ? 'text-warning' : 'text-muted-foreground',
           )}
         >
           {rule.source}
         </span>
       </td>
-      <td className="py-2 pl-1 @max-[640px]:hidden">
-        <SeverityDot sev={rule.severity} />
+      <td className="py-2.5 pr-4 align-middle">
+        <SeverityDot sev={rule.severity} className="text-[12.5px]" />
       </td>
-      <td className="py-2 pl-1 @max-[980px]:hidden">
-        <div className="flex flex-wrap gap-1">
-          {rule.mitre.slice(0, 2).map((m) => (
-            <span
-              key={m}
-              className="font-mono text-[9.5px] text-foreground/70 border border-border rounded px-1 py-px"
-            >
-              {m}
-            </span>
-          ))}
-          {rule.mitre.length > 2 && (
-            <span className="font-mono text-[9.5px] text-muted-foreground">
-              +{rule.mitre.length - 2}
-            </span>
-          )}
-        </div>
+      <td className="py-2.5 pr-4 align-middle">
+        <StatusChip status={rule.status} />
       </td>
-      <td className="py-2 pl-1 @max-[1140px]:hidden">
-        <div className="flex items-center gap-1.5">
-          <GitCommit className="w-[11px] h-[11px] text-muted-foreground" strokeWidth={1.5} />
-          <span className="font-mono text-[10.5px] text-foreground/70">{rule.commit}</span>
-        </div>
-        <div className="text-[10px] text-muted-foreground truncate">{rule.updated}</div>
-      </td>
-      <td className="py-2 pl-1 pr-3" onClick={(e) => e.stopPropagation()}>
+      <td className="py-2.5 pr-1.5 text-right align-middle" onClick={(e) => e.stopPropagation()}>
         <RowAction rule={rule} onAction={onAction} access={actionAccess} />
       </td>
     </tr>
@@ -370,19 +338,22 @@ function RowAction({
   onAction: () => void;
   access: ActionAccess;
 }) {
+  const baseBtn =
+    'min-h-[24px] px-1 text-[13px] rounded-sm hover:underline underline-offset-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed disabled:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
   if (rule.status === 'IMPORTED') {
     return (
       <PermissionAction access={access}>
         <Tooltip>
           <TooltipTrigger asChild>
-          <button
-            type="button"
-            onClick={onAction}
-            disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-border bg-card hover:bg-muted text-[10.5px] font-mono text-foreground/70 disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            Open
-          </button>
+            <button
+              type="button"
+              onClick={onAction}
+              disabled={!access.allowed}
+              className={cn(baseBtn, 'text-fg-2 hover:text-foreground')}
+            >
+              Open
+            </button>
           </TooltipTrigger>
           <TooltipContent>Already imported. Open it in the editor.</TooltipContent>
         </Tooltip>
@@ -394,14 +365,14 @@ function RowAction({
       <PermissionAction access={access}>
         <Tooltip>
           <TooltipTrigger asChild>
-          <button
-            type="button"
-            onClick={onAction}
-            disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-destructive/30 text-[10.5px] font-mono text-destructive hover:bg-destructive/5 disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            Review
-          </button>
+            <button
+              type="button"
+              onClick={onAction}
+              disabled={!access.allowed}
+              className={cn(baseBtn, 'text-destructive')}
+            >
+              Review
+            </button>
           </TooltipTrigger>
           <TooltipContent>Open the linked rule to review the upstream removal</TooltipContent>
         </Tooltip>
@@ -413,14 +384,14 @@ function RowAction({
       <PermissionAction access={access}>
         <Tooltip>
           <TooltipTrigger asChild>
-          <button
-            type="button"
-            onClick={onAction}
-            disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-destructive/30 bg-destructive/5 text-[10.5px] font-mono text-destructive hover:bg-destructive/10 disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            Resolve
-          </button>
+            <button
+              type="button"
+              onClick={onAction}
+              disabled={!access.allowed}
+              className={cn(baseBtn, 'font-medium text-destructive')}
+            >
+              Resolve
+            </button>
           </TooltipTrigger>
           <TooltipContent>Resolve drift: merge or discard your local changes</TooltipContent>
         </Tooltip>
@@ -432,16 +403,16 @@ function RowAction({
       <PermissionAction access={access}>
         <Tooltip>
           <TooltipTrigger asChild>
-          <button
-            type="button"
-            onClick={onAction}
-            disabled={!access.allowed}
-            className="h-[22px] px-2 rounded-md border border-warning/30 bg-warning/10 text-[10.5px] font-mono text-warning hover:bg-warning/15 disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            Update
-          </button>
+            <button
+              type="button"
+              onClick={onAction}
+              disabled={!access.allowed}
+              className={cn(baseBtn, 'font-medium text-warning')}
+            >
+              Update
+            </button>
           </TooltipTrigger>
-          <TooltipContent>Update to latest version</TooltipContent>
+          <TooltipContent>Update to latest upstream version</TooltipContent>
         </Tooltip>
       </PermissionAction>
     );
@@ -450,14 +421,14 @@ function RowAction({
     <PermissionAction access={access}>
       <Tooltip>
         <TooltipTrigger asChild>
-        <button
-          type="button"
-          onClick={onAction}
-          disabled={!access.allowed}
-          className="h-[22px] px-2 rounded-md bg-primary text-primary-foreground text-[10.5px] font-mono font-semibold hover:bg-primary/90 disabled:opacity-60 disabled:cursor-not-allowed"
-        >
-          Import
-        </button>
+          <button
+            type="button"
+            onClick={onAction}
+            disabled={!access.allowed}
+            className={cn(baseBtn, 'font-medium text-primary')}
+          >
+            Import
+          </button>
         </TooltipTrigger>
         <TooltipContent>Import into your rule library</TooltipContent>
       </Tooltip>

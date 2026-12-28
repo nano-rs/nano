@@ -17,7 +17,7 @@
 //!
 //! NAN-5903: a create with `set_up_log_sources: true` sets up the missing
 //! lane sources first, from the catalog parser that matches the connector
-//! (`nanosiem_core::log_sources::feed_lane_setup`), with the permissions the
+//! (`nanosiem_parsers::log_sources::feed_lane_setup`), with the permissions the
 //! same setup takes by hand. `POST /api/connector-feeds/plan` says what a
 //! create would set up, for the confirm step.
 //!
@@ -42,8 +42,8 @@ use nanosiem_core::audit::{
     CONNECTOR_FEED_DELETED, CONNECTOR_FEED_PAUSED, CONNECTOR_FEED_RESUMED, CREDENTIAL_CREATED,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::log_sources::feed_lane_setup::{FeedLaneSetup, LaneSetupError, LaneSourceStep, SetupLease};
-use nanosiem_core::parsers::{
+use nanosiem_parsers::log_sources::feed_lane_setup::{FeedLaneSetup, LaneSetupError, LaneSourceStep, SetupLease};
+use nanosiem_parsers::parsers::{
     normalize_credential_payload, validate_credential_payload, CreateCloudCredential,
     CredentialRepository, CredentialRepositoryError,
 };
@@ -509,7 +509,7 @@ async fn unserved_lanes(state: &AppState, lanes: &BTreeSet<String>) -> Result<Ve
     let sources = state.log_source_service.list(None).await?;
     Ok(lanes
         .iter()
-        .filter(|lane| !sources.iter().any(|s| nanosiem_core::log_sources::feed_lane_setup::serves(s, lane)))
+        .filter(|lane| !sources.iter().any(|s| nanosiem_parsers::log_sources::feed_lane_setup::serves(s, lane)))
         .cloned()
         .collect())
 }
@@ -767,7 +767,7 @@ pub async fn plan_connector_feed(
     if lanes.is_empty() || is_nano_ocsf(&state) {
         return Ok(Json(empty));
     }
-    let parsers = nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone());
+    let parsers = nanosiem_parsers::parser_repository::ParserRepositoryService::new(state.pool.clone());
     let setup = FeedLaneSetup::new(&state.pool, &parsers)
         .plan(super::connector_feed_setup::feed_connector(spec), &lanes)
         .await
@@ -885,7 +885,7 @@ pub async fn create_connector_feed(
             ensure_lanes_served(&state, &auth, &client, spec, &lanes, &name, request.set_up_log_sources).await?;
         if steps.is_empty() && !lanes.is_empty() {
             // Nothing was set up: report the sources the lanes already use.
-            let parsers = nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone());
+            let parsers = nanosiem_parsers::parser_repository::ParserRepositoryService::new(state.pool.clone());
             match FeedLaneSetup::new(&state.pool, &parsers)
                 .plan(super::connector_feed_setup::feed_connector(spec), &lanes)
                 .await
@@ -1228,7 +1228,7 @@ pub async fn adopt_connector_feed_spec(
         PlanConnectorFeed,
         ConnectorFeedSetupPlan,
         LaneSourceStep,
-        nanosiem_core::log_sources::feed_lane_setup::LaneSourceAction,
+        nanosiem_parsers::log_sources::feed_lane_setup::LaneSourceAction,
         SetConnectorFeedEnabled,
         AdoptConnectorFeedSpec,
         ResetConnectorFeedStream,

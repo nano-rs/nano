@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-526 — left-rail repo list. Port of design-ref/shadcn/log-repos-sidebar.jsx.
-// NAN-532 — custom-repo connect affordances hidden; only the bundled
+// NAN-526: repository strip above the parser table (same pattern as
+// repositories/RepoSidebar on /rules/repositories). Status counts live in the
+// category tabs below it, so they are not repeated here.
+// NAN-532: custom-repo connect affordances hidden; only the bundled
 // nano-sh/parsers library is supported in the current ship.
 
-import { Clock, RefreshCw, AlertTriangle, Trash2 } from 'lucide-react';
+import { Clock, GitBranch, RefreshCw, Trash2 } from 'lucide-react';
 import { SiGithub } from '@icons-pack/react-simple-icons';
 import { cn } from '@/lib/utils';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { StatusText } from '@/components/ui/status-text';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { ParserRepoView } from './helpers';
 
@@ -23,6 +27,16 @@ interface SidebarProps {
   airGap?: boolean;
 }
 
+const LAST_SYNC_TONE = {
+  ok: 'success',
+  warn: 'warning',
+  pending: 'warning',
+  failed: 'danger',
+} as const;
+
+const GHOST_BTN =
+  'inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
 export function ParserRepoSidebar({
   repos,
   activeRepoId,
@@ -35,242 +49,94 @@ export function ParserRepoSidebar({
   canDelete = true,
   airGap = false,
 }: SidebarProps) {
-  return (
-    <div className="flex flex-col h-full min-h-0 border-r border-border bg-card/30">
-      {/* Header */}
-      <div className="flex items-center justify-between px-3.5 h-[46px] border-b border-border shrink-0">
-        <div className="flex items-baseline gap-1.5">
-          <div className="text-[13px] font-semibold text-foreground">Libraries</div>
-          <div className="text-[10.5px] font-mono text-muted-foreground tabular-nums">
-            {repos.length}
-          </div>
-        </div>
-      </div>
-
-      {/* Repo list */}
-      <div className="flex-1 overflow-auto p-2 flex flex-col gap-1.5">
-        {repos.map((r) => (
-          <RepoCard
-            key={r.id}
-            repo={r}
-            active={activeRepoId === r.id}
-            syncing={syncingId === r.id}
-            canSync={canSync}
-            canDelete={canDelete}
-            onActivate={() => onActivate(r.id)}
-            onSyncNow={() => onSyncNow(r.id)}
-            onOpenHistory={() => onOpenHistory(r.id)}
-            onDelete={() => onDelete(r.id)}
-          />
-        ))}
-      </div>
-
-      {/* Footer */}
-      <div className="border-t border-border px-3 py-2 shrink-0 flex items-center gap-2 text-[10.5px] text-muted-foreground font-mono">
-        <span className={cn('w-1.5 h-1.5 rounded-full', airGap ? 'bg-amber-500' : 'bg-success')} />
-        <span>{airGap ? 'air-gapped · offline' : 'registry online'}</span>
-      </div>
-    </div>
-  );
-}
-
-interface RepoCardProps {
-  repo: ParserRepoView;
-  active: boolean;
-  syncing: boolean;
-  canSync: boolean;
-  canDelete: boolean;
-  onActivate: () => void;
-  onSyncNow: () => void;
-  onOpenHistory: () => void;
-  onDelete: () => void;
-}
-
-function RepoCard({
-  repo,
-  active,
-  syncing,
-  canSync,
-  canDelete,
-  onActivate,
-  onSyncNow,
-  onOpenHistory,
-  onDelete,
-}: RepoCardProps) {
-  const pendingBadge = repo.counts.needsUpdate > 0;
+  const repo = repos.find((r) => r.id === activeRepoId) ?? repos[0];
+  if (!repo) return null;
+  const syncing = syncingId === repo.id;
 
   return (
-    <div
-      onClick={onActivate}
-      className={cn(
-        'relative group rounded-lg border px-3 pt-2.5 pb-2 cursor-pointer transition',
-        active
-          ? 'border-primary/40 bg-primary/5'
-          : 'border-border bg-card hover:border-border/80 hover:bg-muted/40',
+    <section aria-label="Active repository" className="mt-5">
+      {repos.length > 1 && (
+        <FilterTabs
+          aria-label="Repositories"
+          className="mb-3"
+          value={repo.id}
+          onValueChange={onActivate}
+          options={repos.map((r) => ({
+            value: r.id,
+            label: <span className="font-mono">{r.slug}</span>,
+            count: r.total,
+          }))}
+        />
       )}
-    >
-      {/* Top row: icon + slug */}
-      <div className="flex items-start gap-2">
-        <div className="w-[26px] h-[26px] rounded-md border border-border bg-background flex items-center justify-center shrink-0 mt-[1px]">
-          <SiGithub className="w-[13px] h-[13px] text-foreground/70" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5">
-            <div className="text-[11px] text-muted-foreground truncate">{repo.org}</div>
-          </div>
-          <div className="text-[12.5px] font-medium text-foreground leading-tight flex items-center gap-1.5 min-w-0">
-            <span className="truncate font-mono">{repo.name}</span>
-            {repo.builtin && (
-              <span className="shrink-0 text-[9px] font-mono uppercase tracking-wider text-primary border border-primary/40 bg-primary/5 rounded px-1 py-px">
-                nano
-              </span>
-            )}
-            {repo.visibility === 'private' && (
-              <span className="shrink-0 text-[9px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1 py-px">
-                priv
-              </span>
-            )}
-          </div>
-        </div>
-        {/* Per-card delete (hover / focus) */}
-        {canDelete && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDelete();
-                }}
-                className="w-[20px] h-[20px] rounded-md flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
-                aria-label="Remove repository"
-              >
-                <Trash2 className="w-[11px] h-[11px]" strokeWidth={1.5} />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>Remove repository</TooltipContent>
-          </Tooltip>
-        )}
-      </div>
 
-      {/* Stats grid */}
-      <div className="grid grid-cols-2 gap-x-3 gap-y-2 mt-2.5">
-        <Stat v={repo.total} label="Total" />
-        <Stat v={repo.counts.imported} label="Imported" tone="good" />
-        <Stat
-          v={repo.counts.needsUpdate}
-          label="Updates"
-          tone={repo.counts.needsUpdate > 0 ? 'warn' : 'muted'}
-        />
-        <Stat
-          v={repo.counts.drift}
-          label="Drift"
-          tone={repo.counts.drift > 0 ? 'danger' : 'muted'}
-        />
-      </div>
-
-      {/* Sync row */}
-      <div className="mt-2.5 pt-2 border-t border-border flex items-center gap-2">
-        <div className="flex-1 min-w-0 text-[10px] text-muted-foreground font-mono leading-tight">
-          <div className="flex items-center gap-1">
-            <span
-              className={cn(
-                'w-1 h-1 rounded-full',
-                repo.lastSync.result === 'failed' ? 'bg-destructive' : 'bg-success',
-              )}
-            />
-            synced {repo.lastSync.relative}
-          </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-border pb-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-muted-foreground">
+          <span className="inline-flex min-w-0 items-center gap-2">
+            <SiGithub className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="truncate font-mono text-[12.5px] font-medium text-foreground">
+              {repo.org && <span className="font-normal text-muted-foreground">{repo.org} / </span>}
+              {repo.name}
+            </span>
+          </span>
+          {repo.builtin && <span>Built in</span>}
+          <span className="inline-flex items-center gap-1.5 font-mono">
+            <GitBranch className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+            {repo.branch}
+          </span>
+          <StatusText tone={repo.lastSync.ts ? LAST_SYNC_TONE[repo.lastSync.result] : 'neutral'}>
+            {repo.lastSync.result === 'failed'
+              ? `Sync failed ${repo.lastSync.relative}`
+              : repo.lastSync.ts
+                ? `Synced ${repo.lastSync.relative}`
+                : 'Not synced yet'}
+          </StatusText>
           {repo.autoSync !== 'off' ? (
-            <div className="truncate">
-              next in {repo.nextSync.in} · {repo.nextSync.cadence}
-            </div>
+            <span>
+              Next in {repo.nextSync.in} ({repo.nextSync.cadence})
+            </span>
           ) : (
-            <div className="truncate">manual sync</div>
+            <span>Manual sync</span>
           )}
+          <span>{airGap ? 'Air-gapped, offline' : 'Registry online'}</span>
         </div>
-        <Tooltip>
-          <TooltipTrigger asChild>
+
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1">
+          <button type="button" onClick={() => onOpenHistory(repo.id)} aria-label="Last sync details" className={GHOST_BTN}>
+            <Clock className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+            Last sync
+          </button>
+          {canDelete && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => onDelete(repo.id)}
+                  className={cn(GHOST_BTN, 'w-8 justify-center px-0 hover:text-destructive')}
+                  aria-label="Remove repository"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>Remove repository</TooltipContent>
+            </Tooltip>
+          )}
+          {canSync && (
             <button
               type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenHistory();
-              }}
-              className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-              aria-label="Sync history"
+              onClick={() => onSyncNow(repo.id)}
+              disabled={syncing}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-[12px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <Clock className="w-[12px] h-[12px]" strokeWidth={1.5} />
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', syncing && 'animate-spin')}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+              {syncing ? 'Syncing' : 'Sync'}
             </button>
-          </TooltipTrigger>
-          <TooltipContent>Sync history</TooltipContent>
-        </Tooltip>
-        {canSync && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSyncNow();
-                }}
-                disabled={syncing}
-                className={cn(
-                  'h-[22px] px-2 rounded-md flex items-center gap-1 text-[10px] font-medium border transition',
-                  syncing
-                    ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                    : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
-                )}
-              >
-                <RefreshCw
-                  className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
-                  strokeWidth={1.5}
-                />
-                {syncing ? 'Syncing' : 'Sync'}
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>{syncing ? 'Syncing…' : 'Sync now'}</TooltipContent>
-          </Tooltip>
-        )}
-      </div>
-
-      {/* Needs-update banner */}
-      {pendingBadge && !syncing && (
-        <div className="mt-2 rounded-md px-2 py-1 flex items-center gap-1.5 text-[10.5px] text-warning bg-warning/10">
-          <AlertTriangle className="w-[11px] h-[11px]" strokeWidth={2} />
-          {repo.counts.needsUpdate} {repo.counts.needsUpdate === 1 ? 'parser has' : 'parsers have'} updates
+          )}
         </div>
-      )}
-    </div>
-  );
-}
-
-function Stat({
-  v,
-  label,
-  tone = 'muted',
-}: {
-  v: number;
-  label: string;
-  tone?: 'good' | 'warn' | 'danger' | 'muted';
-}) {
-  const color = {
-    good: 'var(--color-success)',
-    warn: 'var(--color-warning)',
-    danger: 'var(--color-destructive)',
-    muted: 'var(--color-foreground)',
-  }[tone];
-  return (
-    <div className="flex flex-col items-start">
-      <div
-        className="text-[12.5px] font-mono font-semibold tabular-nums leading-none"
-        style={{ color }}
-      >
-        {v}
       </div>
-      <div className="text-[9.5px] text-muted-foreground mt-[3px]">
-        {label}
-      </div>
-    </div>
+    </section>
   );
 }

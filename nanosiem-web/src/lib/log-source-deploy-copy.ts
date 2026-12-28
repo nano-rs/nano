@@ -84,7 +84,7 @@ export function deployActionPresentation(opts: {
   return {
     label: 'Redeploy',
     variant: 'outline',
-    statusHint: 'Live · All changes saved',
+    statusHint: 'Live, all changes saved',
     tooltip:
       'Already live and saved. You do not need to redeploy; use this only to re-push the active parser to the ingest pipeline.',
   };

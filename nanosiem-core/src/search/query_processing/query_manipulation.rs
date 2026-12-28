@@ -724,9 +724,7 @@ pub fn command_has_subsearch(command: &Command) -> bool {
 /// user-written `SOURCE_TYPE!="audit"` pass as the gate and skip injection.
 /// Requiring the injector's exact form is fail-safe: anything else is simply
 /// gated again.
-pub(crate) fn is_gate_field(field: &str) -> bool {
-    field == "source_type"
-}
+pub(crate) use nanosiem_query::scope::is_gate_field;
 
 /// True iff `expr` is exactly the conjunct [`mandatory_exclusion`] emits for
 /// `deny_set`: the legacy `source_type != "audit"` FieldFilter when the deny set

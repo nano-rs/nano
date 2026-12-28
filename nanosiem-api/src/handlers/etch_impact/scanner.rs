@@ -1243,11 +1243,11 @@ pub(crate) fn parse_hunt_pivots_or_flag_malformed(
     edited_at: Option<DateTime<Utc>>,
     source_type: &str,
     sets: &DiffClassificationSets,
-) -> Result<Vec<nanosiem_core::hunts::playbook::HuntPivot>, Option<DraftImpactItem>> {
+) -> Result<Vec<nanosiem_hunts::playbook::HuntPivot>, Option<DraftImpactItem>> {
     if pivots_json.is_null() || pivots_json.as_array().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
-    match serde_json::from_value::<Vec<nanosiem_core::hunts::playbook::HuntPivot>>(
+    match serde_json::from_value::<Vec<nanosiem_hunts::playbook::HuntPivot>>(
         pivots_json.clone(),
     ) {
         Ok(pivots) => Ok(pivots),
@@ -1272,7 +1272,7 @@ async fn scan_hunts(
     sets: &DiffClassificationSets,
     out: &mut Vec<DraftImpactItem>,
 ) -> Result<(), ApiError> {
-    use nanosiem_core::hunts::playbook::PivotDataset;
+    use nanosiem_hunts::playbook::PivotDataset;
 
     let rows = match sqlx::query(
         r#"

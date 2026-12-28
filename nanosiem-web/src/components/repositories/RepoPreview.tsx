@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-504 / NAN-505 — right-side preview pane.
-//
-// Hosts the full per-rule import flow (preview → severity/mode/source-mapping →
-// import) and the side-by-side upstream diff viewer for IMPORTED/UPDATED rules.
-// Logic lifted from the deleted ImportRuleModal / UpstreamDiffModal; chrome is
-// the redesign tab+drawer pattern, not Sheet/Dialog.
+// NAN-6165: calm same-page sticky right-side inspector box for /rules/repositories.
+// Hosts the per-rule import flow (preview, severity/mode/source-mapping, import),
+// raw YAML preview, and upstream diff viewer for IMPORTED/UPDATED/DRIFT rules.
 
 import { Term } from '@/components/ui/term';
 import { Fragment, useEffect, useMemo, useState } from 'react';
@@ -15,25 +12,24 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpRight,
-  Box,
   Check,
   Database,
   Download,
   ExternalLink,
   GitCommit,
   Info,
+  Lightbulb,
   Minus,
   Plus,
   Settings2,
   X,
-  Lightbulb,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { InfoTip } from '@/components/ui/info-tip';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { api } from '@/lib/api';
-import type { ImportRequest } from '@/lib/api/rule-repositories';
+import type { ImportPreview, ImportRequest } from '@/lib/api/rule-repositories';
 import { useToast } from '@/hooks/use-toast';
 import { SeverityDot, StatusChip } from './chips';
 import { SourceTypeCombobox } from './SourceTypeCombobox';
@@ -60,7 +56,7 @@ interface PreviewProps {
   onClose: () => void;
   /** Called when the user confirms import for an AVAILABLE rule. */
   onImport: (req: ImportRequest) => void;
-  /** Called for non-import row actions (open imported, remove deleted, …). */
+  /** Called for non-import row actions (open imported, review removal, resolve drift). */
   onAction: (rule: RepoRuleView) => void;
   importing?: boolean;
   previewAccess: ActionAccess;
@@ -80,7 +76,7 @@ const MODE_LABELS: Record<ImportMode, string> = {
 const MODE_HINTS: Record<ImportMode, string> = {
   staging: 'Imported but not executed. Edit and promote when ready.',
   live: 'Bake-in: matches counted, no alerts fired.',
-  alerting: 'Imported live — generates alerts immediately.',
+  alerting: 'Imported live. Generates alerts immediately.',
 };
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'informational'] as const;
 type Severity = (typeof SEVERITIES)[number];
@@ -113,11 +109,10 @@ export function RepoPreview({
   const [mergedSourceType, setMergedSourceType] = useState('');
   const [mappings, setMappings] = useState<Record<string, string>>({});
 
-  const isAvailable = rule?.status === 'AVAILABLE';
+  const isAvailable = rule?.status === 'AVAILABLE' || rule?.status === 'NEW';
   const hasDiff = rule?.status === 'UPDATED' || rule?.status === 'DRIFT';
 
-  // Fetch preview only for AVAILABLE rules. The query call is lifted from the
-  // deleted ImportRuleModal — drives Overview meta + Source mapping defaults.
+  // Fetch preview only for importable rules. Drives Overview meta + Source mapping defaults.
   const { data: preview, isLoading: previewLoading } = useQuery({
     queryKey: ['rule-import-preview', repositoryId, rule?.raw.file_path],
     queryFn: () =>
@@ -129,6 +124,27 @@ export function RepoPreview({
       !!repositoryId && !!rule && isAvailable,
     ),
     staleTime: 30 * 1000,
+  });
+
+  const needsRuleBody =
+    tab === 'yaml' &&
+    Boolean(repositoryId && rule) &&
+    !rule?.raw.raw_content &&
+    !rule?.raw.converted_npl;
+  const {
+    data: fullRule,
+    isLoading: fullRuleLoading,
+    isError: fullRuleError,
+    error: fullRuleErr,
+  } = useQuery({
+    queryKey: ['rule-repository-rule-body', repositoryId, rule?.raw.file_path, rule?.raw.file_sha],
+    queryFn: () =>
+      repositoryId && rule
+        ? api.ruleRepositories.getRule(repositoryId, rule.raw.file_path)
+        : Promise.resolve(null),
+    enabled: needsRuleBody,
+    staleTime: 60 * 1000,
+    retry: 0,
   });
 
   const requiredTypes = preview?.required_source_types ?? [];
@@ -165,21 +181,13 @@ export function RepoPreview({
     }
   }, [preview, hasMultipleSourceTypes, missingTypes]);
 
-  if (!rule) {
-    return (
-      <div className="h-full flex flex-col border-l border-border bg-card/30">
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-          <div className="w-10 h-10 rounded-full border border-dashed border-border flex items-center justify-center mb-3 text-muted-foreground">
-            <Box className="w-[17px] h-[17px]" strokeWidth={1.5} />
-          </div>
-          <div className="text-[13px] font-medium text-foreground mb-1">Select a rule</div>
-          <div className="text-[11.5px] text-muted-foreground max-w-[240px] leading-relaxed">
-            Pick a rule to preview, or bulk-select to import.
-          </div>
-        </div>
-      </div>
-    );
-  }
+  if (!rule) return null;
+
+  const effectiveTab =
+    (tab === 'diff' && (!hasDiff || !diffAccess.allowed)) ||
+    (tab === 'source' && (!isAvailable || !inventoryAccess.allowed))
+      ? 'overview'
+      : tab;
 
   const allMapped = mergeMode
     ? !!mergedSourceType
@@ -219,42 +227,48 @@ export function RepoPreview({
   };
 
   return (
-    <div className="h-full flex flex-col border-l border-border bg-card/30 min-w-0 min-h-0">
+    <aside
+      aria-label={`Rule preview for ${rule.name}`}
+      data-testid="repo-preview-panel"
+      className="w-full lg:w-[400px] xl:w-[430px] shrink-0 rounded-lg border border-border bg-card/70 lg:sticky lg:top-6 lg:max-h-[calc(100vh-7rem)] flex flex-col overflow-hidden min-w-0"
+    >
       {/* Header */}
-      <div className="px-4 pt-3 pb-0 shrink-0">
+      <div className="px-4 pt-4 pb-0 shrink-0">
         <div className="flex items-start gap-2.5">
           <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
+            <div className="flex items-center gap-3 mb-1.5">
               <StatusChip status={rule.status} />
-              <SeverityDot sev={rule.severity} />
+              <SeverityDot sev={rule.severity} className="text-[12px]" />
             </div>
-            <div className="font-mono text-[14px] text-foreground leading-tight break-words">
+            <h2 className="m-0 font-mono text-[13px] font-medium leading-[19px] text-foreground [overflow-wrap:anywhere]">
               {rule.name}
-            </div>
-            <div className="text-[10.5px] text-muted-foreground font-mono mt-1 truncate">
+            </h2>
+            <div
+              className="mt-1 font-mono text-[11.5px] text-muted-foreground truncate"
+              title={rule.path}
+            >
               {rule.path}
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="h-[24px] w-[24px] shrink-0 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label="Close preview"
           >
-            <X className="w-[13px] h-[13px]" strokeWidth={1.5} />
+            <X className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
           </button>
         </div>
 
-        <div className="mt-3 flex items-center gap-3 text-[10.5px] font-mono text-muted-foreground flex-wrap">
-          <span className="flex items-center gap-1">
-            <GitCommit className="w-[11px] h-[11px]" strokeWidth={1.5} />
-            <span className="text-foreground/70">{rule.commit}</span>
+        <div className="mt-2.5 flex items-center gap-x-3 gap-y-1 text-[11.5px] font-mono text-muted-foreground flex-wrap">
+          <span className="inline-flex items-center gap-1">
+            <GitCommit className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
+            <span className="text-fg-2">{rule.commit}</span>
           </span>
-          <span>·</span>
           <span>{rule.updated}</span>
         </div>
 
-        <div className="flex items-center gap-0.5 mt-3 -mb-px">
+        <div className="flex items-center gap-1 mt-3 -mb-px">
           {[
             { id: 'overview', label: 'Overview' },
             { id: 'yaml', label: 'YAML' },
@@ -281,29 +295,26 @@ export function RepoPreview({
               title={'title' in t ? t.title : undefined}
               onClick={() => setTab(t.id as typeof tab)}
               className={cn(
-                'px-2.5 h-[28px] text-[11.5px] border-b-[1.5px] transition font-medium',
-                tab === t.id
+                'h-9 px-2.5 text-[12.5px] font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-t-sm',
+                effectiveTab === t.id
                   ? 'border-primary text-foreground'
                   : t.disabled
-                    ? 'border-transparent text-muted-foreground/60 cursor-not-allowed'
+                    ? 'border-transparent text-muted-foreground/50 cursor-not-allowed'
                     : 'border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              {t.label}
+              <span>{t.label}</span>
               {t.id === 'diff' && rule.status === 'DRIFT' && (
-                <span className="ml-1 font-mono text-[9.5px] text-destructive">DRIFT</span>
+                <span className="text-[11px] font-medium text-destructive">Drift</span>
               )}
             </button>
           ))}
         </div>
       </div>
 
-      {/* NAN-2361: `min-h-0` is what makes this scroll. A flex child defaults to
-          `min-height: auto`, so `flex-1 overflow-auto` grows to its content
-          instead of scrolling — the panel just clipped and long rules (query +
-          MITRE + triage hints) were unreachable. */}
-      <div className="flex-1 min-h-0 overflow-auto border-t border-border min-w-0">
-        {tab === 'overview' && (
+      {/* Scrollable body (min-h-0 keeps flex child scrollable inside sticky max-h) */}
+      <div className="flex-1 min-h-0 overflow-y-auto border-t border-border min-w-0">
+        {effectiveTab === 'overview' && (
           <OverviewTab
             rule={rule}
             preview={preview}
@@ -318,10 +329,27 @@ export function RepoPreview({
             inventoryAccess={inventoryAccess}
           />
         )}
-        {tab === 'yaml' && (
-          <YamlTab yaml={rule.raw.raw_content || rule.raw.converted_npl || ''} />
+        {effectiveTab === 'yaml' && (
+          fullRuleLoading && needsRuleBody ? (
+            <div className="p-4 text-[12px] font-mono text-muted-foreground">Loading rule YAML…</div>
+          ) : fullRuleError && needsRuleBody ? (
+            <div className="p-4 text-[12px] text-destructive" role="alert" data-testid="repo-yaml-load-error">
+              Could not load rule YAML:{' '}
+              {fullRuleErr instanceof Error ? fullRuleErr.message : 'Request failed'}
+            </div>
+          ) : (
+            <YamlTab
+              yaml={
+                rule.raw.raw_content ||
+                rule.raw.converted_npl ||
+                fullRule?.raw_content ||
+                fullRule?.converted_npl ||
+                ''
+              }
+            />
+          )
         )}
-        {tab === 'diff' && hasDiff && diffAccess.allowed && (
+        {effectiveTab === 'diff' && hasDiff && diffAccess.allowed && (
           <DiffTab
             rule={rule}
             onAdopt={() => onAction(rule)}
@@ -329,7 +357,7 @@ export function RepoPreview({
             dismissAccess={dismissAccess}
           />
         )}
-        {tab === 'source' && isAvailable && (
+        {effectiveTab === 'source' && isAvailable && (
           <SourceMappingTab
             rule={rule}
             preview={preview}
@@ -346,29 +374,37 @@ export function RepoPreview({
         )}
       </div>
 
-      <div className="shrink-0 border-t border-border px-4 py-3 flex items-center gap-2 bg-card">
+      {/* Footer */}
+      <div className="shrink-0 border-t border-border px-4 py-3 flex items-center gap-2 bg-card/90">
         {isAvailable && preview?.already_imported && (
-          <div className="flex-1 flex items-center gap-1.5 text-[10.5px] text-warning">
-            <AlertTriangle className="w-[11px] h-[11px]" strokeWidth={2} />
-            Already imported. Importing again makes a separate copy.
+          <div className="flex-1 flex items-center gap-1.5 text-[12px] text-warning leading-snug">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>Already imported. Importing again creates a separate copy.</span>
           </div>
         )}
         {isAvailable && !preview?.already_imported && (mergeMode ? mergedSourceType : !allMapped) && (
-          <div className="flex-1 flex items-center gap-1.5 text-[10.5px] text-warning">
+          <div className="flex-1 flex items-center gap-1.5 text-[12px] text-warning leading-snug">
             {!allMapped ? (
               <>
-                <AlertTriangle className="w-[11px] h-[11px]" strokeWidth={2} />
-                Map the missing source types in <Term id="source-mapping">Source mapping</Term>
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  Map missing sources in <Term id="source-mapping">Source mapping</Term>
+                </span>
               </>
             ) : (
               <>
-                <Info className="w-[11px] h-[11px]" strokeWidth={2} />
-                Source merged → <span className="font-mono">{mergedSourceType}</span>
+                <Info className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  Merged to <span className="font-mono">{mergedSourceType}</span>
+                </span>
               </>
             )}
           </div>
         )}
-        {!isAvailable && <div className="flex-1" />}
+        {(!isAvailable ||
+          (!preview?.already_imported && !(mergeMode ? mergedSourceType : !allMapped))) && (
+          <div className="flex-1" />
+        )}
 
         {isAvailable ? (
           <>
@@ -384,10 +420,10 @@ export function RepoPreview({
                 type="button"
                 onClick={handleImport}
                 disabled={importing || !allMapped || !importAccess.allowed}
-                className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+                className="h-8 px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <Download className="w-[12px] h-[12px]" strokeWidth={2} />
-                {importing ? 'Importing…' : 'Import rule'}
+                <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                {importing ? 'Importing...' : 'Import rule'}
               </button>
             </PermissionAction>
           </>
@@ -399,12 +435,12 @@ export function RepoPreview({
           />
         )}
       </div>
-    </div>
+    </aside>
   );
 }
 
 // ------------------------------------------------------------------
-// Overview tab — preview-driven for AVAILABLE rules, fallback for the rest
+// Overview tab
 // ------------------------------------------------------------------
 
 function OverviewTab({
@@ -421,7 +457,7 @@ function OverviewTab({
   inventoryAccess,
 }: {
   rule: RepoRuleView;
-  preview: import('@/lib/api/rule-repositories').ImportPreview | null | undefined;
+  preview: ImportPreview | null | undefined;
   previewLoading: boolean;
   missingTypes: string[];
   severity: Severity;
@@ -432,12 +468,18 @@ function OverviewTab({
   isAvailable: boolean;
   inventoryAccess: ActionAccess;
 }) {
-  const description = preview?.proposed_description ?? rule.desc;
+  const description = preview?.proposed_description?.trim() || rule.desc;
   const proposedSeverity = (preview?.proposed_severity ?? rule.severity) as Severity;
   const conversionStatus = preview?.conversion_status ?? rule.raw.conversion_status;
   const conversionWarnings = preview?.conversion_warnings ?? rule.raw.conversion_warnings ?? [];
 
   const severityOverridden = isAvailable && severity !== proposedSeverity;
+
+  const requiredTypes = preview?.required_source_types ?? rule.raw.requires_source_types ?? [];
+  const hasExplicitRuleSource =
+    rule.source !== '-' && rule.source !== '—' && rule.source.trim().length > 0;
+  const hasSourceFilter = requiredTypes.length > 0 || hasExplicitRuleSource;
+  const displaySource = requiredTypes.length > 0 ? requiredTypes.join(', ') : rule.source;
 
   // Active mappings (skipped entries collapse to no-op so they don't render).
   const activeMappings = Object.entries(mappings).filter(
@@ -451,11 +493,11 @@ function OverviewTab({
     <div className="p-4 space-y-4">
       {preview?.already_imported && (
         <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warning mb-1">
-            <AlertTriangle className="w-[12px] h-[12px]" strokeWidth={2} />
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-warning mb-1">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             Already imported
           </div>
-          <div className="text-[10.5px] text-foreground/70 leading-relaxed">
+          <div className="text-[12px] text-fg-2 leading-relaxed">
             A copy of this rule already exists in your library
             {preview.existing_import_type
               ? ` as a ${preview.existing_import_type} import`
@@ -466,22 +508,18 @@ function OverviewTab({
       )}
 
       <div>
-        <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
-          Description
-        </div>
-        <div className="text-[12.5px] text-foreground/80 leading-relaxed">
-          {description || '—'}
+        <div className="text-[12px] font-medium text-muted-foreground mb-1">Description</div>
+        <div className="text-[12.5px] text-foreground/85 leading-relaxed">
+          {description || 'No description provided.'}
         </div>
       </div>
 
-      {/* Source → destination summary. Loud when there's an active override. */}
+      {/* Source mapping and import settings summary */}
       <div>
-        <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5 flex items-center gap-1.5">
-          On import
+        <div className="text-[12px] font-medium text-muted-foreground mb-1.5 flex items-center gap-2">
+          <span>On import</span>
           {hasAnyOverride && (
-            <span className="font-mono text-[9px] uppercase tracking-wider text-warning border border-warning/50 bg-warning/10 rounded px-1 py-px">
-              custom
-            </span>
+            <span className="text-[11.5px] font-medium text-warning">Custom</span>
           )}
         </div>
         <div
@@ -489,68 +527,71 @@ function OverviewTab({
             'rounded-md border px-3 py-2.5 space-y-2',
             hasAnyOverride
               ? 'border-warning/40 bg-warning/[0.06]'
-              : 'border-border bg-card/30',
+              : 'border-border bg-background/50',
           )}
         >
           {hasMerge ? (
-            <SourceMapRow from={(preview?.required_source_types ?? [rule.source]).join(', ')} to={mergedSourceType} overridden />
+            <SourceMapRow
+              from={hasSourceFilter ? displaySource : 'Any OCSF source'}
+              to={mergedSourceType}
+              overridden
+            />
           ) : hasIndividualMappings ? (
             <div className="space-y-1.5">
               {activeMappings.map(([from, to]) => (
                 <SourceMapRow key={from} from={from} to={to} overridden />
               ))}
             </div>
+          ) : hasSourceFilter ? (
+            <SourceMapRow from={displaySource} to={displaySource} />
           ) : (
-            <SourceMapRow from={rule.source} to={rule.source} />
+            <div
+              className="flex items-center justify-between gap-2 text-[12px]"
+              data-testid="repo-preview-any-source"
+            >
+              <span className="text-muted-foreground">Source</span>
+              <span className="font-mono text-[12px] text-foreground truncate">
+                Any OCSF source (schema-matched)
+              </span>
+            </div>
           )}
-          <div className="flex items-center gap-3 pt-1.5 border-t border-border/60">
-            <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
-              Severity
-            </span>
-            <SeverityDot sev={severity as RepoRuleView['severity']} />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-2 border-t border-border/60 text-[12px]">
+            <span className="text-muted-foreground">Severity</span>
+            <SeverityDot sev={severity} className="text-[12px]" />
             {severityOverridden && (
-              <span className="font-mono text-[9.5px] text-muted-foreground">
-                was{' '}
-                <span className="text-foreground/70 line-through">{proposedSeverity}</span>
+              <span className="text-[11.5px] text-muted-foreground">
+                was <span className="font-mono text-fg-2 line-through">{proposedSeverity}</span>
               </span>
             )}
             {severityOverridden && (
-              <span className="font-mono text-[9px] uppercase tracking-wider text-warning border border-warning/50 bg-warning/10 rounded px-1 py-px">
-                custom
-              </span>
+              <span className="text-[11.5px] font-medium text-warning">Custom</span>
             )}
             {isAvailable && (
               <>
-                <span className="ml-auto text-[10px] uppercase tracking-wider text-muted-foreground">
-                  Mode
-                </span>
-                <span className="font-mono text-[11px] text-foreground/80 capitalize">
-                  {mode}
-                </span>
+                <span className="ml-auto text-muted-foreground">Mode</span>
+                <span className="font-mono text-[12px] text-foreground capitalize">{mode}</span>
               </>
             )}
           </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
+      <dl className="grid grid-cols-2 gap-3 text-[12.5px]">
         <MetaField
           k="Conversion"
-          v={
-            <span className="font-mono text-foreground/80 capitalize">{conversionStatus}</span>
-          }
+          v={<span className="font-mono text-[12px] text-foreground capitalize">{conversionStatus}</span>}
         />
         <MetaField
           k="MITRE"
           v={
             rule.mitre.length === 0 ? (
-              <span className="text-muted-foreground">—</span>
+              <span className="text-muted-foreground">None</span>
             ) : (
               <div className="flex flex-wrap gap-1">
                 {rule.mitre.map((m) => (
                   <span
                     key={m}
-                    className="font-mono text-[10px] text-foreground/70 border border-border rounded px-1 py-px"
+                    className="font-mono text-[11.5px] text-fg-2 rounded bg-muted px-1.5 py-0.5"
                   >
                     {m}
                   </span>
@@ -559,70 +600,66 @@ function OverviewTab({
             )
           }
         />
-        <MetaField
-          k="Path"
-          v={
-            <span className="font-mono text-[10.5px] text-muted-foreground truncate block">
-              {rule.path}
-            </span>
-          }
-        />
-      </div>
+      </dl>
 
       {previewLoading && (
-        <div className="text-[10.5px] text-muted-foreground font-mono">
-          Loading preview…
-        </div>
+        <div className="text-[12px] text-muted-foreground font-mono">Loading preview...</div>
       )}
 
       {isAvailable && !inventoryAccess.allowed && (
         <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warning mb-1">
-            <AlertTriangle className="w-[12px] h-[12px]" strokeWidth={2} />
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-warning mb-1">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             Source coverage unavailable
           </div>
-          <div className="text-[10.5px] text-foreground/70 leading-relaxed">
-            Your role can't read the source inventory, so coverage wasn't checked; matching sources may still be ingesting.
+          <div className="text-[12px] text-fg-2 leading-relaxed">
+            Your role cannot read the source inventory, so coverage was not checked. Matching
+            sources may still be ingesting.
           </div>
-          <div className="text-[10px] text-muted-foreground mt-1">
-            {inventoryAccess.reason}
-          </div>
+          {inventoryAccess.reason && (
+            <div className="text-[11.5px] text-muted-foreground mt-1">
+              {inventoryAccess.reason}
+            </div>
+          )}
         </div>
       )}
 
       {conversionStatus === 'untranslated' && (
         <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warning mb-1">
-            <AlertTriangle className="w-[12px] h-[12px]" strokeWidth={2} />
-            No <Term id="ocsf">OCSF</Term> version available
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-warning mb-1">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              No <Term id="ocsf">OCSF</Term> version available
+            </span>
           </div>
-          <div className="text-[10.5px] text-foreground/70 leading-relaxed">
-            This rule was written for the older UDM log format. It won't match OCSF events until you update its query.
+          <div className="text-[12px] text-fg-2 leading-relaxed">
+            This rule was written for the older UDM log format. It will not match OCSF events until
+            you update its query.
           </div>
         </div>
       )}
 
       {missingTypes.length > 0 && (
         <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warning mb-1">
-            <AlertTriangle className="w-[12px] h-[12px]" strokeWidth={2} />
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-warning mb-1">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             Missing source coverage
           </div>
-          <div className="text-[10.5px] text-foreground/70 leading-relaxed">
-            This rule expects {missingTypes.length === 1 ? 'this source type' : 'these source types'} that
-            you don't have ingested:
+          <div className="text-[12px] text-fg-2 leading-relaxed">
+            This rule expects {missingTypes.length === 1 ? 'a source type' : 'source types'} not
+            currently ingested:
           </div>
-          <div className="mt-1.5 flex flex-wrap gap-1">
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
             {missingTypes.map((m) => (
               <span
                 key={m}
-                className="font-mono text-[10px] text-warning border border-warning/30 rounded px-1.5 py-px"
+                className="font-mono text-[11.5px] text-warning border border-warning/30 rounded px-1.5 py-0.5"
               >
                 {m}
               </span>
             ))}
           </div>
-          <div className="text-[10px] text-muted-foreground mt-1.5 leading-relaxed">
+          <div className="text-[11.5px] text-muted-foreground mt-1.5 leading-relaxed">
             Remap them in the Source mapping tab.
           </div>
         </div>
@@ -630,13 +667,13 @@ function OverviewTab({
 
       {preview?.proposed_query && (
         <div>
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5 flex items-center gap-1">
+          <div className="text-[12px] font-medium text-muted-foreground mb-1.5 flex items-center gap-1">
             Query
             <InfoTip label="About the query" variant="inline">
-              The search this rule runs on its schedule. Read it before you import.
+              The search this rule runs on its schedule. Review it before importing.
             </InfoTip>
           </div>
-          <pre className="rounded-md border border-border bg-card px-2.5 py-2 text-[11px] font-mono leading-relaxed text-foreground/80 whitespace-pre-wrap break-words">
+          <pre className="rounded-md border border-border bg-background/70 px-3 py-2.5 text-[12px] font-mono leading-[19px] text-foreground whitespace-pre-wrap break-words">
             {preview.proposed_query}
           </pre>
         </div>
@@ -644,11 +681,11 @@ function OverviewTab({
 
       {conversionWarnings.length > 0 && (
         <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warning mb-1">
-            <AlertTriangle className="w-[12px] h-[12px]" strokeWidth={2} />
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-warning mb-1">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             Validation warnings
           </div>
-          <ul className="text-[10.5px] text-foreground/70 leading-relaxed space-y-0.5 list-disc pl-4">
+          <ul className="text-[12px] text-fg-2 leading-relaxed space-y-0.5 list-disc pl-4">
             {conversionWarnings.map((w, i) => (
               <li key={i}>{w}</li>
             ))}
@@ -657,11 +694,15 @@ function OverviewTab({
       )}
 
       {rule.status === 'DELETED' && (
-        <div className="rounded-md border border-border bg-foreground/[0.03] px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground/70">
-            <X className="w-[12px] h-[12px]" strokeWidth={2} />
+        <div className="rounded-md border border-border bg-muted/40 px-3 py-2.5">
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+            <X className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden="true" />
             Removed upstream
           </div>
+          <p className="mt-1 mb-0 text-[12px] text-muted-foreground">
+            This file was deleted from the upstream repository. Review your imported copy in the
+            editor.
+          </p>
         </div>
       )}
     </div>
@@ -671,8 +712,8 @@ function OverviewTab({
 function MetaField({ k, v }: { k: string; v: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="text-[9.5px] uppercase tracking-wider text-muted-foreground mb-0.5">{k}</div>
-      <div className="text-[11.5px] text-foreground">{v}</div>
+      <dt className="text-[12px] font-medium text-muted-foreground mb-1">{k}</dt>
+      <dd className="m-0 text-[12.5px] text-foreground">{v}</dd>
     </div>
   );
 }
@@ -688,32 +729,29 @@ function SourceMapRow({
 }) {
   return (
     <div className="flex items-center gap-2">
-      <span className="font-mono text-[11.5px] text-foreground/80 truncate min-w-0">
-        {from}
-      </span>
+      <span className="font-mono text-[12px] text-foreground truncate min-w-0">{from}</span>
       <ArrowRight
-        className={cn('w-3 h-3 shrink-0', overridden ? 'text-warning' : 'text-muted-foreground/60')}
-        strokeWidth={2}
+        className={cn('w-3.5 h-3.5 shrink-0', overridden ? 'text-warning' : 'text-muted-foreground/60')}
+        strokeWidth={1.75}
+        aria-hidden="true"
       />
       <span
         className={cn(
-          'font-mono text-[11.5px] truncate min-w-0',
-          overridden ? 'text-warning font-medium' : 'text-foreground/80',
+          'font-mono text-[12px] truncate min-w-0',
+          overridden ? 'text-warning font-medium' : 'text-foreground',
         )}
       >
         {to}
       </span>
       {overridden && (
-        <span className="ml-auto shrink-0 font-mono text-[9px] uppercase tracking-wider text-warning border border-warning/50 bg-warning/10 rounded px-1 py-px">
-          custom
-        </span>
+        <span className="ml-auto shrink-0 text-[11.5px] font-medium text-warning">Custom</span>
       )}
     </div>
   );
 }
 
 // ------------------------------------------------------------------
-// Source mapping tab — Map individually / Merge to single, with funnel viz
+// Source mapping tab
 // ------------------------------------------------------------------
 
 function SourceMappingTab({
@@ -730,10 +768,9 @@ function SourceMappingTab({
   onMappingsChange,
 }: {
   rule: RepoRuleView;
-  preview: import('@/lib/api/rule-repositories').ImportPreview | null | undefined;
+  preview: ImportPreview | null | undefined;
   previewLoading: boolean;
   availableSourceTypes: string[];
-  /** Recomputed against `availableSourceTypes` so the tab and the Overview agree. */
   missingTypes: string[];
   mergeMode: boolean;
   onMergeModeChange: (b: boolean) => void;
@@ -742,7 +779,10 @@ function SourceMappingTab({
   mappings: Record<string, string>;
   onMappingsChange: (m: Record<string, string>) => void;
 }) {
-  const required = preview?.required_source_types ?? (rule.source && rule.source !== '—' ? [rule.source] : []);
+  const required =
+    preview?.required_source_types ??
+    rule.raw.requires_source_types ??
+    (rule.source && rule.source !== '-' && rule.source !== '—' ? [rule.source] : []);
   const missing = missingTypes;
   const suggestions = preview?.source_type_suggestions ?? [];
 
@@ -753,17 +793,17 @@ function SourceMappingTab({
   return (
     <div className="p-4 space-y-4">
       {previewLoading && (
-        <div className="text-[10.5px] text-muted-foreground font-mono">Loading preview…</div>
+        <div className="text-[12px] text-muted-foreground font-mono">Loading preview...</div>
       )}
 
       <div>
-        <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
+        <div className="text-[12px] font-medium text-muted-foreground mb-1.5">
           Upstream source types
         </div>
-        <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1.5">
           {required.length === 0 && (
-            <div className="text-[11px] text-muted-foreground italic">
-              No metadata.log_source filter detected in this rule.
+            <div className="text-[12px] text-muted-foreground">
+              Any OCSF source (schema-matched). No metadata.log_source filter detected in this rule.
             </div>
           )}
           {required.map((s) => {
@@ -772,21 +812,22 @@ function SourceMappingTab({
               <div
                 key={s}
                 className={cn(
-                  'rounded-md border bg-card px-3 py-2 flex items-center gap-2',
+                  'rounded-md border bg-background/60 px-3 py-2 flex items-center gap-2',
                   isMissing ? 'border-warning/40' : 'border-border',
                 )}
               >
                 <Database
                   className={cn(
-                    'w-[13px] h-[13px]',
+                    'w-3.5 h-3.5 shrink-0',
                     isMissing ? 'text-warning' : 'text-muted-foreground',
                   )}
                   strokeWidth={1.5}
+                  aria-hidden="true"
                 />
-                <span className="font-mono text-[12px] text-foreground">{s}</span>
+                <span className="font-mono text-[12px] text-foreground truncate">{s}</span>
                 {isMissing && (
-                  <span className="ml-auto font-mono text-[9.5px] uppercase tracking-wider text-warning border border-warning/40 rounded px-1 py-px">
-                    missing
+                  <span className="ml-auto text-[11.5px] font-medium text-warning shrink-0">
+                    Missing
                   </span>
                 )}
               </div>
@@ -796,34 +837,31 @@ function SourceMappingTab({
       </div>
 
       {/* Mode toggle */}
-      <div className="grid grid-cols-2 gap-1.5">
+      <div className="grid grid-cols-2 gap-2">
         <ModeCard
           active={!mergeMode}
           onClick={() => onMergeModeChange(false)}
           title="Map individually"
-          sub="Replace each missing source type with one you already have."
+          sub="Replace each missing source type with one you ingest."
         />
         <ModeCard
           active={mergeMode}
           onClick={() => onMergeModeChange(true)}
           title="Merge to single"
-          sub="Collapse the entire OR-chain to one source type."
+          sub="Collapse the OR-chain into one source type."
         />
       </div>
 
       {mergeMode ? (
         <div>
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
-            Merge target
-          </div>
-          {/* Funnel viz */}
-          <div className="rounded-md border border-border bg-card/30 px-3 py-3 mb-2">
+          <div className="text-[12px] font-medium text-muted-foreground mb-1.5">Merge target</div>
+          <div className="rounded-md border border-border bg-background/50 px-3 py-3 mb-2">
             <div className="flex flex-col items-center gap-2">
               <div className="flex flex-wrap justify-center gap-1.5 max-w-full">
-                {(required.length ? required : ['(none)']).map((s) => (
+                {(required.length ? required : ['Any OCSF source']).map((s) => (
                   <span
                     key={s}
-                    className="font-mono text-[10px] text-foreground/70 border border-border rounded px-1.5 py-px"
+                    className="font-mono text-[11.5px] text-fg-2 rounded bg-muted px-1.5 py-0.5"
                   >
                     {s}
                   </span>
@@ -835,9 +873,7 @@ function SourceMappingTab({
                   {mergedSourceType}
                 </span>
               ) : (
-                <span className="font-mono text-[10.5px] text-muted-foreground">
-                  pick a target below
-                </span>
+                <span className="text-[12px] text-muted-foreground">Pick a target below</span>
               )}
             </div>
           </div>
@@ -845,42 +881,43 @@ function SourceMappingTab({
             value={mergedSourceType}
             onSelect={onMergedSourceTypeChange}
             sourceTypes={availableSourceTypes}
-            placeholder="Select target source type…"
+            placeholder="Select target source type..."
             overridden={!!mergedSourceType}
             className="w-full"
           />
         </div>
       ) : (
         <div>
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
+          <div className="text-[12px] font-medium text-muted-foreground mb-1.5">
             Map missing source types
           </div>
           {missing.length === 0 ? (
-            <div className="text-[11px] text-muted-foreground italic">
-              Every source type this rule needs is available, so no remapping is needed.
+            <div className="text-[12.5px] text-muted-foreground">
+              Every source type this rule needs is available. No remapping required.
             </div>
           ) : (
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               {missing.map((m) => {
                 const sugg = suggestions.find((s) => s.missing_type === m)?.suggested_type;
                 return (
                   <div
                     key={m}
-                    className="rounded-md border border-border bg-card px-3 py-2 flex items-center gap-2"
+                    className="rounded-md border border-border bg-background/60 px-3 py-2 flex items-center gap-2"
                   >
-                    <span className="font-mono text-[11.5px] text-warning truncate min-w-[60px]">
+                    <span className="font-mono text-[12px] text-warning truncate min-w-[60px]">
                       {m}
                     </span>
                     <ArrowRight
-                      className="w-3 h-3 text-muted-foreground/60 shrink-0"
-                      strokeWidth={2}
+                      className="w-3.5 h-3.5 text-muted-foreground/60 shrink-0"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
                     />
                     <SourceTypeCombobox
                       value={mappings[m] || ''}
                       onSelect={(v) => setMapping(m, v)}
                       sourceTypes={availableSourceTypes}
                       suggestedType={sugg}
-                      placeholder="Pick replacement…"
+                      placeholder="Pick replacement..."
                       allowSkip
                       overridden={!!mappings[m] && mappings[m] !== '__skip__'}
                       className="flex-1 min-w-0"
@@ -891,9 +928,9 @@ function SourceMappingTab({
                           <button
                             type="button"
                             onClick={() => setMapping(m, sugg)}
-                            className="h-[22px] px-1.5 rounded-md border border-success/40 bg-success/10 text-[10px] font-mono text-success hover:bg-success/15 flex items-center gap-1 shrink-0"
+                            className="h-7 px-2 rounded-md border border-success/40 bg-success/10 text-[11.5px] font-mono text-success hover:bg-success/15 inline-flex items-center gap-1 shrink-0"
                           >
-                            <Lightbulb className="w-[10px] h-[10px]" strokeWidth={1.5} />
+                            <Lightbulb className="w-3 h-3" strokeWidth={1.5} aria-hidden="true" />
                             {sugg}
                           </button>
                         </TooltipTrigger>
@@ -908,12 +945,12 @@ function SourceMappingTab({
         </div>
       )}
 
-      <div className="rounded-md border border-border bg-card/30 px-3 py-2 flex items-start gap-2">
-        <Info className="w-[12px] h-[12px] text-muted-foreground mt-0.5" strokeWidth={1.5} />
-        <div className="text-[10.5px] text-muted-foreground leading-relaxed">
+      <div className="rounded-md border border-border bg-background/50 px-3 py-2.5 flex items-start gap-2">
+        <Info className="w-3.5 h-3.5 text-muted-foreground mt-0.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+        <div className="text-[12px] text-muted-foreground leading-relaxed">
           {mergeMode
             ? "Merge collapses the rule's metadata.log_source filter into one value before import."
-            : 'Field references stay as-is; only the metadata.log_source predicate is rewritten.'}
+            : 'Field references stay unchanged; only the metadata.log_source predicate is rewritten.'}
         </div>
       </div>
     </div>
@@ -936,16 +973,16 @@ function ModeCard({
       type="button"
       onClick={onClick}
       className={cn(
-        'text-left rounded-md border px-2.5 py-2 transition',
+        'text-left rounded-md border px-3 py-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         active
           ? 'border-primary/50 bg-primary/5'
-          : 'border-border bg-card hover:border-border/80 hover:bg-muted/40',
+          : 'border-border bg-background/50 hover:bg-muted/40',
       )}
     >
-      <div className={cn('text-[12px] font-medium', active ? 'text-foreground' : 'text-foreground/70')}>
+      <div className={cn('text-[12.5px] font-medium', active ? 'text-foreground' : 'text-fg-2')}>
         {title}
       </div>
-      <div className="text-[10px] text-muted-foreground mt-0.5 leading-snug">{sub}</div>
+      <div className="text-[11.5px] text-muted-foreground mt-0.5 leading-snug">{sub}</div>
     </button>
   );
 }
@@ -960,6 +997,7 @@ function FunnelSvg() {
       strokeWidth="1.5"
       strokeLinecap="round"
       strokeLinejoin="round"
+      aria-hidden="true"
     >
       <path d="M2 4h56l-20 14v8h-16v-8z" />
     </svg>
@@ -967,8 +1005,7 @@ function FunnelSvg() {
 }
 
 // ------------------------------------------------------------------
-// Diff tab — side-by-side via the `diff` package, gated by linked detection
-// rule. Adopt → editor; Dismiss → dismissUpstreamChanges.
+// Diff tab
 // ------------------------------------------------------------------
 
 function DiffTab({
@@ -1014,10 +1051,10 @@ function DiffTab({
     return (
       <div className="p-4">
         <div className="rounded-md border border-border px-3 py-3 text-center">
-          <div className="text-[12px] font-medium text-foreground mb-1">
+          <div className="text-[13px] font-medium text-foreground mb-1">
             No linked detection rule
           </div>
-          <div className="text-[11px] text-muted-foreground leading-relaxed">
+          <div className="text-[12px] text-muted-foreground leading-relaxed">
             Diff requires an imported rule. Try syncing again.
           </div>
         </div>
@@ -1027,13 +1064,13 @@ function DiffTab({
 
   if (isLoading) {
     return (
-      <div className="p-4 text-[11px] text-muted-foreground font-mono">Loading diff…</div>
+      <div className="p-4 text-[12px] text-muted-foreground font-mono">Loading diff...</div>
     );
   }
 
   if (!diff) {
     return (
-      <div className="p-4 text-[11px] text-muted-foreground font-mono">
+      <div className="p-4 text-[12px] text-muted-foreground font-mono">
         Failed to load diff.
       </div>
     );
@@ -1043,28 +1080,26 @@ function DiffTab({
 
   return (
     <div className="p-4 space-y-3">
-      {/* Stats / status */}
-      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+      {/* Status summary */}
+      <div className="flex flex-wrap items-center gap-2 text-[12px]">
         {queriesMatch ? (
-          <span className="rounded-md border border-success/40 bg-success/10 px-1.5 py-px font-mono text-success flex items-center gap-1">
-            <Check className="w-[10px] h-[10px]" strokeWidth={2} />
-            queries match
+          <span className="inline-flex items-center gap-1 text-success font-medium">
+            <Check className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            Queries match
           </span>
         ) : (
-          <span className="rounded-md border border-warning/40 bg-warning/10 px-1.5 py-px font-mono text-warning">
-            query changed
-          </span>
+          <span className="text-warning font-medium">Query changed</span>
         )}
         {diff.customizations_applied && (
-          <span className="rounded-md border border-primary/40 bg-primary/10 px-1.5 py-px font-mono text-primary flex items-center gap-1">
-            <Info className="w-[10px] h-[10px]" strokeWidth={2} />
-            customizations applied
+          <span className="inline-flex items-center gap-1 text-primary">
+            <Info className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            Customizations applied
           </span>
         )}
         {diff.upstream_title && diff.upstream_title !== diff.current_title && (
-          <span className="font-mono text-muted-foreground">
+          <span className="font-mono text-[11.5px] text-muted-foreground">
             <span className="text-destructive line-through">{diff.current_title}</span>
-            <ArrowRight className="w-[10px] h-[10px] inline mx-1" strokeWidth={2} />
+            <ArrowRight className="w-3 h-3 inline mx-1" strokeWidth={1.75} aria-hidden="true" />
             <span className="text-success">{diff.upstream_title}</span>
           </span>
         )}
@@ -1074,27 +1109,26 @@ function DiffTab({
 
       <div className="flex items-center gap-2 pt-1">
         {/* NAN-5716: Dismiss acknowledges an UPSTREAM change. A DRIFT rule has
-            none (the change is local), so Dismiss would be a no-op behind a
-            success toast; resolve drift through the merge instead. */}
+            none (the change is local), so resolve drift through the merge instead. */}
         {upstreamDismissOffered(rule.status) && (
-        <PermissionAction access={dismissAccess}>
-          <button
-            type="button"
-            onClick={() => dismissMutation.mutate()}
-            disabled={dismissMutation.isPending || !dismissAccess.allowed}
-            className="h-[26px] px-2.5 rounded-md border border-border bg-card hover:bg-muted text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            Dismiss
-          </button>
-        </PermissionAction>
+          <PermissionAction access={dismissAccess}>
+            <button
+              type="button"
+              onClick={() => dismissMutation.mutate()}
+              disabled={dismissMutation.isPending || !dismissAccess.allowed}
+              className="h-8 px-3 rounded-md border border-input-border bg-transparent hover:bg-card/60 text-[13px] text-fg-2 hover:text-foreground disabled:opacity-60 disabled:cursor-not-allowed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              Dismiss
+            </button>
+          </PermissionAction>
         )}
         <span className="flex-1" />
         <button
           type="button"
           onClick={onAdopt}
-          className="h-[26px] px-2.5 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11px] font-medium flex items-center gap-1"
+          className="h-8 px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <ArrowUpRight className="w-[11px] h-[11px]" strokeWidth={2} />
+          <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
           Merge in editor
         </button>
       </div>
@@ -1118,17 +1152,18 @@ function DiffViewer({ oldText, newText }: { oldText: string; newText: string }) 
     return out;
   }, [oldText, newText]);
 
-  const stats = useMemo(() => {
-    return {
+  const stats = useMemo(
+    () => ({
       added: lines.filter((l) => l.type === 'added').length,
       removed: lines.filter((l) => l.type === 'removed').length,
-    };
-  }, [lines]);
+    }),
+    [lines],
+  );
 
   if (oldText === newText) {
     return (
-      <div className="rounded-md border border-border bg-card/30 px-3 py-3 text-center text-[11px] text-muted-foreground flex items-center justify-center gap-1.5">
-        <Check className="w-[12px] h-[12px] text-success" strokeWidth={2} />
+      <div className="rounded-md border border-border bg-background/50 px-3 py-3 text-center text-[12px] text-muted-foreground flex items-center justify-center gap-1.5">
+        <Check className="w-3.5 h-3.5 text-success" strokeWidth={1.75} aria-hidden="true" />
         No differences: the queries are identical
       </div>
     );
@@ -1136,18 +1171,18 @@ function DiffViewer({ oldText, newText }: { oldText: string; newText: string }) 
 
   return (
     <div className="rounded-md border border-border overflow-hidden">
-      <div className="flex items-center gap-3 px-2.5 py-1.5 bg-card border-b border-border text-[10.5px] font-mono">
-        <span className="text-muted-foreground">your → upstream</span>
-        <span className="flex items-center gap-1 text-success">
-          <Plus className="w-[10px] h-[10px]" strokeWidth={2} />
+      <div className="flex items-center gap-3 px-3 py-1.5 bg-background/70 border-b border-border text-[11.5px] font-mono">
+        <span className="text-muted-foreground">local to upstream</span>
+        <span className="inline-flex items-center gap-1 text-success">
+          <Plus className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
           {stats.added}
         </span>
-        <span className="flex items-center gap-1 text-destructive">
-          <Minus className="w-[10px] h-[10px]" strokeWidth={2} />
+        <span className="inline-flex items-center gap-1 text-destructive">
+          <Minus className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
           {stats.removed}
         </span>
       </div>
-      <div className="max-h-[420px] overflow-auto font-mono text-[11px] leading-relaxed">
+      <div className="max-h-[420px] overflow-auto font-mono text-[12px] leading-[19px]">
         {lines.map((line, i) => (
           <div
             key={`${line.type[0]}-${i}-${line.content.slice(0, 32)}`}
@@ -1157,22 +1192,22 @@ function DiffViewer({ oldText, newText }: { oldText: string; newText: string }) 
                 ? 'bg-success/10 text-success'
                 : line.type === 'removed'
                   ? 'bg-destructive/10 text-destructive'
-                  : 'text-foreground/80',
+                  : 'text-foreground/85',
             )}
           >
             <span
               className={cn(
-                'w-5 shrink-0 text-center select-none border-r border-border',
+                'w-6 shrink-0 text-center select-none border-r border-border',
                 line.type === 'added'
                   ? 'bg-success/15 text-success'
                   : line.type === 'removed'
                     ? 'bg-destructive/15 text-destructive'
-                    : 'bg-card/30 text-muted-foreground',
+                    : 'bg-background/50 text-muted-foreground',
               )}
             >
-              {line.type === 'added' ? '+' : line.type === 'removed' ? '−' : ' '}
+              {line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '}
             </span>
-            <pre className="flex-1 px-2 py-px whitespace-pre-wrap break-all">
+            <pre className="flex-1 px-2.5 py-0.5 whitespace-pre-wrap break-all">
               {line.content || ' '}
             </pre>
           </div>
@@ -1183,12 +1218,12 @@ function DiffViewer({ oldText, newText }: { oldText: string; newText: string }) 
 }
 
 // ------------------------------------------------------------------
-// YAML tab — light tokenizer
+// YAML tab
 // ------------------------------------------------------------------
 
 function YamlTab({ yaml }: { yaml: string }) {
   return (
-    <pre className="text-[11.5px] font-mono leading-relaxed text-foreground p-4 whitespace-pre overflow-x-auto">
+    <pre className="p-4 text-[12px] font-mono leading-[19px] text-foreground whitespace-pre overflow-x-auto">
       {tokenizeYaml(yaml)}
     </pre>
   );
@@ -1208,7 +1243,7 @@ function tokenizeYaml(src: string): React.ReactNode {
     if (remaining.startsWith('#')) {
       return (
         <Fragment key={i}>
-          <span style={{ color: 'var(--color-muted-foreground)' }}>{line}</span>
+          <span className="text-muted-foreground">{line}</span>
           {'\n'}
         </Fragment>
       );
@@ -1216,7 +1251,7 @@ function tokenizeYaml(src: string): React.ReactNode {
 
     if (remaining.startsWith('- ')) {
       parts.push(
-        <span key="dash" style={{ color: 'var(--color-primary)' }}>
+        <span key="dash" className="text-primary">
           -
         </span>,
       );
@@ -1226,7 +1261,7 @@ function tokenizeYaml(src: string): React.ReactNode {
     const kvMatch = remaining.match(/^([A-Za-z_][A-Za-z0-9_.-]*)(\s*:)/);
     if (kvMatch) {
       parts.push(
-        <span key="key" style={{ color: 'var(--color-foreground)' }}>
+        <span key="key" className="text-foreground">
           {kvMatch[1]}
         </span>,
       );
@@ -1239,19 +1274,19 @@ function tokenizeYaml(src: string): React.ReactNode {
       if (!t) return;
       if (/^["']/.test(t)) {
         parts.push(
-          <span key={`s${j}`} style={{ color: 'var(--color-brand-2, var(--color-primary))' }}>
+          <span key={`s${j}`} className="text-[var(--str)]">
             {t}
           </span>,
         );
       } else if (/^\s*\d+[smhd]?\s*$/.test(t) || /^\s*\d+\s*$/.test(t)) {
         parts.push(
-          <span key={`n${j}`} style={{ color: 'var(--color-warning)' }}>
+          <span key={`n${j}`} className="text-warning">
             {t}
           </span>,
         );
       } else {
         parts.push(
-          <span key={`t${j}`} style={{ color: 'color-mix(in srgb, var(--color-foreground) 75%, transparent)' }}>
+          <span key={`t${j}`} className="text-fg-2">
             {t}
           </span>,
         );
@@ -1294,73 +1329,71 @@ function ImportSettingsPopover({
           <PopoverTrigger asChild>
             <button
               type="button"
-              className="h-[28px] w-[28px] rounded-md border border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground flex items-center justify-center relative"
+              className="h-8 w-8 rounded-md border border-input-border bg-transparent hover:bg-card/60 text-fg-2 hover:text-foreground inline-flex items-center justify-center relative transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-label="Import settings"
             >
-              <Settings2 className="w-[13px] h-[13px]" strokeWidth={1.5} />
+              <Settings2 className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
               {overridden && (
-                <span className="absolute -top-px -right-px w-[6px] h-[6px] rounded-full bg-warning border border-card" />
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-warning border border-card" />
               )}
             </button>
           </PopoverTrigger>
         </TooltipTrigger>
         <TooltipContent>Import settings</TooltipContent>
       </Tooltip>
-      <PopoverContent align="end" className="w-[280px] p-3 space-y-3">
+      <PopoverContent align="end" className="w-[290px] p-3.5 space-y-3.5">
         <div>
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
-            Severity
-          </div>
-          <div className="flex flex-wrap gap-1">
+          <div className="text-[12px] font-medium text-muted-foreground mb-1.5">Severity</div>
+          <div className="flex flex-wrap gap-1.5">
             {SEVERITIES.map((s) => (
               <button
                 key={s}
                 type="button"
                 onClick={() => onSeverity(s)}
                 className={cn(
-                  'h-[24px] px-2 rounded-md text-[11px] border font-mono capitalize transition',
+                  'h-7 px-2.5 rounded-md text-[12px] border capitalize transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   severity === s
-                    ? 'border-primary/40 bg-primary/10 text-primary'
-                    : 'border-border bg-card text-foreground/70 hover:bg-muted',
+                    ? 'border-primary/40 bg-primary/10 text-primary font-medium'
+                    : 'border-border bg-background text-fg-2 hover:bg-muted/50 hover:text-foreground',
                 )}
               >
-                {s}
+                {s === 'informational' ? 'Info' : s}
               </button>
             ))}
           </div>
           {overridden && (
-            <div className="text-[10px] text-muted-foreground mt-1.5 flex items-center gap-1">
-              <Info className="w-[10px] h-[10px]" strokeWidth={1.5} />
-              Overrides upstream <span className="font-mono">{proposedSeverity}</span>
+            <div className="text-[11.5px] text-muted-foreground mt-1.5 flex items-center gap-1">
+              <Info className="w-3 h-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+              <span>
+                Overrides upstream <span className="font-mono">{proposedSeverity}</span>
+              </span>
             </div>
           )}
         </div>
         <div>
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1.5">
-            Initial mode
-          </div>
-          <div className="flex flex-col gap-1">
+          <div className="text-[12px] font-medium text-muted-foreground mb-1.5">Initial mode</div>
+          <div className="flex flex-col gap-1.5">
             {(Object.keys(MODE_LABELS) as ImportMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
                 onClick={() => onMode(m)}
                 className={cn(
-                  'text-left rounded-md border px-2.5 py-1.5 transition',
+                  'text-left rounded-md border px-2.5 py-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   mode === m
                     ? 'border-primary/50 bg-primary/5'
-                    : 'border-border bg-card hover:bg-muted/40',
+                    : 'border-border bg-background hover:bg-muted/40',
                 )}
               >
                 <div
                   className={cn(
-                    'text-[11.5px] font-medium',
-                    mode === m ? 'text-foreground' : 'text-foreground/70',
+                    'text-[12.5px] font-medium',
+                    mode === m ? 'text-foreground' : 'text-fg-2',
                   )}
                 >
                   {MODE_LABELS[m]}
                 </div>
-                <div className="text-[10px] text-muted-foreground leading-snug">
+                <div className="text-[11.5px] text-muted-foreground leading-snug mt-0.5">
                   {MODE_HINTS[m]}
                 </div>
               </button>
@@ -1373,7 +1406,7 @@ function ImportSettingsPopover({
 }
 
 // ------------------------------------------------------------------
-// Primary action — non-import statuses
+// Primary action (non-import statuses)
 // ------------------------------------------------------------------
 
 function PrimaryActionBtn({
@@ -1392,9 +1425,9 @@ function PrimaryActionBtn({
           type="button"
           onClick={onAction}
           disabled={!access.allowed}
-          className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+          className="h-8 px-3 rounded-md border border-input-border bg-transparent hover:bg-card/60 text-[13px] font-medium text-foreground inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <ExternalLink className="w-[12px] h-[12px]" strokeWidth={1.5} />
+          <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
           Open in editor
         </button>
       </PermissionAction>
@@ -1407,7 +1440,7 @@ function PrimaryActionBtn({
           type="button"
           onClick={onAction}
           disabled={!access.allowed}
-          className="h-[28px] px-3 rounded-md bg-destructive/10 border border-destructive/30 text-destructive text-[11.5px] font-medium hover:bg-destructive/15 disabled:opacity-60 disabled:cursor-not-allowed"
+          className="h-8 px-3 rounded-md bg-destructive/10 border border-destructive/30 text-destructive text-[13px] font-medium hover:bg-destructive/15 transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           Review removal
         </button>
@@ -1421,7 +1454,7 @@ function PrimaryActionBtn({
           type="button"
           onClick={onAction}
           disabled={!access.allowed}
-          className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-60 disabled:cursor-not-allowed"
+          className="h-8 px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[13px] font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           Resolve drift
         </button>
@@ -1435,9 +1468,9 @@ function PrimaryActionBtn({
           type="button"
           onClick={onAction}
           disabled={!access.allowed}
-          className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+          className="h-8 px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <ArrowUpRight className="w-[12px] h-[12px]" strokeWidth={2} />
+          <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
           Open in editor
         </button>
       </PermissionAction>

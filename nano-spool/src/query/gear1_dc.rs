@@ -49,8 +49,8 @@ const ROARING_ARRAY_TO_BITMAP_THRESHOLD: usize = 4096;
 pub(crate) const GEAR1_GLOBAL_HEAP_RESERVE_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Process-wide Gear-1 aggregation heap-byte pool bounding simultaneous resident aggregation heap
-/// across all concurrent Gear-1 queries (`clamp(ram / 4, 256 MiB, 8 GiB)` or
-/// `NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, R3-11).
+/// across all concurrent Gear-1 queries (`clamp(ram / 8, 32 MiB, 4 GiB)` or
+/// `NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, R3-11 / NAN-6194).
 pub(crate) struct Gear1GlobalHeapPool {
     reserved: AtomicUsize,
     limit: usize,

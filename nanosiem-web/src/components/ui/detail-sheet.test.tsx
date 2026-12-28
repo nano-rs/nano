@@ -169,3 +169,30 @@ describe('FormSheet', () => {
     expect(submit.disabled).toBe(true);
   });
 });
+
+describe('FormSheet footer and submit options', () => {
+  const base = { open: true, onOpenChange: () => {}, title: 'Token' };
+
+  it('submits only from the button when submitOnEnter is off', () => {
+    const onSubmit = vi.fn();
+    render(
+      <FormSheet {...base} onSubmit={onSubmit} submitOnEnter={false} submitTestId="save">
+        <input aria-label="Name" />
+      </FormSheet>,
+    );
+    expect(fireEvent.keyDown(screen.getByLabelText('Name'), { key: 'Enter' })).toBe(false);
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('save'));
+    expect(onSubmit).toHaveBeenCalledOnce();
+  });
+
+  it('hides the form footer with footer={null} and renders a subheader', () => {
+    render(
+      <FormSheet {...base} onSubmit={() => {}} footer={null} subheader={<span>Tabs</span>}>
+        <p>Secret</p>
+      </FormSheet>,
+    );
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+    expect(document.querySelector('[data-slot="subheader"]')?.textContent).toBe('Tabs');
+  });
+});

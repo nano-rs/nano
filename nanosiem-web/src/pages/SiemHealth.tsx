@@ -62,6 +62,7 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { SIEM_HEALTH_LATEST_KEY } from '@/hooks/use-api';
 import { isPlaceholderDimensionDetail } from '@/lib/siem-health-placeholders';
 import { api } from '@/lib/api';
 import type {
@@ -166,7 +167,7 @@ export function headlineForHealth(
 ): { prefix: string; label: string } {
   if (overallStatus === 'ok') return { prefix: 'Pipeline is', label: 'healthy' };
   if (overallStatus === 'attention') return { prefix: 'Pipeline', label: 'needs attention' };
-  if (overallStatus === 'unknown') return { prefix: 'Pipeline is', label: '—' };
+  if (overallStatus === 'unknown') return { prefix: 'Pipeline is', label: '-' };
 
   const affected = stages.filter((s) => s.status === overallStatus);
   const coreAffected = affected.some((s) => s.id === 'ingestion' || s.id === 'parsing');
@@ -194,7 +195,7 @@ export function synthesizeStageRecommendations(
   if (items.length > 0) return items;
   const affected = stages.filter((s) => s.status === 'down' || s.status === 'degraded');
   return affected.map((stage) => {
-    const detail = [stage.headline !== '—' ? stage.headline : null, ...stage.sublines]
+    const detail = [stage.headline !== '-' ? stage.headline : null, ...stage.sublines]
       .filter(Boolean)
       .join(', ');
     let description: string;
@@ -279,11 +280,12 @@ function ScoreDial({
             'font-semibold leading-none tabular-nums',
             TONE_FG[tone],
           )}
-          style={{ fontSize: '22px' }}
+          style={{ fontSize: '20px' }}
+          data-testid="siem-health-overall-score"
         >
           {value}
         </span>
-        <span className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
+        <span className="mt-0.5 font-mono text-[11px] text-muted-foreground">
           / 100
         </span>
       </div>
@@ -351,7 +353,7 @@ function buildStages(
         : 'unknown',
       headline: ing
         ? `${formatCompact(ingTotal)} evt`
-        : '—',
+        : '-',
       sublines: ing
         ? [
             silentCount > 0
@@ -370,7 +372,7 @@ function buildStages(
         : 'unknown',
       headline: m?.parsing
         ? `${formatCompact(parsedTotal)} evt`
-        : '—',
+        : '-',
       sublines: m?.parsing
         ? [
             parseFailHigh
@@ -386,7 +388,7 @@ function buildStages(
       status: statusFromScore(report?.enrichment_score ?? null, { zeroTraffic: enr != null && ing != null && ingTotal === 0 }),
       headline: enr
         ? `${Math.round(enr.geoip_fill_pct)}% geo`
-        : '—',
+        : '-',
       sublines: enr
         ? [
             `ASN ${Math.round(enr.asn_fill_pct)}%`,
@@ -404,7 +406,7 @@ function buildStages(
             zeroTraffic: det != null && ing != null && ingTotal === 0 && alertSeverityTotal === 0,
           })
         : 'unknown',
-      headline: det ? `${ruleCount} rules` : '—',
+      headline: det ? `${ruleCount} rules` : '-',
       sublines: det
         ? [
             ...(staleCount > 0 ? [`${staleCount} stale`] : []),
@@ -417,7 +419,7 @@ function buildStages(
       label: 'Alerting',
       icon: Bell,
       status: statusFromScore(report?.alerting_score ?? null, { zeroTraffic: alr != null && alrTotal === 0 }),
-      headline: alr ? `${alrTotal} alerts` : '—',
+      headline: alr ? `${alrTotal} alerts` : '-',
       sublines: alr
         ? alr.mean_mtta_minutes != null
           ? [`MTTA ${formatMinutes(alr.mean_mtta_minutes)}`, `24h ${signed(alrDelta)}`]
@@ -442,7 +444,7 @@ function formatCompact(n: number): string {
 }
 
 function signed(delta: number | null | undefined): string {
-  if (delta == null) return '—';
+  if (delta == null) return '-';
   if (delta === 0) return '0%';
   return `${delta > 0 ? '+' : ''}${delta}%`;
 }
@@ -495,11 +497,11 @@ function PipelineSpine({
                 </div>
                 <StageStatusText status={s.status} />
               </div>
-              <div className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
+              <div className="text-[18px] font-semibold leading-none tabular-nums text-foreground">
                 {s.headline}
               </div>
               <MetaRow
-                className="mt-1.5 gap-x-2.5 text-[10.5px]"
+                className="mt-1.5 gap-x-2.5 text-[11px]"
                 items={s.sublines}
               />
             </button>
@@ -528,13 +530,7 @@ function useAiAuthored(): boolean {
    NARRATIVE
    ============================================================================ */
 
-function Narrative({
-  summary,
-  asOf,
-}: {
-  summary: string;
-  asOf: string | null;
-}) {
+function Narrative({ summary }: { summary: string }) {
   const aiAuthored = useAiAuthored();
   return (
     <div className="rounded-md border border-border bg-card p-5">
@@ -549,10 +545,7 @@ function Narrative({
             {aiAuthored ? 'Health narrative' : 'Health summary'}
           </SectionLabel>
         </div>
-        <MetaRow className="gap-x-3 text-[10.5px]">
-          <span>{aiAuthored ? 'Auto-generated' : 'Every 12h'}</span>
-          {asOf && <span className="font-mono">{asOf}</span>}
-        </MetaRow>
+        {aiAuthored && <span className="text-[11px] text-muted-foreground">Auto-generated</span>}
       </div>
       {summary ? (
         <div className={PROSE_CLASSES}>
@@ -774,9 +767,9 @@ function SuppressFindingButton({
         <div className="mb-2 text-[11px] font-semibold text-foreground">
           Mark this as not an issue
         </div>
-        <p className="mb-2 text-[10.5px] leading-[1.4] text-muted-foreground">
+        <p className="mb-2 text-[11px] leading-[1.4] text-muted-foreground">
           {aiAuthored
-            ? 'The AI will stop raising this class of finding. Your reason is fed into the prompt so it can re-raise it later if the metric materially regresses.'
+            ? 'pivt will stop raising this class of finding. Your reason is fed into the prompt so it can re-raise it later if the metric materially regresses.'
             : 'This finding is hidden from the list while the suppression is active. Your reason is kept with it so the decision stays reviewable.'}
         </p>
         <textarea
@@ -788,14 +781,14 @@ function SuppressFindingButton({
           className="w-full resize-none rounded-md border border-border bg-background p-2 text-[11px] outline-none focus:border-primary/50"
         />
         <div className="mt-2 flex items-center gap-2">
-          <span className="font-mono text-[9.5px] text-muted-foreground/50">
+          <span className="font-mono text-[11px] text-muted-foreground/50">
             {reason.length}/500
           </span>
           <span className="flex-1" />
           <button
             type="button"
             onClick={() => setOpen(false)}
-            className="rounded-md border border-border px-2 py-1 text-[10.5px] text-muted-foreground hover:bg-foreground/[.04]"
+            className="rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-foreground/[.04]"
           >
             Cancel
           </button>
@@ -807,7 +800,7 @@ function SuppressFindingButton({
               setReason('');
               setOpen(false);
             }}
-            className="rounded-md bg-foreground px-2 py-1 text-[10.5px] font-medium text-background hover:bg-foreground/90 disabled:opacity-50"
+            className="rounded-md bg-foreground px-2 py-1 text-[11px] font-medium text-background hover:bg-foreground/90 disabled:opacity-50"
           >
             Suppress
           </button>
@@ -1213,10 +1206,10 @@ function IngestionDetail({
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {d.name.replace(/^nanosiem\./, '')}
                 </span>
-                <span className="font-mono text-[10.5px] text-muted-foreground">
+                <span className="font-mono text-[11px] text-muted-foreground">
                   {d.layout}
                 </span>
-                <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                   {d.element_count.toLocaleString()} entries
                 </span>
                 <span
@@ -1376,12 +1369,12 @@ function ParsingDetail({
           },
           {
             label: `Avg ${labels.user} fill`,
-            value: avgUser != null ? `${avgUser}%` : '—',
+            value: avgUser != null ? `${avgUser}%` : '-',
             tone: coverageTone(avgUser),
           },
           {
             label: `Avg ${labels.srcIp} fill`,
-            value: avgIp != null ? `${avgIp}%` : '—',
+            value: avgIp != null ? `${avgIp}%` : '-',
             tone: coverageTone(avgIp),
           },
           {
@@ -1652,7 +1645,7 @@ function AlertingDetail({
             value:
               metrics.mean_mtta_minutes != null
                 ? formatMinutes(metrics.mean_mtta_minutes)
-                : '—',
+                : '-',
             tone:
               metrics.mean_mtta_minutes == null
                 ? 'fg-2'
@@ -1667,7 +1660,7 @@ function AlertingDetail({
             value:
               metrics.webhook_success_pct != null
                 ? `${Math.round(metrics.webhook_success_pct)}%`
-                : '—',
+                : '-',
             tone:
               metrics.webhook_success_pct == null
                 ? 'fg-2'
@@ -1704,25 +1697,25 @@ function AlertingDetail({
         <div className="grid grid-cols-2 gap-4 px-5 py-3 text-[12px] md:grid-cols-4">
           <div>
             <SectionLabel as="div">Active webhooks</SectionLabel>
-            <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-foreground">
+            <div className="mt-1 text-[18px] font-semibold tabular-nums text-foreground">
               {metrics.active_webhooks}
             </div>
           </div>
           <div>
             <SectionLabel as="div">Deliveries / 24h</SectionLabel>
-            <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-foreground">
+            <div className="mt-1 text-[18px] font-semibold tabular-nums text-foreground">
               {metrics.webhook_deliveries_24h.toLocaleString()}
             </div>
           </div>
           <div>
             <SectionLabel as="div">Routing rules</SectionLabel>
-            <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-foreground">
+            <div className="mt-1 text-[18px] font-semibold tabular-nums text-foreground">
               {metrics.active_routing_rules}
             </div>
           </div>
           <div>
             <SectionLabel as="div">Prior 24h volume</SectionLabel>
-            <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-muted-foreground">
+            <div className="mt-1 text-[18px] font-semibold tabular-nums text-muted-foreground">
               {prior.toLocaleString()}
             </div>
           </div>
@@ -1761,7 +1754,7 @@ function MetricsGrid({ items }: { items: MetricSpec[] }) {
           <SectionLabel as="div">{m.label}</SectionLabel>
           <div
             className={cn(
-              'mt-1.5 text-[20px] font-semibold leading-[1.05] tabular-nums',
+              'mt-1.5 text-[18px] font-semibold leading-[1.05] tabular-nums',
               TONE_FG[m.tone],
             )}
           >
@@ -1770,7 +1763,7 @@ function MetricsGrid({ items }: { items: MetricSpec[] }) {
           {m.delta != null && (
             <div
               className={cn(
-                'mt-1 text-[10.5px] tabular-nums',
+                'mt-1 text-[11px] tabular-nums',
                 m.delta < 0
                   ? 'text-destructive'
                   : m.delta > 0
@@ -1806,7 +1799,7 @@ function CoverageCell({ label, pct }: { label: string; pct: number }) {
   const tone = coverageTone(pct);
   return (
     <div className="flex items-center gap-1.5">
-      <span className="font-mono text-[10.5px] text-muted-foreground">
+      <span className="font-mono text-[11px] text-muted-foreground">
         {label}
       </span>
       <span
@@ -1884,7 +1877,7 @@ export function DiskPanel({ disk }: { disk: DiskHealthReport }) {
                 ]}
               />
               <span
-                className="w-[96px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-muted-foreground"
+                className="w-[96px] shrink-0 text-right font-mono text-[11px] tabular-nums text-muted-foreground"
                 data-testid="disk-forecast"
                 title={v.forecast ? `${formatBytes(Math.max(0, v.forecast.growth_bytes_per_hour))}/h over ${v.forecast.span_hours.toFixed(1)} h` : undefined}
               >
@@ -1930,7 +1923,7 @@ function SubPanel({
     <div className="border-b border-border last:border-b-0">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-5 py-2.5">
         <SectionLabel as="h3">{title}</SectionLabel>
-        {meta && meta.length > 0 && <MetaRow className="gap-x-3 text-[10.5px]" items={meta} />}
+        {meta && meta.length > 0 && <MetaRow className="gap-x-3 text-[11px]" items={meta} />}
       </div>
       {children}
     </div>
@@ -1957,7 +1950,7 @@ export function SiemHealth() {
   ) : null;
 
   const { data: report, isLoading, error: reportError, refetch: refetchReport, isRefetching: reportRefetching } = useQuery({
-    queryKey: ['siem-health', 'latest'],
+    queryKey: SIEM_HEALTH_LATEST_KEY,
     queryFn: () => api.getSiemHealthLatest(),
     retry: false,
   });
@@ -2105,7 +2098,7 @@ export function SiemHealth() {
   /* ---- Loading ---- */
   if (isLoading) {
     return (
-      <div className="flex flex-col px-6 pt-5 pb-6">
+      <div className="flex w-full flex-col px-6 pt-5 pb-6">
         <PageHeader
           breadcrumb="SIEM Health"
           title="Loading latest health report…"
@@ -2119,10 +2112,12 @@ export function SiemHealth() {
     );
   }
 
-  /* ---- Load failed (403 / 500): not "no report yet" ---- */
-  if (reportError) {
+  /* ---- Load failed (403 / 500): not "no report yet" ----
+     Only with nothing to show. The left rail refreshes this same query, so one
+     failed refresh must not take away a report that is on screen. */
+  if (reportError && !report) {
     return (
-      <div className="flex flex-col px-6 pt-5 pb-6">
+      <div className="flex w-full flex-col px-6 pt-5 pb-6">
         <PageHeader
           breadcrumb="SIEM Health"
           title="Health report unavailable"
@@ -2144,7 +2139,7 @@ export function SiemHealth() {
   /* ---- No report yet ---- */
   if (!report) {
     return (
-      <div className="flex flex-col px-6 pt-5 pb-6">
+      <div className="flex w-full flex-col px-6 pt-5 pb-6">
         <PageHeader
           breadcrumb="SIEM Health"
           title="No health reports yet"
@@ -2198,7 +2193,7 @@ export function SiemHealth() {
   const headline = headlineForHealth(overallStatus, stages);
 
   return (
-    <div className="flex flex-col px-6 pt-5 pb-6">
+    <div className="flex w-full flex-col px-6 pt-5 pb-6">
       {/* Header */}
       <div className="flex items-center gap-4">
         <ScoreDial value={report.overall_score} tone={overallTone} size={76} />
@@ -2214,15 +2209,7 @@ export function SiemHealth() {
           description="Monitor storage capacity, ingestion latency, detection health, and scheduled platform checks."
           meta={
             <MetaRow>
-              <span>
-                <Term id="siem-health-score">Score</Term>{' '}
-                <span
-                  className="font-mono tabular-nums text-foreground"
-                  data-testid="siem-health-overall-score"
-                >
-                  {report.overall_score}
-                </span>
-              </span>
+              <Term id="siem-health-score">How the score works</Term>
               <span className="inline-flex items-center gap-1 font-mono">
                 <Clock className="h-3 w-3" strokeWidth={1.5} />
                 {checkedAt}
@@ -2259,6 +2246,17 @@ export function SiemHealth() {
         />
       </div>
 
+      {/* The report below is the last one that loaded; its time is in the header. */}
+      {reportError && (
+        <LoadErrorBanner
+          className="mt-4"
+          what="the latest health report"
+          error={reportError}
+          onRetry={() => void refetchReport()}
+          retrying={reportRefetching}
+        />
+      )}
+
       <SystemHealthEventsPanel />
 
       {sourceHealth}
@@ -2279,10 +2277,7 @@ export function SiemHealth() {
           gridTemplateColumns: 'minmax(0, 1.6fr) minmax(0, 1fr)',
         }}
       >
-        <Narrative
-          summary={report.summary}
-          asOf={checkedAt}
-        />
+        <Narrative summary={report.summary} />
         <Recommendations
           items={report.recommendations}
           stages={stages}
@@ -2308,7 +2303,7 @@ export function SiemHealth() {
       </div>
 
       {/* Footer hint */}
-      <MetaRow className="mt-3 justify-between text-[10.5px]">
+      <MetaRow className="mt-3 justify-between text-[11px]">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>
             Health checks run every{' '}

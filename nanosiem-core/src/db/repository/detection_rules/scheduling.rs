@@ -80,6 +80,44 @@ pub struct RuleFailureCounters {
     pub isolated_claim: bool,
 }
 
+/// Columns of [`FailureCountersRow`].
+const FAILURE_COUNTER_COLUMNS: &str = "catchup_size_failures, consecutive_failures, \
+     failing_since, failure_class, inflight_claims, crash_streak, crash_suspect, isolated_claim";
+
+#[derive(sqlx::FromRow)]
+struct FailureCountersRow {
+    catchup_size_failures: i16,
+    consecutive_failures: i16,
+    failing_since: Option<chrono::DateTime<chrono::Utc>>,
+    failure_class: Option<String>,
+    inflight_claims: i16,
+    crash_streak: i16,
+    crash_suspect: bool,
+    isolated_claim: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ClaimedFailureCountersRow {
+    id: Uuid,
+    #[sqlx(flatten)]
+    counters: FailureCountersRow,
+}
+
+impl From<FailureCountersRow> for RuleFailureCounters {
+    fn from(row: FailureCountersRow) -> Self {
+        Self {
+            catchup_size_failures: row.catchup_size_failures,
+            consecutive_failures: row.consecutive_failures,
+            failing_since: row.failing_since,
+            failure_class: row.failure_class,
+            crashed_attempts: (row.inflight_claims - 1).max(0),
+            crash_streak: row.crash_streak,
+            crash_suspect: row.crash_suspect,
+            isolated_claim: row.isolated_claim,
+        }
+    }
+}
+
 impl RuleFailureCounters {
     /// The rule must run in isolation: it died mid-run before (NAN-5736).
     pub fn crash_suspected(&self) -> bool {
@@ -138,7 +176,7 @@ impl DetectionRuleRepository {
         &self,
         rule_id: Uuid,
     ) -> Result<bool, DetectionRuleRepositoryError> {
-        let stale_secs = crate::detection::distributed_scheduler::DistributedSchedulerConfig::from_env()
+        let stale_secs = crate::detection::scheduler_config::DistributedSchedulerConfig::from_env()
             .effective_stale_claim_timeout_secs();
         let mut tx = self.pool.begin().await?;
         let claimed_by: Option<Option<String>> = sqlx::query_scalar(
@@ -251,6 +289,22 @@ impl DetectionRuleRepository {
         .await?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    /// [`Self::refresh_claim`] for several rules still waiting for their turn (NAN-6181).
+    pub async fn refresh_claims(
+        &self,
+        rule_ids: &[Uuid],
+        node_id: &str,
+    ) -> Result<u64, DetectionRuleRepositoryError> {
+        let result = sqlx::query(
+            "UPDATE detection_rules SET claimed_at = NOW() WHERE id = ANY($1) AND claimed_by = $2",
+        )
+        .bind(rule_ids)
+        .bind(node_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Release a claimed rule after execution, updating last_run_at and next_run_at.
@@ -635,46 +689,33 @@ impl DetectionRuleRepository {
         id: Uuid,
         node_id: Option<&str>,
     ) -> Result<Option<RuleFailureCounters>, DetectionRuleRepositoryError> {
-        #[allow(clippy::type_complexity)]
-        let row: Option<(
-            i16,
-            i16,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<String>,
-            i16,
-            i16,
-            bool,
-            bool,
-        )> = sqlx::query_as(
-            "SELECT catchup_size_failures, consecutive_failures, failing_since, \
-                    failure_class, inflight_claims, crash_streak, crash_suspect, isolated_claim \
-             FROM detection_rules WHERE id = $1 AND ($2::text IS NULL OR claimed_by = $2)",
-        )
+        let row: Option<FailureCountersRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {FAILURE_COUNTER_COLUMNS} \
+             FROM detection_rules WHERE id = $1 AND ($2::text IS NULL OR claimed_by = $2)"
+        )))
         .bind(id)
         .bind(node_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(
-            |(
-                catchup_size_failures,
-                consecutive_failures,
-                failing_since,
-                failure_class,
-                inflight,
-                crash_streak,
-                crash_suspect,
-                isolated_claim,
-            )| RuleFailureCounters {
-                catchup_size_failures,
-                consecutive_failures,
-                failing_since,
-                failure_class,
-                crashed_attempts: (inflight - 1).max(0),
-                crash_streak,
-                crash_suspect,
-                isolated_claim,
-            },
-        ))
+        Ok(row.map(Into::into))
+    }
+
+    /// [`Self::get_claimed_failure_counters`] for a whole claimed batch in one query (NAN-6181).
+    /// A rule missing from the map is no longer claimed by `node_id`.
+    pub async fn get_claimed_failure_counters_batch(
+        &self,
+        ids: &[Uuid],
+        node_id: &str,
+    ) -> Result<HashMap<Uuid, RuleFailureCounters>, DetectionRuleRepositoryError> {
+        let rows: Vec<ClaimedFailureCountersRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, {FAILURE_COUNTER_COLUMNS} \
+             FROM detection_rules WHERE id = ANY($1) AND claimed_by = $2"
+        )))
+        .bind(ids)
+        .bind(node_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|r| (r.id, r.counters.into())).collect())
     }
 
     /// Current consecutive size-failure count for a rule's catch-up (NAN-4910).

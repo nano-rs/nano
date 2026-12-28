@@ -33,14 +33,12 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import {
-  Code,
   Terminal,
   Sun,
   Contrast,
   Moon,
   Monitor,
   Lock,
-  Shield,
   ShieldCheck,
   ShieldOff,
   KeyRound,
@@ -50,12 +48,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
-  Check,
   Database,
-  Filter,
-  Hash,
-  List,
-  Zap,
   X,
   RotateCcw,
 } from 'lucide-react';
@@ -83,6 +76,9 @@ import { PageHeader } from '@/components/ui/page-header';
 import { SectionLabel } from '@/components/ui/section-label';
 import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
+import { Notice } from '@/components/ui/notice';
+import { Kbd } from '@/components/ui/kbd';
+import { copyText } from '@/lib/clipboard';
 
 type MfaStep = 'idle' | 'scan' | 'verify' | 'backup';
 
@@ -123,65 +119,23 @@ const landingPageLabels: Record<LandingPage, string> = {
 
 // ── Atoms ───────────────────────────────────────────────────────────
 
-function Eyebrow({
-  icon,
-  children,
-}: {
-  icon?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <SectionLabel as="div" className="flex items-center gap-1.5">
-      {icon}
-      <span>{children}</span>
-    </SectionLabel>
-  );
-}
-
-function SectionCard({
-  children,
-  className = '',
-}: {
-  children: React.ReactNode;
-  className?: string;
-  glow?: boolean;
-}) {
-  return (
-    <div
-      className={cn(
-        'rounded-md border border-border bg-card relative',
-        className,
-      )}
-    >
-      {children}
-    </div>
-  );
+function SectionCard({ children }: { children: React.ReactNode }) {
+  return <div className="min-w-0">{children}</div>;
 }
 
 function CardHeader({
-  eyebrow,
-  eyebrowIcon,
-  icon,
   title,
   desc,
   id,
 }: {
-  eyebrow: string;
-  eyebrowIcon?: React.ReactNode;
-  icon: React.ReactNode;
   title: string;
   desc: React.ReactNode;
   id?: string;
 }) {
-  const showEyebrow = eyebrow.trim().toLowerCase() !== title.trim().toLowerCase();
   return (
-    <div id={id} className="px-5 pt-4 pb-3 border-b border-[var(--rule)]">
-      {showEyebrow && <Eyebrow icon={eyebrowIcon}>{eyebrow}</Eyebrow>}
-      <div className={cn('flex items-center gap-2', showEyebrow && 'mt-1.5')}>
-        <span className="text-muted-foreground">{icon}</span>
-        <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-foreground">{title}</h2>
-      </div>
-      <div className="text-[12px] text-muted-foreground mt-0.5">{desc}</div>
+    <div id={id} className="border-b border-border pb-2">
+      <h2 className="text-[12.5px] font-semibold text-foreground">{title}</h2>
+      <div className="mt-0.5 text-[12px] text-muted-foreground">{desc}</div>
     </div>
   );
 }
@@ -198,13 +152,13 @@ function Row({
   last?: boolean;
 }) {
   return (
-    <div className={cn('flex items-start gap-6 py-3.5 px-5', !last && 'border-b border-[var(--rule)]')}>
+    <div className={cn('flex items-start gap-6 py-3', !last && 'border-b border-border/60')}>
       <div className="flex-1 min-w-0">
-        <div className="text-[12px] font-medium text-foreground">
+        <div className="text-[12.5px] font-medium text-foreground">
           {label}
         </div>
         {desc && (
-          <div className="text-[11px] text-muted-foreground mt-0.5 leading-snug max-w-[420px]">{desc}</div>
+          <div className="text-[11.5px] text-muted-foreground mt-0.5 leading-snug">{desc}</div>
         )}
       </div>
       <div className="shrink-0">{children}</div>
@@ -257,11 +211,9 @@ function QueryModeOption({
       onClick={disabled ? undefined : onSelect}
       disabled={disabled}
       className={cn(
-        'w-full text-left px-4 py-3.5 rounded-[8px] border transition-colors flex gap-3',
-        active
-          ? 'border-primary/50 bg-primary/[0.06]'
-          : 'border-border hover:border-[var(--border-2)] bg-[var(--card-2)]/40',
-        disabled && 'opacity-60 cursor-not-allowed hover:border-border',
+        '-mx-2 w-[calc(100%+1rem)] text-left px-2 py-2.5 rounded-md transition-colors flex gap-3',
+        active ? 'bg-muted' : 'hover:bg-card/50',
+        disabled && 'opacity-60 cursor-not-allowed',
       )}
     >
       <div className="pt-0.5">
@@ -279,13 +231,13 @@ function QueryModeOption({
           <span className={cn('w-[14px] h-[14px]', active ? 'text-primary' : 'text-foreground/85')}>
             {icon}
           </span>
-          <span className="text-[13.5px] font-semibold tracking-[-0.005em] text-foreground">
+          <span className="text-[12.5px] font-medium text-foreground">
             {title}
           </span>
           {badge}
         </div>
-        <div className="text-[12px] text-foreground/85 mt-1 leading-snug">{desc}</div>
-        <div className="flex flex-wrap gap-1.5 mt-2.5">
+        <div className="text-[12px] text-muted-foreground mt-0.5 leading-snug">{desc}</div>
+        <div className="flex flex-wrap gap-x-4 gap-y-1 mt-1.5">
           {chips.map((c) => (
             <Chip key={c.label} tone={c.tone}>
               {c.label}
@@ -448,7 +400,7 @@ export function UserSettings() {
       { t: '$ nano user --ops-mode --enable', cls: 'text-foreground/85' },
       { t: '› unlocking developer preferences', cls: 'text-muted-foreground' },
       { t: '› injecting query.profiler, kbd.vim, ui.density', cls: 'text-muted-foreground' },
-      { t: 'ok — ops mode active. welcome back, operator.', cls: 'text-[var(--success)]' },
+      { t: 'ok, ops mode active. welcome back, operator.', cls: 'text-success' },
     ];
     let i = 0;
     const tick = () => {
@@ -546,9 +498,12 @@ export function UserSettings() {
     });
   }, [toast]);
 
-  const copyBackupCodes = (codes: string[]) => {
-    navigator.clipboard.writeText(codes.join('\n'));
-    toast({ title: 'Copied', description: 'Backup codes copied to clipboard' });
+  const copyBackupCodes = async (codes: string[]) => {
+    if (await copyText(codes.join('\n'))) {
+      toast({ title: 'Copied', description: 'Backup codes copied to clipboard' });
+    } else {
+      toast({ title: 'Copy failed', description: 'Download the codes instead, or select and copy them by hand.', variant: 'destructive' });
+    }
   };
 
   const downloadBackupCodes = (codes: string[]) => {
@@ -642,7 +597,7 @@ export function UserSettings() {
   const firstName = user?.name?.split(' ')[0] || 'You';
 
   return (
-    <div className="max-w-[1180px] mx-auto px-2 py-2">
+    <div className="w-full px-6 pt-5 pb-6">
       {/* Page header */}
       <PageHeader
         className="mb-6"
@@ -670,7 +625,7 @@ export function UserSettings() {
           </>
         }
         actions={
-          <nav className="hidden lg:flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+          <nav className="hidden lg:flex items-center gap-1 text-[12px] font-medium text-muted-foreground">
             {[
               ['general', 'General'],
               ['query', 'Query mode'],
@@ -689,26 +644,23 @@ export function UserSettings() {
       />
 
       {/* General + Query Mode */}
-      <div className="grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] gap-5 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] gap-x-10 gap-y-7 items-start">
         {/* GENERAL */}
         <SectionCard>
           <CardHeader
             id="general"
-            eyebrowIcon={<Filter className="w-[11px] h-[11px]" />}
-            eyebrow="General"
-            icon={<Filter className="w-[15px] h-[15px]" />}
             title="General"
             desc="Defaults for navigation and search."
           />
 
           <Row label="Landing page" desc="Page shown when you log in or navigate to /.">
             <Select value={landingPage} onValueChange={(v) => handleLandingChange(v as LandingPage)}>
-              <SelectTrigger className="w-[170px] h-8 text-[12.5px]">
+              <SelectTrigger className="w-[170px] h-8 text-[12px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {(Object.keys(landingPageLabels) as LandingPage[]).map((p) => (
-                  <SelectItem key={p} value={p} className="text-[12.5px]">
+                  <SelectItem key={p} value={p}>
                     {landingPageLabels[p]}
                   </SelectItem>
                 ))}
@@ -724,12 +676,12 @@ export function UserSettings() {
               value={defaultTimeRange}
               onValueChange={(v) => handleTimeRangeChange(v as TimeRangePreset)}
             >
-              <SelectTrigger className="w-[170px] h-8 text-[12.5px]">
+              <SelectTrigger className="w-[170px] h-8 text-[12px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {(Object.keys(timeRangeLabels) as TimeRangePreset[]).map((p) => (
-                  <SelectItem key={p} value={p} className="text-[12.5px]">
+                  <SelectItem key={p} value={p}>
                     {timeRangeLabels[p]}
                   </SelectItem>
                 ))}
@@ -739,18 +691,19 @@ export function UserSettings() {
 
           <Row
             label="Auto-collapse sidebar"
-            desc="Collapse navigation when the notebook is open."
+            desc="Collapse navigation when pivt is open."
           >
             <Switch
               checked={smartSidebar}
               onCheckedChange={(checked) => {
                 setSmartSidebar(checked);
                 localStorage.setItem('nanosiem-smart-sidebar', String(checked));
+                window.dispatchEvent(new Event('nanosiem-smart-sidebar-changed'));
                 toast({
                   title: 'Preference saved',
                   description: checked
-                    ? 'Sidebar will auto-collapse when notebook opens'
-                    : 'Sidebar will stay as-is when notebook opens',
+                    ? 'Sidebar will auto-collapse when pivt opens'
+                    : 'Sidebar will stay as-is when pivt opens',
                 });
               }}
               className="h-4 w-7"
@@ -763,9 +716,9 @@ export function UserSettings() {
             desc={
               <>
                 Show completions as you type after pipe commands. When off, press{' '}
-                <kbd className="font-mono text-[10.5px] px-1 py-px rounded-sm bg-foreground/8 border border-border text-foreground/85 mx-px">
+                <Kbd className="align-middle">
                   Tab
-                </kbd>{' '}
+                </Kbd>{' '}
                 to trigger.
               </>
             }
@@ -812,7 +765,7 @@ export function UserSettings() {
                 });
               }}
             >
-              <SelectTrigger className="w-[180px] h-8 text-[12.5px]" data-testid="user-theme-select">
+              <SelectTrigger className="w-[180px] h-8 text-[12px]" data-testid="user-theme-select">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -822,14 +775,14 @@ export function UserSettings() {
                 {THEMES.map((name) => {
                   const Icon = THEME_ICONS[name];
                   return (
-                    <SelectItem key={name} value={name} className="text-[12.5px]">
+                    <SelectItem key={name} value={name}>
                       <span className="flex items-center gap-2">
                         <Icon className="w-3 h-3" /> {THEME_LABELS[name]}
                       </span>
                     </SelectItem>
                   );
                 })}
-                <SelectItem value="system" className="text-[12.5px]">
+                <SelectItem value="system">
                   <span className="flex items-center gap-2">
                     <Monitor className="w-3 h-3" /> System
                   </span>
@@ -853,7 +806,7 @@ export function UserSettings() {
                 variant="outline"
                 size="sm"
                 onClick={handleReopenSetup}
-                className="h-8 text-[12.5px] gap-1.5"
+                className="h-8 text-[12px] gap-1.5"
               >
                 <RotateCcw className="w-3 h-3" />
                 Reopen Getting Started
@@ -866,22 +819,18 @@ export function UserSettings() {
         <SectionCard>
           <CardHeader
             id="query"
-            eyebrowIcon={<Code className="w-[11px] h-[11px]" />}
-            eyebrow="Query mode"
-            icon={<Code className="w-[15px] h-[15px]" />}
             title="Query mode"
-            desc="Choose how queries are generated when using the AI assistant."
+            desc="Choose how queries are generated when using pivt."
           />
 
-          <div className="p-4 space-y-3">
+          <div className="pt-2 space-y-1">
             <QueryModeOption
               active={queryMode === 'standard'}
               onSelect={() => handleQueryModeChange('standard')}
               icon={<Terminal className="w-[14px] h-[14px]" />}
               title="Standard (nPL)"
               badge={
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-success">
-                  <Check className="w-[10px] h-[10px]" />
+                <span className="text-[11px] text-muted-foreground">
                   Recommended
                 </span>
               }
@@ -920,7 +869,7 @@ export function UserSettings() {
             />
 
             {/* Sample query preview */}
-            <div className="rounded-md border border-border bg-background/60 px-3 py-2.5 mt-2">
+            <div className="pt-3">
               <div className="flex items-center gap-2 mb-1.5">
                 <SectionLabel as="div">Preview</SectionLabel>
                 <span className="text-[11px] text-muted-foreground/70">
@@ -928,14 +877,14 @@ export function UserSettings() {
                 </span>
               </div>
               {queryMode === 'standard' ? (
-                <code className="block font-mono text-[12px] text-[var(--str)] leading-relaxed">
+                <code className="block font-mono text-[12px] text-foreground leading-relaxed">
                   <span className="text-muted-foreground">metadata.log_source</span>=
                   <span className="text-foreground">aws_cloudtrail</span> |{' '}
                   <span className="text-primary">stats</span> count(){' '}
                   <span className="text-muted-foreground">by</span> actor.user.name
                 </code>
               ) : (
-                <code className="block font-mono text-[12px] text-[var(--str)] leading-relaxed">
+                <code className="block font-mono text-[12px] text-foreground leading-relaxed">
                   <span className="text-primary">SELECT</span> &quot;actor.user.name&quot;,{' '}
                   <span className="text-primary">COUNT(*)</span>{' '}
                   <span className="text-primary">FROM</span> ocsf_events{' '}
@@ -958,34 +907,37 @@ export function UserSettings() {
 
       {/* ACCOUNT SECURITY */}
       {!mfaLoading && (mfaStatus || mfaLoadError) && (
-        <div id="security" className="mt-5">
+        <div id="security" className="mt-7">
           <SectionCard>
             <CardHeader
-              eyebrowIcon={<Lock className="w-[11px] h-[11px]" />}
-              eyebrow="Account security"
-              icon={<Shield className="w-[15px] h-[15px]" />}
               title="Two-factor authentication"
               desc="Sign in with your password and a code from an app on your phone."
             />
 
             {mfaLoadError && !mfaStatus && (
-              <div role="alert" className="mx-5 my-4 flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-[12px] text-destructive">
-                <span>Could not load two-factor authentication status: {mfaLoadError}</span>
-                <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={fetchMfaStatus}>
-                  Retry
-                </Button>
-              </div>
+              <Notice
+                role="alert"
+                tone="danger"
+                className="my-4"
+                actions={
+                  <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={fetchMfaStatus}>
+                    Retry
+                  </Button>
+                }
+              >
+                Could not load two-factor authentication status: {mfaLoadError}
+              </Notice>
             )}
 
             {mfaError && (
-              <div className="mx-5 mt-4 text-[12px] text-destructive bg-destructive/10 border border-destructive/20 rounded-md px-3 py-2">
+              <Notice tone="danger" className="mt-4">
                 {mfaError}
-              </div>
+              </Notice>
             )}
 
             {/* Idle: enabled — management actions */}
             {mfaStatus && mfaStep === 'idle' && mfaStatus.mfa_enabled && (
-              <div className="px-5 py-4">
+              <div className="py-3">
                 <div className="flex items-center gap-3">
                   <StatusText tone="success">Enabled</StatusText>
                   {mfaStatus.mfa_required_globally && (
@@ -993,13 +945,12 @@ export function UserSettings() {
                       Required by admin
                     </span>
                   )}
-                  <span className="flex-1" />
                   {!showRegen && !showDisableConfirm && !regenCodes && (
                     <>
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         onClick={() => setShowRegen(true)}
                       >
                         <KeyRound className="w-3 h-3" />
@@ -1008,7 +959,7 @@ export function UserSettings() {
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-[11.5px] text-destructive hover:text-destructive"
+                        className="h-8 text-[12px] text-destructive hover:text-destructive"
                         onClick={() => setShowDisableConfirm(true)}
                       >
                         <ShieldOff className="w-3 h-3" />
@@ -1019,7 +970,7 @@ export function UserSettings() {
                 </div>
 
                 {showRegen && !regenCodes && (
-                  <div className="mt-4 space-y-3 p-4 rounded-md border border-border bg-[var(--card-2)]">
+                  <div className="mt-4 space-y-3 border-t border-border/60 pt-4">
                     <p className="text-[12px] text-foreground/85">
                       Enter your password to make new <Term id="backup-codes">backup codes</Term>. Your old codes stop working.
                     </p>
@@ -1029,12 +980,12 @@ export function UserSettings() {
                       value={regenPassword}
                       onChange={(e) => setRegenPassword(e.target.value)}
                       disabled={regenLoading}
-                      className="h-8 text-[12.5px]"
+                      className="h-8 max-w-[320px] text-[12px]"
                     />
                     <div className="flex gap-2">
                       <Button
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         disabled={regenLoading || !regenPassword}
                         onClick={async () => {
                           setRegenLoading(true);
@@ -1060,7 +1011,7 @@ export function UserSettings() {
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         onClick={() => {
                           setShowRegen(false);
                           setRegenPassword('');
@@ -1073,9 +1024,9 @@ export function UserSettings() {
                 )}
 
                 {regenCodes && (
-                  <div className="mt-4 space-y-4 p-4 rounded-md border border-border bg-[var(--card-2)]">
+                  <div className="mt-4 space-y-4 border-t border-border/60 pt-4">
                     <div className="flex items-start gap-3">
-                      <KeyRound className="w-4 h-4 text-[var(--warning)] mt-0.5 shrink-0" />
+                      <KeyRound className="w-4 h-4 text-warning mt-0.5 shrink-0" />
                       <div>
                         <p className="text-[12.5px] font-medium text-foreground">
                           New backup codes
@@ -1085,11 +1036,11 @@ export function UserSettings() {
                         </p>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid w-fit grid-cols-2 gap-x-10 gap-y-1.5">
                       {regenCodes.map((code, i) => (
                         <div
                           key={i}
-                          className="bg-card border border-border rounded-md px-3 py-2 font-mono text-[12px] text-center text-foreground"
+                          className="font-mono text-[12px] text-foreground"
                         >
                           {code}
                         </div>
@@ -1099,7 +1050,7 @@ export function UserSettings() {
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         onClick={() => copyBackupCodes(regenCodes)}
                       >
                         <Copy className="w-3 h-3" />
@@ -1108,7 +1059,7 @@ export function UserSettings() {
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         onClick={() => downloadBackupCodes(regenCodes)}
                       >
                         <Download className="w-3 h-3" />
@@ -1116,7 +1067,7 @@ export function UserSettings() {
                       </Button>
                       <Button
                         size="sm"
-                        className="h-8 text-[11.5px] ml-auto"
+                        className="h-8 text-[12px]"
                         onClick={() => setRegenCodes(null)}
                       >
                         Done
@@ -1126,7 +1077,7 @@ export function UserSettings() {
                 )}
 
                 {showDisableConfirm && (
-                  <div className="mt-4 space-y-3 p-4 rounded-md border border-destructive/20 bg-destructive/5">
+                  <div className="mt-4 space-y-3 border-t border-border/60 pt-4">
                     <p className="text-[12px] text-foreground/85">
                       Enter your password to turn off <Term id="mfa">MFA</Term>.
                     </p>
@@ -1136,13 +1087,13 @@ export function UserSettings() {
                       value={disablePassword}
                       onChange={(e) => setDisablePassword(e.target.value)}
                       disabled={disabling}
-                      className="h-8 text-[12.5px]"
+                      className="h-8 max-w-[320px] text-[12px]"
                     />
                     <div className="flex gap-2">
                       <Button
                         variant="destructive"
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         disabled={disabling || !disablePassword}
                         onClick={async () => {
                           setDisabling(true);
@@ -1172,7 +1123,7 @@ export function UserSettings() {
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-[11.5px]"
+                        className="h-8 text-[12px]"
                         onClick={() => {
                           setShowDisableConfirm(false);
                           setDisablePassword('');
@@ -1188,17 +1139,16 @@ export function UserSettings() {
 
             {/* Idle: not enabled */}
             {mfaStatus && mfaStep === 'idle' && !mfaStatus.mfa_enabled && (
-              <div className="px-5 py-4 flex items-center gap-3">
+              <div className="py-3 flex flex-wrap items-center gap-3">
                 <StatusText tone="neutral">Not enabled</StatusText>
                 {mfaStatus.mfa_required_globally && (
                   <span className="text-[11px] text-warning">
                     Required by admin
                   </span>
                 )}
-                <span className="flex-1" />
                 <Button
                   size="sm"
-                  className="h-8 text-[12.5px] font-semibold"
+                  className="h-8 text-[12px]"
                   onClick={startMfaSetup}
                   disabled={mfaActionLoading}
                 >
@@ -1214,9 +1164,9 @@ export function UserSettings() {
 
             {/* Step 1: Scan QR */}
             {mfaStep === 'scan' && setupData && (
-              <div className="px-5 py-5 space-y-4">
-                <div className="rounded-md border border-border bg-background/40 px-5 py-6 flex flex-col items-center">
-                  <div className="text-[13px] text-foreground">
+              <div className="py-4 space-y-4">
+                <div className="flex flex-col items-start">
+                  <div className="text-[12.5px] font-medium text-foreground">
                     Scan this QR code with your authenticator app
                   </div>
                   <div className="text-[11.5px] text-muted-foreground mt-0.5">
@@ -1232,7 +1182,7 @@ export function UserSettings() {
                       />
                     </div>
                   ) : (
-                    <div role="status" className="mt-5 max-w-[420px] rounded-md border border-border bg-card px-4 py-3 text-center text-[11.5px] text-muted-foreground">
+                    <div role="status" className="mt-3 text-[12px] text-muted-foreground">
                       QR code image is unavailable. Enter the secret key below manually in your authenticator app.
                     </div>
                   )}
@@ -1254,9 +1204,9 @@ export function UserSettings() {
                   )}
 
                   {(showManualKey || !setupData.qr_code_base64) && (
-                    <div className="mt-3 w-full max-w-[420px] rounded-md border border-border bg-[var(--card-2)] px-3 py-2 flex items-center gap-2">
+                    <div className="mt-3 w-full max-w-[420px] rounded-md border border-border px-3 py-2 flex items-center gap-2">
                       <SectionLabel as="div">Secret</SectionLabel>
-                      <code className="font-mono text-[12px] text-[var(--str)] flex-1 truncate select-all" data-testid="mfa-secret">
+                      <code className="font-mono text-[12px] text-foreground flex-1 truncate select-all" data-testid="mfa-secret">
                         {setupData.secret}
                       </code>
                     </div>
@@ -1267,7 +1217,7 @@ export function UserSettings() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-9 text-[12.5px]"
+                    className="h-8 text-[12px]"
                     onClick={() => {
                       setMfaStep('idle');
                       setSetupData(null);
@@ -1278,7 +1228,7 @@ export function UserSettings() {
                   </Button>
                   <Button
                     size="sm"
-                    className="h-9 text-[12.5px] font-semibold flex-1"
+                    className="h-8 text-[12px]"
                     onClick={() => setMfaStep('verify')}
                   >
                     Continue
@@ -1290,11 +1240,11 @@ export function UserSettings() {
 
             {/* Step 2: Verify */}
             {mfaStep === 'verify' && (
-              <div className="px-5 py-5 space-y-4">
+              <div className="py-4 space-y-4">
                 <p className="text-[12px] text-foreground/85">
                   Enter the 6-digit code from your authenticator app to verify setup.
                 </p>
-                <div className="relative">
+                <div className="relative max-w-[240px]">
                   <KeyRound className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
                   <Input
                     ref={verifyInputRef}
@@ -1305,7 +1255,7 @@ export function UserSettings() {
                     value={verifyCode}
                     onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                     disabled={mfaActionLoading}
-                    className="pl-9 h-10 text-[16px] tracking-widest font-mono"
+                    className="pl-9 h-8 text-[13px] font-mono"
                     maxLength={6}
                   />
                 </div>
@@ -1313,7 +1263,7 @@ export function UserSettings() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-9 text-[12.5px]"
+                    className="h-8 text-[12px]"
                     onClick={() => setMfaStep('scan')}
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
@@ -1321,7 +1271,7 @@ export function UserSettings() {
                   </Button>
                   <Button
                     size="sm"
-                    className="h-9 text-[12.5px] font-semibold flex-1"
+                    className="h-8 text-[12px]"
                     onClick={handleMfaVerify}
                     disabled={mfaActionLoading || verifyCode.length < 6}
                   >
@@ -1338,9 +1288,9 @@ export function UserSettings() {
 
             {/* Step 3: Backup */}
             {mfaStep === 'backup' && (
-              <div className="px-5 py-5 space-y-4">
+              <div className="py-4 space-y-4">
                 <div className="flex items-start gap-3">
-                  <KeyRound className="w-4 h-4 text-[var(--warning)] mt-0.5 shrink-0" />
+                  <KeyRound className="w-4 h-4 text-warning mt-0.5 shrink-0" />
                   <div>
                     <p className="text-[12.5px] font-medium text-foreground">
                       Save your backup codes
@@ -1350,11 +1300,11 @@ export function UserSettings() {
                     </p>
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid w-fit grid-cols-2 gap-x-10 gap-y-1.5">
                   {backupCodes.map((code, i) => (
                     <div
                       key={i}
-                      className="bg-[var(--card-2)] border border-border rounded-md px-3 py-2 font-mono text-[12px] text-center text-foreground"
+                      className="font-mono text-[12px] text-foreground"
                     >
                       {code}
                     </div>
@@ -1364,7 +1314,7 @@ export function UserSettings() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-8 text-[11.5px]"
+                    className="h-8 text-[12px]"
                     onClick={() => copyBackupCodes(backupCodes)}
                   >
                     <Copy className="w-3 h-3" />
@@ -1373,7 +1323,7 @@ export function UserSettings() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-8 text-[11.5px]"
+                    className="h-8 text-[12px]"
                     onClick={() => downloadBackupCodes(backupCodes)}
                   >
                     <Download className="w-3 h-3" />
@@ -1392,7 +1342,7 @@ export function UserSettings() {
                 </label>
                 <Button
                   size="sm"
-                  className="h-9 text-[12.5px] font-semibold w-full"
+                  className="h-8 text-[12px]"
                   onClick={completeMfaSetup}
                   disabled={!savedConfirmed}
                 >
@@ -1407,22 +1357,20 @@ export function UserSettings() {
 
       {/* OPS MODE (easter egg) */}
       {opsMode && (
-        <div id="ops" className="mt-5">
-          <SectionCard glow>
-            <div className="px-5 pt-4 pb-3 border-b border-[var(--rule)] flex items-center gap-3">
+        <div id="ops" className="mt-7">
+          <SectionCard>
+            <div className="pb-2 border-b border-border flex items-center gap-3">
               <div>
-                <Eyebrow icon={<Zap className="w-[11px] h-[11px]" />}>Ops mode unlocked</Eyebrow>
-                <div className="flex items-center gap-2 mt-1.5">
-                  <Terminal className="w-[15px] h-[15px] text-primary" />
-                  <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-foreground">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[12.5px] font-semibold text-foreground">
                     Developer preferences
                   </h2>
-                  <span className="font-mono text-[10.5px] text-primary bg-primary/15 px-1.5 py-px rounded-sm">
+                  <span className="font-mono text-[11px] text-muted-foreground">
                     ↑↑↓↓←→←→ba
                   </span>
                 </div>
                 <div className="text-[12px] text-foreground/85 mt-0.5">
-                  You found it. These knobs aren't shipped. They're just for the curious.
+                  Ops mode unlocked. You found it. These knobs aren't shipped. They're just for the curious.
                 </div>
               </div>
               <span className="flex-1" />
@@ -1438,7 +1386,7 @@ export function UserSettings() {
               </button>
             </div>
 
-            <div className="mx-5 mt-4 rounded-md border border-border bg-background/70 px-3 py-2.5 font-mono text-[11.5px] leading-[1.7] min-h-[88px]">
+            <div className="mt-4 rounded-md border border-border px-3 py-2.5 font-mono text-[11.5px] leading-[1.7] min-h-[88px]">
               {opsLines.map((l, i) => (
                 <div key={i} className={l.cls}>
                   {l.t}
@@ -1447,11 +1395,11 @@ export function UserSettings() {
               <span className="inline-block w-[7px] h-[12px] bg-primary align-[-1px] ml-px" />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-[var(--rule)] mt-4">
-              <div className="bg-card px-5 py-4">
-                <Eyebrow icon={<Zap className="w-[11px] h-[11px]" />}>query.profiler</Eyebrow>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-x-10 gap-y-4 mt-4">
+              <div>
+                <div className="font-mono text-[12px] text-foreground">query.profiler</div>
                 <div className="flex items-center justify-between mt-2 gap-2">
-                  <div className="text-[12px] text-foreground/85 leading-snug max-w-[180px]">
+                  <div className="text-[12px] text-foreground/85 leading-snug">
                     Show row-scan, time, and bloom hits inline next to each query.
                   </div>
                   <Switch
@@ -1462,10 +1410,10 @@ export function UserSettings() {
                   />
                 </div>
               </div>
-              <div className="bg-card px-5 py-4">
-                <Eyebrow icon={<Hash className="w-[11px] h-[11px]" />}>kbd.vim</Eyebrow>
+              <div>
+                <div className="font-mono text-[12px] text-foreground">kbd.vim</div>
                 <div className="flex items-center justify-between mt-2 gap-2">
-                  <div className="text-[12px] text-foreground/85 leading-snug max-w-[180px]">
+                  <div className="text-[12px] text-foreground/85 leading-snug">
                     Vim keybindings in the query editor and code views.
                   </div>
                   <Switch
@@ -1476,24 +1424,24 @@ export function UserSettings() {
                   />
                 </div>
               </div>
-              <div className="bg-card px-5 py-4">
-                <Eyebrow icon={<List className="w-[11px] h-[11px]" />}>ui.density</Eyebrow>
+              <div>
+                <div className="font-mono text-[12px] text-foreground">ui.density</div>
                 <div className="flex items-center justify-between mt-2 gap-2">
                   <div className="text-[12px] text-foreground/85 leading-snug">
                     Row height across tables.
                   </div>
                   <Select value={density} onValueChange={(v) => setDensity(v as typeof density)}>
-                    <SelectTrigger className="w-[120px] h-8 text-[12.5px]">
+                    <SelectTrigger className="w-[120px] h-8 text-[12px]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="comfy" className="text-[12.5px]">
+                      <SelectItem value="comfy">
                         Comfy
                       </SelectItem>
-                      <SelectItem value="compact" className="text-[12.5px]">
+                      <SelectItem value="compact">
                         Compact
                       </SelectItem>
-                      <SelectItem value="dense" className="text-[12.5px]">
+                      <SelectItem value="dense">
                         Dense
                       </SelectItem>
                     </SelectContent>

@@ -173,10 +173,16 @@ pub fn extract_trigrams(s: &str) -> Vec<[u8; 3]> {
 
 /// Feed all raw-token & exact-value hashes from a string slice into `keys` (zero per-token alloc).
 pub(crate) fn push_string_raw_keys(s: &str, keys: &mut Vec<u64>) {
+    emit_string_raw_keys(s, |h| keys.push(h));
+}
+
+/// Emit all raw-token & exact-value hashes from `s` into `emit` (zero per-token alloc).
+#[inline]
+fn emit_string_raw_keys(s: &str, mut emit: impl FnMut(u64)) {
     if s.is_empty() {
         return;
     }
-    push_string_raw_keys_ascii(s, keys);
+    emit_string_raw_keys_ascii(s, &mut emit);
     // Unicode case-fold partners (`ſ` -> `s`, `K` -> `k`, `İ` -> `i` since `İ.to_lowercase()`
     // produces `"i\u{0307}"`) can match ASCII needles under case-insensitive `contains` / regex;
     // index the folded variant too so stripe pruning is 0% FN.
@@ -193,27 +199,34 @@ pub(crate) fn push_string_raw_keys(s: &str, keys: &mut Vec<u64>) {
                 other => other,
             })
             .collect();
-        push_string_raw_keys_ascii(&folded, keys);
+        emit_string_raw_keys_ascii(&folded, &mut emit);
     }
 }
 
-fn push_string_raw_keys_ascii(s: &str, keys: &mut Vec<u64>) {
+fn emit_string_raw_keys_ascii(s: &str, emit: &mut impl FnMut(u64)) {
     let bytes = s.as_bytes();
 
     // Only emit an extra `SEED_EXACT_VALUE` key when `s` contains at least one non-alphanumeric
     // delimiter (e.g. IP `"198.51.100.77"`, domain, UUID, ARN, path) AND has no whitespace AND
     // `len <= 128`. Pure-alphanumeric strings (e.g. SHA-256, `"p04d2"`, `"jdoe"`) are ALREADY
     // indexed verbatim as a single `SEED_RAW_TOKEN` below — avoiding 2x duplicate keys!
-    let has_non_alnum = bytes.iter().any(|b| !b.is_ascii_alphanumeric());
-    if has_non_alnum
-        && bytes.len() <= MAX_EXACT_VALUE_LEN
-        && !bytes.iter().any(|b| b.is_ascii_whitespace())
-    {
+    if bytes.len() <= MAX_EXACT_VALUE_LEN {
+        let mut has_non_alnum = false;
+        let mut has_ws = false;
         let mut stack_buf = [0u8; MAX_EXACT_VALUE_LEN];
         for (dst, &src) in stack_buf[..bytes.len()].iter_mut().zip(bytes.iter()) {
+            if !src.is_ascii_alphanumeric() {
+                has_non_alnum = true;
+                if src.is_ascii_whitespace() {
+                    has_ws = true;
+                    break;
+                }
+            }
             *dst = src.to_ascii_lowercase();
         }
-        keys.push(xxh3_64_with_seed(&stack_buf[..bytes.len()], SEED_EXACT_VALUE));
+        if has_non_alnum && !has_ws {
+            emit(xxh3_64_with_seed(&stack_buf[..bytes.len()], SEED_EXACT_VALUE));
+        }
     }
 
     // Split on non-alphanumeric chars (`splitByNonAlpha`), ASCII lowercase, NEVER dropping `>40B`!
@@ -230,43 +243,144 @@ fn push_string_raw_keys_ascii(s: &str, keys: &mut Vec<u64>) {
         if i > start {
             let slice = &bytes[start..i];
             if slice.iter().all(|b| !b.is_ascii_uppercase()) {
-                keys.push(xxh3_64_with_seed(slice, SEED_RAW_TOKEN));
+                emit(xxh3_64_with_seed(slice, SEED_RAW_TOKEN));
             } else if slice.len() <= 128 {
                 let mut stack_buf = [0u8; 128];
                 for (dst, &src) in stack_buf[..slice.len()].iter_mut().zip(slice.iter()) {
                     *dst = src.to_ascii_lowercase();
                 }
-                keys.push(xxh3_64_with_seed(&stack_buf[..slice.len()], SEED_RAW_TOKEN));
+                emit(xxh3_64_with_seed(&stack_buf[..slice.len()], SEED_RAW_TOKEN));
             } else {
                 tok_buf.clear();
                 tok_buf.extend(slice.iter().map(|b| b.to_ascii_lowercase()));
-                keys.push(xxh3_64_with_seed(&tok_buf, SEED_RAW_TOKEN));
+                emit(xxh3_64_with_seed(&tok_buf, SEED_RAW_TOKEN));
             }
         }
     }
 }
 
-/// Bounded per-stripe raw-token accumulator with amortized periodic compaction.
+/// Bounded per-stripe raw-token hash set backed by a compact open-addressed `Vec<u64>` table.
 ///
-/// If deduplicated unique raw-token hashes exceed `max_keys`, `overflowed` flips to `true`, the
-/// buffer is released immediately, and `into_filter_and_keys()` emits `FuseFilter::MatchAll`
-/// (0% false negatives!).
+/// Every key is already a uniformly distributed 64-bit `xxh3_64` hash, so linear probing on
+/// `key as usize & mask` deduplicates in O(1) without repeated `sort_unstable()` + `dedup()`
+/// passes. Starts with a modest capacity (never pre-allocating megabytes on small segments or
+/// 1–2 GiB containers) and grows smoothly up to `max_keys`. If distinct hashes exceed `max_keys`,
+/// `overflowed` flips to `true`, the table is released immediately, and `into_filter_and_keys()`
+/// emits `FuseFilter::MatchAll` (0% false negatives!).
+///
+/// `0` marks an empty slot in `table`; an actual `0u64` hash is tracked in `has_zero` so all
+/// `2^64` keys are represented losslessly. At finish, the unique keys are sorted once so both the
+/// returned `Vec<u64>` and serialized `BinaryFuse8` bytes are 100% bit-for-bit identical.
 struct RawKeyCollector {
-    keys: Vec<u64>,
+    table: Vec<u64>,
+    len: usize,
+    grow_at: usize,
+    has_zero: bool,
+    initial_table_cap: usize,
     max_keys: usize,
-    next_compact_at: usize,
     overflowed: bool,
 }
 
 impl RawKeyCollector {
     fn new(initial_cap: usize, max_keys: usize) -> Self {
-        let cap_floor = max_keys.saturating_mul(2).max(16);
-        let min_compact = 65_536usize.min(cap_floor);
+        // Keep initial pre-allocation modest (64..=4096 slots = 512 B..=32 KiB) so tiny segments
+        // on 1–2 GiB Cloudflare Containers never reserve megabytes up front, while normal
+        // 8,192-row stripes start at 32 KiB and grow dynamically as distinct keys arrive.
+        let capped_hint = initial_cap.min(max_keys.saturating_mul(2).max(16));
+        let initial_table_cap = capped_hint.clamp(64, 4_096).next_power_of_two();
         Self {
-            keys: Vec::with_capacity(initial_cap.min(min_compact)),
+            table: Vec::new(),
+            len: 0,
+            grow_at: 0,
+            has_zero: false,
+            initial_table_cap,
             max_keys,
-            next_compact_at: min_compact.max(131_072usize.min(cap_floor)),
             overflowed: false,
+        }
+    }
+
+    #[cold]
+    fn mark_overflow(&mut self) {
+        self.overflowed = true;
+        self.table = Vec::new();
+        self.len = 0;
+        self.grow_at = 0;
+        self.has_zero = false;
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = if self.table.is_empty() {
+            self.initial_table_cap
+        } else {
+            self.table.len().saturating_mul(2)
+        };
+        let mut new_table = vec![0u64; new_cap];
+        let mask = new_cap - 1;
+        for slot in self.table.drain(..) {
+            if slot != 0 {
+                let mut idx = (slot as usize) & mask;
+                while new_table[idx] != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_table[idx] = slot;
+            }
+        }
+        self.table = new_table;
+        // 62.5% load factor (`(new_cap / 8) * 5`) keeps linear probe runs ~1.35 slots on average
+        // without intermediate multiply overflow, and caps the table at 524,288 slots (4 MiB) for
+        // `MAX_STRIPE_RAW_TOKEN_KEYS = 262,144` (`(524,288 / 8) * 5 = 327,680 > 262,144`).
+        self.grow_at = (new_cap / 8) * 5;
+        if self.grow_at >= new_cap {
+            self.grow_at = new_cap - 1;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64) {
+        if self.overflowed {
+            return;
+        }
+        if key == 0 {
+            if !self.has_zero {
+                if self.len >= self.max_keys {
+                    self.mark_overflow();
+                    return;
+                }
+                self.has_zero = true;
+                self.len += 1;
+            }
+            return;
+        }
+        if self.table.is_empty() {
+            if self.len >= self.max_keys {
+                self.mark_overflow();
+                return;
+            }
+            self.grow();
+        } else if self.len >= self.grow_at && self.len < self.max_keys {
+            // `grow_at <= 5/8 * table.len()`, so even when `len == max_keys == grow_at` the
+            // table still has >= 37.5% empty slots to terminate probing without a wasted 2x
+            // rehash right before a duplicate hit or overflow.
+            self.grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut idx = (key as usize) & mask;
+        loop {
+            let slot = self.table[idx];
+            if slot == key {
+                return;
+            }
+            if slot == 0 {
+                if self.len >= self.max_keys {
+                    self.mark_overflow();
+                    return;
+                }
+                self.table[idx] = key;
+                self.len += 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
         }
     }
 
@@ -275,82 +389,82 @@ impl RawKeyCollector {
         if self.overflowed || s.is_empty() {
             return;
         }
-        push_string_raw_keys(s, &mut self.keys);
-        if self.keys.len() >= self.next_compact_at {
-            self.compact();
-        }
+        emit_string_raw_keys(s, |h| self.insert(h));
     }
 
-    fn compact(&mut self) {
-        self.keys.sort_unstable();
-        self.keys.dedup();
-        if self.keys.len() > self.max_keys {
-            self.overflowed = true;
-            self.keys.clear();
-            self.keys.shrink_to_fit();
-            return;
-        }
-        let max_buf = self.max_keys.saturating_mul(2).max(16);
-        let floor = 131_072usize.min(max_buf);
-        self.next_compact_at = self.keys.len().saturating_mul(2).max(floor).min(max_buf);
-        if self.next_compact_at <= self.keys.len() {
-            self.next_compact_at = self.keys.len().saturating_add(1);
-        }
-    }
-
-    fn into_filter_and_keys(mut self, return_keys: bool) -> (FuseFilter, Vec<u64>) {
+    fn into_filter_and_keys(self, return_keys: bool) -> (FuseFilter, Vec<u64>) {
         if self.overflowed {
             return (FuseFilter::MatchAll, Vec::new());
         }
-        self.keys.sort_unstable();
-        self.keys.dedup();
-        if self.keys.len() > self.max_keys {
-            return (FuseFilter::MatchAll, Vec::new());
+        if self.len == 0 {
+            return (FuseFilter::Empty, Vec::new());
         }
+        let mut keys = Vec::with_capacity(self.len);
+        if self.has_zero {
+            keys.push(0);
+        }
+        for slot in self.table {
+            if slot != 0 {
+                keys.push(slot);
+            }
+        }
+        keys.sort_unstable();
+        debug_assert_eq!(keys.len(), self.len);
         if return_keys {
-            let filter = FuseFilter::build_from_sorted_deduped(&self.keys);
-            (filter, self.keys)
-        } else if self.keys.is_empty() {
-            (FuseFilter::Empty, Vec::new())
-        } else if self.keys.len() <= SMALL_SET_THRESHOLD {
-            (FuseFilter::Small(self.keys), Vec::new())
+            let filter = FuseFilter::build_from_sorted_deduped(&keys);
+            (filter, keys)
+        } else if keys.len() <= SMALL_SET_THRESHOLD {
+            (FuseFilter::Small(keys), Vec::new())
         } else {
-            let filter = FuseFilter::build_from_sorted_deduped(&self.keys);
+            let filter = FuseFilter::build_from_sorted_deduped(&keys);
             (filter, Vec::new())
         }
     }
 }
 
-/// Bounded per-stripe trigram accumulator with amortized periodic compaction.
+/// One bit per possible lowercased trigram: `2^24` bits = 2 MiB.
+type TrigramBitmap = [u64; 1 << 18];
+
+thread_local! {
+    /// An all-zero bitmap kept between stripes so a build does not allocate and zero 2 MiB. It is
+    /// taken out during a build and put back only once cleared, so a panic mid-build drops it
+    /// instead of leaking one stripe's trigrams into the next.
+    static CLEAR_TRIGRAM_BITMAP: std::cell::Cell<Option<Box<TrigramBitmap>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Exact per-stripe set of ASCII-lowercased trigrams.
 ///
-/// If deduplicated unique trigrams exceed `max_keys`, `overflowed` flips to `true`, the buffer is
-/// released immediately, and `into_filter()` emits `FuseFilter::MatchAll` (0% false negatives!).
+/// Three bytes are 24 bits, so the set is a bitmap: a repeated trigram costs one `OR`, and only the
+/// distinct ones are hashed (a stripe repeats each trigram hundreds of times). The filter bytes are
+/// identical to hashing every window and deduplicating the hashes, which
+/// `tests/segment_bytes_pin.rs` pins.
+///
+/// If the stripe has more than `max_keys` distinct trigrams, `into_filter()` returns
+/// `FuseFilter::MatchAll` (0% false negatives!).
 struct TrigramCollector {
-    keys: Vec<u64>,
+    bits: Box<TrigramBitmap>,
     max_keys: usize,
-    next_compact_at: usize,
-    overflowed: bool,
 }
 
 impl TrigramCollector {
-    fn new(initial_cap: usize, max_keys: usize) -> Self {
-        let min_compact = 65_536usize.min(max_keys.saturating_mul(2).max(16));
-        Self {
-            keys: Vec::with_capacity(initial_cap.min(min_compact)),
-            max_keys,
-            next_compact_at: min_compact.max(262_144.min(max_keys.saturating_mul(2).max(16))),
-            overflowed: false,
-        }
+    fn new(max_keys: usize) -> Self {
+        let bits = CLEAR_TRIGRAM_BITMAP.take().unwrap_or_else(|| {
+            vec![0u64; 1 << 18]
+                .into_boxed_slice()
+                .try_into()
+                .expect("bitmap length matches its type")
+        });
+        Self { bits, max_keys }
     }
 
     #[inline]
     fn push_str(&mut self, s: &str) {
-        if self.overflowed || s.len() < 3 {
+        if s.len() < 3 {
             return;
         }
-        self.push_str_ascii(s);
-        if !self.overflowed
-            && !s.is_ascii()
+        self.push_bytes(s.as_bytes());
+        if !s.is_ascii()
             && s.chars()
                 .any(|c| c == '\u{017f}' || c == '\u{212a}' || c == '\u{0130}')
         {
@@ -363,58 +477,130 @@ impl TrigramCollector {
                     other => other,
                 })
                 .collect();
-            self.push_str_ascii(&folded);
+            self.push_bytes(folded.as_bytes());
         }
     }
 
-    fn push_str_ascii(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        if bytes.len() < 3 || self.overflowed {
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let [first, second, rest @ ..] = bytes else {
             return;
-        }
-        for w in bytes.windows(3) {
-            let lower = [
-                w[0].to_ascii_lowercase(),
-                w[1].to_ascii_lowercase(),
-                w[2].to_ascii_lowercase(),
-            ];
-            self.keys.push(xxh3_64_with_seed(&lower, SEED_TRIGRAM));
-            if self.keys.len() >= self.next_compact_at {
-                self.compact();
-                if self.overflowed {
-                    return;
-                }
-            }
-        }
-    }
-
-    fn compact(&mut self) {
-        self.keys.sort_unstable();
-        self.keys.dedup();
-        if self.keys.len() > self.max_keys {
-            self.overflowed = true;
-            self.keys.clear();
-            self.keys.shrink_to_fit();
-            return;
-        }
-        let max_buf = self.max_keys.saturating_mul(2).max(16);
-        let floor = 262_144usize.min(max_buf);
-        self.next_compact_at = self.keys.len().saturating_mul(2).max(floor).min(max_buf);
-        if self.next_compact_at <= self.keys.len() {
-            self.next_compact_at = self.keys.len().saturating_add(1);
+        };
+        let mut trigram = (u32::from(first.to_ascii_lowercase()) << 8)
+            | u32::from(second.to_ascii_lowercase());
+        for b in rest {
+            trigram = ((trigram << 8) | u32::from(b.to_ascii_lowercase())) & 0x00ff_ffff;
+            self.bits[(trigram >> 6) as usize] |= 1 << (trigram & 63);
         }
     }
 
     fn into_filter(mut self) -> FuseFilter {
-        if self.overflowed {
-            return FuseFilter::MatchAll;
+        let distinct: usize = self.bits.iter().map(|w| w.count_ones() as usize).sum();
+        let filter = if distinct > self.max_keys {
+            self.bits.fill(0);
+            FuseFilter::MatchAll
+        } else {
+            let mut keys = Vec::with_capacity(distinct);
+            for (i, word) in self.bits.iter_mut().enumerate() {
+                let mut left = std::mem::take(word);
+                while left != 0 {
+                    let [_, a, b, c] = (((i as u32) << 6) | left.trailing_zeros()).to_be_bytes();
+                    keys.push(xxh3_64_with_seed(&[a, b, c], SEED_TRIGRAM));
+                    left &= left - 1;
+                }
+            }
+            FuseFilter::build(keys)
+        };
+        CLEAR_TRIGRAM_BITMAP.set(Some(self.bits));
+        filter
+    }
+}
+
+/// Fixed-capacity stack buffer implementing `std::fmt::Write` so formatting `serde_json::Number`
+/// leaves produces the exact `Display` output of `n.to_string()` with zero heap allocation.
+struct StackFmtBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackFmtBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 64],
+            len: 0,
         }
-        self.keys.sort_unstable();
-        self.keys.dedup();
-        if self.keys.len() > self.max_keys {
-            return FuseFilter::MatchAll;
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::fmt::Write for StackFmtBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        let next = self.len + b.len();
+        if next > self.buf.len() {
+            return Err(std::fmt::Error);
         }
-        FuseFilter::build(self.keys)
+        self.buf[self.len..next].copy_from_slice(b);
+        self.len = next;
+        Ok(())
+    }
+}
+
+/// Index a JSON numeric leaf into `trigrams` identically to `trigrams.push_str(&n.to_string())`,
+/// with zero heap allocation.
+#[inline]
+fn push_number_trigrams(n: &serde_json::Number, trigrams: &mut TrigramCollector) {
+    if let Some(u) = n.as_u64() {
+        // 0..=99 formats to 1 or 2 ASCII digits (< 3 bytes -> zero 3-byte trigrams).
+        if u < 100 {
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut pos = buf.len();
+        let mut v = u;
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        trigrams.push_bytes(&buf[pos..]);
+        return;
+    }
+    if let Some(i) = n.as_i64() {
+        // Only negative values reach here (`as_u64()` handled `i >= 0`). `-9..=-1` is 2 bytes (< 3).
+        if i > -10 {
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut pos = buf.len();
+        let mut v = i.unsigned_abs();
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        pos -= 1;
+        buf[pos] = b'-';
+        trigrams.push_bytes(&buf[pos..]);
+        return;
+    }
+    // Floating-point JSON number: format via `Display` (identical to `n.to_string()`) onto the stack.
+    use std::fmt::Write as _;
+    let mut stack = StackFmtBuf::new();
+    if write!(&mut stack, "{n}").is_ok() {
+        let bytes = stack.as_bytes();
+        if bytes.len() >= 3 {
+            trigrams.push_bytes(bytes);
+        }
+    } else {
+        let s = n.to_string();
+        trigrams.push_str(&s);
     }
 }
 
@@ -439,8 +625,7 @@ fn index_json_value(
         Value::Number(n) => {
             // Fable P2: Index numeric leaf string representations into v2 trigrams so substring /
             // regex searches over numeric leaves retain 0% false negatives.
-            let s = n.to_string();
-            trigrams.push_str(&s);
+            push_number_trigrams(n, trigrams);
         }
         Value::Object(map) => {
             for (k, v) in map {
@@ -1058,8 +1243,7 @@ impl StripeFilters {
     ) -> (Self, Vec<u64>) {
         let mut raw_keys =
             RawKeyCollector::new(records.len().saturating_mul(16), max_raw_token_keys);
-        let mut trigrams =
-            TrigramCollector::new(records.len().saturating_mul(32), max_trigram_keys);
+        let mut trigrams = TrigramCollector::new(max_trigram_keys);
 
         for rec in records {
             if !rec.source_type.is_empty() {
@@ -1384,5 +1568,336 @@ mod determinism_tests {
             "raw-token index must also fold U+0130 ('İ') to 'i' for \"ALİ\""
         );
         assert!(!filters.may_contain_trigrams("zzz_absent_trigram_999"));
+    }
+
+    /// NAN-6233 mandatory bit-for-bit byte-equality test: proves the open-addressed
+    /// `RawKeyCollector` + zero-alloc stack number formatter produce 100% identical filter bytes
+    /// and returned sorted `raw_keys` as the legacy `Vec<u64>` sort+dedup + `n.to_string()`
+    /// implementation across ASCII, Unicode/case-folding, diverse numbers, duplicates, empty
+    /// inputs, exact cap boundaries, and `> MAX_STRIPE_RAW_TOKEN_KEYS` overflow.
+    #[test]
+    fn nan6233_raw_key_collector_and_number_trigrams_are_bit_identical_to_legacy_reference() {
+        fn legacy_push_ascii(s: &str, keys: &mut Vec<u64>) {
+            let bytes = s.as_bytes();
+            let has_non_alnum = bytes.iter().any(|b| !b.is_ascii_alphanumeric());
+            if has_non_alnum
+                && bytes.len() <= MAX_EXACT_VALUE_LEN
+                && !bytes.iter().any(|b| b.is_ascii_whitespace())
+            {
+                let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+                keys.push(xxh3_64_with_seed(&lower, SEED_EXACT_VALUE));
+            }
+            let mut i = 0;
+            while i < bytes.len() {
+                while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                if i > start {
+                    let lower: Vec<u8> =
+                        bytes[start..i].iter().map(|b| b.to_ascii_lowercase()).collect();
+                    keys.push(xxh3_64_with_seed(&lower, SEED_RAW_TOKEN));
+                }
+            }
+        }
+
+        fn legacy_push_str(s: &str, raw_keys: &mut Vec<u64>, tri_keys: &mut Vec<u64>) {
+            if !s.is_empty() {
+                legacy_push_ascii(s, raw_keys);
+                if !s.is_ascii()
+                    && s.chars()
+                        .any(|c| c == '\u{017f}' || c == '\u{212a}' || c == '\u{0130}')
+                {
+                    let folded: String = s
+                        .chars()
+                        .map(|c| match c {
+                            '\u{017f}' => 's',
+                            '\u{212a}' => 'k',
+                            '\u{0130}' => 'i',
+                            other => other,
+                        })
+                        .collect();
+                    legacy_push_ascii(&folded, raw_keys);
+                }
+            }
+            if s.len() >= 3 {
+                for w in s.as_bytes().windows(3) {
+                    tri_keys.push(hash_trigram([w[0], w[1], w[2]]));
+                }
+                if !s.is_ascii()
+                    && s.chars()
+                        .any(|c| c == '\u{017f}' || c == '\u{212a}' || c == '\u{0130}')
+                {
+                    let folded: String = s
+                        .chars()
+                        .map(|c| match c {
+                            '\u{017f}' => 's',
+                            '\u{212a}' => 'k',
+                            '\u{0130}' => 'i',
+                            other => other,
+                        })
+                        .collect();
+                    for w in folded.as_bytes().windows(3) {
+                        tri_keys.push(hash_trigram([w[0], w[1], w[2]]));
+                    }
+                }
+            }
+        }
+
+        fn legacy_walk(v: &Value, raw_keys: &mut Vec<u64>, tri_keys: &mut Vec<u64>) {
+            match v {
+                Value::String(s) => legacy_push_str(s, raw_keys, tri_keys),
+                Value::Bool(b) => {
+                    let s = if *b { "true" } else { "false" };
+                    for w in s.as_bytes().windows(3) {
+                        tri_keys.push(hash_trigram([w[0], w[1], w[2]]));
+                    }
+                }
+                Value::Number(n) => {
+                    let s = n.to_string();
+                    if s.len() >= 3 {
+                        for w in s.as_bytes().windows(3) {
+                            tri_keys.push(hash_trigram([w[0], w[1], w[2]]));
+                        }
+                    }
+                }
+                Value::Object(m) => {
+                    for (k, val) in m {
+                        if k.len() >= 3 {
+                            for w in k.as_bytes().windows(3) {
+                                tri_keys.push(hash_trigram([w[0], w[1], w[2]]));
+                            }
+                            if !k.is_ascii()
+                                && k.chars()
+                                    .any(|c| c == '\u{017f}' || c == '\u{212a}' || c == '\u{0130}')
+                            {
+                                let folded: String = k
+                                    .chars()
+                                    .map(|c| match c {
+                                        '\u{017f}' => 's',
+                                        '\u{212a}' => 'k',
+                                        '\u{0130}' => 'i',
+                                        other => other,
+                                    })
+                                    .collect();
+                                for w in folded.as_bytes().windows(3) {
+                                    tri_keys.push(hash_trigram([w[0], w[1], w[2]]));
+                                }
+                            }
+                        }
+                        legacy_walk(val, raw_keys, tri_keys);
+                    }
+                }
+                Value::Array(arr) => {
+                    for item in arr {
+                        legacy_walk(item, raw_keys, tri_keys);
+                    }
+                }
+                Value::Null => {}
+            }
+        }
+
+        fn legacy_build(
+            recs: &[&OcsfRecord],
+            max_raw: usize,
+            max_tri: usize,
+            return_keys: bool,
+        ) -> (StripeFilters, Vec<u64>) {
+            let mut raw = Vec::new();
+            let mut tri = Vec::new();
+            for rec in recs {
+                if !rec.source_type.is_empty() {
+                    legacy_push_str(&rec.source_type, &mut raw, &mut tri);
+                }
+                for w in rec.ocsf_version.as_str().as_bytes().windows(3) {
+                    tri.push(hash_trigram([w[0], w[1], w[2]]));
+                }
+                legacy_walk(&rec.payload, &mut raw, &mut tri);
+            }
+            raw.sort_unstable();
+            raw.dedup();
+            let (raw_filter, ret_keys) = if raw.len() > max_raw {
+                (FuseFilter::MatchAll, Vec::new())
+            } else if return_keys {
+                let f = FuseFilter::build_from_sorted_deduped(&raw);
+                (f, raw)
+            } else {
+                (FuseFilter::build_from_sorted_deduped(&raw), Vec::new())
+            };
+            tri.sort_unstable();
+            tri.dedup();
+            let tri_filter = if tri.len() > max_tri {
+                FuseFilter::MatchAll
+            } else {
+                FuseFilter::build_from_sorted_deduped(&tri)
+            };
+            (
+                StripeFilters {
+                    raw_token_filter: raw_filter,
+                    trigram_filter: tri_filter,
+                },
+                ret_keys,
+            )
+        }
+
+        let mk_rec = |i: usize, source_type: &str, payload: Value| OcsfRecord {
+            id: [i as u8; 16],
+            event_time_ms: 1_760_000_000_000 + i as i64,
+            ingest_time_ms: 1_760_000_000_000 + i as i64,
+            class_uid: 1007,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: source_type.to_string(),
+            wire_bytes: 256,
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let long_upper_token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789".repeat(5); // 180B > 128B token
+        let exact_128 = format!("198.51.100.77/{}", "x".repeat(114)); // len == 128
+        let exact_129 = format!("198.51.100.77/{}", "x".repeat(115)); // len == 129
+        let diverse: Vec<OcsfRecord> = vec![
+            mk_rec(0, "", serde_json::json!({})),
+            mk_rec(
+                1,
+                "Sysmon_Win",
+                serde_json::json!({
+                    "empty": "",
+                    "space_only": "   \t\n ",
+                    "pure_alnum": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                    "exact_128": exact_128,
+                    "exact_129": exact_129,
+                    "long_upper": long_upper_token,
+                    "ip": "198.51.100.77",
+                    "url": "https://Portal.Corp.Internal/Admin/Settings?id=42&mode=FAST",
+                    "unicode": "AL\u{0130} ta\u{017f}\u{212a} 日本語🔥 café \0\u{7f}",
+                    "nums": [
+                        0, 1, 9, 10, 99, 100, 999,
+                        -1, -9, -10, -99, -100,
+                        i64::MIN, i64::MAX, u64::MAX,
+                        0.0, serde_json::Number::from_f64(-0.0).unwrap(),
+                        1.0, -0.5, 3.141592653589793, 1.5e300, 1e-20
+                    ],
+                    "bools": [true, false],
+                    "nil": null,
+                    "unmapped": {
+                        "k\u{0130}\u{017f}\u{212a}": "ValueWithDupes ValueWithDupes valuewithdupes",
+                        "nested": [{ "a": "dup" }, { "a": "DUP" }, { "a": "dup" }]
+                    }
+                }),
+            ),
+            // Heavy duplicate record to exercise hash-set dedup hits.
+            mk_rec(
+                2,
+                "Sysmon_Win",
+                serde_json::json!({
+                    "ip": "198.51.100.77",
+                    "dup": "ValueWithDupes valuewithdupes",
+                    "nums": [0, 99, 100, -9, -10, 1.0]
+                }),
+            ),
+        ];
+
+        let refs_all: Vec<&OcsfRecord> = diverse.iter().collect();
+        let distinct_raw_len = legacy_build(&refs_all, usize::MAX, usize::MAX, true).1.len();
+        assert!(distinct_raw_len > SMALL_SET_THRESHOLD);
+
+        // 1. Empty slice, single empty record, diverse records, exact cap boundaries (including 0,
+        //    Small threshold, n-1, n, n+1), and both `return_raw_keys = true/false`.
+        for (label, slice) in [
+            ("empty_slice", &refs_all[0..0]),
+            ("empty_payload", &refs_all[0..1]),
+            ("diverse_all", &refs_all[..]),
+        ] {
+            for cap in [
+                0,
+                1,
+                8,
+                SMALL_SET_THRESHOLD,
+                SMALL_SET_THRESHOLD + 1,
+                distinct_raw_len.saturating_sub(1),
+                distinct_raw_len,
+                distinct_raw_len + 1,
+                MAX_STRIPE_RAW_TOKEN_KEYS,
+            ] {
+                for return_keys in [false, true] {
+                    let (want_f, want_k) =
+                        legacy_build(slice, cap, MAX_STRIPE_TRIGRAM_KEYS, return_keys);
+                    let (got_f, got_k) = StripeFilters::build_from_records_with_caps(
+                        slice,
+                        cap,
+                        MAX_STRIPE_TRIGRAM_KEYS,
+                        return_keys,
+                    );
+                    assert_eq!(
+                        got_f.to_bytes(),
+                        want_f.to_bytes(),
+                        "{label} cap={cap} return_keys={return_keys}: filter bytes differ"
+                    );
+                    assert_eq!(
+                        got_k, want_k,
+                        "{label} cap={cap} return_keys={return_keys}: returned raw keys differ"
+                    );
+                }
+            }
+        }
+
+        // 2. Direct `RawKeyCollector` test for sentinel `0u64` key handling + exact cap boundary
+        //    when inserting duplicates at `len == max_keys` (must NOT falsely overflow!).
+        {
+            let mut c = RawKeyCollector::new(16, 4);
+            c.insert(0);
+            c.insert(0);
+            c.insert(10);
+            c.insert(20);
+            c.insert(30);
+            // Duplicate inserts at exact cap (`len == 4 == max_keys`) must NOT overflow.
+            c.insert(0);
+            c.insert(20);
+            let (f, keys) = c.into_filter_and_keys(true);
+            assert_eq!(keys, vec![0, 10, 20, 30]);
+            assert_eq!(f.to_bytes(), FuseFilter::Small(vec![0, 10, 20, 30]).to_bytes());
+
+            // 5th distinct key (`len == 5 > 4`) MUST overflow to MatchAll.
+            let mut c_over = RawKeyCollector::new(16, 4);
+            for k in [0, 10, 20, 30, 40] {
+                c_over.insert(k);
+            }
+            let (f_over, k_over) = c_over.into_filter_and_keys(true);
+            assert!(matches!(f_over, FuseFilter::MatchAll));
+            assert!(k_over.is_empty());
+
+            // Exact `max_keys == grow_at` (`40 == 64 * 5 / 8`) boundary: duplicate at cap must
+            // NOT trigger a rehash or overflow, while the 41st distinct key MUST overflow cleanly.
+            let mut c_exact_grow = RawKeyCollector::new(16, 40);
+            for k in 1..=40u64 {
+                c_exact_grow.insert(k.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            }
+            let cap_before = c_exact_grow.table.len();
+            c_exact_grow.insert(1u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            assert_eq!(c_exact_grow.table.len(), cap_before);
+            assert!(!c_exact_grow.overflowed);
+            c_exact_grow.insert(41u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            assert!(c_exact_grow.overflowed);
+            assert!(c_exact_grow.table.is_empty());
+        }
+
+        // 3. Production `> MAX_STRIPE_RAW_TOKEN_KEYS` overflow test (262,145 distinct tokens).
+        {
+            let mut c = RawKeyCollector::new(4_096, MAX_STRIPE_RAW_TOKEN_KEYS);
+            for i in 0..=MAX_STRIPE_RAW_TOKEN_KEYS as u64 {
+                // Non-zero spread hashes simulating xxh3 output
+                c.insert(i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+            }
+            let (f, keys) = c.into_filter_and_keys(true);
+            assert!(
+                matches!(f, FuseFilter::MatchAll),
+                "exceeding MAX_STRIPE_RAW_TOKEN_KEYS must degrade to FuseFilter::MatchAll"
+            );
+            assert!(keys.is_empty());
+        }
     }
 }

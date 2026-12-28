@@ -44,10 +44,10 @@ pub fn parse_human_memory_bytes_u64(raw: &str) -> Option<u64> {
     let unit = unit_part.trim().to_ascii_lowercase();
     let unit_mult: u64 = match unit.as_str() {
         "" | "b" => 1,
-        "k" | "kb" | "kib" => KIB,
-        "m" | "mb" | "mib" => MIB,
-        "g" | "gb" | "gib" => GIB,
-        "t" | "tb" | "tib" => TIB,
+        "k" | "ki" | "kb" | "kib" => KIB,
+        "m" | "mi" | "mb" | "mib" => MIB,
+        "g" | "gi" | "gb" | "gib" => GIB,
+        "t" | "ti" | "tb" | "tib" => TIB,
         _ => return None,
     };
 
@@ -94,10 +94,10 @@ pub fn parse_human_memory_mib(raw: &str) -> Option<u64> {
     let unit = unit_part.trim().to_ascii_lowercase();
     let bytes = match unit.as_str() {
         "" | "b" => value,
-        "k" | "kb" | "kib" => value * (KIB as f64),
-        "m" | "mb" | "mib" => value * (MIB as f64),
-        "g" | "gb" | "gib" => value * (GIB as f64),
-        "t" | "tb" | "tib" => value * (TIB as f64),
+        "k" | "ki" | "kb" | "kib" => value * (KIB as f64),
+        "m" | "mi" | "mb" | "mib" => value * (MIB as f64),
+        "g" | "gi" | "gb" | "gib" => value * (GIB as f64),
+        "t" | "ti" | "tb" | "tib" => value * (TIB as f64),
         _ => return None,
     };
     if !bytes.is_finite() || bytes <= 0.0 {

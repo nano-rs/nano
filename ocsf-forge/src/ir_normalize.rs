@@ -771,6 +771,21 @@ fn normalize_branch(
     //     (e.g. `proxy.responseSize` falsely duplicated onto `traffic.bytes_in`).
     prune_inverted_traffic_byte_bindings(branch);
 
+    // 4d. NAN-6279: Never allow any IR binding to target `raw_data` (or `raw_data.*`),
+    //     case-insensitively and ignoring leading `.` / whitespace.
+    //     The VRL compiler already stamps `"raw_data": raw_log` verbatim in the OCSF
+    //     envelope; binding a sub-field (such as Doppler's `.html`) to `raw_data`
+    //     overwrites the original raw payload and permanently poisons future
+    //     Fetch events / Draft with etch / backparse runs.
+    branch.bindings.retain(|b| {
+        let low = b
+            .target_path
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        low != "raw_data" && !low.starts_with("raw_data.")
+    });
+
     // 5. Deduplicate & sort explicit_profiles deterministically.
     let profs: BTreeSet<String> = branch
         .explicit_profiles
@@ -785,6 +800,9 @@ fn normalize_branch(
 /// `compile_ir_to_vrl_with_contract`.
 pub fn normalize_ir(ir: &mut OcsfParserIr, contract: &OcsfContract, source_hint: Option<&str>) {
     normalize_forged_identity(ir, source_hint);
+    if matches!(ir.framing.format, crate::types::DetectedFormat::NativeOcsf) {
+        return;
+    }
     ir.normalize_weak_model_transforms();
     let vendor_name = ir.vendor_name.clone();
     let product_name = ir.product_name.clone();
@@ -839,6 +857,9 @@ pub fn upgrade_multi_operation_api_activity(
     contract: &OcsfContract,
     profile: &crate::types::FeedProfile,
 ) -> usize {
+    if matches!(ir.framing.format, crate::types::DetectedFormat::NativeOcsf) {
+        return 0;
+    }
     let mut upgrades: Vec<(usize, ActivityRule)> = Vec::new();
     for (idx, branch) in ir.router.branches.iter().enumerate() {
         if branch.class_uid != 6003 {
@@ -964,6 +985,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "av".to_string(),
                     match_values: Vec::new(),
@@ -1051,6 +1073,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -1172,6 +1195,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "net".to_string(),
                     match_values: Vec::new(),
@@ -1235,6 +1259,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),
@@ -1342,6 +1367,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: Some(vec!["type".to_string()]),
+                discriminator_normalize: None,
                 branches: vec![
                     api_branch(
                         "branch_config_secrets_update_6003",
@@ -1467,5 +1493,78 @@ mod tests {
         normalize_ir_with_profile(&mut ir, contract, Some("doppler_audit"), &profile);
         assert_eq!(ir, normalized, "no branch may change when operations share one activity id");
         assert_eq!(upgrade_multi_operation_api_activity(&mut ir, contract, &profile), 0);
+    }
+
+    #[test]
+    fn nan6279_raw_data_binding_is_stripped_and_cannot_overwrite_verbatim_raw_log_in_compiled_vrl() {
+        let contract = OcsfContract::v1_10_0();
+        let mut ir = llm_style_doppler_ir();
+        // Simulate the exact Doppler bug: an LLM binding `.html` onto `raw_data`
+        // (and a nested `raw_data.html` variant).
+        for target in ["raw_data", "raw_data.html"] {
+            ir.router.branches[0].bindings.push(FieldBinding {
+                target_path: target.to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["html".to_string()],
+                },
+                omit_if_empty: true,
+            });
+        }
+
+        let doppler_sample = r#"{"id":"log_1","type":"config.secrets.update","timestamp":"2026-12-28T13:02:00Z","actor":{"id":"u_1","name":"dan@nano.rs"},"source":{"ip":"203.0.113.5","user_agent":"doppler-cli"},"html":"Modified secrets in <a class=\"link\">prod</a>"}"#;
+
+        // 1. Direct compilation even BEFORE `normalize_ir` must NEVER emit `.raw_data = ...`
+        //    from a binding — verbatim `raw_log` must survive intact.
+        let unnormalized_vrl =
+            crate::vrl_compiler::compile_ir_to_vrl_with_contract(&ir, contract)
+                .expect("compile unnormalized IR");
+        let unnorm_prog = crate::verifier::compile_vrl_safe(&unnormalized_vrl).expect("safe VRL");
+        let unnorm_out = crate::verifier::execute_vrl_on_sample(&unnorm_prog.program, doppler_sample)
+            .expect("execute unnormalized VRL");
+        assert_eq!(
+            unnorm_out.get("raw_data").and_then(Value::as_str),
+            Some(doppler_sample),
+            "compiled VRL must preserve verbatim raw_log in raw_data even if IR was not normalized"
+        );
+        assert_eq!(
+            unnorm_out
+                .get("unmapped")
+                .and_then(|u| u.get("html"))
+                .and_then(Value::as_str),
+            Some("Modified secrets in <a class=\"link\">prod</a>"),
+            "unconsumed .html should stay intact in unmapped"
+        );
+
+        // 2. `normalize_ir` strips any `raw_data` / `raw_data.*` binding cleanly, including
+        //    uppercase and leading-dot variants (Fable P3 #8).
+        for target in ["RAW_DATA", ".raw_data", "Raw_Data.nested"] {
+            ir.router.branches[0].bindings.push(FieldBinding {
+                target_path: target.to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["html".to_string()],
+                },
+                omit_if_empty: true,
+            });
+        }
+        normalize_ir(&mut ir, contract, Some("doppler_activity"));
+        assert!(
+            !ir.router.branches[0].bindings.iter().any(|b| {
+                let low = b.target_path.trim().trim_start_matches('.').to_ascii_lowercase();
+                low == "raw_data" || low.starts_with("raw_data.")
+            }),
+            "normalize_ir must strip raw_data bindings: {:?}",
+            ir.router.branches[0].bindings
+        );
+
+        let vrl = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&ir, contract)
+            .expect("compile normalized IR");
+        let prog = crate::verifier::compile_vrl_safe(&vrl).expect("safe normalized VRL");
+        let out = crate::verifier::execute_vrl_on_sample(&prog.program, doppler_sample)
+            .expect("execute normalized VRL");
+        assert_eq!(
+            out.get("raw_data").and_then(Value::as_str),
+            Some(doppler_sample),
+            "normalized compiled VRL must preserve verbatim raw_log in raw_data"
+        );
     }
 }

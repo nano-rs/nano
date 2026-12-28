@@ -316,7 +316,7 @@ pub async fn get_fleet_health(
     path = "/api/rules/scheduling-lag",
     tag = "detections",
     responses(
-        (status = 200, description = "Detection scheduling lag", body = nanosiem_core::detection::schedule_lag::ScheduleLagSummary),
+        (status = 200, description = "Detection scheduling lag", body = nanosiem_rules::detection::schedule_lag::ScheduleLagSummary),
         (status = 403, description = "Missing permission: detections:view", body = crate::error::ErrorResponse),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
@@ -324,10 +324,10 @@ pub async fn get_fleet_health(
 pub async fn get_scheduling_lag(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-) -> Result<Json<nanosiem_core::detection::schedule_lag::ScheduleLagSummary>, ApiError> {
+) -> Result<Json<nanosiem_rules::detection::schedule_lag::ScheduleLagSummary>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
     Ok(Json(
-        nanosiem_core::detection::schedule_lag::read_dedicated_schedule_lag(&state.pool).await?,
+        nanosiem_rules::detection::schedule_lag::read_dedicated_schedule_lag(&state.pool).await?,
     ))
 }
 

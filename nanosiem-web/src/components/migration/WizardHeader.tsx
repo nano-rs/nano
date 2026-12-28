@@ -2,18 +2,11 @@
 
 import { Check } from 'lucide-react';
 import type { VendorKind } from '@/lib/api';
+import { WIZARD_STEP_ORDER, type WizardStep } from './types';
 import { getVendorUiMeta, pluralize } from './vendor-catalog';
 import { cn } from '@/lib/utils';
 
-export type WizardStep = 'vendor' | 'connect' | 'rules' | 'review' | 'tracker';
-
-export const WIZARD_STEP_ORDER: readonly WizardStep[] = [
-  'vendor',
-  'connect',
-  'rules',
-  'review',
-  'tracker',
-];
+export type { WizardStep };
 
 export interface WizardHeaderProps {
   step: WizardStep;
@@ -23,9 +16,12 @@ export interface WizardHeaderProps {
   busy: boolean;
   hasMigratedRules: boolean;
   showingOnboarding: boolean;
+  showingCoverage?: boolean;
   onJumpToStep: (step: 'vendor' | 'connect' | 'rules' | 'review') => void;
   onGoToTracker: () => void;
   onCloseOnboarding: () => void;
+  onOpenCoverage?: () => void;
+  onCloseCoverage?: () => void;
 }
 
 export function WizardHeader({
@@ -36,11 +32,14 @@ export function WizardHeader({
   busy,
   hasMigratedRules,
   showingOnboarding,
+  showingCoverage = false,
   onJumpToStep,
   onGoToTracker,
   onCloseOnboarding,
+  onOpenCoverage,
+  onCloseCoverage,
 }: WizardHeaderProps) {
-  const inWizard = !showingOnboarding && step !== 'tracker';
+  const inWizard = !showingOnboarding && !showingCoverage && step !== 'tracker';
   const stepIndex = WIZARD_STEP_ORDER.indexOf(step);
   const vendorName = vendor ? getVendorUiMeta(vendor).shortName : 'Your SIEM';
 
@@ -128,27 +127,51 @@ export function WizardHeader({
         </nav>
       )}
 
-      <div className="min-w-[110px] flex justify-end">
-        {showingOnboarding ? (
+      <div className="min-w-[110px] flex items-center justify-end gap-4">
+        {showingCoverage ? (
+          <button
+            type="button"
+            onClick={onCloseCoverage}
+            data-testid="back-from-coverage-btn"
+            className="min-h-[38px] text-[12.5px] font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm whitespace-nowrap"
+          >
+            {hasMigratedRules ? 'Your migration' : 'Back to wizard'}
+          </button>
+        ) : showingOnboarding ? (
           <button
             type="button"
             onClick={onCloseOnboarding}
             data-testid="back-from-onboarding-btn"
-            className="min-h-[38px] text-[12.5px] font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+            className="min-h-[38px] text-[12.5px] font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm whitespace-nowrap"
           >
             {hasMigratedRules ? 'Your migration' : 'Rule migration wizard'}
           </button>
-        ) : inWizard && hasMigratedRules ? (
-          <button
-            type="button"
-            onClick={onGoToTracker}
-            disabled={busy}
-            data-testid="your-migration-btn"
-            className="min-h-[38px] text-[12.5px] font-medium text-primary hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
-          >
-            Your migration
-          </button>
-        ) : null}
+        ) : (
+          <>
+            {onOpenCoverage && (
+              <button
+                type="button"
+                onClick={onOpenCoverage}
+                disabled={busy}
+                data-testid="open-coverage-impact-btn"
+                className="min-h-[38px] text-[12.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm whitespace-nowrap"
+              >
+                Coverage impact
+              </button>
+            )}
+            {inWizard && hasMigratedRules && (
+              <button
+                type="button"
+                onClick={onGoToTracker}
+                disabled={busy}
+                data-testid="your-migration-btn"
+                className="min-h-[38px] text-[12.5px] font-medium text-primary hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm whitespace-nowrap"
+              >
+                Your migration
+              </button>
+            )}
+          </>
+        )}
       </div>
     </header>
   );

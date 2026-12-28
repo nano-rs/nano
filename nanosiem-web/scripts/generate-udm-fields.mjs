@@ -49,7 +49,7 @@ const EXTRA_TS_FIELDS = [
 ];
 
 // ---------------------------------------------------------------------------
-// Type inference (mirrors nanosiem-core/src/udm/csv_parser.rs)
+// Type inference (mirrors nanosiem-query/src/udm/csv_parser.rs)
 // ---------------------------------------------------------------------------
 function inferType(fieldName) {
   const n = fieldName.toLowerCase();
@@ -67,7 +67,7 @@ function inferType(fieldName) {
 }
 
 // ---------------------------------------------------------------------------
-// Category inference (mirrors nanosiem-core/src/udm/csv_parser.rs)
+// Category inference (mirrors nanosiem-query/src/udm/csv_parser.rs)
 // ---------------------------------------------------------------------------
 function inferCategory(dataModels) {
   for (const model of dataModels) {

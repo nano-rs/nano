@@ -16,7 +16,8 @@
 
 import { useState, useMemo, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Database, Loader2, PauseCircle, X, Zap } from 'lucide-react';
+import { CheckCircle2, Database, PauseCircle, X, Zap } from 'lucide-react';
+import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
 import {
   storageMigrationApi,
@@ -359,7 +360,7 @@ export function MigrationProgressBanner({
         className="h-6 px-2 text-[11px] font-medium shrink-0"
       >
         {prioritizeMutation.isPending ? (
-          <Loader2 className="mr-1 h-3 w-3 animate-spin" strokeWidth={1.5} />
+          <LoadingIcon variant="tail" className="mr-1 h-3 w-3" />
         ) : (
           <Zap className="mr-1 h-3 w-3" strokeWidth={1.5} />
         )}

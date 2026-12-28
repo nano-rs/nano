@@ -22,8 +22,8 @@ use crate::ingest::fingerprint::{
     normalize_quarantine_source_hint, structural_fingerprint, QuarantineKey, DEFAULT_TENANT_ID,
 };
 use crate::ingest::registry::{
-    resolve_default_parsers_dir, CompileFailure, HotSwapParserMetadata, ParserDriftSnapshot,
-    ParserRegistry, ParserYaml,
+    compile_vrl_program_with_safe_fallback, resolve_default_parsers_dir, CompileFailure,
+    HotSwapParserMetadata, ParserDriftSnapshot, ParserRegistry, ParserYaml,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use ocsf_forge::backend::{AutoBackend, SynthesizerBackend};
@@ -897,10 +897,13 @@ impl ForgeAutoSynthesizer {
 
         // Atomic `< 1 ms` ArcSwap hot-swap strictly scoped to `(effective_tenant, safe_name)`.
         let t_swap = Instant::now();
-        let generation = match registry.try_hot_swap_compiled_parser_with_metadata(
+        let lowered_program =
+            compile_vrl_program_with_safe_fallback(&artifact.parser_vrl, compiled.program);
+        let generation = match registry.try_hot_swap_compiled_vrl_program_with_metadata(
             &safe_name,
-            compiled.program,
+            lowered_program,
             artifact.parser_vrl.len(),
+            Some(artifact.parser_vrl.as_bytes()),
             &artifact.ocsf_version,
             &match_values,
             Some(&effective_fp),
@@ -1551,10 +1554,13 @@ impl ForgeAutoSynthesizer {
         } else {
             all_fps.first().map(String::as_str)
         };
-        let mut generation = match registry.try_hot_swap_compiled_parser_with_metadata(
+        let lowered_program =
+            compile_vrl_program_with_safe_fallback(&parsed.parser_vrl, compiled.program);
+        let mut generation = match registry.try_hot_swap_compiled_vrl_program_with_metadata(
             &safe_name,
-            compiled.program,
+            lowered_program,
             parsed.parser_vrl.len(),
+            Some(parsed.parser_vrl.as_bytes()),
             &ocsf_version,
             &match_values,
             primary_fp_opt,
@@ -2042,10 +2048,13 @@ impl ForgeAutoSynthesizer {
             }
 
             let primary_fp = fingerprints.first().map(String::as_str);
-            if let Err(collision) = registry.try_hot_swap_compiled_parser_with_metadata(
+            let lowered_program =
+                compile_vrl_program_with_safe_fallback(&parsed_yaml.parser_vrl, compiled.program);
+            if let Err(collision) = registry.try_hot_swap_compiled_vrl_program_with_metadata(
                 &canonical_name,
-                compiled.program,
+                lowered_program,
                 parsed_yaml.parser_vrl.len(),
+                Some(parsed_yaml.parser_vrl.as_bytes()),
                 &parsed_yaml.ocsf_version,
                 &match_values,
                 primary_fp,
@@ -2765,10 +2774,13 @@ impl ForgeAutoSynthesizer {
             all_fps.first().map(String::as_str)
         };
         let t_swap = Instant::now();
-        let mut generation = match registry.try_hot_swap_compiled_parser_with_metadata(
+        let lowered_program =
+            compile_vrl_program_with_safe_fallback(&repair.artifact.parser_vrl, compiled.program);
+        let mut generation = match registry.try_hot_swap_compiled_vrl_program_with_metadata(
             &effective_name,
-            compiled.program,
+            lowered_program,
             repair.artifact.parser_vrl.len(),
+            Some(repair.artifact.parser_vrl.as_bytes()),
             &repair.artifact.ocsf_version,
             &match_values,
             primary_fp,
@@ -3723,11 +3735,14 @@ impl ForgeAutoSynthesizer {
 
         let primary_fp = fingerprints.first().map(String::as_str);
         let t_swap = Instant::now();
+        let lowered_program =
+            compile_vrl_program_with_safe_fallback(&parsed.parser_vrl, compiled.program);
         let generation = registry
-            .try_hot_swap_compiled_parser_with_metadata(
+            .try_hot_swap_compiled_vrl_program_with_metadata(
                 &safe_name,
-                compiled.program,
+                lowered_program,
                 parsed.parser_vrl.len(),
+                Some(parsed.parser_vrl.as_bytes()),
                 &ocsf_version,
                 &match_values,
                 primary_fp,
@@ -4015,11 +4030,14 @@ impl ForgeAutoSynthesizer {
         }
 
         let primary_fp = fingerprints.first().map(String::as_str);
+        let lowered_program =
+            compile_vrl_program_with_safe_fallback(&parsed_yaml.parser_vrl, compiled.program);
         let gen = registry
-            .try_hot_swap_compiled_parser_with_metadata(
+            .try_hot_swap_compiled_vrl_program_with_metadata(
                 safe_name,
-                compiled.program,
+                lowered_program,
                 parsed_yaml.parser_vrl.len(),
+                Some(parsed_yaml.parser_vrl.as_bytes()),
                 &parsed_yaml.ocsf_version,
                 &match_values,
                 primary_fp,
@@ -7368,6 +7386,7 @@ fn placeholder_ir_for_validation(
         },
         router: RouterSpec {
             discriminator_path: profile.discriminator_path.clone(),
+            discriminator_normalize: profile.discriminator_normalize.clone(),
             branches: vec![BranchSpec {
                 name: "default".to_string(),
                 match_values: Vec::new(),
@@ -7450,6 +7469,7 @@ pub(crate) mod tests {
                     },
                     router: RouterSpec {
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         branches: Vec::new(), // Invalid: empty branches fails static + 5-Gate!
                     },
                     golden_samples: Vec::new(),
@@ -7491,6 +7511,7 @@ pub(crate) mod tests {
                     },
                     router: RouterSpec {
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         branches: vec![BranchSpec {
                             name: "default".to_string(),
                             match_values: Vec::new(),
@@ -8495,6 +8516,7 @@ samples:
                     },
                     router: RouterSpec {
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         branches: vec![BranchSpec {
                             name: "api".to_string(),
                             match_values: Vec::new(),
@@ -8804,6 +8826,7 @@ samples:
                     },
                     router: RouterSpec {
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         branches: vec![BranchSpec {
                             name: "cloudtrail".to_string(),
                             match_values: Vec::new(),
@@ -9259,6 +9282,7 @@ samples:
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "http".to_string(),
                     match_values: Vec::new(),

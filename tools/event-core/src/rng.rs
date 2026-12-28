@@ -75,6 +75,12 @@ pub fn stream_rng(stream: u64) -> StdRng {
     fresh(Some(stream))
 }
 
+/// An owned RNG derived directly from an explicit `(seed, stream)` pair without
+/// reading process-global state (safe in parallel unit tests and worker tasks).
+pub fn stream_rng_seeded(seed: u64, stream: u64) -> StdRng {
+    StdRng::seed_from_u64(mix(seed, stream))
+}
+
 /// Handle to the calling thread's RNG; a drop-in for `rand::rng()`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ThreadRng;

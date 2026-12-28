@@ -8,8 +8,9 @@ import { LogSourcesTabs } from './LogSourcesTabs';
 type Tab = Parameters<typeof LogSourcesTabs>[0]['active'];
 
 /**
- * Shared full-width shell for the Log sources family (Log sources, Onboarding,
- * Credentials). The app header already renders the breadcrumb, so pages in this
+ * Shared full-width shell for the Log sources family (Log sources, Credentials,
+ * Cloud pull, 3rd-Party Feeds). The shell owns the page gutter (px-6 pt-5 pb-6) and the gap
+ * between regions, so children add no outer padding. The app header already renders the breadcrumb, so pages in this
  * shell never add their own. Normal document flow inside the app scroller: no
  * centred max-width box and no fill-height inner scroll column (NAN-3250, NAN-3769).
  */
@@ -28,7 +29,7 @@ export function LogSourcesPageShell({
 }) {
   return (
     <div
-      className={cn('flex flex-col min-h-full -m-3 bg-background', className)}
+      className={cn('flex w-full min-w-0 min-h-full flex-col gap-5 px-6 pt-5 pb-6', className)}
       data-testid={testId}
       data-page-shell="log-sources"
     >
@@ -61,10 +62,10 @@ export function LogSourcesPageHeader({
       ? undefined
       : isValidElement(meta) && meta.type === MetaRow
         ? meta
-        : <MetaRow className="gap-x-4 font-mono text-[10.5px] tabular-nums">{meta}</MetaRow>;
+        : <MetaRow className="text-[11.5px] tabular-nums">{meta}</MetaRow>;
 
   return (
-    <div className="shrink-0 border-b border-border bg-card/40 px-5 py-3.5">
+    <div className="shrink-0">
       <PageHeader
         title={title}
         description={description}

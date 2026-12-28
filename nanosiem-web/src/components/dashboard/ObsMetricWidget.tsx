@@ -29,18 +29,24 @@ import type {
 const SERIES_COLORS = CHART_SERIES;
 
 /** Coerce the loosely-typed panel-data rows back into MetricSeries[]. */
+// eslint-disable-next-line react-refresh/only-export-components -- pure adapter exported alongside ObsMetricWidget
 export function rowsToMetricSeries(rows: Record<string, unknown>[]): MetricSeries[] {
   return rows.map((row) => {
     const rawPoints = Array.isArray(row.points) ? row.points : [];
-    const points: MetricSeriesPoint[] = rawPoints.map((p) => {
+    const points: MetricSeriesPoint[] = [];
+    for (const p of rawPoints) {
       const pt = p as { t?: unknown; v?: unknown };
-      return { t: String(pt.t ?? ''), v: Number(pt.v ?? 0) };
-    });
+      if (pt.v === null || pt.v === undefined || pt.v === '') continue;
+      const num = Number(pt.v);
+      if (!Number.isFinite(num)) continue;
+      points.push({ t: String(pt.t ?? ''), v: num });
+    }
     return { key: typeof row.key === 'string' ? row.key : String(row.key ?? ''), points };
   });
 }
 
 /** MetricSeries[] -> the row shape stored in PanelDataState.data. */
+// eslint-disable-next-line react-refresh/only-export-components -- pure adapter shared by DashboardView & DashboardEditor
 export function metricSeriesToRows(series: MetricSeries[]): Record<string, unknown>[] {
   return series.map((s) => ({ key: s.key, points: s.points }));
 }
@@ -70,7 +76,9 @@ function fmtValue(v: number, unit?: string): string {
       ? new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(v)
       : Number.isInteger(v)
         ? v.toLocaleString()
-        : v.toFixed(2);
+        : Math.abs(v) > 0 && Math.abs(v) < 0.01
+          ? Number(v.toPrecision(2)).toString()
+          : v.toFixed(2);
   return unit ? `${n}${unit.startsWith('%') ? '' : ' '}${unit}` : n;
 }
 
@@ -93,70 +101,91 @@ export function ObsMetricWidget({ config, data }: ObsMetricWidgetProps) {
   }
 
   if (viz === 'query_value') {
-    // Single scalar: last point of the first series (the agg already collapses
-    // the window when no group_by / a coarse step is chosen).
-    const pts = series[0].points;
-    const value = pts.length ? pts[pts.length - 1].v : 0;
+    // Single scalar: latest point of the first non-empty series (series[0] may
+    // have no points in the selected window even when later series do).
+    const firstNonEmpty = series.find((s) => s.points.length > 0);
+    const sortedPts = firstNonEmpty
+      ? [...firstNonEmpty.points].sort((a, b) => compareBucket(a.t, b.t))
+      : [];
+    const value = sortedPts.length ? sortedPts[sortedPts.length - 1].v : 0;
     return (
       <div className="h-full flex flex-col items-center justify-center">
         <div className="font-mono text-4xl font-bold text-foreground">
           {fmtValue(value, config.unit)}
         </div>
-        <div className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
-          {config.agg} · {config.metric_name}
+        <div className="mt-1.5 text-[11px] text-muted-foreground">
+          {config.agg} of {config.metric_name}
         </div>
       </div>
     );
   }
 
   if (viz === 'toplist') {
-    // Rank series by their value at the latest SHARED bucket (0 when the series
-    // isn't reporting there), so a series that stopped reporting drops instead
-    // of ranking high on a stale last-ever value. Because the backend buckets
-    // all series on the same step, aligning by timestamp is exact (DSH7).
-    const latest = unionBuckets(series).at(-1);
+    // Rank series by their value at the latest completed shared bucket. When
+    // the newest bucket is still open/partial (fewer series have flushed into
+    // it than into the previous bucket), fall back to the previous bucket so
+    // active series aren't zeroed out mid-scrape.
+    const buckets = unionBuckets(series);
+    let targetBucket = buckets.at(-1);
+    if (buckets.length >= 2) {
+      const newest = buckets[buckets.length - 1];
+      const prev = buckets[buckets.length - 2];
+      const newestCount = series.filter((s) => s.points.some((p) => p.t === newest)).length;
+      const prevCount = series.filter((s) => s.points.some((p) => p.t === prev)).length;
+      if (newestCount < prevCount && newestCount < series.length) {
+        targetBucket = prev;
+      }
+    }
     const ranked = [...series]
       .map((s) => {
-        const pt = latest != null ? s.points.find((p) => p.t === latest) : undefined;
-        return { key: s.key, value: pt ? pt.v : 0 };
+        const pt = targetBucket != null ? s.points.find((p) => p.t === targetBucket) : undefined;
+        return { key: s.key, value: pt ? pt.v : null };
       })
-      .sort((a, b) => b.value - a.value)
+      .sort((a, b) => {
+        if (a.value === null && b.value === null) return 0;
+        if (a.value === null) return 1;
+        if (b.value === null) return -1;
+        return b.value - a.value;
+      })
       .slice(0, 20);
-    const max = Math.max(1, ...ranked.map((r) => r.value));
+    const positiveValues = ranked
+      .map((r) => r.value)
+      .filter((v): v is number => v !== null && v > 0);
+    const max = positiveValues.length > 0 ? Math.max(...positiveValues) : 1;
     return (
       <div className="h-full overflow-auto flex flex-col gap-1 py-1">
-        {ranked.map((r, i) => (
-          <div key={r.key || `__${i}`} className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-sm shrink-0" style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }} />
-            <span className="text-[11.5px] text-foreground truncate flex-1 font-mono">
-              {r.key || config.metric_name}
-            </span>
-            <div className="relative w-24 h-1.5 rounded-full bg-foreground/10 overflow-hidden shrink-0">
-              <div
-                className="absolute inset-y-0 left-0 rounded-full"
-                style={{ width: `${(r.value / max) * 100}%`, background: SERIES_COLORS[i % SERIES_COLORS.length] }}
-              />
+        {ranked.map((r, i) => {
+          const widthPct =
+            r.value !== null && r.value > 0 ? Math.min(100, (r.value / max) * 100) : 0;
+          return (
+            <div key={r.key || `__${i}`} className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-sm shrink-0" style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }} />
+              <span className="text-[11.5px] text-foreground truncate flex-1 font-mono">
+                {r.key || config.metric_name}
+              </span>
+              <div className="relative w-24 h-1.5 rounded-full bg-foreground/10 overflow-hidden shrink-0">
+                <div
+                  className="absolute inset-y-0 left-0 rounded-full"
+                  style={{ width: `${widthPct}%`, background: SERIES_COLORS[i % SERIES_COLORS.length] }}
+                />
+              </div>
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums w-16 text-right shrink-0">
+                {r.value === null ? '–' : fmtValue(r.value, config.unit)}
+              </span>
             </div>
-            <span className="font-mono text-[11px] text-muted-foreground tabular-nums w-16 text-right shrink-0">
-              {fmtValue(r.value, config.unit)}
-            </span>
-          </div>
-        ))}
+          );
+        })}
       </div>
     );
   }
 
-  // Default: timeseries via the observability REDChart. REDChart aligns every
-  // series positionally to ONE bucket axis (`series[0].points.length` / the
-  // shared `buckets` array), so we must resample each series onto the UNION of
-  // all timestamps and place each point by its own `t`. Aligning by array index
-  // (the old behavior) shifts a series that is missing early buckets, rendering
-  // its spikes at the wrong time (DSH7). REDChart can't draw true gaps and NaN
-  // would poison its y-scale, so absent buckets are filled with 0.
+  // Default: timeseries via the observability REDChart. Resample each series
+  // onto the union of all bucket timestamps, preserving `null` for missing
+  // buckets so REDChart breaks lines/fills at gaps instead of plunging to 0.
   const buckets = unionBuckets(series);
   const bucketIndex = new Map<string, number>(buckets.map((t, i): [string, number] => [t, i]));
   const redSeries: RedSeries[] = series.map((s, i) => {
-    const points = new Array<number>(buckets.length).fill(0);
+    const points = new Array<number | null>(buckets.length).fill(null);
     for (const p of s.points) {
       const idx = bucketIndex.get(p.t);
       if (idx !== undefined) points[idx] = p.v;

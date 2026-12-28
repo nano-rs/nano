@@ -25,7 +25,7 @@ import { TelemetrySetupHint } from '@/components/observability/TelemetrySetupHin
 
 import { Fragment, useCallback, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { AlertCircle, LineChart, Plus, RotateCw } from 'lucide-react';
+import { AlertCircle, Plus, RotateCw } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { api } from '@/lib/api';
@@ -74,28 +74,23 @@ export function MetricsTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
   return (
     <div className="flex flex-col gap-2.5">
       <div className="flex items-center gap-2">
-        <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-fg-3">
-          Metrics explorer
-        </span>
-        <span className="text-[11px] text-fg-4">
-          — query · aggregate · group · filter · visualize
-        </span>
+        <h2 className="text-[12.5px] font-semibold text-foreground">Metrics explorer</h2>
         <div className="flex-1" />
-        <span className="font-mono text-[10.5px] text-fg-4 tabular-nums">
-          {catalogStatus.status === 'ready' ? `${metricNames.length} metrics` : '— metrics'}
+        <span className="text-[11px] text-muted-foreground tabular-nums">
+          {catalogStatus.status === 'ready' ? `${metricNames.length} metrics` : '-'}
         </span>
       </div>
 
       {catalogStatus.status === 'loading' && (
-        <div role="status" className="flex items-center gap-2 text-[11px] text-fg-3">
-          <LoadingIcon className="w-3.5 h-3.5" /> Loading metric catalog…
+        <div role="status" className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <LoadingIcon variant="stripes" className="w-3.5 h-3.5" /> Loading metric catalog…
         </div>
       )}
       {catalog.isError && (
         <div role="alert" className="flex items-center gap-2 text-[12px] text-destructive">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{errorMessage}</span>
-          <span className="text-[11px] text-fg-3">Type a metric name in the picker to chart it.</span>
+          <span className="text-[11px] text-muted-foreground">Type a metric name in the picker to chart it.</span>
           <Button
             variant="outline"
             className="h-7 gap-1.5 text-[11px]"
@@ -108,14 +103,14 @@ export function MetricsTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
         </div>
       )}
       {catalog.isSuccess && capped && metricNames.length > 0 && (
-        <div className="text-[11px] text-fg-3">
+        <div className="text-[11px] text-muted-foreground">
           The catalog is capped at the first{' '}
           <span className="font-mono">{metricNames.length.toLocaleString()}</span> names. Type a name in the picker for others.
         </div>
       )}
       {catalog.isSuccess && metricNames.length === 0 && (
-        <div className="text-[11px] text-fg-3">
-          <LineChart className="w-4 h-4" /> No metrics ingested in the last 24 h.
+        <div className="text-[11px] text-muted-foreground">
+          No metrics ingested in the last 24 h.
           <TelemetrySetupHint />
         </div>
       )}

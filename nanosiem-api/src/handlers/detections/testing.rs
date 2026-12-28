@@ -10,7 +10,7 @@ use chrono::{Duration, Utc};
 use nanosiem_core::auth::permissions;
 use nanosiem_core::search::TimeRangeInput;
 use nanosiem_core::typeid::TypeIdParam;
-use nanosiem_core::{DetectionService, HistoricalAnalysisResult};
+use nanosiem_rules::{DetectionService, HistoricalAnalysisResult};
 
 use super::strip_comments;
 use super::types::*;
@@ -625,7 +625,7 @@ fn classify_validation_realtime_shape<E>(
     parse_result: &Result<nanosiem_core::Query, E>,
     nano_mode: bool,
 ) -> Result<(), String> {
-    use nanosiem_core::detection::materialized_view::{
+    use nanosiem_rules::detection::materialized_view::{
         MaterializedViewError, MaterializedViewGenerator,
     };
     use nanosiem_search::nano_ocsf::signals::{classify_npl_tier, DetectionTier};
@@ -841,7 +841,7 @@ async fn live_test_nano_dataset(
     max_samples: usize,
     scope: &nanosiem_core::auth::ScopeSet,
 ) -> Result<HistoricalAnalysisResult, ApiError> {
-    use nanosiem_core::detection::{DailyMatchCount, TimeBucket};
+    use nanosiem_rules::detection::{DailyMatchCount, TimeBucket};
     use std::collections::{BTreeMap, HashMap};
     use std::hash::{Hash, Hasher};
 

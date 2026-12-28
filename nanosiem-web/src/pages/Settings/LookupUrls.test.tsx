@@ -65,7 +65,7 @@ test('shows both lists, their sources and the effective mode', async () => {
   renderPage();
   expect(await screen.findByText('feeds.example.com')).toBeTruthy();
   expect(screen.getByText('ops.example.com')).toBeTruthy();
-  expect(screen.getByTestId('lookup-mode').textContent).toBe('allowlist · 2 hosts');
+  expect(screen.getByTestId('lookup-mode').textContent).toBe('Allowlist, 2 hosts');
   // Only settings rows are removable.
   expect(screen.getByLabelText('Remove feeds.example.com')).toBeTruthy();
   expect(screen.queryByLabelText('Remove ops.example.com')).toBeNull();
@@ -96,10 +96,10 @@ test('locked deployment list makes the page read-only', async () => {
   mock.get.mockResolvedValue(settings({ locked: true }));
   renderPage();
   await screen.findByText('feeds.example.com');
-  expect(screen.getByText('locked by deployment')).toBeTruthy();
+  expect(screen.getByText('Locked by deployment')).toBeTruthy();
   expect(screen.queryByLabelText('Host to allow')).toBeNull();
   expect(screen.queryByLabelText('Remove feeds.example.com')).toBeNull();
-  expect(screen.getByText('settings · ignored')).toBeTruthy();
+  expect(screen.getByText('settings (ignored)')).toBeTruthy();
 });
 
 test('without settings:system the list is read-only', async () => {
@@ -107,7 +107,7 @@ test('without settings:system the list is read-only', async () => {
   mock.get.mockResolvedValue(settings({ domains: [], deployment_domains: [] }));
   renderPage();
   expect(await screen.findByText('No hosts listed.')).toBeTruthy();
-  expect(screen.getByTestId('lookup-mode').textContent).toBe('any public host');
+  expect(screen.getByTestId('lookup-mode').textContent).toBe('Any public host');
   expect(screen.queryByLabelText('Host to allow')).toBeNull();
 });
 

@@ -264,7 +264,7 @@ def type_field(page: uilib.UiPage, label: str, value: str) -> None:
 
 def save_draft(page: uilib.UiPage) -> None:
     page.click({"role": "button", "name": "Save draft", "exact": True, "within": EDITOR})
-    page.wait_text("unsaved", gone=True, timeout_ms=30_000)
+    page.wait_text("Unsaved", gone=True, timeout_ms=30_000)
 
 
 # ---------------------------------------------------------------- SQL probes

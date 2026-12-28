@@ -69,7 +69,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/content_acceptance/test_playbook_library_autodelivery.py::test_official_playbooks_reach_the_library_without_a_click"
+        "tests/ui/test_edition_affordances.py::test_enterprise_route_by_edition",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v274_legacy_playbooks_routes_redirect_to_automation_flows"
       ],
       "edition": "enterprise"
     },
@@ -141,7 +142,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle"
+        "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle",
+        "tests/enterprise/ui/test_v274_case_search_window.py::test_case_search_covers_30_days_until_all_time_is_picked"
       ],
       "edition": "enterprise"
     },
@@ -423,7 +425,10 @@
         "tests/personas/test_pivt_ingestion_proposals.py",
         "tests/ui/test_add_source.py",
         "tests/ui/test_log_sources_nav.py",
-        "tests/ui/test_v25_home_dashboards_health.py::test_v25_log_sources_multi_alias_and_parser_test_lab_ocsf"
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_log_sources_multi_alias_and_parser_test_lab_ocsf",
+        "tests/ui/test_etch_forge_ui.py::test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui",
+        "tests/ui/test_etch_forge_ui.py::test_etch_haiku_live_synth_and_quarantine_self_heal_ui",
+        "tests/ui/test_etch_forge_ui.py::test_etch_schema_drift_repair_and_rollback_ui"
       ]
     },
     "/ingestion/log-sources/:id": {
@@ -439,6 +444,13 @@
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/ui/test_log_sources_nav.py"
+      ]
+    },
+    "/ingestion/log-sources/connect": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_log_sources_nav.py::test_connect_source_flow_and_aws_external_id"
       ]
     },
     "/ingestion/log-sources/credentials": {
@@ -478,9 +490,7 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_etch_forge_ui.py::test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui",
-        "tests/ui/test_etch_forge_ui.py::test_etch_haiku_live_synth_and_quarantine_self_heal_ui",
-        "tests/ui/test_etch_forge_ui.py::test_etch_schema_drift_repair_and_rollback_ui"
+        "tests/ui/test_etch_forge_ui.py::test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui"
       ]
     },
     "/ingestion/migration": {
@@ -592,7 +602,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/content_acceptance/test_playbook_library_autodelivery.py::test_official_playbooks_reach_the_library_without_a_click"
+        "tests/ui/test_edition_affordances.py::test_enterprise_route_by_edition",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v274_legacy_playbooks_routes_redirect_to_automation_flows"
       ],
       "edition": "enterprise"
     },
@@ -600,7 +611,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_playbook_new_ocsf_dotted_template_and_repositories"
+        "tests/ui/test_edition_affordances.py::test_enterprise_route_by_edition",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v274_legacy_playbooks_routes_redirect_to_automation_flows"
       ],
       "edition": "enterprise"
     },
@@ -608,8 +620,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/content_acceptance/test_playbook_library_autodelivery.py::test_official_playbooks_reach_the_library_without_a_click",
-        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_playbook_new_ocsf_dotted_template_and_repositories"
+        "tests/ui/test_edition_affordances.py::test_enterprise_route_by_edition",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v274_legacy_playbooks_routes_redirect_to_automation_flows"
       ],
       "edition": "enterprise"
     },
@@ -1146,6 +1158,16 @@
       ],
       "edition": "enterprise"
     },
+    "action:ui.searchable-picker": {
+      "tests": [
+        "tests/ui/test_v276_shared_parts.py::test_v276_timezone_is_picked_with_the_keyboard"
+      ]
+    },
+    "action:ui.copy-over-http": {
+      "tests": [
+        "tests/ui/test_v276_copy_over_http.py::test_v276_copy_works_without_the_clipboard_api"
+      ]
+    },
     "action:admin.api-key-lifecycle": {
       "tests": [
         "tests/ui/test_deep_admin_settings.py::test_api_key_create_use_revoke_delete"
@@ -1305,7 +1327,7 @@
       ]
     },
     "action:cases.attachments": {
-      "skip": "the case page has no file or artifact upload; evidence is an @evidence notebook entry (test_incident_responder.py)"
+      "skip": "the case page has no file or artifact upload; investigation notes are posted on the case wall (test_incident_responder.py)"
     },
     "action:cases.audit-trail": {
       "tests": [
@@ -1317,7 +1339,14 @@
     },
     "action:cases.close-reopen-dispositions": {
       "tests": [
-        "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle"
+        "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle",
+        "tests/enterprise/ui/test_v274_cases_sla_entity_graph.py::test_v274_cases_sla_close_queues_and_entity_graph"
+      ]
+    },
+    "action:cases.entity-graph": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v274_cases_sla_entity_graph.py::test_v274_cases_sla_close_queues_and_entity_graph"
       ]
     },
     "action:cases.escalate": {
@@ -1373,6 +1402,27 @@
       "tests": [
         "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle"
       ]
+    },
+    "action:cases.shadow-calibration": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v275_shadow_gauntlet_and_verify.py::test_v275_shadow_gauntlet_soar_evidence_and_verify_after_act_ui"
+      ],
+      "note": "NAN-6219: Shadow Calibration & Wilson Gate Readiness panel on Case Settings."
+    },
+    "action:cases.shadow-gauntlet": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v275_shadow_gauntlet_and_verify.py::test_v275_shadow_gauntlet_soar_evidence_and_verify_after_act_ui"
+      ],
+      "note": "NAN-6219: Shadow Judge Gauntlet Case Wall card (8 probes, consensus, prompt-injection alert, human ai-ruling)."
+    },
+    "action:cases.soar-evidence": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v275_shadow_gauntlet_and_verify.py::test_v275_shadow_gauntlet_soar_evidence_and_verify_after_act_ui"
+      ],
+      "note": "NAN-6219: Pre-verdict read-only SOAR evidence card (SHA-256 digest, truncation, preview, NAN-5023 redaction)."
     },
     "action:cases.unassigned-case-notes": {
       "tests": [
@@ -1959,6 +2009,11 @@
         "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches"
       ]
     },
+    "action:rules.test-drawer-grouped-view": {
+      "tests": [
+        "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches"
+      ]
+    },
     "action:rules.versions-revert": {
       "tests": [
         "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches"
@@ -1978,6 +2033,11 @@
       "tests": [
         "tests/ui/test_v2033_search_ui.py::test_v2032_dataset_signals_needs_detections_view",
         "tests/ui/test_signals_risk_dashboard.py"
+      ]
+    },
+    "action:search.dialog-focus": {
+      "tests": [
+        "tests/ui/test_v276_search_dialogs.py::test_v276_search_dialog_keeps_focus"
       ]
     },
     "action:search.errors": {
@@ -2210,6 +2270,20 @@
         "tests/enterprise/ui/test_v2034_soar_admission.py::test_v2034_soar_unconnected_action_flagged_and_live_save_refused"
       ]
     },
+    "action:soar.triage-collector-budgets": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v275_shadow_gauntlet_and_verify.py::test_v275_shadow_gauntlet_soar_evidence_and_verify_after_act_ui"
+      ],
+      "note": "NAN-6219: Per-triage read-only SOAR collector budgets and opt-in bounded text artifact download toggle in Automation settings."
+    },
+    "action:soar.verify-after-act": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v275_shadow_gauntlet_and_verify.py::test_v275_shadow_gauntlet_soar_evidence_and_verify_after_act_ui"
+      ],
+      "note": "NAN-6219: Post-containment Verify-After-Act card on Case Wall and SOAR Run Trace with SIEM blast-radius & rollback guidance."
+    },
     "action:hunts.budget-defaults": {
       "tests": [
         "tests/enterprise/ui/test_v2036_hunt_budget_defaults.py::test_v2036_hunt_budget_defaults_by_tier_with_overrides"
@@ -2253,9 +2327,6 @@
       "tests": [
         "tests/ui/test_v2036_shell_launchers.py::test_v2036_settings_topbar_breadcrumb_and_recent_changes"
       ],
-      "launchers": [
-        "dialog:components/layout/settings/RecentChangesDrawer.tsx:Recent configuration changes"
-      ],
       "note": "NAN-5864: the Settings breadcrumb and the Recent changes drawer (X, scrim, entry, full audit log)."
     },
     "action:shell.notification-bell": {
@@ -2294,7 +2365,6 @@
       "launchers": [
         "menu:components/layout/AppLayout.tsx:Rules",
         "menu:components/layout/AppLayout.tsx:Ingestion",
-        "menu:components/layout/AppLayout.tsx:Cases",
         "menu:components/layout/AppLayout.tsx:Automation",
         "menu:components/layout/AppLayout.tsx:Hunts",
         "menuitem:components/layout/AppLayout.tsx:{item.name}"
@@ -2345,12 +2415,11 @@
         "menuitem:components/shared/CommandPalette.tsx:Go to Alerts",
         "menuitem:components/shared/CommandPalette.tsx:Go to Observability",
         "menuitem:components/shared/CommandPalette.tsx:Go to Cases",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Playbooks",
         "menuitem:components/shared/CommandPalette.tsx:Go to Rules",
         "menuitem:components/shared/CommandPalette.tsx:Go to MITRE Coverage",
         "menuitem:components/shared/CommandPalette.tsx:Go to Lookup Tables",
         "menuitem:components/shared/CommandPalette.tsx:Go to IOC Lists",
-        "menuitem:components/shared/CommandPalette.tsx:Go to AI Tuning",
+        "menuitem:components/shared/CommandPalette.tsx:Go to pivt Tuning",
         "menuitem:components/shared/CommandPalette.tsx:Go to Hunts",
         "menuitem:components/shared/CommandPalette.tsx:Go to Notebooks",
         "menuitem:components/shared/CommandPalette.tsx:Go to Baselines",
@@ -2389,20 +2458,15 @@
       ],
       "launchers": [
         "menuitem:enterprise/components/pivt/commands/registry.ts:@search",
-        "menuitem:enterprise/components/pivt/commands/registry.ts:@pivot",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@detection",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@case",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@entity",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@enrich",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@summarize",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@pin",
-        "menuitem:enterprise/components/pivt/commands/registry.ts:@handoff",
-        "menuitem:enterprise/components/pivt/commands/registry.ts:@evidence",
-        "menuitem:enterprise/components/pivt/commands/registry.ts:@runbook",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@note",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@tune",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@dashboard",
-        "menuitem:enterprise/components/pivt/commands/registry.ts:@playbook",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@flow",
         "menuitem:enterprise/components/pivt/commands/registry.ts:@pipe"
       ],
@@ -2497,6 +2561,45 @@
         "tests/ui/test_v273_baselines_ui.py::test_v273_search_and_rule_editor_deviations_dataset"
       ],
       "note": "Search DatasetSelector deviations option and Rule Editor dataset=deviations with baseline_version pinning and rank/priority_score guard."
+    },
+    "action:log-sources.connect-flow": {
+      "tests": [
+        "tests/ui/test_log_sources_nav.py::test_connect_source_flow_and_aws_external_id"
+      ],
+      "note": "Unified Connect a source flow: product/nickname search, CrowdStrike FDR keys default, AWS Cross-Account Role default with optional editable External ID + Generate + least-privilege IaC templates, and push routing to untouched AddFeed."
+    },
+    "action:log-sources.health-alerts": {
+      "tests": [
+        "tests/ui/test_log_sources_nav.py::test_source_detail_delivery_strip_and_health_alerts"
+      ],
+      "note": "Source Detail 4-card delivery path strip (wired to /api/log-sources/{id}/dependents) and 'Tell me when' per-source health alerts GET/PUT persistence."
+    },
+    "action:cases.pivt-steps": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v276_case_steps_and_query.py::test_v276_case_step_opens_copies_and_links_its_query"
+      ],
+      "note": "NAN-6263: pivt's checks on the case page as Steps, with the shared query block (copy, open in search)."
+    },
+    "action:cases.header-buttons": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v276_case_header_buttons.py::test_v276_case_header_buttons_work_from_the_keyboard"
+      ]
+    },
+    "action:pivt.run-steps": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v276_pivt_run_steps.py::test_v276_pivt_run_steps_live_stopped_and_scoped"
+      ],
+      "note": "NAN-6269: the pivt panel shows a run's steps live and folds them to one line; Stop, a failed step and restricted sources."
+    },
+    "action:pivt.question-card": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v276_pivt_question_card.py::test_v276_pivt_question_card"
+      ],
+      "note": "NAN-6270: pivt asks a question with choices; pick or type an answer, reload, and an answer never approves a case change."
     }
   }
 }

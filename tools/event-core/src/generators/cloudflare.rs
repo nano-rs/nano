@@ -15,6 +15,7 @@ use rand::Rng;
 
 use crate::entity::Entity;
 use crate::event::Event;
+use crate::generators::stable_hash;
 
 const VHOSTS: &[&str] = &[
     "api.corp.example",
@@ -407,6 +408,245 @@ impl CloudflareGenerator {
             timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             source_type: "cloudflare".to_string(),
             display_label: format!("[cf:atk] {vhost} {method} {uri}"),
+        }
+    }
+
+    /// Generate an enterprise-weight Cloudflare Logpush HTTP (94%) or Gateway DNS (6%)
+    /// JSON event (~1.2–1.6 KB) for `--payload-profile enterprise`.
+    ///
+    /// Includes realistic HTTP `RequestHeaders`/`ResponseHeaders`, WAF rule & firewall
+    /// match metadata, TLS protocol/cipher, BotScore, JA3/JA4/JA4Signals, and edge
+    /// timing breakdowns accepted by `deploy/parsers-ocsf/cloudflare/parser.yaml`.
+    pub fn generate_enterprise(
+        &self,
+        ts: DateTime<Utc>,
+        entity: &Entity,
+        oom_stress_rate: f64,
+        rng: &mut impl Rng,
+    ) -> Event {
+        let r: f64 = rng.random();
+        if r > 0.94 {
+            return self.generate_enterprise_dns(ts, entity, rng);
+        }
+        let is_stress = r < oom_stress_rate.clamp(0.0, 0.85);
+        let (asn, asn_desc, country, prefix16) = if is_stress {
+            SCANNER_ASNS[rng.random_range(0..SCANNER_ASNS.len())]
+        } else {
+            HUMAN_ASNS[rng.random_range(0..HUMAN_ASNS.len())]
+        };
+        let client_ip = format!(
+            "{prefix16}.{}.{}",
+            rng.random_range(1u8..250),
+            rng.random_range(1u8..254)
+        );
+        let colo = COLOS[rng.random_range(0..COLOS.len())];
+        let rand_hex: u64 = rng.random();
+        let ray_id = format!("{rand_hex:016x}-{colo}");
+        let start_ns = ts
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| ts.timestamp_millis().saturating_mul(1_000_000));
+        let origin_ms = rng.random_range(8u64..180);
+        let end_ns = start_ns.saturating_add((origin_ms + 4) as i64 * 1_000_000);
+
+        let (vhost, method, path, query, ct, ua, status, action, waf_action, waf_rule_id, waf_msg, bot_score) =
+            if is_stress {
+                let vh = VHOSTS[rng.random_range(0..6)];
+                let blocked = rng.random_bool(0.65);
+                (
+                    vh,
+                    "GET",
+                    format!("/probe-{rand_hex:012x}/wp-login.php"),
+                    format!("attempt={}", rng.random_range(1u32..5000)),
+                    "text/html",
+                    SCANNER_UAS[rng.random_range(0..SCANNER_UAS.len())],
+                    if blocked { 403u16 } else { 404u16 },
+                    if blocked { "block" } else { "allow" },
+                    if blocked { "block" } else { "log" },
+                    "100001a2b3c4d5e6f7890123456789ab",
+                    "OWASP Inbound Anomaly Score Exceeded - Automated Vulnerability Scanner",
+                    rng.random_range(1u8..=18),
+                )
+            } else {
+                let vh = VHOSTS[rng.random_range(0..VHOSTS.len())];
+                let (m, base_path, content_type) =
+                    ADMITTED_ROUTE_KINDS[rng.random_range(0..ADMITTED_ROUTE_KINDS.len())];
+                let qp = QUERY_PARAMS[rng.random_range(0..QUERY_PARAMS.len())];
+                let qv = rng.random_range(1u32..50);
+                let p = if base_path.ends_with('/') {
+                    format!("{base_path}{}", rng.random_range(10_000u64..9_999_999))
+                } else {
+                    base_path.to_string()
+                };
+                let st: u16 = match rng.random_range(0u8..100) {
+                    0..=89 => 200,
+                    90..=94 => 304,
+                    95..=97 => 404,
+                    98 => 401,
+                    _ => 502,
+                };
+                (
+                    vh,
+                    m,
+                    p,
+                    format!("{qp}={qv}&locale=en-US"),
+                    content_type,
+                    HUMAN_UAS[rng.random_range(0..HUMAN_UAS.len())],
+                    st,
+                    "allow",
+                    "unknown",
+                    "",
+                    "",
+                    rng.random_range(72u8..=99),
+                )
+            };
+
+        let uri = format!("{path}?{query}");
+        let req_bytes = rng.random_range(480u32..3_600);
+        let resp_bytes = if status == 304 {
+            0u32
+        } else {
+            rng.random_range(1_024u32..64_000)
+        };
+        let ja3 = HUMAN_JA3[rng.random_range(0..HUMAN_JA3.len())];
+        let fw_actions = if is_stress && action == "block" {
+            serde_json::json!(["block"])
+        } else {
+            serde_json::json!(["allow"])
+        };
+        let fw_rules = if !waf_rule_id.is_empty() {
+            serde_json::json!([waf_rule_id])
+        } else {
+            serde_json::json!([])
+        };
+
+        let req_headers = serde_json::json!({
+            "accept": "application/json, */*",
+            "accept-encoding": "gzip, br",
+            "x-forwarded-proto": "https"
+        });
+        let resp_headers = serde_json::json!({
+            "cache-control": "private, no-cache",
+            "x-content-type-options": "nosniff"
+        });
+
+        let mut payload = serde_json::json!({
+            "EdgeStartTimestamp": start_ns,
+            "EdgeEndTimestamp": end_ns,
+            "ClientIP": client_ip,
+            "ClientSrcPort": rng.random_range(10240u16..65000),
+            "ClientASN": asn,
+            "ClientASNDescription": asn_desc,
+            "ClientCountry": country,
+            "ClientDeviceType": if ua.contains("iPhone") { "mobile" } else { "desktop" },
+            "ClientRequestHost": vhost,
+            "ClientRequestScheme": "https",
+            "ClientRequestMethod": method,
+            "ClientRequestURI": uri,
+            "ClientRequestPath": path,
+            "ClientRequestProtocol": "HTTP/2",
+            "ClientRequestUserAgent": ua,
+            "ClientRequestBytes": req_bytes,
+            "ClientSSLProtocol": "TLSv1.3",
+            "ClientSSLCipher": "AEAD-AES128-GCM-SHA256",
+            "EdgeResponseStatus": status,
+            "EdgeResponseBytes": resp_bytes,
+            "EdgeResponseContentType": ct,
+            "EdgeTimeToFirstByteMs": origin_ms + 3,
+            "OriginIP": entity.ip,
+            "OriginResponseStatus": status,
+            "OriginResponseTime": origin_ms.saturating_mul(1_000_000),
+        });
+        let extra = serde_json::json!({
+            "EdgeColoCode": colo,
+            "Action": action,
+            "WAFAction": waf_action,
+            "FirewallMatchesActions": fw_actions,
+            "FirewallMatchesRuleIDs": fw_rules,
+            "BotScore": bot_score,
+            "BotScoreSrc": if is_stress { "Heuristics" } else { "Machine Learning" },
+            "JA3Hash": ja3,
+            "JA4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
+            "RequestHeaders": req_headers,
+            "ResponseHeaders": resp_headers,
+            "RayID": ray_id,
+            "CacheCacheStatus": if status == 304 { "hit" } else { "dynamic" },
+        });
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        if !waf_rule_id.is_empty() {
+            payload["WAFRuleID"] = serde_json::json!(waf_rule_id);
+            payload["WAFRuleMessage"] = serde_json::json!(waf_msg);
+        }
+
+        Event {
+            message: serde_json::to_string(&payload).unwrap(),
+            timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            source_type: "cloudflare".to_string(),
+            display_label: format!("[cf:ent] {vhost} {method} {status}"),
+        }
+    }
+
+    fn generate_enterprise_dns(
+        &self,
+        ts: DateTime<Utc>,
+        entity: &Entity,
+        rng: &mut impl Rng,
+    ) -> Event {
+        const DOMAINS: &[(&str, &str)] = &[
+            ("api.corp.example", "104.18.24.11"),
+            ("portal.corp.example", "104.18.24.12"),
+            ("login.microsoftonline.com", "20.190.159.4"),
+            ("api.github.com", "140.82.114.6"),
+            ("s3.us-east-1.amazonaws.com", "52.217.136.40"),
+            ("telemetry.datadoghq.com", "34.120.50.10"),
+        ];
+        let (qname, rdata) = DOMAINS[rng.random_range(0..DOMAINS.len())];
+        let colo = COLOS[rng.random_range(0..COLOS.len())];
+        let short_user = entity
+            .user
+            .split('\\')
+            .next_back()
+            .unwrap_or("jdoe")
+            .to_ascii_lowercase();
+        let payload = serde_json::json!({
+            "Timestamp": ts.timestamp_nanos_opt().unwrap_or_else(|| ts.timestamp_millis() * 1_000_000),
+            "SourceIP": entity.ip,
+            "SrcPort": rng.random_range(49152u16..65000),
+            "DstIP": "172.64.36.1",
+            "DstPort": 443,
+            "Protocol": "DoH",
+            "TLSVersion": "TLSv1.3",
+            "CipherSuite": "AEAD-AES128-GCM-SHA256",
+            "QueryName": qname,
+            "QueryType": 1,
+            "QuerySize": rng.random_range(42u16..96),
+            "ResponseCode": 0,
+            "ResponseSize": rng.random_range(64u16..180),
+            "Authoritative": false,
+            "RData": [{"data": rdata, "type": 1}],
+            "ColoCode": colo,
+            "EDNSSubnet": "73.162.10.0/24",
+            "ResolverDecision": "allowed",
+            "PolicyID": "pol-zt-dns-001a2b3c4d5e",
+            "PolicyName": "Corp-ZeroTrust-DNS-Default",
+            "CategoryNames": ["Business", "Information Technology"],
+            "LocationID": "loc-hq-bos-01",
+            "LocationName": "HQ-Boston-Office",
+            "DeviceID": format!("warp-{:012x}", stable_hash(&entity.hostname) as u64),
+            "DeviceName": entity.hostname,
+            "DeviceOS": "Windows 11",
+            "UserID": format!("uid-{:012x}", stable_hash(&short_user) as u64),
+            "Email": format!("{short_user}@corp.example"),
+            "RayID": format!("{:016x}-{colo}", rng.random::<u64>()),
+        });
+        Event {
+            message: serde_json::to_string(&payload).unwrap(),
+            timestamp: ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            source_type: "cloudflare".to_string(),
+            display_label: format!("[cf:ent:dns] {qname}"),
         }
     }
 }

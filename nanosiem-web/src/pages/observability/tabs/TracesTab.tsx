@@ -20,7 +20,7 @@ import { TelemetrySetupHint } from '@/components/observability/TelemetrySetupHin
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { ScatterChart, AlertTriangle, ChevronRight, Search, RotateCw } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Search, RotateCw } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { api } from '@/lib/api';
 import type { CacheMeta } from '@/lib/api';
@@ -48,7 +48,7 @@ const NS_PER_MS = 1_000_000;
 const TRACE_PAGE_SIZE = 200;
 
 function fmtMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (!Number.isFinite(ms) || ms < 0) return '-';
   if (ms < 1) return `${(ms * 1000).toFixed(0)}µs`;
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
   return `${ms.toFixed(ms < 10 ? 2 : 1)}ms`;
@@ -251,17 +251,17 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
   if (openTraceId) {
     if (traceQuery.isLoading) {
       return (
-        <div className="text-[12.5px] text-fg-3 py-16 text-center">Loading trace…</div>
+        <div className="text-[12.5px] text-muted-foreground py-16 text-center">Loading trace…</div>
       );
     }
     if (traceQuery.error || !traceQuery.data) {
       return (
         <div className="flex flex-col items-center gap-3 py-16">
-          <div className="text-[12.5px] text-fg-3">Failed to load trace.</div>
+          <div className="text-[12.5px] text-muted-foreground">Failed to load trace.</div>
           <button
             type="button"
             onClick={() => setOpenTraceId(null)}
-            className="h-7 px-2.5 rounded-md border border-border text-[11px] text-fg-2 hover:border-border-2"
+            className="h-7 px-2.5 rounded-md border border-border text-[11px] text-foreground hover:border-border-2"
           >
             Back to traces
           </button>
@@ -294,9 +294,9 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
           <DropdownMenuTrigger asChild>
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[12px] text-fg-2 hover:border-border-2"
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[12px] text-foreground hover:border-border-2"
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-brand shrink-0" />
+              <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
               <span className="font-mono">{svc || 'all services'}</span>
             </button>
           </DropdownMenuTrigger>
@@ -306,7 +306,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
             </DropdownMenuItem>
             {serviceOptions.map((s) => (
               <DropdownMenuItem key={s} onClick={() => setSvc(s)} className="flex items-center gap-2">
-                <span className="w-1.5 h-1.5 rounded-full bg-brand shrink-0" />
+                <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
                 <span className="font-mono text-[11.5px] truncate">{s}</span>
               </DropdownMenuItem>
             ))}
@@ -318,7 +318,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
           onChange={(e) => setMinDurMs(e.target.value.replace(/\D/g, ''))}
           placeholder="min duration (ms)"
           inputMode="numeric"
-          className="h-8 w-[150px] rounded-md border border-border bg-transparent px-2.5 text-[12px] font-mono outline-none focus:border-brand/50 placeholder:text-fg-4"
+          className="h-8 w-[150px] rounded-md border border-border bg-transparent px-2.5 text-[12px] font-mono outline-none focus:border-primary/50 placeholder:text-muted-foreground"
         />
 
         <button
@@ -327,14 +327,14 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
           className={cn(
             'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-[12px] transition-colors',
             errOnly
-              ? 'border-danger/50 bg-danger/10 text-danger'
-              : 'border-border text-fg-2 hover:border-border-2'
+              ? 'border-destructive/50 bg-destructive/10 text-destructive'
+              : 'border-border text-foreground hover:border-border-2'
           )}
         >
           <span
             className={cn(
               'w-3 h-3 rounded-[3px] border flex items-center justify-center',
-              errOnly ? 'bg-danger border-danger' : 'border-border-2'
+              errOnly ? 'bg-destructive border-destructive' : 'border-border-2'
             )}
           >
             {errOnly && <span className="w-1.5 h-1.5 rounded-[1px] bg-brand-ink" />}
@@ -344,8 +344,9 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
 
         <span className="flex-1" aria-hidden />
 
-        <span className="font-mono text-[11px] text-fg-3 tabular-nums">
-          {traces.length} traces · <span className="text-danger">{erroredCount} errored</span>
+        <span className="flex gap-3 text-[11px] text-muted-foreground tabular-nums">
+          <span>{traces.length} traces</span>
+          <span className={cn(erroredCount > 0 && 'text-destructive')}>{erroredCount} errored</span>
         </span>
         <CachedNotice
           meta={cacheMeta}
@@ -354,40 +355,37 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
         />
         <Link
           to={exploreTo}
-          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[11.5px] text-fg-2 hover:border-border-2 hover:text-foreground"
+          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:border-border-2 hover:text-foreground"
         >
-          <Search className="w-[12px] h-[12px] text-fg-3" />
+          <Search className="w-[12px] h-[12px] text-muted-foreground" />
           Explore in search
         </Link>
       </div>
 
       {/* latency scatter */}
-      <div className="rounded-lg border border-border bg-card overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-border flex items-center gap-2">
-          <ScatterChart className="w-[13px] h-[13px] text-brand" />
-          <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold">
-            Latency distribution
-          </span>
-          <span className="text-[10.5px] text-fg-4 hidden sm:inline">
-            each dot is a trace · y = duration · click to open
+      <div>
+        <div className="flex items-center gap-3">
+          <h2 className="text-[12.5px] font-semibold text-foreground">Latency distribution</h2>
+          <span className="text-[11px] text-muted-foreground hidden sm:inline">
+            Each dot is a trace, higher means slower. Click one to open it.
           </span>
           <span className="flex-1" aria-hidden />
-          <span className="flex items-center gap-3 text-[10px] font-mono text-fg-3">
+          <span className="flex items-center gap-3 text-[11px] text-muted-foreground">
             <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-brand" /> ok
+              <span className="w-2 h-2 rounded-full bg-primary" /> OK
             </span>
             <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-danger" /> error
+              <span className="w-2 h-2 rounded-full bg-destructive" /> Error
             </span>
           </span>
         </div>
-        <div className="p-3">
+        <div className="pt-3">
           {tracesQuery.isLoading ? (
-            <div className="flex items-center justify-center h-[200px] text-[12px] text-fg-3">
+            <div className="flex items-center justify-center h-[200px] text-[12px] text-muted-foreground">
               Loading traces…
             </div>
           ) : tracesQuery.isError ? (
-            <div role="alert" className="flex flex-col items-center justify-center gap-2.5 h-[200px] text-[12px] text-danger">
+            <div role="alert" className="flex flex-col items-center justify-center gap-2.5 h-[200px] text-[12px] text-destructive">
               <div className="flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>
@@ -398,7 +396,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
               <button
                 type="button"
                 onClick={refresh}
-                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-danger/40 text-[11px] text-danger hover:bg-danger/10"
+                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-destructive/40 text-[11px] text-destructive hover:bg-destructive/10"
               >
                 <RotateCw className="w-3 h-3" />
                 Retry
@@ -411,8 +409,9 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
       </div>
 
       {/* table */}
-      <div className="rounded-lg border border-border bg-card overflow-hidden">
-        <div className="grid grid-cols-[1.5fr_1fr_1.3fr_60px_70px_90px_110px_18px] gap-3 px-3.5 py-2 border-b border-border font-mono text-[9.5px] uppercase tracking-[0.1em] text-fg-3 font-semibold">
+      <div className="overflow-x-auto">
+        <div className="min-w-[900px]">
+        <div className="grid grid-cols-[1.5fr_1fr_1.3fr_60px_70px_90px_110px_18px] gap-3 h-8 items-center border-b border-border text-[11.5px] text-muted-foreground font-medium">
           <span>Trace ID</span>
           <span>Root service</span>
           <span>Operation</span>
@@ -423,7 +422,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
           <span />
         </div>
         {tracesQuery.isError ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-[12px] text-danger">
+          <div className="flex items-center justify-center gap-2 py-10 text-[12px] text-destructive">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               {tracesQuery.error instanceof Error ? tracesQuery.error.message : 'Failed to load traces.'}
@@ -437,7 +436,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
             </button>
           </div>
         ) : !tracesQuery.isLoading && traces.length === 0 ? (
-          <div className="text-center py-12 text-[12px] text-fg-3">No traces match. Traces need an <Term id="otlp">OTLP</Term> service.name.<TelemetrySetupHint /></div>
+          <div className="text-center py-12 text-[12px] text-muted-foreground">No traces match. Traces need an <Term id="otlp">OTLP</Term> service.name.<TelemetrySetupHint /></div>
         ) : (
           traces.map((t) => {
             const durMs = t.duration_ns / NS_PER_MS;
@@ -446,23 +445,20 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
                 type="button"
                 key={t.trace_id}
                 onClick={() => setOpenTraceId(t.trace_id)}
-                className="group w-full grid grid-cols-[1.5fr_1fr_1.3fr_60px_70px_90px_110px_18px] gap-3 px-3.5 py-2 border-b border-border/50 hover:bg-foreground/[0.03] items-center text-left"
+                className="group w-full grid grid-cols-[1.5fr_1fr_1.3fr_60px_70px_90px_110px_18px] gap-3 py-2 border-b border-border/60 hover:bg-card/50 items-center text-left"
               >
-                <span className="font-mono text-[11.5px] text-brand truncate">{t.trace_id}</span>
-                <span className="font-mono text-[11.5px] text-fg-2 flex items-center gap-1.5 min-w-0">
-                  <span className="w-1.5 h-1.5 rounded-full bg-brand shrink-0" />
-                  <span className="truncate">{t.root_service || '—'}</span>
-                </span>
+                <span className="font-mono text-[11.5px] text-primary truncate">{t.trace_id}</span>
+                <span className="font-mono text-[11.5px] text-foreground truncate">{t.root_service || '-'}</span>
                 <span className="font-mono text-[11.5px] text-foreground truncate">
-                  {t.root_name || '—'}
+                  {t.root_name || '-'}
                 </span>
-                <span className="font-mono text-[11.5px] text-fg-2 tabular-nums text-right">
+                <span className="font-mono text-[11.5px] text-foreground tabular-nums text-right">
                   {t.span_count}
                 </span>
                 <span
                   className={cn(
                     'font-mono text-[11.5px] tabular-nums text-right flex items-center justify-end gap-1',
-                    t.error_count > 0 ? 'text-danger' : 'text-fg-4'
+                    t.error_count > 0 ? 'text-destructive' : 'text-muted-foreground'
                   )}
                 >
                   {t.error_count > 0 && <AlertTriangle className="w-[11px] h-[11px]" />}
@@ -471,18 +467,18 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
                 <span
                   className={cn(
                     'font-mono text-[11.5px] tabular-nums text-right',
-                    durMs >= 600 ? 'text-warn' : 'text-foreground'
+                    durMs >= 600 ? 'text-warning' : 'text-foreground'
                   )}
                 >
                   {fmtMs(durMs)}
                 </span>
-                <span className="font-mono text-[11px] text-fg-3 tabular-nums text-right">
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums text-right">
                   {/* Parse the bare CH timestamp as UTC first; formatTimeUTC's own
                       `new Date(string)` would read it as LOCAL and shift the
                       "Start (UTC)" column by the browser offset (NAN-1721 / O12). */}
                   {formatTimeUTC(parseUTCTimestamp(t.start_time))}
                 </span>
-                <ChevronRight className="w-3.5 h-3.5 text-fg-4 group-hover:text-fg-2" />
+                <ChevronRight className="w-3.5 h-3.5 text-muted-foreground group-hover:text-foreground" />
               </button>
             );
           })
@@ -496,7 +492,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
                 silent — useInfiniteQuery recorded the error but the button just
                 never appended. Surface it with a retry affordance (O29). */}
             {tracesQuery.isFetchNextPageError && (
-              <span className="text-[10.5px] font-mono text-danger tabular-nums">
+              <span className="text-[11px] text-destructive tabular-nums">
                 Failed to load more traces.
               </span>
             )}
@@ -505,7 +501,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
                 type="button"
                 onClick={() => tracesQuery.fetchNextPage()}
                 disabled={tracesQuery.isFetchingNextPage}
-                className="h-7 px-3 rounded-md border border-border text-[11.5px] text-fg-2 hover:border-border-2 hover:text-foreground disabled:opacity-50 font-mono tabular-nums"
+                className="h-7 px-3 rounded-md border border-border text-[11.5px] text-foreground hover:bg-muted disabled:opacity-50 tabular-nums"
               >
                 {tracesQuery.isFetchingNextPage
                   ? 'Loading…'
@@ -514,12 +510,13 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
                     : `Load more (${traces.length} shown)`}
               </button>
             ) : (
-              <span className="text-[10.5px] font-mono text-fg-4 tabular-nums">
-                end of results · {traces.length} traces
+              <span className="text-[11px] text-muted-foreground">
+                End of results
               </span>
             )}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

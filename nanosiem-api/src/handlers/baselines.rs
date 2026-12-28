@@ -42,16 +42,17 @@ use nanosiem_api_lib::AuditExt;
 use nanosiem_core::audit::CASE_CREATED;
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, RULE_CREATED};
 use nanosiem_core::auth::{deny_bind_values, permissions};
-use nanosiem_core::behavior::{
-    build_recommended_rule_query, format_behavior_scope_token, normalize_coverage_label,
-    BaselineBenignCheckRecord, BaselineMeasurementRecord, FrontDoorAttribution, FrontDoorCandidate,
-    FrontDoorStatus, FrontDoorTier, ProcessChainStep, BEHAVIOR_BASELINE_VERSION,
-    BUILTIN_BASELINE_CATALOG,
+use nanosiem_behavior::{
+    build_recommended_rule_query, filter_cross_source_evidence_for_denied_sources,
+    format_behavior_scope_token, normalize_coverage_label, BaselineBenignCheckRecord,
+    BaselineMeasurementRecord, CrossSourceEvidence, CrossSourceStep, FrontDoorAttribution,
+    FrontDoorCandidate, FrontDoorStatus, FrontDoorTier, PersistedCrossSourceDecision,
+    ProcessChainStep, BEHAVIOR_BASELINE_VERSION, BUILTIN_BASELINE_CATALOG,
 };
 use nanosiem_core::db::pg_text::pg_safe_str;
-use nanosiem_core::detection::DetectionService;
-/// Matches `nanosiem_core::hunts::case_seed::SYSTEM_AI_USER_ID` (which is gated behind
-/// `#[cfg(feature = "enterprise")]`); defined here so open-core builds compile cleanly.
+use nanosiem_rules::detection::DetectionService;
+/// Matches `nanosiem_enterprise::cases::SYSTEM_AI_USER_ID` (which is not in open-core
+/// builds); defined here so open-core builds compile cleanly.
 const SYSTEM_AI_USER_ID: Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000099");
 use nanosiem_core::models::{DetectionMode, NewDetectionRule, RuleMode, Severity};
 use nanosiem_core::nanostore_control_plane::{
@@ -91,6 +92,26 @@ impl BaselinesApiError {
             status: StatusCode::NOT_IMPLEMENTED,
             code: DEVIATIONS_UNSUPPORTED_BACKEND_CODE,
             message: DEVIATIONS_UNSUPPORTED_BACKEND_MESSAGE.to_string(),
+        }
+    }
+
+    pub(crate) fn forbidden_error(msg: impl Into<String>) -> Self {
+        Self::forbidden(msg)
+    }
+
+    pub(crate) fn not_found_error(msg: impl Into<String>) -> Self {
+        Self::not_found(msg)
+    }
+
+    pub(crate) fn internal_error(msg: impl Into<String>) -> Self {
+        Self::internal(msg)
+    }
+
+    pub(crate) fn bad_request_error(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "BAD_REQUEST",
+            message: msg.into(),
         }
     }
 
@@ -188,7 +209,7 @@ pub(crate) fn episode_visible_to_scope(
         return false;
     }
     !origin_source_types.iter().any(|s| {
-        let norm = s.trim().to_ascii_lowercase();
+        let norm = s.trim().to_lowercase();
         norm.is_empty()
             || norm == "unknown"
             || norm == nanosiem_core::auth::UNRESOLVED_SOURCE_SENTINEL
@@ -196,15 +217,39 @@ pub(crate) fn episode_visible_to_scope(
     })
 }
 
-/// Format a deterministic sorted CSV of caller `denied_sources` for proxying
-/// to `nano-spool` `/internal/baseline/{entity,routes}`.
+/// Format a deterministic sorted CSV of caller `denied_sources` for N-1
+/// `nano-spool` `/internal/baseline/{entity,routes}` compatibility.
 pub(crate) fn format_denied_sources_csv(denied_sources: &BTreeSet<String>) -> String {
     denied_sources
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Format a deterministic lossless JSON array of caller `denied_sources` for
+/// `nano-spool` `/internal/baseline/{entity,routes}` (`Fable P0-2`: preserves
+/// legacy comma-containing source names without CSV splitting ambiguity).
+pub(crate) fn format_denied_sources_json(denied_sources: &BTreeSet<String>) -> Option<String> {
+    nanosiem_behavior::format_denied_sources_json(denied_sources)
+}
+
+/// Fail closed when the caller's denied set contains a legacy comma-containing
+/// source name and an N-1 `nano-spool` upstream omitted `x-nano-denied-sources-json: 1`
+/// (`Fable P0-2`). Normal non-comma denied sets remain N-1 compatible.
+pub(crate) fn validate_upstream_denied_sources_ack(
+    denied_sources: &BTreeSet<String>,
+    resp_headers: &reqwest::header::HeaderMap,
+) -> Result<(), &'static str> {
+    if nanosiem_behavior::denied_sources_contain_comma(denied_sources)
+        && !nanosiem_behavior::response_acked_denied_sources_json(resp_headers)
+    {
+        return Err(
+            "upstream nano/spool did not acknowledge lossless denied_sources_json for comma-containing restriction",
+        );
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -251,6 +296,8 @@ pub struct BaselineEpisodeSummary {
     pub fused_signal_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_suppressed_by_ai: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_source_evidence: Option<CrossSourceEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -335,6 +382,8 @@ pub struct BaselineEpisodeDetailResponse {
     pub calibration_rulings_used: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_suppression_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_source_evidence: Option<CrossSourceEvidence>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
@@ -549,6 +598,8 @@ struct EpisodeRow {
     fused_signals_json: serde_json::Value,
     asset_tier: Option<String>,
     entity_cohort: Option<String>,
+    revision: i64,
+    cross_source_evidence_json: Option<serde_json::Value>,
 }
 
 /// Fail-closed per-field RBAC check for `front_door_attribution`: if ANY
@@ -576,8 +627,8 @@ pub(crate) fn filter_front_door_with_status(
     let missing_provenance_when_attributed = attr.trigger_sources.is_empty()
         && matches!(
             attr.status,
-            nanosiem_core::behavior::FrontDoorStatus::Attributed
-                | nanosiem_core::behavior::FrontDoorStatus::Ambiguous
+            nanosiem_behavior::FrontDoorStatus::Attributed
+                | nanosiem_behavior::FrontDoorStatus::Ambiguous
         );
     if any_denied || missing_provenance_when_attributed {
         (None, true)
@@ -646,7 +697,7 @@ pub(crate) fn filter_fused_signals_for_scope(
     }
     let denied_norm: BTreeSet<String> = denied_sources
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
     if denied_norm.is_empty() {
@@ -658,22 +709,51 @@ pub(crate) fn filter_fused_signals_for_scope(
         .collect()
 }
 
+fn is_visible_fused_source(raw: &str, denied_norm: &BTreeSet<String>) -> bool {
+    let norm = raw.trim().to_lowercase();
+    !norm.is_empty()
+        && norm != "unknown"
+        && norm != nanosiem_core::auth::UNRESOLVED_SOURCE_SENTINEL
+        && !denied_norm.contains(&norm)
+}
+
 fn fused_signal_visible_to_denied_set(
     item: &serde_json::Value,
     denied_norm: &BTreeSet<String>,
 ) -> bool {
-    let src = item
+    let mut saw_source = false;
+    if let Some(primary) = item
         .get("sourceType")
         .or_else(|| item.get("source_type"))
         .or_else(|| item.get("originSourceType"))
         .or_else(|| item.get("origin_source_type"))
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    !src.is_empty()
-        && src != "unknown"
-        && src != nanosiem_core::auth::UNRESOLVED_SOURCE_SENTINEL
-        && !denied_norm.contains(&src)
+    {
+        saw_source = true;
+        if !is_visible_fused_source(primary, denied_norm) {
+            return false;
+        }
+    }
+    if let Some(contrib_val) = item
+        .get("contributingSources")
+        .or_else(|| item.get("contributing_sources"))
+    {
+        // Complete multi-source provenance (`Fable P0-2`): fail closed if malformed
+        // or if ANY contributing source is unknown, unresolved, or restricted!
+        let Some(arr) = contrib_val.as_array() else {
+            return false;
+        };
+        for elem in arr {
+            let Some(s) = elem.as_str() else {
+                return false;
+            };
+            saw_source = true;
+            if !is_visible_fused_source(s, denied_norm) {
+                return false;
+            }
+        }
+    }
+    saw_source
 }
 
 /// Remove `eventUid`s belonging to denied (or provenance-missing when restricted)
@@ -692,7 +772,7 @@ pub(crate) fn filter_fused_exemplar_uids_for_scope(
     };
     let denied_norm: BTreeSet<String> = denied_sources
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
     if denied_norm.is_empty() {
@@ -846,6 +926,18 @@ impl EpisodeRow {
     fn into_summary_for_scope(self, denied_sources: &BTreeSet<String>) -> BaselineEpisodeSummary {
         let benign_checks: Vec<BaselineBenignCheckRecord> =
             serde_json::from_value(self.benign_checks_json).unwrap_or_default();
+        let active_days_u32 = u32::try_from(self.active_days.max(0)).unwrap_or(0);
+        // Read the correlator's persisted authoritative cross-source decision (`P1-13`), verify
+        // its `episodeRevision` matches the row's current `revision` (failing closed to `None` if
+        // an N-1 v2.7.3 writer bumped `revision` without updating `cross_source_evidence_json`),
+        // and apply RBAC source redaction ONLY — never recompute statelessly from raw measurements
+        // so routine-plane-pair suppressions are NEVER resurrected across list, detail, or restart!
+        let cross_source_evidence = self
+            .cross_source_evidence_json
+            .and_then(|val| serde_json::from_value::<PersistedCrossSourceDecision>(val).ok())
+            .filter(|decision| decision.is_fresh_for_revision(self.revision))
+            .and_then(|decision| decision.evidence)
+            .and_then(|ev| filter_cross_source_evidence_for_denied_sources(&ev, denied_sources));
         let (front_door_attribution, redacted) =
             filter_front_door_with_status(self.front_door_attribution_json, denied_sources);
         let title = sanitize_title_for_scope(&self.title, redacted);
@@ -880,11 +972,7 @@ impl EpisodeRow {
             deviation_count: self.deviation_count,
             max_surprise_bits: self.max_surprise_bits,
             priority_score: self.priority_score,
-            coverage: normalize_coverage_label(
-                &self.coverage,
-                u32::try_from(self.active_days.max(0)).unwrap_or(0),
-            )
-            .to_string(),
+            coverage: normalize_coverage_label(&self.coverage, active_days_u32).to_string(),
             active_days: self.active_days,
             shadow: self.shadow,
             privileged: self.privileged,
@@ -904,23 +992,16 @@ impl EpisodeRow {
             entity_cohort,
             fused_signal_count,
             auto_suppressed_by_ai,
+            cross_source_evidence,
         }
     }
 }
 
-/// Resolve the effective tenant ID for `/api/baselines/*`, matching `auth.rs`
-/// and `baseline_correlator.rs` (including Hosted MSSP Enclave `NANO_ENCLAVE_ID`
-/// and `NANO_TENANT_ID`, ASCII-lowercased).
+/// Resolve the effective tenant ID for `/api/baselines/*`, sharing the single
+/// authoritative resolver (`AuthContext::effective_tenant_id`) with Case Entity
+/// Graph baseline enrichment and `middleware/auth.rs` (R4-01).
 pub(crate) fn caller_tenant(auth: &AuthContext) -> String {
-    nanosiem_core::search::external_executor::current_gdpr_tenant()
-        .or_else(|| auth.explicit_tenant_id())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id()
-                .trim()
-                .to_ascii_lowercase()
-        })
+    auth.effective_tenant_id()
 }
 
 /// Validate the optional analyst note on `promote-case` (capped at
@@ -1190,6 +1271,13 @@ pub(crate) fn suggest_mitre_for_baseline(
             "cloud.principal_service" => (&["discovery"], &["T1526"]),
             "cloud.principal_region" => (&["defense-evasion"], &["T1078.004", "T1535"]),
             "cloud.denied_ops_per_hour" => (&["discovery"], &["T1580", "T1087.004"]),
+            "sequence.access_denied_then_priv_success" | "access_denied_then_priv_success" => {
+                (&["discovery", "privilege-escalation"], &["T1580", "T1098"])
+            }
+            "sequence.rare_op_transition" | "rare_op_transition" => (
+                &["privilege-escalation", "defense-evasion"],
+                &["T1078.004"],
+            ),
             "cloud.principal_src_ip" => (&["initial-access"], &["T1078.004"]),
             // Identity & Auth
             "auth.failure_ratio" => (&["credential-access"], &["T1110"]),
@@ -1289,6 +1377,204 @@ pub(crate) fn suggest_mitre_for_baseline(
         tactics.into_iter().map(str::to_string).collect(),
         techniques.into_iter().map(str::to_string).collect(),
     )
+}
+
+/// Maximum number of `case_entities` seeded when promoting a baseline episode
+/// into a Case (primary subject + up to 19 distinct secondary measurement entities).
+pub const MAX_PROMOTED_CASE_ENTITIES: usize = 20;
+
+/// Map a baseline `primary_subject_kind` (and value fallback) to a canonical
+/// `CaseEntityType` accepted by `case_entities.entity_type`.
+pub(crate) fn baseline_subject_to_case_entity_type(
+    subject_kind: &str,
+    subject_value: &str,
+) -> nanosiem_core::models::case::CaseEntityType {
+    use nanosiem_core::models::case::CaseEntityType;
+    match subject_kind.trim().to_ascii_lowercase().as_str() {
+        "user" | "account" | "identity" | "actor" | "iam_role" | "principal" | "role"
+        | "service_account" | "service" => CaseEntityType::User,
+        "host" | "device" | "endpoint" | "hostname" | "machine" | "node" | "server" | "asset"
+        | "workstation" => CaseEntityType::Host,
+        "ip" | "src_ip" | "dst_ip" | "dest_ip" | "client_ip" | "ip_address" => CaseEntityType::Ip,
+        "domain" | "vhost" | "dns" => {
+            if subject_value.trim().parse::<std::net::IpAddr>().is_ok() {
+                CaseEntityType::Ip
+            } else {
+                CaseEntityType::Domain
+            }
+        }
+        "process" | "image" | "executable" => CaseEntityType::Process,
+        "file" | "path" => CaseEntityType::File,
+        "url" | "uri" => CaseEntityType::Url,
+        "email" => CaseEntityType::Email,
+        "hash" | "sha256" | "md5" => CaseEntityType::Hash,
+        _ => infer_case_entity_type_from_value(subject_value).unwrap_or(CaseEntityType::Host),
+    }
+}
+
+fn infer_case_entity_type_from_value(
+    raw: &str,
+) -> Option<nanosiem_core::models::case::CaseEntityType> {
+    use nanosiem_core::models::case::CaseEntityType;
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.parse::<std::net::IpAddr>().is_ok() {
+        return Some(CaseEntityType::Ip);
+    }
+    if v.starts_with("http://") || v.starts_with("https://") {
+        return Some(CaseEntityType::Url);
+    }
+    if v.contains('@') && !v.contains(char::is_whitespace) && v.contains('.') {
+        return Some(CaseEntityType::Email);
+    }
+    if (v.len() == 64 || v.len() == 32) && v.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(CaseEntityType::Hash);
+    }
+    if v.starts_with('/') || v.contains(":\\") {
+        return Some(CaseEntityType::File);
+    }
+    None
+}
+
+fn infer_measurement_object_entity_type(
+    relation: &str,
+    family: &str,
+    value: &str,
+) -> Option<nanosiem_core::models::case::CaseEntityType> {
+    use nanosiem_core::models::case::CaseEntityType;
+    let v = value.trim();
+    if v.is_empty()
+        || v.len() > 512
+        || matches!(
+            v.to_ascii_lowercase().as_str(),
+            "unknown" | "-" | "none" | "null" | "n/a" | "count" | "burst"
+        )
+    {
+        return None;
+    }
+    // Strong literal formats always win (IP, URL, email, hash, file path).
+    if let Some(inferred) = infer_case_entity_type_from_value(v) {
+        return Some(inferred);
+    }
+    let rel = relation.trim().to_ascii_lowercase();
+    let fam = family.trim().to_ascii_lowercase();
+    // Skip clearly non-entity behavioral dimensions (e.g. MFA method, ASN, port, volume).
+    if rel.contains("mfa")
+        || rel.contains("auth_path")
+        || rel.contains("country")
+        || rel.contains("asn")
+        || rel.contains("port")
+        || rel.contains("protocol")
+        || rel.contains("bytes")
+        || rel.contains("volume")
+        || rel.contains("count")
+        || rel.contains("burst")
+        || rel.contains("method")
+    {
+        return None;
+    }
+    // Check specific object dimensions BEFORE generic `host`/`user` because
+    // relation names follow `<family>.<subject>_<object>` (e.g. `proc.host_process`).
+    if rel.contains("domain") || rel.contains("dns") || rel.contains("vhost") || rel.contains("sni")
+    {
+        return Some(CaseEntityType::Domain);
+    }
+    if rel.contains("process")
+        || rel.contains("parent_child")
+        || rel.contains("proc")
+        || rel.contains("image")
+        || rel.contains("executable")
+        || fam == "process"
+    {
+        return Some(CaseEntityType::Process);
+    }
+    if rel.contains("file") || rel.contains("path") || fam == "file" {
+        return Some(CaseEntityType::File);
+    }
+    if rel.contains("url") || rel.contains("uri") {
+        return Some(CaseEntityType::Url);
+    }
+    if rel.contains("ip") || rel.contains("cidr") {
+        // Non-IP values in an IP relation are skipped rather than mis-typed.
+        return None;
+    }
+    if rel.contains("dest_host")
+        || rel.contains("dst_host")
+        || rel.contains("target_host")
+        || rel.ends_with("_host")
+        || rel.contains("device")
+        || rel.contains("server")
+        || rel.contains("endpoint")
+    {
+        return Some(CaseEntityType::Host);
+    }
+    if rel.contains("dest_user")
+        || rel.contains("target_user")
+        || rel.ends_with("_user")
+        || rel.ends_with("_account")
+        || rel.ends_with("_principal")
+    {
+        return Some(CaseEntityType::User);
+    }
+    // Generic dotted hostname/domain fallback for network/http/web families.
+    if matches!(fam.as_str(), "network" | "dns" | "http" | "web")
+        && v.contains('.')
+        && !v.contains(char::is_whitespace)
+    {
+        return Some(CaseEntityType::Domain);
+    }
+    None
+}
+
+/// Extract canonical `case_entities` rows to seed when promoting a behavioral
+/// baseline episode into a Case:
+/// - Primary subject (`is_primary = true`), mapped cleanly to a canonical `CaseEntityType`.
+/// - Up to `MAX_PROMOTED_CASE_ENTITIES - 1` distinct secondary entities from
+///   `measurements` (`subject` when distinct, plus typed `object` values).
+pub(crate) fn extract_episode_seed_entities(
+    primary_subject: &str,
+    primary_subject_kind: &str,
+    measurements: &[BaselineMeasurementRecord],
+) -> Vec<(nanosiem_core::models::case::CaseEntityType, String, bool)> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let primary_val = primary_subject.trim();
+    if !primary_val.is_empty() && primary_val.len() <= 512 {
+        let etype = baseline_subject_to_case_entity_type(primary_subject_kind, primary_val);
+        let key = (etype.to_string(), primary_val.to_ascii_lowercase());
+        if seen.insert(key) {
+            out.push((etype, primary_val.to_string(), true));
+        }
+    }
+
+    for m in measurements {
+        if out.len() >= MAX_PROMOTED_CASE_ENTITIES {
+            break;
+        }
+        let subj = m.subject.trim();
+        if !subj.is_empty() && subj.len() <= 512 && !subj.eq_ignore_ascii_case(primary_val) {
+            let etype = baseline_subject_to_case_entity_type(primary_subject_kind, subj);
+            let key = (etype.to_string(), subj.to_ascii_lowercase());
+            if seen.insert(key) {
+                out.push((etype, subj.to_string(), false));
+                if out.len() >= MAX_PROMOTED_CASE_ENTITIES {
+                    break;
+                }
+            }
+        }
+        let obj = m.object.trim();
+        if let Some(etype) = infer_measurement_object_entity_type(&m.relation, &m.family, obj) {
+            let key = (etype.to_string(), obj.to_ascii_lowercase());
+            if seen.insert(key) {
+                out.push((etype, obj.to_string(), false));
+            }
+        }
+    }
+
+    out
 }
 
 /// Canonical `hunt_suppressions.entity_type` value mapped from
@@ -1468,8 +1754,10 @@ pub(crate) fn subject_matches_filter(
     let Some(needle) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let hay = primary_subject.to_ascii_lowercase();
-    let needle = needle.to_ascii_lowercase();
+    // Full Unicode folding, like SQL `lower()`: folding ASCII only would drop a
+    // row that SQL already counted and put on the page.
+    let hay = primary_subject.to_lowercase();
+    let needle = needle.to_lowercase();
     if exact {
         hay == needle
     } else {
@@ -1477,17 +1765,14 @@ pub(crate) fn subject_matches_filter(
     }
 }
 
-/// SQL query for `GET /api/baselines/episodes`: pushes BOTH shadow filtering
-/// AND per-source RBAC filtering into PostgreSQL BEFORE `LIMIT 2000` so high-volume
-/// shadow or denied-source episodes never starve live/visible episodes.
-const LIST_BASELINE_EPISODES_SQL: &str = "\
-    SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-           families, relations, deviation_count, max_surprise_bits, priority_score, \
-           coverage, active_days, shadow, privileged, status, origin_source_types, \
-           exemplar_event_uids, first_seen, last_seen, measurements_json, \
-           benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-           triaged_at, case_id, suggested_rule_id, baseline_version, \
-           front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort \
+/// The `FROM` and `WHERE` shared by the page and its counts, so the two can
+/// never select different sets: tenant, window, status, family, subject and
+/// per-source RBAC. Binds: $1 tenant, $2 cutoff, $3 status, $4 family,
+/// $5 subject, $6 include shadow (used by the callers), $7 denied sources,
+/// $8 exact subject.
+macro_rules! episode_filter_sql {
+    () => {
+        "\
       FROM baseline_episodes \
      WHERE tenant_id = $1 \
        AND last_seen >= $2 \
@@ -1513,7 +1798,6 @@ const LIST_BASELINE_EPISODES_SQL: &str = "\
                END \
            ) \
        ) \
-       AND ($6::bool OR shadow = FALSE) \
        AND ( \
            cardinality($7::text[]) = 0 \
            OR ( \
@@ -1524,104 +1808,143 @@ const LIST_BASELINE_EPISODES_SQL: &str = "\
                        OR lower(btrim(s)) = ANY($7::text[]) \
                ) \
            ) \
-       ) \
-     ORDER BY priority_score DESC, last_seen DESC \
-     LIMIT 2000";
+       ) "
+    };
+}
+
+/// One page of `GET /api/baselines/episodes`. Shadow and per-source RBAC
+/// filters run before `LIMIT $9 OFFSET $10`, so hidden episodes never use up a
+/// page. `id` settles equal ranks, so consecutive pages neither repeat nor
+/// lose a row.
+macro_rules! episode_page_sql {
+    ($versioned_columns:literal) => {
+        concat!(
+            "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                    families, relations, deviation_count, max_surprise_bits, priority_score, \
+                    coverage, active_days, shadow, privileged, status, origin_source_types, \
+                    exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                    benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                    triaged_at, case_id, suggested_rule_id, baseline_version, \
+                    front_door_attribution_json, ",
+            $versioned_columns,
+            " ",
+            episode_filter_sql!(),
+            "AND ($6::bool OR shadow = FALSE) \
+             ORDER BY priority_score DESC, last_seen DESC, id \
+             LIMIT $9 OFFSET $10"
+        )
+    };
+}
+
+const LIST_BASELINE_EPISODES_SQL: &str = episode_page_sql!(
+    "fused_signals_json, asset_tier, entity_cohort, \
+     COALESCE(revision, 1) AS revision, cross_source_evidence_json"
+);
+
+/// Pre-444 N-1 fallback query when `cross_source_evidence_json` has not yet been added
+/// (preserves `fused_signals_json`, `asset_tier`, and `entity_cohort` during rolling upgrades!).
+const LIST_BASELINE_EPISODES_PRE_444_SQL: &str = episode_page_sql!(
+    "fused_signals_json, asset_tier, entity_cohort, \
+     COALESCE(revision, 1) AS revision, NULL::jsonb AS cross_source_evidence_json"
+);
 
 /// Pre-441 N-1 fallback query when `fused_signals_json` / `asset_tier` / `entity_cohort`
 /// have not yet been added to `baseline_episodes`.
-const LIST_BASELINE_EPISODES_LEGACY_SQL: &str = "\
-    SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-           families, relations, deviation_count, max_surprise_bits, priority_score, \
-           coverage, active_days, shadow, privileged, status, origin_source_types, \
-           exemplar_event_uids, first_seen, last_seen, measurements_json, \
-           benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-           triaged_at, case_id, suggested_rule_id, baseline_version, \
-           front_door_attribution_json, \
-           '[]'::jsonb AS fused_signals_json, \
-           NULL::text AS asset_tier, \
-           NULL::text AS entity_cohort \
-      FROM baseline_episodes \
-     WHERE tenant_id = $1 \
-       AND last_seen >= $2 \
-       AND ( \
-           $3::text IS NULL \
-           OR ($3 = 'auto_suppressed' AND ( \
-               triage_verdict = 'auto_suppressed' \
-               OR COALESCE(triage_packet_json->>'auto_suppressed', '') = 'true' \
-               OR triage_packet_json->>'agent_suppression_id' IS NOT NULL \
-               OR triage_packet_json->>'agentSuppressionId' IS NOT NULL \
-               OR triage_packet_json->>'auto_suppression_id' IS NOT NULL \
-               OR triage_packet_json->>'autoSuppressionId' IS NOT NULL \
-           )) \
-           OR ($3 <> 'auto_suppressed' AND status = $3) \
-       ) \
-       AND ($4::text IS NULL OR $4 = ANY(families)) \
-       AND ( \
-           $5::text IS NULL \
-           OR ( \
-               CASE \
-                   WHEN $8::bool THEN lower(primary_subject) = lower($5) \
-                   ELSE strpos(lower(primary_subject), lower($5)) > 0 \
-               END \
-           ) \
-       ) \
-       AND ($6::bool OR shadow = FALSE) \
-       AND ( \
-           cardinality($7::text[]) = 0 \
-           OR ( \
-               cardinality(origin_source_types) > 0 \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM unnest(origin_source_types) AS s \
-                    WHERE lower(btrim(s)) IN ('', 'unknown', '__nano:unresolved_source__') \
-                       OR lower(btrim(s)) = ANY($7::text[]) \
-               ) \
-           ) \
-       ) \
-     ORDER BY priority_score DESC, last_seen DESC \
-     LIMIT 2000";
+const LIST_BASELINE_EPISODES_LEGACY_SQL: &str = episode_page_sql!(
+    "'[]'::jsonb AS fused_signals_json, NULL::text AS asset_tier, NULL::text AS entity_cohort, \
+     1::bigint AS revision, NULL::jsonb AS cross_source_evidence_json"
+);
 
-/// Lightweight count query for `shadowCount` matching the exact same tenant,
-/// window, filter, and per-source RBAC predicates as [`LIST_BASELINE_EPISODES_SQL`].
-const COUNT_SHADOW_BASELINE_EPISODES_SQL: &str = "\
-    SELECT COUNT(*)::bigint \
-      FROM baseline_episodes \
-     WHERE tenant_id = $1 \
-       AND last_seen >= $2 \
-       AND ( \
-           $3::text IS NULL \
-           OR ($3 = 'auto_suppressed' AND ( \
-               triage_verdict = 'auto_suppressed' \
-               OR COALESCE(triage_packet_json->>'auto_suppressed', '') = 'true' \
-               OR triage_packet_json->>'agent_suppression_id' IS NOT NULL \
-               OR triage_packet_json->>'agentSuppressionId' IS NOT NULL \
-               OR triage_packet_json->>'auto_suppression_id' IS NOT NULL \
-               OR triage_packet_json->>'autoSuppressionId' IS NOT NULL \
-           )) \
-           OR ($3 <> 'auto_suppressed' AND status = $3) \
-       ) \
-       AND ($4::text IS NULL OR $4 = ANY(families)) \
-       AND ( \
-           $5::text IS NULL \
-           OR ( \
-               CASE \
-                   WHEN $7::bool THEN lower(primary_subject) = lower($5) \
-                   ELSE strpos(lower(primary_subject), lower($5)) > 0 \
-               END \
-           ) \
-       ) \
-       AND shadow = TRUE \
-       AND ( \
-           cardinality($6::text[]) = 0 \
-           OR ( \
-               cardinality(origin_source_types) > 0 \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM unnest(origin_source_types) AS s \
-                    WHERE lower(btrim(s)) IN ('', 'unknown', '__nano:unresolved_source__') \
-                       OR lower(btrim(s)) = ANY($6::text[]) \
-               ) \
-           ) \
-       )";
+/// `total` (what the page is cut from) and `shadowCount` in one read. Uses no
+/// column newer than the table itself, so it needs no fallback.
+const COUNT_BASELINE_EPISODES_SQL: &str = concat!(
+    "SELECT COUNT(*) FILTER (WHERE $6::bool OR shadow = FALSE), \
+            COUNT(*) FILTER (WHERE shadow = TRUE) ",
+    episode_filter_sql!()
+);
+
+/// Which episodes `GET /api/baselines/episodes` lists.
+struct EpisodeFilter<'a> {
+    tenant: &'a str,
+    cutoff: DateTime<Utc>,
+    status: Option<&'a str>,
+    family: Option<&'a str>,
+    subject: Option<&'a str>,
+    subject_exact: bool,
+    include_shadow: bool,
+}
+
+struct EpisodePage {
+    rows: Vec<EpisodeRow>,
+    total: usize,
+    shadow_count: usize,
+}
+
+async fn load_episode_page(
+    pool: &sqlx::PgPool,
+    filter: &EpisodeFilter<'_>,
+    denied: &BTreeSet<String>,
+    limit: usize,
+    offset: usize,
+) -> Result<EpisodePage, sqlx::Error> {
+    let denied_sql_values = deny_bind_values(denied);
+    let (total, shadow_count): (i64, i64) = sqlx::query_as(COUNT_BASELINE_EPISODES_SQL)
+        .bind(filter.tenant)
+        .bind(filter.cutoff)
+        .bind(filter.status)
+        .bind(filter.family)
+        .bind(filter.subject)
+        .bind(filter.include_shadow)
+        .bind(&denied_sql_values)
+        .bind(filter.subject_exact)
+        .fetch_one(pool)
+        .await?;
+
+    let fetch = |sql: &'static str| {
+        sqlx::query_as::<_, EpisodeRow>(sql)
+            .bind(filter.tenant)
+            .bind(filter.cutoff)
+            .bind(filter.status)
+            .bind(filter.family)
+            .bind(filter.subject)
+            .bind(filter.include_shadow)
+            .bind(&denied_sql_values)
+            .bind(filter.subject_exact)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+            .fetch_all(pool)
+    };
+    let mut rows = fetch(LIST_BASELINE_EPISODES_SQL).await;
+    for fallback in [LIST_BASELINE_EPISODES_PRE_444_SQL, LIST_BASELINE_EPISODES_LEGACY_SQL] {
+        if matches!(&rows, Err(e) if is_undefined_column_error(e)) {
+            rows = fetch(fallback).await;
+        }
+    }
+    let mut rows = rows?;
+
+    // Defense in depth: the SQL above already applied these. A row it let
+    // through is still withheld here, at the price of a short page.
+    let fetched = rows.len();
+    rows.retain(|r| {
+        episode_visible_to_scope(&r.origin_source_types, denied)
+            && (filter.include_shadow || !r.shadow)
+            && subject_matches_filter(&r.primary_subject, filter.subject, filter.subject_exact)
+    });
+    let withheld = fetched - rows.len();
+    if withheld > 0 {
+        tracing::warn!(
+            withheld,
+            tenant = %filter.tenant,
+            "baseline episodes: SQL returned rows the visibility check rejects; withheld them"
+        );
+    }
+    let count = |n: i64| usize::try_from(n).unwrap_or(0);
+    Ok(EpisodePage {
+        rows,
+        total: count(total).saturating_sub(withheld),
+        shadow_count: count(shadow_count),
+    })
+}
 
 // =============================================================================
 // 1. GET /api/baselines/episodes
@@ -1661,80 +1984,37 @@ pub async fn list_baseline_episodes(
     let family_filter = params.family.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let subject_filter = params.subject.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let subject_exact = params.subject_exact.unwrap_or(false);
-    let denied_sql_values = deny_bind_values(denied);
 
-    let shadow_count_raw: i64 = sqlx::query_scalar(COUNT_SHADOW_BASELINE_EPISODES_SQL)
-        .bind(&tenant)
-        .bind(cutoff)
-        .bind(status_filter)
-        .bind(family_filter)
-        .bind(subject_filter)
-        .bind(&denied_sql_values)
-        .bind(subject_exact)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, tenant = %tenant, "count shadow baseline episodes failed");
-            BaselinesApiError::internal("Failed to load baseline episodes")
-        })?;
-    let shadow_count = usize::try_from(shadow_count_raw.max(0)).unwrap_or(0);
-
-    let rows: Vec<EpisodeRow> = match sqlx::query_as(LIST_BASELINE_EPISODES_SQL)
-        .bind(&tenant)
-        .bind(cutoff)
-        .bind(status_filter)
-        .bind(family_filter)
-        .bind(subject_filter)
-        .bind(include_shadow)
-        .bind(&denied_sql_values)
-        .bind(subject_exact)
-        .fetch_all(&state.pool)
-        .await
-    {
-        Ok(r) => r,
-        Err(err) if is_undefined_column_error(&err) => {
-            sqlx::query_as(LIST_BASELINE_EPISODES_LEGACY_SQL)
-                .bind(&tenant)
-                .bind(cutoff)
-                .bind(status_filter)
-                .bind(family_filter)
-                .bind(subject_filter)
-                .bind(include_shadow)
-                .bind(&denied_sql_values)
-                .bind(subject_exact)
-                .fetch_all(&state.pool)
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, tenant = %tenant, "list baseline episodes (legacy) failed");
-                    BaselinesApiError::internal("Failed to load baseline episodes")
-                })?
-        }
-        Err(e) => {
-            tracing::error!(error = %e, tenant = %tenant, "list baseline episodes failed");
-            return Err(BaselinesApiError::internal("Failed to load baseline episodes"));
-        }
-    };
-
-    // Defense-in-depth Rust post-filter mirroring the SQL RBAC + shadow + subject predicates.
-    let filtered: Vec<EpisodeRow> = rows
+    let page = load_episode_page(
+        &state.pool,
+        &EpisodeFilter {
+            tenant: &tenant,
+            cutoff,
+            status: status_filter,
+            family: family_filter,
+            subject: subject_filter,
+            subject_exact,
+            include_shadow,
+        },
+        denied,
+        limit,
+        offset,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, tenant = %tenant, "list baseline episodes failed");
+        BaselinesApiError::internal("Failed to load baseline episodes")
+    })?;
+    let items: Vec<BaselineEpisodeSummary> = page
+        .rows
         .into_iter()
-        .filter(|r| episode_visible_to_scope(&r.origin_source_types, denied))
-        .filter(|r| include_shadow || !r.shadow)
-        .filter(|r| subject_matches_filter(&r.primary_subject, subject_filter, subject_exact))
-        .collect();
-
-    let total = filtered.len();
-    let items: Vec<BaselineEpisodeSummary> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit)
         .map(|r| r.into_summary_for_scope(denied))
         .collect();
 
     Ok(Json(BaselineEpisodesListResponse {
         items,
-        total,
-        shadow_count,
+        total: page.total,
+        shadow_count: page.shadow_count,
         baseline_version: BEHAVIOR_BASELINE_VERSION,
         supports_deviations: true,
     }))
@@ -1823,6 +2103,7 @@ pub async fn get_baseline_episode(
     }
     let entity_tier = episode.entity_tier.clone();
     let entity_cohort = episode.entity_cohort.clone();
+    let cross_source_evidence = episode.cross_source_evidence.clone();
 
     Ok(Json(BaselineEpisodeDetailResponse {
         episode,
@@ -1839,6 +2120,7 @@ pub async fn get_baseline_episode(
         active_verification_steps,
         calibration_rulings_used,
         agent_suppression_id,
+        cross_source_evidence,
     }))
 }
 
@@ -1902,7 +2184,8 @@ async fn load_visible_episode(
                 exemplar_event_uids, first_seen, last_seen, measurements_json, \
                 benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
                 triaged_at, case_id, suggested_rule_id, baseline_version, \
-                front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort \
+                front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                COALESCE(revision, 1) AS revision, cross_source_evidence_json \
            FROM baseline_episodes \
           WHERE id = $1 AND tenant_id = $2",
     )
@@ -1912,28 +2195,56 @@ async fn load_visible_episode(
     .await
     {
         Ok(r) => r,
-        Err(err) if is_undefined_column_error(&err) => sqlx::query_as(
-            "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-                    families, relations, deviation_count, max_surprise_bits, priority_score, \
-                    coverage, active_days, shadow, privileged, status, origin_source_types, \
-                    exemplar_event_uids, first_seen, last_seen, measurements_json, \
-                    benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-                    triaged_at, case_id, suggested_rule_id, baseline_version, \
-                    front_door_attribution_json, \
-                    '[]'::jsonb AS fused_signals_json, \
-                    NULL::text AS asset_tier, \
-                    NULL::text AS entity_cohort \
-               FROM baseline_episodes \
-              WHERE id = $1 AND tenant_id = $2",
-        )
-        .bind(id)
-        .bind(tenant)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode (legacy) failed");
-            BaselinesApiError::internal("Failed to load baseline episode")
-        })?,
+        Err(err) if is_undefined_column_error(&err) => {
+            let pre_444: Result<Option<EpisodeRow>, sqlx::Error> = sqlx::query_as(
+                "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                        families, relations, deviation_count, max_surprise_bits, priority_score, \
+                        coverage, active_days, shadow, privileged, status, origin_source_types, \
+                        exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                        benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                        triaged_at, case_id, suggested_rule_id, baseline_version, \
+                        front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                        COALESCE(revision, 1) AS revision, \
+                        NULL::jsonb AS cross_source_evidence_json \
+                   FROM baseline_episodes \
+                  WHERE id = $1 AND tenant_id = $2",
+            )
+            .bind(id)
+            .bind(tenant)
+            .fetch_optional(pool)
+            .await;
+            match pre_444 {
+                Ok(r) => r,
+                Err(err2) if is_undefined_column_error(&err2) => sqlx::query_as(
+                    "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                            families, relations, deviation_count, max_surprise_bits, priority_score, \
+                            coverage, active_days, shadow, privileged, status, origin_source_types, \
+                            exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                            benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                            triaged_at, case_id, suggested_rule_id, baseline_version, \
+                            front_door_attribution_json, \
+                            '[]'::jsonb AS fused_signals_json, \
+                            NULL::text AS asset_tier, \
+                            NULL::text AS entity_cohort, \
+                            1::bigint AS revision, \
+                            NULL::jsonb AS cross_source_evidence_json \
+                       FROM baseline_episodes \
+                      WHERE id = $1 AND tenant_id = $2",
+                )
+                .bind(id)
+                .bind(tenant)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode (legacy) failed");
+                    BaselinesApiError::internal("Failed to load baseline episode")
+                })?,
+                Err(e) => {
+                    tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode (pre-444) failed");
+                    return Err(BaselinesApiError::internal("Failed to load baseline episode"));
+                }
+            }
+        }
         Err(e) => {
             tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode failed");
             return Err(BaselinesApiError::internal("Failed to load baseline episode"));
@@ -1947,6 +2258,35 @@ async fn load_visible_episode(
         return Err(BaselinesApiError::not_found("Baseline episode not found"));
     }
     Ok(row)
+}
+
+/// Assemble hydrated exemplars in deterministic `clean_uids` order (`Fable P0-2`).
+///
+/// - Unrestricted viewers (`restricted_viewer == false`): emit a UID-only placeholder
+///   when an older event has aged out of hot storage.
+/// - Restricted viewers (`restricted_viewer == true`, non-empty `denied_sources`):
+///   fail closed and NEVER emit a UID-only stub for any UID that scoped search did
+///   not return, preventing orphaned/legacy restricted UIDs from leaking through stubs.
+pub(crate) fn finalize_hydrated_exemplars_for_scope(
+    clean_uids: &[&str],
+    mut by_uid: std::collections::HashMap<String, BaselineHydratedExemplar>,
+    restricted_viewer: bool,
+) -> Vec<BaselineHydratedExemplar> {
+    clean_uids
+        .iter()
+        .filter_map(|&uid| match by_uid.remove(uid) {
+            Some(ex) => Some(ex),
+            None if restricted_viewer => None,
+            None => Some(BaselineHydratedExemplar {
+                event_uid: uid.to_string(),
+                timestamp: None,
+                class_uid: None,
+                source_type: None,
+                summary: None,
+                fields: None,
+            }),
+        })
+        .collect()
 }
 
 async fn hydrate_exemplars_under_scope(
@@ -2038,19 +2378,8 @@ async fn hydrate_exemplars_under_scope(
         }
     }
 
-    clean_uids
-        .into_iter()
-        .map(|uid| {
-            by_uid.remove(uid).unwrap_or(BaselineHydratedExemplar {
-                event_uid: uid.to_string(),
-                timestamp: None,
-                class_uid: None,
-                source_type: None,
-                summary: None,
-                fields: None,
-            })
-        })
-        .collect()
+    let restricted_viewer = !scope.artifact_deny_set().is_empty();
+    finalize_hydrated_exemplars_for_scope(&clean_uids, by_uid, restricted_viewer)
 }
 
 // =============================================================================
@@ -2207,7 +2536,8 @@ pub async fn promote_baseline_episode(
                         exemplar_event_uids, first_seen, last_seen, measurements_json, \
                         benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
                         triaged_at, case_id, suggested_rule_id, baseline_version, \
-                        front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort \
+                        front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                        COALESCE(revision, 1) AS revision, cross_source_evidence_json \
                    FROM baseline_episodes \
                   WHERE id = $1 AND tenant_id = $2 \
                   FOR UPDATE",
@@ -2230,29 +2560,72 @@ pub async fn promote_baseline_episode(
                         tracing::error!(error = %e, episode_id = %id, "rollback lock episode savepoint failed");
                         BaselinesApiError::internal("Failed to promote baseline episode")
                     })?;
-                    sqlx::query_as(
+                    let mut sp2 = sqlx::Connection::begin(&mut *tx).await.map_err(|e| {
+                        tracing::error!(error = %e, episode_id = %id, "begin lock episode pre-444 savepoint failed");
+                        BaselinesApiError::internal("Failed to promote baseline episode")
+                    })?;
+                    let pre_444: Result<Option<EpisodeRow>, sqlx::Error> = sqlx::query_as(
                         "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
                                 families, relations, deviation_count, max_surprise_bits, priority_score, \
                                 coverage, active_days, shadow, privileged, status, origin_source_types, \
                                 exemplar_event_uids, first_seen, last_seen, measurements_json, \
                                 benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
                                 triaged_at, case_id, suggested_rule_id, baseline_version, \
-                                front_door_attribution_json, \
-                                '[]'::jsonb AS fused_signals_json, \
-                                NULL::text AS asset_tier, \
-                                NULL::text AS entity_cohort \
+                                front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                                COALESCE(revision, 1) AS revision, \
+                                NULL::jsonb AS cross_source_evidence_json \
                            FROM baseline_episodes \
                           WHERE id = $1 AND tenant_id = $2 \
                           FOR UPDATE",
                     )
                     .bind(id)
                     .bind(&tenant)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(error = %e, episode_id = %id, "lock baseline episode (legacy) failed");
-                        BaselinesApiError::internal("Failed to promote baseline episode")
-                    })?
+                    .fetch_optional(&mut *sp2)
+                    .await;
+                    match pre_444 {
+                        Ok(r) => {
+                            sp2.commit().await.map_err(|e| {
+                                tracing::error!(error = %e, episode_id = %id, "commit lock episode pre-444 savepoint failed");
+                                BaselinesApiError::internal("Failed to promote baseline episode")
+                            })?;
+                            r
+                        }
+                        Err(err2) if is_undefined_column_error(&err2) => {
+                            sp2.rollback().await.map_err(|e| {
+                                tracing::error!(error = %e, episode_id = %id, "rollback lock episode pre-444 savepoint failed");
+                                BaselinesApiError::internal("Failed to promote baseline episode")
+                            })?;
+                            sqlx::query_as(
+                                "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                                        families, relations, deviation_count, max_surprise_bits, priority_score, \
+                                        coverage, active_days, shadow, privileged, status, origin_source_types, \
+                                        exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                                        benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                                        triaged_at, case_id, suggested_rule_id, baseline_version, \
+                                        front_door_attribution_json, \
+                                        '[]'::jsonb AS fused_signals_json, \
+                                        NULL::text AS asset_tier, \
+                                        NULL::text AS entity_cohort, \
+                                        1::bigint AS revision, \
+                                        NULL::jsonb AS cross_source_evidence_json \
+                                   FROM baseline_episodes \
+                                  WHERE id = $1 AND tenant_id = $2 \
+                                  FOR UPDATE",
+                            )
+                            .bind(id)
+                            .bind(&tenant)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| {
+                                tracing::error!(error = %e, episode_id = %id, "lock baseline episode (legacy) failed");
+                                BaselinesApiError::internal("Failed to promote baseline episode")
+                            })?
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, episode_id = %id, "lock baseline episode (pre-444) failed");
+                            return Err(BaselinesApiError::internal("Failed to promote baseline episode"));
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, episode_id = %id, "lock baseline episode failed");
@@ -2310,22 +2683,84 @@ pub async fn promote_baseline_episode(
                 BaselinesApiError::internal("Failed to promote baseline episode")
             })?;
 
+        let seed_entities = extract_episode_seed_entities(
+            &row.primary_subject,
+            &row.primary_subject_kind,
+            &measurements,
+        );
+        if !seed_entities.is_empty() {
+            prepared
+                .seed_entities_in_tx(&mut tx, created.id, &seed_entities)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, episode_id = %row.id, "seed entities for promoted baseline case failed");
+                    BaselinesApiError::internal("Failed to promote baseline episode")
+                })?;
+        }
+
         let case_tid =
             nanosiem_core::typeid::encode(nanosiem_core::typeid::case::PREFIX, &created.id);
 
-        sqlx::query(
-            "UPDATE baseline_episodes \
-                SET case_id = $2, status = 'escalated', revision = revision + 1, updated_at = NOW() \
-              WHERE id = $1",
-        )
-        .bind(row.id)
-        .bind(&case_tid)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, episode_id = %row.id, "link case to episode failed");
-            BaselinesApiError::internal("Failed to promote baseline episode")
-        })?;
+        {
+            let mut sp = sqlx::Connection::begin(&mut *tx).await.map_err(|e| {
+                tracing::error!(error = %e, episode_id = %row.id, "begin promote episode update savepoint failed");
+                BaselinesApiError::internal("Failed to promote baseline episode")
+            })?;
+            let link_res = sqlx::query(
+                "UPDATE baseline_episodes \
+                    SET case_id = $2, \
+                        status = 'escalated', \
+                        revision = revision + 1, \
+                        cross_source_evidence_json = CASE \
+                            WHEN cross_source_evidence_json IS NOT NULL \
+                             AND COALESCE((cross_source_evidence_json->>'episodeRevision')::bigint, -1) = baseline_episodes.revision \
+                            THEN jsonb_set( \
+                                cross_source_evidence_json, \
+                                '{episodeRevision}', \
+                                to_jsonb(baseline_episodes.revision + 1), \
+                                true \
+                            ) \
+                            ELSE cross_source_evidence_json \
+                        END, \
+                        updated_at = NOW() \
+                  WHERE id = $1",
+            )
+            .bind(row.id)
+            .bind(&case_tid)
+            .execute(&mut *sp)
+            .await;
+            match link_res {
+                Ok(_) => {
+                    sp.commit().await.map_err(|e| {
+                        tracing::error!(error = %e, episode_id = %row.id, "commit promote episode update savepoint failed");
+                        BaselinesApiError::internal("Failed to promote baseline episode")
+                    })?;
+                }
+                Err(err) if is_undefined_column_error(&err) => {
+                    sp.rollback().await.map_err(|e| {
+                        tracing::error!(error = %e, episode_id = %row.id, "rollback promote episode update savepoint failed");
+                        BaselinesApiError::internal("Failed to promote baseline episode")
+                    })?;
+                    sqlx::query(
+                        "UPDATE baseline_episodes \
+                            SET case_id = $2, status = 'escalated', revision = revision + 1, updated_at = NOW() \
+                          WHERE id = $1",
+                    )
+                    .bind(row.id)
+                    .bind(&case_tid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, episode_id = %row.id, "link case to episode (pre-444) failed");
+                        BaselinesApiError::internal("Failed to promote baseline episode")
+                    })?;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, episode_id = %row.id, "link case to episode failed");
+                    return Err(BaselinesApiError::internal("Failed to promote baseline episode"));
+                }
+            }
+        }
 
         tx.commit().await.map_err(|e| {
             tracing::error!(error = %e, episode_id = %row.id, "commit promote tx failed");
@@ -2770,7 +3205,22 @@ pub async fn record_baseline_ruling(
             BaselinesApiError::internal("Failed to update baseline episode status")
         })?;
         let update_res = sqlx::query(
-            "UPDATE baseline_episodes SET status = $2, revision = revision + 1, updated_at = NOW() WHERE id = $1",
+            "UPDATE baseline_episodes \
+                SET status = $2, \
+                    revision = revision + 1, \
+                    cross_source_evidence_json = CASE \
+                        WHEN cross_source_evidence_json IS NOT NULL \
+                         AND COALESCE((cross_source_evidence_json->>'episodeRevision')::bigint, -1) = baseline_episodes.revision \
+                        THEN jsonb_set( \
+                            cross_source_evidence_json, \
+                            '{episodeRevision}', \
+                            to_jsonb(baseline_episodes.revision + 1), \
+                            true \
+                        ) \
+                        ELSE cross_source_evidence_json \
+                    END, \
+                    updated_at = NOW() \
+              WHERE id = $1",
         )
         .bind(row.id)
         .bind(new_status)
@@ -2788,15 +3238,46 @@ pub async fn record_baseline_ruling(
                     tracing::error!(error = %e, episode_id = %row.id, "rollback episode update savepoint failed");
                     BaselinesApiError::internal("Failed to update baseline episode status")
                 })?;
-                sqlx::query("UPDATE baseline_episodes SET status = $2, updated_at = NOW() WHERE id = $1")
-                    .bind(row.id)
-                    .bind(new_status)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(error = %e, episode_id = %row.id, "update episode status (legacy) failed");
-                        BaselinesApiError::internal("Failed to update baseline episode status")
-                    })?;
+                let mut sp2 = sqlx::Connection::begin(&mut *tx).await.map_err(|e| {
+                    tracing::error!(error = %e, episode_id = %row.id, "begin episode update pre-444 savepoint failed");
+                    BaselinesApiError::internal("Failed to update baseline episode status")
+                })?;
+                let pre_444 = sqlx::query(
+                    "UPDATE baseline_episodes SET status = $2, revision = revision + 1, updated_at = NOW() WHERE id = $1",
+                )
+                .bind(row.id)
+                .bind(new_status)
+                .execute(&mut *sp2)
+                .await;
+                match pre_444 {
+                    Ok(_) => {
+                        sp2.commit().await.map_err(|e| {
+                            tracing::error!(error = %e, episode_id = %row.id, "commit episode update pre-444 savepoint failed");
+                            BaselinesApiError::internal("Failed to update baseline episode status")
+                        })?;
+                    }
+                    Err(err2) if is_undefined_column_error(&err2) => {
+                        sp2.rollback().await.map_err(|e| {
+                            tracing::error!(error = %e, episode_id = %row.id, "rollback episode update pre-444 savepoint failed");
+                            BaselinesApiError::internal("Failed to update baseline episode status")
+                        })?;
+                        sqlx::query("UPDATE baseline_episodes SET status = $2, updated_at = NOW() WHERE id = $1")
+                            .bind(row.id)
+                            .bind(new_status)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| {
+                                tracing::error!(error = %e, episode_id = %row.id, "update episode status (legacy) failed");
+                                BaselinesApiError::internal("Failed to update baseline episode status")
+                            })?;
+                    }
+                    Err(err2) => {
+                        tracing::error!(error = %err2, episode_id = %row.id, "update episode status (pre-444) failed");
+                        return Err(BaselinesApiError::internal(
+                            "Failed to update baseline episode status",
+                        ));
+                    }
+                }
             }
             Err(err) => {
                 tracing::error!(error = %err, episode_id = %row.id, "update episode status failed");
@@ -2998,6 +3479,7 @@ pub async fn get_entity_baseline(
     let tenant = caller_tenant(&auth);
     let viewer_scope = auth.effective_viewer_scope();
     let denied_csv = format_denied_sources_csv(viewer_scope.artifact_deny_set());
+    let denied_json = format_denied_sources_json(viewer_scope.artifact_deny_set());
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
 
     let endpoints = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
@@ -3030,6 +3512,9 @@ pub async fn get_entity_baseline(
             qp.append_pair("tenant", &tenant);
             qp.append_pair("subject", subject);
             qp.append_pair("limit", &limit.to_string());
+            if let Some(ref dj) = denied_json {
+                qp.append_pair("denied_sources_json", dj);
+            }
             if !denied_csv.is_empty() {
                 qp.append_pair("denied_sources", &denied_csv);
             }
@@ -3040,6 +3525,13 @@ pub async fn get_entity_baseline(
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
+                if let Err(msg) = validate_upstream_denied_sources_ack(
+                    viewer_scope.artifact_deny_set(),
+                    resp.headers(),
+                ) {
+                    last_err = msg.to_string();
+                    continue;
+                }
                 let mut parsed: EntityBaselineSummary = resp.json().await.map_err(|e| {
                     tracing::error!(error = %e, endpoint = %base, "decode entity baseline summary failed");
                     BaselinesApiError::bad_gateway(
@@ -3098,6 +3590,7 @@ pub async fn get_host_routes_baseline(
     let tenant = caller_tenant(&auth);
     let viewer_scope = auth.effective_viewer_scope();
     let denied_csv = format_denied_sources_csv(viewer_scope.artifact_deny_set());
+    let denied_json = format_denied_sources_json(viewer_scope.artifact_deny_set());
 
     let endpoints = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     if endpoints.is_empty() {
@@ -3128,6 +3621,9 @@ pub async fn get_host_routes_baseline(
             let mut qp = url.query_pairs_mut();
             qp.append_pair("tenant", &tenant);
             qp.append_pair("host", host);
+            if let Some(ref dj) = denied_json {
+                qp.append_pair("denied_sources_json", dj);
+            }
             if !denied_csv.is_empty() {
                 qp.append_pair("denied_sources", &denied_csv);
             }
@@ -3138,6 +3634,13 @@ pub async fn get_host_routes_baseline(
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
+                if let Err(msg) = validate_upstream_denied_sources_ack(
+                    viewer_scope.artifact_deny_set(),
+                    resp.headers(),
+                ) {
+                    last_err = msg.to_string();
+                    continue;
+                }
                 let parsed: HostRoutesBaselineSummary = resp.json().await.map_err(|e| {
                     tracing::error!(error = %e, endpoint = %base, "decode host routes baseline failed");
                     BaselinesApiError::bad_gateway(
@@ -4731,6 +5234,22 @@ pub async fn upsert_baseline_entity_tag(
             .build(),
     );
 
+    let affects_tier0 = row.tier.eq_ignore_ascii_case("tier0")
+        || prior
+            .as_ref()
+            .is_some_and(|p| p.tier.eq_ignore_ascii_case("tier0"));
+    if affects_tier0 {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = sync_state.sync_nano_baseline_definitions_now().await {
+                tracing::warn!(
+                    error = %err,
+                    "best-effort Tier-0 baseline definitions sync failed after entity tag upsert"
+                );
+            }
+        });
+    }
+
     Ok(Json(row.into()))
 }
 
@@ -4781,6 +5300,18 @@ pub async fn delete_baseline_entity_tag(
             }))
             .build(),
     );
+
+    if tier.eq_ignore_ascii_case("tier0") {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = sync_state.sync_nano_baseline_definitions_now().await {
+                tracing::warn!(
+                    error = %err,
+                    "best-effort Tier-0 baseline definitions sync failed after entity tag delete"
+                );
+            }
+        });
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -5262,6 +5793,8 @@ pub async fn cancel_baseline_change_window(
     components(schemas(
         BaselineBenignCheckRecord,
         BaselineMeasurementRecord,
+        CrossSourceEvidence,
+        CrossSourceStep,
         BaselineEpisodeSummary,
         BaselineEpisodesListResponse,
         BaselineHydratedExemplar,
@@ -5297,6 +5830,10 @@ pub async fn cancel_baseline_change_window(
     ))
 )]
 pub struct BaselinesApiDoc;
+
+#[cfg(test)]
+#[path = "baselines_episode_page_live_tests.rs"]
+mod episode_page_live_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5512,19 +6049,19 @@ mod tests {
 
     #[test]
     fn list_episodes_sql_pushes_shadow_and_rbac_filters_before_limit() {
-        let limit_pos = LIST_BASELINE_EPISODES_SQL
-            .find("LIMIT 2000")
-            .expect("LIMIT 2000 clause");
-        let shadow_pos = LIST_BASELINE_EPISODES_SQL
-            .find("shadow = FALSE")
-            .expect("shadow filter in SQL");
-        let rbac_pos = LIST_BASELINE_EPISODES_SQL
-            .find("unnest(origin_source_types)")
-            .expect("RBAC source filter in SQL");
-        assert!(shadow_pos < limit_pos, "shadow filter must precede LIMIT 2000");
-        assert!(rbac_pos < limit_pos, "RBAC filter must precede LIMIT 2000");
-        assert!(COUNT_SHADOW_BASELINE_EPISODES_SQL.contains("shadow = TRUE"));
-        assert!(COUNT_SHADOW_BASELINE_EPISODES_SQL.contains("unnest(origin_source_types)"));
+        for sql in [
+            LIST_BASELINE_EPISODES_SQL,
+            LIST_BASELINE_EPISODES_PRE_444_SQL,
+            LIST_BASELINE_EPISODES_LEGACY_SQL,
+        ] {
+            let at = |needle: &str| sql.find(needle).unwrap_or_else(|| panic!("{needle} missing: {sql}"));
+            let limit_pos = at("LIMIT $9 OFFSET $10");
+            assert!(at("shadow = FALSE") < limit_pos, "shadow filter must precede LIMIT");
+            assert!(at("unnest(origin_source_types)") < limit_pos, "RBAC filter must precede LIMIT");
+            assert!(at("ORDER BY priority_score DESC, last_seen DESC, id") < limit_pos);
+        }
+        assert!(COUNT_BASELINE_EPISODES_SQL.contains("shadow = TRUE"));
+        assert!(COUNT_BASELINE_EPISODES_SQL.contains("unnest(origin_source_types)"));
     }
 
     #[test]
@@ -5756,7 +6293,7 @@ mod tests {
     #[test]
     fn subject_exact_filter_prevents_prefix_collision_while_preserving_substring_default() {
         assert!(LIST_BASELINE_EPISODES_SQL.contains("WHEN $8::bool THEN lower(primary_subject) = lower($5)"));
-        assert!(COUNT_SHADOW_BASELINE_EPISODES_SQL.contains("WHEN $7::bool THEN lower(primary_subject) = lower($5)"));
+        assert!(COUNT_BASELINE_EPISODES_SQL.contains("WHEN $8::bool THEN lower(primary_subject) = lower($5)"));
 
         // Default substring mode keeps backwards compatibility (`web-1` matches `web-10`).
         assert!(subject_matches_filter("web-10", Some("web-1"), false));
@@ -6337,6 +6874,8 @@ mod tests {
             ]),
             asset_tier: Some("tier0".into()),
             entity_cohort: Some("secops".into()),
+            revision: 1,
+            cross_source_evidence_json: None,
         };
 
         // 1. Unrestricted viewer sees episode + all 3 fused signals + all exemplar UIDs.
@@ -6664,5 +7203,361 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
+    }
+
+    #[test]
+    fn extract_episode_seed_entities_seeds_primary_and_bounded_secondary_entities() {
+        use nanosiem_core::models::case::CaseEntityType;
+
+        let now = Utc::now();
+        let mk_meas = |relation: &str, family: &str, subject: &str, object: &str| {
+            BaselineMeasurementRecord {
+                deviation_uid: Uuid::new_v4().to_string(),
+                relation: relation.to_string(),
+                family: family.to_string(),
+                subject: subject.to_string(),
+                object: object.to_string(),
+                observed: 5.0,
+                expected: 0.1,
+                peer_expected: 0.1,
+                surprise_bits: 12.0,
+                active_days: 14,
+                coverage: "strong".to_string(),
+                baseline_version: 1,
+                shadow: false,
+                privileged: false,
+                origin_source_type: "sysmon".to_string(),
+                parser_quarantined: false,
+                fast_lane_ewma: 0.0,
+                lexical_perplexity_bits: 0.0,
+                privileged_budget_30d: 0,
+                event_time: now,
+                exemplar_event_uids: vec![],
+            }
+        };
+
+        let measurements = vec![
+            mk_meas("auth.user_dest_host", "auth", "alice", "dc-01.corp.local"),
+            mk_meas("net.host_dest_ip", "network", "alice", "198.51.100.42"),
+            mk_meas("dns.host_domain", "dns", "alice", "c2.evil.example"),
+            mk_meas("proc.host_process", "process", "alice", "powershell.exe"),
+            mk_meas("auth.user_mfa_method", "auth", "alice", "push"), // non-entity enum -> skipped
+            mk_meas("auth.user_dest_host", "auth", "ALICE", "dc-01.corp.local"), // duplicate -> deduped
+        ];
+
+        let seeded = extract_episode_seed_entities("alice", "iam_role", &measurements);
+        assert_eq!(seeded[0], (CaseEntityType::User, "alice".to_string(), true));
+        assert!(seeded.contains(&(CaseEntityType::Host, "dc-01.corp.local".to_string(), false)));
+        assert!(seeded.contains(&(CaseEntityType::Ip, "198.51.100.42".to_string(), false)));
+        assert!(seeded.contains(&(CaseEntityType::Domain, "c2.evil.example".to_string(), false)));
+        assert!(seeded.contains(&(CaseEntityType::Process, "powershell.exe".to_string(), false)));
+        assert!(!seeded.iter().any(|(_, v, _)| v == "push"));
+
+        // Bound check: never exceeds MAX_PROMOTED_CASE_ENTITIES (20)
+        let many: Vec<_> = (0..35)
+            .map(|i| mk_meas("net.host_dest_ip", "network", "alice", &format!("198.51.100.{i}")))
+            .collect();
+        let bounded = extract_episode_seed_entities("alice", "user", &many);
+        assert_eq!(bounded.len(), MAX_PROMOTED_CASE_ENTITIES);
+        assert!(bounded[0].2);
+    }
+
+    #[test]
+    fn fable_p1_13_cross_source_evidence_delivery_and_rbac_redaction() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-01-10T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let measurements = vec![
+            BaselineMeasurementRecord {
+                deviation_uid: "d-okta".into(),
+                relation: "auth.user_asn".into(),
+                family: "identity".into(),
+                subject: "alice@corp.com".into(),
+                object: "AS64512".into(),
+                observed: 1.0,
+                expected: 0.01,
+                peer_expected: 0.01,
+                surprise_bits: 8.2,
+                active_days: 10,
+                coverage: "sufficient".into(),
+                baseline_version: 1,
+                shadow: false,
+                privileged: false,
+                origin_source_type: "okta".into(),
+                parser_quarantined: false,
+                fast_lane_ewma: 0.0,
+                lexical_perplexity_bits: 0.0,
+                privileged_budget_30d: 0,
+                event_time: t0,
+                exemplar_event_uids: vec!["u-1".into()],
+            },
+            BaselineMeasurementRecord {
+                deviation_uid: "d-aws".into(),
+                relation: "cloud.privileged_op".into(),
+                family: "cloud_iam".into(),
+                subject: "alice@corp.com".into(),
+                object: "iam:CreateAccessKey".into(),
+                observed: 1.0,
+                expected: 0.001,
+                peer_expected: 0.001,
+                surprise_bits: 11.4,
+                active_days: 10,
+                coverage: "sufficient".into(),
+                baseline_version: 1,
+                shadow: false,
+                privileged: true,
+                origin_source_type: "aws_cloudtrail".into(),
+                parser_quarantined: false,
+                fast_lane_ewma: 0.0,
+                lexical_perplexity_bits: 0.0,
+                privileged_budget_30d: 1,
+                event_time: t0 + Duration::minutes(12),
+                exemplar_event_uids: vec!["u-2".into()],
+            },
+        ];
+
+        let persisted_present = serde_json::to_value(PersistedCrossSourceDecision {
+            evaluated: true,
+            episode_revision: Some(1),
+            evidence: Some(CrossSourceEvidence {
+                progression: "okta (idp) -> aws_cloudtrail (cloud_iam)".into(),
+                distinct_sources: vec!["okta".into(), "aws_cloudtrail".into()],
+                distinct_planes: vec!["idp".into(), "cloud_iam".into()],
+                span_secs: 720,
+                correlation_score_bits: 15.9,
+                steps: vec![
+                    CrossSourceStep {
+                        source_type: "okta".into(),
+                        plane: "idp".into(),
+                        relation: "auth.user_asn".into(),
+                        object: "AS64512".into(),
+                        event_time: t0,
+                        deviation_uid: Some("d-okta".into()),
+                        delta_from_prev_secs: 0,
+                        surprise_bits: 8.2,
+                        privileged: false,
+                    },
+                    CrossSourceStep {
+                        source_type: "aws_cloudtrail".into(),
+                        plane: "cloud_iam".into(),
+                        relation: "cloud.privileged_op".into(),
+                        object: "iam:CreateAccessKey".into(),
+                        event_time: t0 + Duration::minutes(12),
+                        deviation_uid: Some("d-aws".into()),
+                        delta_from_prev_secs: 720,
+                        surprise_bits: 11.4,
+                        privileged: true,
+                    },
+                ],
+            }),
+        })
+        .unwrap();
+        let persisted_suppressed = serde_json::to_value(PersistedCrossSourceDecision {
+            evaluated: true,
+            episode_revision: Some(1),
+            evidence: None,
+        })
+        .unwrap();
+        let persisted_missing_rev = serde_json::to_value(PersistedCrossSourceDecision {
+            evaluated: true,
+            episode_revision: None,
+            evidence: Some(CrossSourceEvidence {
+                progression: "okta (idp) -> aws_cloudtrail (cloud_iam)".into(),
+                distinct_sources: vec!["okta".into(), "aws_cloudtrail".into()],
+                distinct_planes: vec!["idp".into(), "cloud_iam".into()],
+                span_secs: 720,
+                correlation_score_bits: 15.9,
+                steps: vec![],
+            }),
+        })
+        .unwrap();
+
+        let make_row = |active_days: i32, revision: i64, cs_json: Option<serde_json::Value>| EpisodeRow {
+            id: Uuid::new_v4(),
+            tenant_id: "default".into(),
+            fingerprint: "fp_cs_api".into(),
+            title: "Cross-plane activity by alice@corp.com".into(),
+            primary_subject: "alice@corp.com".into(),
+            primary_subject_kind: "user".into(),
+            families: vec!["identity".into(), "cloud_iam".into()],
+            relations: vec!["auth.user_asn".into(), "cloud.privileged_op".into()],
+            deviation_count: 2,
+            max_surprise_bits: 11.4,
+            priority_score: 0.9,
+            coverage: "sufficient".into(),
+            active_days,
+            shadow: false,
+            privileged: true,
+            status: "open".into(),
+            origin_source_types: vec!["okta".into(), "aws_cloudtrail".into()],
+            exemplar_event_uids: vec!["u-1".into(), "u-2".into()],
+            first_seen: t0,
+            last_seen: t0 + Duration::minutes(12),
+            measurements_json: serde_json::to_value(&measurements).unwrap(),
+            benign_checks_json: serde_json::json!([]),
+            triage_summary: None,
+            triage_verdict: None,
+            triage_packet_json: None,
+            triaged_at: None,
+            case_id: None,
+            suggested_rule_id: None,
+            baseline_version: 1,
+            front_door_attribution_json: None,
+            fused_signals_json: serde_json::json!([]),
+            asset_tier: None,
+            entity_cohort: None,
+            revision,
+            cross_source_evidence_json: cs_json,
+        };
+
+        // 1. Authoritative correlator-persisted CrossSourceEvidence with matching revision surfaces cleanly.
+        let unrestricted = BTreeSet::new();
+        let summary =
+            make_row(10, 1, Some(persisted_present.clone())).into_summary_for_scope(&unrestricted);
+        let ev = summary
+            .cross_source_evidence
+            .expect("persisted multi-plane decision must surface cross_source_evidence");
+        assert_eq!(ev.distinct_planes.len(), 2);
+        assert_eq!(ev.steps.len(), 2);
+        assert!(ev.distinct_sources.iter().any(|s| s == "okta"));
+        assert!(ev.distinct_sources.iter().any(|s| s == "aws_cloudtrail"));
+        assert!(
+            ev.progression.contains("okta")
+                && ev.progression.contains("aws_cloudtrail")
+                && ev.progression.contains("->"),
+            "unexpected progression: {}",
+            ev.progression
+        );
+
+        // 2. Routine-plane-pair suppressed decision (`evaluated: true, evidence: None`) MUST stay
+        //    `None` even when raw `measurements_json` contains 2 planes & `active_days = 20` (zero
+        //    stateless resurrection across list/detail/restart!).
+        let suppressed =
+            make_row(20, 1, Some(persisted_suppressed)).into_summary_for_scope(&unrestricted);
+        assert!(
+            suppressed.cross_source_evidence.is_none(),
+            "suppressed persisted cross-source decision must NEVER be resurrected from measurements_json"
+        );
+
+        // 3. Pre-444 legacy rows (`cross_source_evidence_json: None`) also stay `None` (fail-closed).
+        let legacy = make_row(20, 1, None).into_summary_for_scope(&unrestricted);
+        assert!(
+            legacy.cross_source_evidence.is_none(),
+            "legacy row without persisted decision must remain None"
+        );
+
+        // 4. N-1 stale-revision invalidation (`P1-13`): if a v2.7.3 writer updates measurements and
+        //    bumps `revision` from 1 -> 2 without touching `cross_source_evidence_json` (still
+        //    stamped `episodeRevision: 1`), API MUST fail closed to `None`!
+        let stale_n_minus_1 =
+            make_row(10, 2, Some(persisted_present.clone())).into_summary_for_scope(&unrestricted);
+        assert!(
+            stale_n_minus_1.cross_source_evidence.is_none(),
+            "stale cross-source decision from prior revision must be invalidated after N-1 write"
+        );
+
+        // 5. Unstamped decision (`episodeRevision: None`, e.g., pre-fix write) also fails closed!
+        let unstamped =
+            make_row(10, 1, Some(persisted_missing_rev)).into_summary_for_scope(&unrestricted);
+        assert!(
+            unstamped.cross_source_evidence.is_none(),
+            "cross-source decision missing episodeRevision must fail closed"
+        );
+
+        // 6. RBAC denied_sources strips denied steps so denied source NEVER leaks into cross_source_evidence!
+        let denied = BTreeSet::from(["aws_cloudtrail".to_string()]);
+        let redacted = make_row(10, 1, Some(persisted_present)).into_summary_for_scope(&denied);
+        assert!(
+            redacted.cross_source_evidence.is_none(),
+            "redacting second plane via denied_sources must suppress cross_source_evidence cleanly"
+        );
+    }
+
+    #[test]
+    fn fable_r4_p0_2_fused_evidence_and_exemplars_deny_unicode_sources() {
+        let fused = serde_json::json!([
+            { "ruleId": "r-secret", "sourceType": "HR_ÜBER", "eventUid": "uid-secret-1" },
+            { "ruleId": "r-legacy", "sourceType": "hr_Über", "eventUid": "uid-secret-2" },
+            {
+                "ruleId": "r-multi-visible-primary",
+                "sourceType": "aws_cloudtrail",
+                "contributingSources": ["aws_cloudtrail", "HR_ÜBER"],
+                "eventUid": "uid-multi-secret"
+            },
+            {
+                "ruleId": "r-public",
+                "sourceType": "aws_cloudtrail",
+                "contributingSources": ["aws_cloudtrail", "okta"],
+                "eventUid": "uid-public-1"
+            }
+        ]);
+        let denied: BTreeSet<String> = ["hr_über".to_string()].into_iter().collect();
+        let visible = filter_fused_signals_for_scope(&fused, &denied);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["ruleId"], "r-public");
+
+        let uids = vec![
+            "uid-secret-1".to_string(),
+            "uid-secret-2".to_string(),
+            "uid-multi-secret".to_string(),
+            "uid-public-1".to_string(),
+        ];
+        let visible_uids = filter_fused_exemplar_uids_for_scope(&uids, &fused, &denied);
+        assert_eq!(visible_uids, vec!["uid-public-1".to_string()]);
+
+        // Lossless JSON serializer preserves legacy comma-containing source names.
+        let comma_denied: BTreeSet<String> = ["HR,Payroll".to_string(), "HR_ÜBER".to_string()]
+            .into_iter()
+            .collect();
+        let encoded = format_denied_sources_json(&comma_denied).expect("non-empty JSON");
+        let decoded: Vec<String> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, vec!["hr,payroll".to_string(), "hr_über".to_string()]);
+
+        // Mixed-version N-1 fail-closed check: comma-containing restriction REQUIRES
+        // `x-nano-denied-sources-json: 1`; non-comma restriction stays N-1 compatible!
+        let empty_hdrs = reqwest::header::HeaderMap::new();
+        assert!(validate_upstream_denied_sources_ack(&comma_denied, &empty_hdrs).is_err());
+        assert!(validate_upstream_denied_sources_ack(&denied, &empty_hdrs).is_ok());
+
+        let mut ack_hdrs = reqwest::header::HeaderMap::new();
+        ack_hdrs.insert(
+            reqwest::header::HeaderName::from_static(
+                nanosiem_behavior::DENIED_SOURCES_JSON_ACK_HEADER,
+            ),
+            reqwest::header::HeaderValue::from_static("1"),
+        );
+        assert!(validate_upstream_denied_sources_ack(&comma_denied, &ack_hdrs).is_ok());
+
+        // Restricted-viewer hydration defense-in-depth (`Fable R7 P0-2`):
+        // Scoped search returned only `uid-public-1`; an unverified/orphaned `uid-orphaned-secret`
+        // MUST NOT emit a UID-only stub to a restricted viewer, while unrestricted viewers still
+        // see placeholders for aged-out events!
+        let mut found = std::collections::HashMap::new();
+        found.insert(
+            "uid-public-1".to_string(),
+            BaselineHydratedExemplar {
+                event_uid: "uid-public-1".to_string(),
+                timestamp: Some("2026-12-25T00:00:00Z".to_string()),
+                class_uid: Some(6003),
+                source_type: Some("aws_cloudtrail".to_string()),
+                summary: Some("ListBuckets".to_string()),
+                fields: None,
+            },
+        );
+        let restricted_hydrated = finalize_hydrated_exemplars_for_scope(
+            &["uid-public-1", "uid-orphaned-secret"],
+            found.clone(),
+            true,
+        );
+        assert_eq!(restricted_hydrated.len(), 1);
+        assert_eq!(restricted_hydrated[0].event_uid, "uid-public-1");
+
+        let unrestricted_hydrated = finalize_hydrated_exemplars_for_scope(
+            &["uid-public-1", "uid-aged-out"],
+            found,
+            false,
+        );
+        assert_eq!(unrestricted_hydrated.len(), 2);
+        assert_eq!(unrestricted_hydrated[1].event_uid, "uid-aged-out");
     }
 }

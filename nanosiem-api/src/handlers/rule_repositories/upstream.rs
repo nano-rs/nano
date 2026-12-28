@@ -54,7 +54,7 @@ pub async fn get_upstream_updates(
         ("id" = String, Path, description = "Detection rule ID")
     ),
     responses(
-        (status = 200, description = "Upstream diff retrieved successfully", body = nanosiem_core::rule_repository::UpstreamDiff),
+        (status = 200, description = "Upstream diff retrieved successfully", body = nanosiem_rules::rule_repository::UpstreamDiff),
         (status = 403, description = "Forbidden — missing rule_repositories:view or detections:view"),
         (status = 404, description = "Not found"),
     ),
@@ -64,7 +64,7 @@ pub async fn get_upstream_diff(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(detection_rule_id): Path<TypeIdParam>,
-) -> Result<Json<nanosiem_core::rule_repository::UpstreamDiff>, ApiError> {
+) -> Result<Json<nanosiem_rules::rule_repository::UpstreamDiff>, ApiError> {
     ensure_permission(&auth, permissions::RULE_REPOSITORIES_VIEW)?;
     // NAN-2103: the diff serializes the LIVE detection's `current_query` /
     // `current_title` / `current_description`. Repository visibility authorizes

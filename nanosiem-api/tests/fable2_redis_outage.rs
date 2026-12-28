@@ -42,7 +42,8 @@ use std::time::{Duration, Instant};
 use nanosiem_core::auth::ScopeSet;
 use nanosiem_core::auth::token::{redis_denylist_from_url, TokenConfig, TokenError, TokenService};
 use nanosiem_core::marketplace::{MarketplaceCoverage, MarketplaceCoverageCache};
-use nanosiem_core::{RuleTestAdmission, RuleTestAdmissionError, SearchRequest, SearchResponse, TimeRangeInput};
+use nanosiem_core::{SearchRequest, SearchResponse, TimeRangeInput};
+use nanosiem_rules::{RuleTestAdmission, RuleTestAdmissionError};
 use nanosiem_search::cache::SearchResultCache;
 use uuid::Uuid;
 

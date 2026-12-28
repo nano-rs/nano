@@ -119,13 +119,13 @@ function HostTile({
     <button
       type="button"
       onClick={() => onSelect(host)}
-      title={titleParts.join(' · ')}
+      title={titleParts.join(', ')}
       aria-label={`${host.host} ${metric.label} ${reported ? metric.fmt(raw) : 'no samples in range'}`}
       className={cn(
         'relative rounded-[3px] transition-all',
         selected
-          ? 'ring-2 ring-fg ring-offset-1 ring-offset-card z-10'
-          : 'hover:ring-1 hover:ring-fg/40'
+          ? 'ring-2 ring-foreground ring-offset-1 ring-offset-background z-10'
+          : 'hover:ring-1 hover:ring-foreground/40'
       )}
       style={{
         width: 30,
@@ -136,7 +136,7 @@ function HostTile({
     >
       {hot && (
         <span
-          className="absolute inset-0 rounded-[3px] animate-pulse"
+          className="absolute inset-0 rounded-[3px]"
           style={{ boxShadow: 'inset 0 0 0 1.5px color-mix(in srgb, var(--background) 35%, transparent)' }}
         />
       )}
@@ -170,13 +170,12 @@ export function InfraWaffle({ hosts, metric, selectedHost, onSelect }: InfraWaff
   const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
 
   return (
-    <div className="rounded-lg border border-border bg-card p-3.5 flex flex-col gap-4">
+    <div className="flex flex-col gap-4">
       {ordered.map(([name, groupHosts]) => (
         <div key={name}>
           <div className="flex items-center gap-2 mb-2">
-            <span className="font-mono text-[10.5px] text-fg-2 font-semibold truncate">{name}</span>
-            <span className="font-mono text-[10px] text-fg-4 tabular-nums">{groupHosts.length}</span>
-            <div className="flex-1 h-px bg-border/60" />
+            <span className="font-mono text-[11.5px] text-foreground font-medium truncate">{name}</span>
+            <span className="text-[11px] text-muted-foreground tabular-nums">{groupHosts.length}</span>
           </div>
           <div className="flex flex-wrap gap-1.5">
             {groupHosts.map((h) => (
@@ -204,14 +203,14 @@ export function InfraLegend({ metric, scaleMax }: { metric: InfraMetric; scaleMa
   const isPct = metric.fixedMax != null;
   return (
     <div className="flex items-center gap-1.5">
-      <span className="text-[10px] text-fg-4 font-mono">{isPct ? '0' : 'low'}</span>
+      <span className="text-[11px] text-muted-foreground tabular-nums">{isPct ? '0' : 'Low'}</span>
       <div
         className="h-2.5 w-24 rounded-full"
         style={{
           background: `linear-gradient(90deg, ${heatColor(0)}, ${heatColor(0.5)}, ${heatColor(1)})`,
         }}
       />
-      <span className="text-[10px] text-fg-4 font-mono">
+      <span className="text-[11px] text-muted-foreground tabular-nums">
         {isPct ? `${scaleMax}` : metric.fmt(scaleMax)}
       </span>
     </div>

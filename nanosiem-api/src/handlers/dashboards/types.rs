@@ -72,13 +72,13 @@ pub struct CreateDashboardRequest {
     pub layout: serde_json::Value,
     pub panels: serde_json::Value,
     pub refresh_interval: Option<i32>,
-    /// Visibility: 'public', 'group', or 'private' (defaults to 'public')
+    /// Visibility: 'private' (default) or 'public' (use /share to share with groups)
     #[serde(default = "default_visibility")]
     pub visibility: String,
 }
 
 fn default_visibility() -> String {
-    "public".to_string()
+    "private".to_string()
 }
 
 /// Request for updating a dashboard.
@@ -327,4 +327,32 @@ pub struct DashboardExportData {
 pub struct ImportDashboardRequest {
     /// JSON string of the dashboard export
     pub json: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_dashboard_request_defaults_visibility_to_private() {
+        let req: CreateDashboardRequest = serde_json::from_value(serde_json::json!({
+            "name": "SOC Overview",
+            "layout": { "items": [] },
+            "panels": []
+        }))
+        .expect("deserialize CreateDashboardRequest without visibility");
+        assert_eq!(req.visibility, "private");
+    }
+
+    #[test]
+    fn create_dashboard_request_preserves_explicit_visibility() {
+        let req: CreateDashboardRequest = serde_json::from_value(serde_json::json!({
+            "name": "Shared Overview",
+            "layout": { "items": [] },
+            "panels": [],
+            "visibility": "public"
+        }))
+        .expect("deserialize CreateDashboardRequest with explicit visibility");
+        assert_eq!(req.visibility, "public");
+    }
 }

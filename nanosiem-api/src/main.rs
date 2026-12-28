@@ -36,6 +36,15 @@ use nanosiem_core::LicenseChecker;
 use std::net::SocketAddr;
 
 fn main() -> Result<()> {
+    // NAN-6186: the nano-connector VRL worker for pre-save connector feed tests
+    // (`POST /api/connector-feeds/test`). Dispatched before crypto providers,
+    // tracing, configuration, pools, or the server exist so the sandboxed worker
+    // stays single-threaded and well within its Linux rlimits/seccomp envelope.
+    if std::env::args().nth(1).as_deref() == Some("vrl-worker") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        return nano_connector::vrl_exec::worker_main(&rest)
+            .map_err(|error| anyhow::anyhow!("{error}"));
+    }
     // NAN-5214: before anything can negotiate TLS with PostgreSQL.
     nanosiem_core::db::tls_provider::install_default_crypto_provider();
     // NAN-5771: report the compiled content trust composition and exit.
@@ -48,21 +57,21 @@ fn main() -> Result<()> {
     // NAN-4919: the Nano Pipe preview worker. It must run before tracing,
     // configuration, pools or the server exist, with nothing inherited.
     if std::env::args().nth(1).as_deref()
-        == Some(nanosiem_core::parsers::pipe::sandbox::WORKER_ARGUMENT)
+        == Some(nanosiem_parsers::parsers::pipe::sandbox::WORKER_ARGUMENT)
     {
-        return nanosiem_core::parsers::pipe::sandbox::worker_main()
+        return nanosiem_parsers::parsers::pipe::sandbox::worker_main()
             .map_err(|error| anyhow::anyhow!("{error}"));
     }
     // NAN-5234: the parser-test worker (tenant VRL over sample events). Same
     // rule: dispatched before anything else exists.
     if std::env::args().nth(1).as_deref()
-        == Some(nanosiem_core::parsers::test_sandbox::WORKER_ARGUMENT)
+        == Some(nanosiem_parsers::parsers::test_sandbox::WORKER_ARGUMENT)
     {
-        return nanosiem_core::parsers::test_sandbox::worker_main()
+        return nanosiem_parsers::parsers::test_sandbox::worker_main()
             .map_err(|error| anyhow::anyhow!("{error}"));
     }
     // Parser tests in this process run in workers of this executable.
-    nanosiem_core::parsers::test_sandbox::register_current_executable();
+    nanosiem_parsers::parsers::test_sandbox::register_current_executable();
     // NAN-4919: the Vector tap relay sidecar (the only client of Vector's
     // loopback API). No database, no server state.
     if std::env::args().nth(1).as_deref() == Some(nanosiem_api::pipe_tap_relay::RELAY_ARGUMENT) {
@@ -198,8 +207,6 @@ mod edition_argument_tests {
 
 async fn async_main() -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-api");
-    // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
-    let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-api");
     nano_budget::RuntimeResourceBudget::detect().log_resolved("nanosiem-api");
 
     tracing::info!("Starting NanoSIEM API server");
@@ -435,7 +442,7 @@ async fn async_main() -> Result<()> {
             let holds_pool = state.pool.clone();
             tokio::spawn(async move {
                 if let Err(error) =
-                    nanosiem_core::log_sources::activation::release_stale(&holds_pool).await
+                    nanosiem_parsers::log_sources::activation::release_stale(&holds_pool).await
                 {
                     tracing::warn!(%error, "Releasing stale log-source activation holds failed");
                 }
@@ -461,24 +468,30 @@ async fn async_main() -> Result<()> {
             let vector_config_handle = state.start_vector_config_publication_reconciler();
             state.add_task_handle(vector_config_handle).await;
             tracing::info!("Vector config publication reconciler started");
-
-            let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
-            state.add_task_handle(ingest_tokens_handle).await;
-            tracing::info!(
-                tokens_file = %state.ingest_token_service.tokens_file().display(),
-                "Ingest token reconcile started"
-            );
         }
         #[cfg(feature = "enterprise")]
         {
             state.install_generation_delivery();
             let vector_config_handle = state.start_vector_config_publication_reconciler();
             state.add_task_handle(vector_config_handle).await;
-            let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
-            state.add_task_handle(ingest_tokens_handle).await;
-            tracing::info!("Open/core ingest reconcilers started");
+            tracing::info!("Vector config publication reconciler started");
         }
     }
+
+    // NAN-6186: Always start the ingest-token reconciler in BOTH Vector and
+    // NanoStore modes (both open-core and enterprise). Previously this lived
+    // inside the `else` (non-NanoStore) branch, which left `ingest_tokens.last_used_at`
+    // and `request_count` frozen on single-VM NanoStore deployments (`kestrel`).
+    // In NanoStore mode, `spawn_reconcile` scrapes `nano/spool` `/metrics` and
+    // automatically skips static scraping whenever Multi-VM HPA pods register in
+    // `nanostore_ingest_nodes` and flush exact atomic deltas directly to Postgres.
+    let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
+    state.add_task_handle(ingest_tokens_handle).await;
+    tracing::info!(
+        nano_ocsf_mode,
+        tokens_file = %state.ingest_token_service.tokens_file().display(),
+        "Ingest token reconcile started"
+    );
 
     // === License status poller (reads cached status from PG, written by nanosiem-jobs) ===
     // Enterprise-only: the open edition ships no license / phone-home machinery

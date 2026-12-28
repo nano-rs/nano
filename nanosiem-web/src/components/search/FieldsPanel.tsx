@@ -580,7 +580,7 @@ export function FieldsPanel({
             </div>
             {isLoadingMore && (
               <div className="flex items-center gap-1.5 px-2 py-1 text-[10.5px] text-muted-foreground animate-in fade-in duration-300">
-                <LoadingIcon className="w-3 h-3" />
+                <LoadingIcon variant="tail" className="w-3 h-3" />
                 <span>Indexing more fields…</span>
               </div>
             )}
@@ -589,7 +589,7 @@ export function FieldsPanel({
         {isExpanded && <div>
           {isLoading ? (
             <div className="flex items-center justify-center gap-2 py-4 text-muted-foreground">
-              <LoadingIcon className="w-4 h-4" />
+              <LoadingIcon variant="tail" className="w-4 h-4" />
               <span className="text-[12px] font-mono">Indexing fields...</span>
             </div>
           ) : displayStats.length === 0 ? (
@@ -598,7 +598,7 @@ export function FieldsPanel({
               // full-inventory fetch is in flight — show progress, not the
               // "run a query" dead-end.
               <div className="flex items-center justify-center gap-2 py-4 text-muted-foreground">
-                <LoadingIcon className="w-4 h-4" />
+                <LoadingIcon variant="tail" className="w-4 h-4" />
                 <span className="text-[12px] font-mono">Indexing all fields…</span>
               </div>
             ) : searchTerm ? (
@@ -711,7 +711,7 @@ export function FieldsPanel({
                     }
                   >
                     {serverData?.loading ? (
-                      <LoadingIcon className="w-3 h-3" />
+                      <LoadingIcon variant="tail" className="w-3 h-3" />
                     ) : hasLoaded ? (
                       `${formatCardinality(displayUnique ?? 0)}${plus}`
                     ) : stat.onDemand ? (
@@ -720,7 +720,7 @@ export function FieldsPanel({
                       // `{ }` glyph that read as a value.
                       <BarChart2 className="w-3 h-3 text-muted-foreground/50" />
                     ) : isLoadingMore && stat.uniqueCount === 0 ? (
-                      <LoadingIcon className="w-3 h-3" />
+                      <LoadingIcon variant="tail" className="w-3 h-3" />
                     ) : (
                       formatCardinality(stat.uniqueCount)
                     )}
@@ -780,13 +780,13 @@ export function FieldsPanel({
                         <>
                           {fieldLoading && valuesToShow.length === 0 && (
                             <div className="flex items-center gap-2 p-1.5 text-xs text-muted-foreground">
-                              <LoadingIcon className="w-3 h-3" />
+                              <LoadingIcon variant="tail" className="w-3 h-3" />
                               <span>Loading values...</span>
                             </div>
                           )}
                           {fieldLoading && valuesToShow.length > 0 && (
                             <div className="flex items-center gap-1.5 px-1.5 pb-1 text-[11px] text-muted-foreground">
-                              <LoadingIcon className="w-3 h-3" />
+                              <LoadingIcon variant="tail" className="w-3 h-3" />
                               <span>Loading full stats…</span>
                             </div>
                           )}
@@ -871,24 +871,21 @@ export function FieldsPanel({
                                   </DropdownMenuLabel>
                                   <DropdownMenuSeparator className="-mx-1 my-1 h-px bg-border" />
                                   <DropdownMenuItem
-                                    onClick={() => onAddToQuery(queryField, valueInfo.value, false)}
-                                    className="cursor-pointer gap-1.5 px-2 py-1 text-[12px]"
+                                    onClick={() => onAddToQuery(queryField, valueInfo.value, false)} className="cursor-pointer gap-1.5 px-2"
                                   >
                                     <Plus className="w-[13px] h-[13px]" />
                                     <span>Add to filter</span>
                                     <DropdownMenuShortcut className="text-[10.5px]">⏎</DropdownMenuShortcut>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
-                                    onClick={() => onAddToQuery(queryField, valueInfo.value, true)}
-                                    className="cursor-pointer gap-1.5 px-2 py-1 text-[12px]"
+                                    onClick={() => onAddToQuery(queryField, valueInfo.value, true)} className="cursor-pointer gap-1.5 px-2"
                                   >
                                     <Minus className="w-[13px] h-[13px]" />
                                     <span>Exclude</span>
                                     <DropdownMenuShortcut className="text-[10.5px]">⇧⏎</DropdownMenuShortcut>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
-                                    onClick={() => { void copyText(valueInfo.value); }}
-                                    className="cursor-pointer gap-1.5 px-2 py-1 text-[12px]"
+                                    onClick={() => { void copyText(valueInfo.value); }} className="cursor-pointer gap-1.5 px-2"
                                   >
                                     <Copy className="w-[13px] h-[13px]" />
                                     <span>Copy value</span>
@@ -1069,7 +1066,7 @@ export function FieldsPanel({
                     <div className="absolute inset-x-0 bottom-0 flex justify-center">
                       {isLoadingMore ? (
                         <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground bg-card border border-border rounded-md px-2.5 py-1">
-                          <LoadingIcon className="w-3 h-3" />
+                          <LoadingIcon variant="tail" className="w-3 h-3" />
                           Indexing fields…
                         </span>
                       ) : (

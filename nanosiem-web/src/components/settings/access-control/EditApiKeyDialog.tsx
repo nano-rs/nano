@@ -13,25 +13,17 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { KeyRound, Route } from 'lucide-react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { Route } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import {
   api,
   type ApiKeySummary,
   type PermissionInfo,
 } from '@/lib/api';
-import { Button } from '@/components/ui/button';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-  SheetFooter,
-} from '@/components/ui/sheet';
 import { ScopeSelector } from './ScopeSelector';
 import { useAuth } from '@/contexts/AuthContext';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 
 interface EditApiKeyDialogProps {
   open: boolean;
@@ -86,7 +78,7 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
         description: description.trim() || null,
         permissions: scopes,
       });
-      toast({ title: 'Key updated', description: `${name.trim()} · ${scopes.length} scope(s)` });
+      toast({ title: 'Key updated', description: `${name.trim()}: ${scopes.length} scope(s)` });
       await onSaved();
     } catch (err) {
       toast({
@@ -100,34 +92,32 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
   };
 
   return (
-    <Sheet open={open} onOpenChange={(v) => !v && !saving && onClose()}>
-      <SheetContent side="right" className="w-[600px] sm:max-w-[600px] p-0 gap-0 flex flex-col">
-        <SheetHeader className="px-5 py-3.5 border-b border-border flex flex-row items-center gap-3 space-y-0 pr-12">
-          <div className="w-8 h-8 rounded-md bg-primary/12 text-primary flex items-center justify-center shrink-0">
-            <KeyRound className="w-[14px] h-[14px]" />
-          </div>
-          <div className="flex-1 min-w-0">
-            <SheetTitle className="text-[14px] font-semibold leading-none">Edit API key</SheetTitle>
-            <SheetDescription className="text-[11px] text-muted-foreground mt-1 font-mono truncate">
-              {apiKey.key_prefix}…
-            </SheetDescription>
-          </div>
-        </SheetHeader>
-
-        <div className="overflow-y-auto scrollbar-thin px-5 py-4 flex flex-col gap-4 flex-1 min-h-0">
+    <FormSheet
+      open={open}
+      onOpenChange={(v) => { if (!v && !saving) onClose(); }}
+      size="md"
+      title="Edit API key"
+      description={<span className="font-mono">{apiKey.key_prefix}…</span>}
+      onSubmit={() => void handleSubmit()}
+      submitOnEnter={false}
+      submitLabel="Save changes"
+      submitDisabled={!canSubmit}
+      pending={saving}
+    >
+        <div className="flex flex-col gap-4">
           {isAgentLane && (
-            <div className="rounded-md border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-[11px] text-foreground/85 flex items-start gap-2" data-testid="edit-agent-lane-notice">
-              <Route className="w-[13px] h-[13px] text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" strokeWidth={1.5} />
-              <div>
-                <span className="font-medium text-emerald-600 dark:text-emerald-400">Agent Lane key</span>
-                {' — '}queries automatically route through the isolated Agent Lane pool. This flag is permanent and{' '}
-                <span className="font-mono text-[10.5px]">audit:view</span> cannot be granted.
-              </div>
-            </div>
+            <Notice
+              data-testid="edit-agent-lane-notice"
+              icon={<Route className="h-[13px] w-[13px]" strokeWidth={1.5} />}
+              title="Agent Lane key"
+            >
+              Queries automatically route through the isolated Agent Lane pool. This flag is permanent and{' '}
+              <span className="font-mono text-[11px]">audit:view</span> cannot be granted.
+            </Notice>
           )}
 
           <div>
-            <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Name</label>
+            <label className="block text-[12px] font-medium text-foreground mb-1.5">Name</label>
             <input
               autoFocus
               value={name}
@@ -138,7 +128,7 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
           </div>
 
           <div>
-            <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+            <label className="block text-[12px] font-medium text-foreground mb-1.5">
               Description <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>
             </label>
             <input
@@ -150,7 +140,7 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
           </div>
 
           <div>
-            <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Scopes</label>
+            <label className="block text-[12px] font-medium text-foreground mb-1.5">Scopes</label>
             <ScopeSelector
               key={open ? apiKey.id : 'closed'}
               permissions={permissions}
@@ -159,38 +149,28 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
               onChange={setScopes}
             />
             {auditBlocked && (
-              <div className="text-[10.5px] text-yellow-500 mt-1.5" data-testid="agent-lane-audit-block">
+              <div className="text-[11px] text-warning mt-1.5" data-testid="agent-lane-audit-block">
                 Agent Lane keys cannot hold <span className="font-mono">audit:view</span>. Remove it to save.
               </div>
             )}
             {unknownSelected.length > 0 && (
-              <div className="text-[10.5px] text-yellow-500 mt-1.5" data-testid="unknown-scopes-block">
+              <div className="text-[11px] text-warning mt-1.5" data-testid="unknown-scopes-block">
                 Clear {unknownSelected.length === 1 ? 'the 1 scope' : `the ${unknownSelected.length} scopes`} under
                 "Unknown or retired" to save this key.
               </div>
             )}
             {!scopeValid && (
-              <div className="text-[10.5px] text-yellow-500 mt-1.5">
+              <div className="text-[11px] text-warning mt-1.5">
                 Pick at least one scope. A key with no scopes can't call any API.
               </div>
             )}
           </div>
 
-          <div className="text-[10.5px] text-muted-foreground/70">
+          <div className="text-[11px] text-muted-foreground/70">
             Scope changes apply at once. Rotate or recreate the key to change expiry or rate limit.
           </div>
         </div>
 
-        <SheetFooter className="border-t border-border px-5 py-3 flex flex-row items-center gap-2 sm:justify-end space-x-0">
-          <Button variant="ghost" size="sm" onClick={onClose} className="h-7 text-[11.5px]" disabled={saving}>
-            Cancel
-          </Button>
-          <Button size="sm" onClick={handleSubmit} disabled={!canSubmit} className="h-7 text-[11.5px]">
-            {saving && <LoadingIcon className="w-3 h-3" />}
-            Save changes
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }

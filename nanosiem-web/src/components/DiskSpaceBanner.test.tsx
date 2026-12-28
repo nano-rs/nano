@@ -61,7 +61,7 @@ test('imminent: red, not dismissible, with the forecast, what happens next and t
   const banner = await screen.findByTestId('disk-banner');
   expect(banner.getAttribute('data-level')).toBe('imminent');
   expect(banner.getAttribute('role')).toBe('alert');
-  expect(banner.className).toContain('bg-red-50');
+  expect(banner.className).toContain('bg-destructive/10');
   expect(screen.getByText('Disk almost full')).toBeTruthy();
   expect(screen.getByTestId('disk-banner-usage').textContent).toBe('96.0% used');
   expect(screen.getByTestId('disk-banner-forecast').textContent).toBe('about 2 hours until full');
@@ -92,8 +92,8 @@ test('critical: amber (never red), snoozable for an hour', async () => {
   });
   renderWith(<DiskSpaceBanner />);
   const banner = await screen.findByTestId('disk-banner');
-  expect(banner.className).toContain('bg-amber-50');
-  expect(banner.className).not.toContain('bg-red');
+  expect(banner.className).toContain('bg-warning/10');
+  expect(banner.className).not.toContain('bg-destructive');
   expect(screen.getByText('Disk filling fast')).toBeTruthy();
   expect(screen.getByTestId('disk-banner-forecast').textContent).toBe('about 20 hours until full');
   fireEvent.click(screen.getByLabelText('Snooze disk warning for an hour'));

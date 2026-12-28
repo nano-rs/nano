@@ -56,8 +56,8 @@ function hasClosingRegexSlash(q: string, startIndex: number): boolean {
 /**
  * Index of the first `|` that is a genuine command separator — i.e. not inside
  * a double- or single-quoted string, not inside a comment, not inside a
- * `field=/regex/` literal, and not part of a `||` logical OR operator. `-1`
- * when the query has no pipeline.
+ * `field=/regex/` literal, not inside a `[...]` subsearch, and not part of a
+ * `||` logical OR operator. `-1` when the query has no pipeline.
  *
  * Mirrors `stripComments` (`utils.ts`) and NAN-1157 (`values.rs`): inside
  * ordinary `"..."` and `'...'` literals a backslash is literal and does NOT
@@ -69,6 +69,7 @@ export function findFirstPipePosition(q: string): number {
   let quote: '"' | "'" | null = null;
   let inGluedUnmappedQuote = false;
   let inRegex = false;
+  let bracketDepth = 0;
 
   for (let i = 0; i < q.length; i++) {
     const c = q[i];
@@ -123,7 +124,16 @@ export function findFirstPipePosition(q: string): number {
       continue;
     }
 
-    if (c === '|') {
+    if (c === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (c === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+
+    if (c === '|' && bracketDepth === 0) {
       // `||` is a logical OR operator inside the search expression, not a pipe.
       if (next === '|') {
         i++;

@@ -429,7 +429,7 @@ def test_onboarding_wizard_native_transports_ui(
 
         page.wait_for({"testid": "syslog-security-warning"}, timeout_ms=30_000)
         warn_text = " ".join(page.texts({"testid": "syslog-security-warning"}))
-        assert "Private networks only — do not expose Syslog to the internet" in warn_text, warn_text
+        assert "Private networks only: do not expose Syslog to the internet" in warn_text, warn_text
         assert "NANO_OCSF_SYSLOG_ALLOW_CIDRS" in warn_text, warn_text
 
         # Toggle rsyslog <-> syslog-ng tabs and verify snippets update.

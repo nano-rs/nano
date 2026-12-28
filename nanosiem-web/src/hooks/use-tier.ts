@@ -5,7 +5,8 @@
  * Fetches tier limits, usage, and proactive warnings
  */
 
-import { useState, useEffect, useCallback, createContext, useContext } from 'react';
+import { useCallback, createContext, useContext } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 import type {
@@ -43,37 +44,27 @@ interface UseTierResult {
 /** `GET /api/settings/tier` is gated on this permission server-side. */
 export const TIER_STATUS_PERMISSION = 'settings:system';
 
+/** One cached answer for the shell, the capacity banner and settings pages. */
+export const TIER_STATUS_KEY = ['tier', 'status'] as const;
+
 export function useTier(): UseTierResult {
   // NAN-5325: the shell mounts this for every role. Without settings:system
   // the request is refused (and audited as a denial) on every page load, so
   // don't send it; consumers get the defaults (all of them admin surfaces).
   const { hasPermission } = useAuth();
   const canRead = hasPermission(TIER_STATUS_PERMISSION);
-  const [status, setStatus] = useState<TierStatus | null>(null);
-  const [loading, setLoading] = useState(canRead);
-  const [error, setError] = useState<Error | null>(null);
-
-  const fetchStatus = useCallback(async () => {
-    if (!canRead) {
-      setStatus(null);
-      setLoading(false);
-      return;
-    }
-    try {
-      setLoading(true);
-      const result = await api.tier.getStatus();
-      setStatus(result);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
-    } finally {
-      setLoading(false);
-    }
-  }, [canRead]);
-
-  useEffect(() => {
-    fetchStatus();
-  }, [fetchStatus]);
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: TIER_STATUS_KEY,
+    queryFn: () => api.tier.getStatus(),
+    enabled: canRead,
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const status = (canRead ? data : null) ?? null;
+  const refetchStatus = useCallback(async () => {
+    if (canRead) await refetch();
+  }, [canRead, refetch]);
 
   const limits = status?.limits;
   const tier = limits?.tier ?? 'open';
@@ -91,9 +82,9 @@ export function useTier(): UseTierResult {
 
   return {
     status,
-    loading,
+    loading: isLoading,
     error,
-    refetch: fetchStatus,
+    refetch: refetchStatus,
     isEnforced: Boolean(
       limits && (
         limits.max_data_sources !== null ||

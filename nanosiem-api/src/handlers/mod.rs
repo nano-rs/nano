@@ -33,6 +33,7 @@ pub mod auth;
 pub mod backparse_jobs;
 pub mod baseline_definitions;
 pub mod baselines;
+pub mod calibration;
 pub mod capabilities;
 pub mod cloud_pull_leases;
 // Cases + queues + queue-routing-rules + case-grouping settings handlers —
@@ -43,6 +44,7 @@ pub mod cloud_pull_leases;
 pub use nanosiem_enterprise::handlers::cases;
 pub mod connector_feed_setup;
 pub mod connector_feeds;
+pub mod connector_feeds_test_pull;
 pub mod content_channels;
 pub mod credentials;
 // Custom enrichment handlers — lifted to nanosiem-enterprise in NAN-752 (Phase
@@ -103,7 +105,9 @@ pub mod license;
 // stripped from the open-core mirror).
 #[cfg(feature = "enterprise")]
 pub mod license_usage;
+pub mod log_source_alerts;
 pub mod log_source_connect;
+pub mod log_source_dependents;
 pub mod log_source_deploy_jobs;
 pub mod log_source_health_series;
 pub mod log_sources;

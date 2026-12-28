@@ -183,7 +183,7 @@ export function AlertTriageBar({
             className="h-7 px-2.5 rounded-md border border-border bg-card text-[11.5px] text-foreground hover:bg-foreground/5 inline-flex items-center gap-1.5 disabled:opacity-50"
             title="Acknowledge alert"
           >
-            {busy ? <LoadingIcon className="h-3 w-3" /> : <Check className="h-3 w-3" />}
+            {busy ? <LoadingIcon variant="join" className="h-3 w-3" /> : <Check className="h-3 w-3" />}
             Acknowledge
           </button>
         )}
@@ -241,9 +241,9 @@ export function AlertTriageBar({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="true_positive" className="text-[11.5px]">True positive</SelectItem>
-                <SelectItem value="false_positive" className="text-[11.5px]">False positive</SelectItem>
-                <SelectItem value="benign" className="text-[11.5px]">Benign</SelectItem>
+                <SelectItem value="true_positive">True positive</SelectItem>
+                <SelectItem value="false_positive">False positive</SelectItem>
+                <SelectItem value="benign">Benign</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -301,7 +301,7 @@ export function AlertTriageBar({
               </SelectTrigger>
               <SelectContent>
                 {users.map((u) => (
-                  <SelectItem key={u.id} value={u.id} className="text-[11.5px]">
+                  <SelectItem key={u.id} value={u.id}>
                     {u.display_name}
                     <span className="ml-2 text-muted-foreground font-mono text-[10.5px]">
                       {u.username}

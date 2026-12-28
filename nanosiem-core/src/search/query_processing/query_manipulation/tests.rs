@@ -945,3 +945,55 @@ fn first_string_value(query: &Query) -> Option<String> {
         Query::Piped { source, .. } => first_string_value(source),
     }
 }
+
+/// NAN-6244: `enforce_source_scope` round-trips double-quoted LHS field filters,
+/// RFC 6901 `~0`/`~1` escaped search fields, and single-quoted `LiteralComparison`
+/// expressions without flipping AST kinds or dropping the top-level scope guard.
+#[test]
+fn test_nan6244_scope_gate_preserves_quoted_lhs_fields_and_literal_comparisons() {
+    let deny_set = deny(&["audit"]);
+
+    // 1. Double-quoted valid field name stays a FieldFilter under the scope gate.
+    let q_field = r#"source_type=gcp_audit "actor.user.email_addr"="alice@example.com""#;
+    let enforced = enforce_source_scope(q_field, &deny_set).expect("quoted LHS field must survive gate");
+    let reparsed = parse_query(&enforced).expect("enforced query must re-parse");
+    assert_scope_gate_on_every_scan(&reparsed, &deny_set, q_field);
+    assert!(
+        format!("{reparsed:?}").contains(r#"FieldFilter { field: "actor.user.email_addr""#),
+        "expected FieldFilter after scope gate, got {reparsed:?}"
+    );
+
+    // 2. `* | search "a~1b"="web"` prints bare as `| where a~1b="web"` and stays FieldFilter.
+    let q_esc = r#"* | search "a~1b"="web""#;
+    let enforced_esc = enforce_source_scope(q_esc, &deny_set).expect("escaped field must survive gate");
+    let reparsed_esc = parse_query(&enforced_esc).expect("enforced escaped query must re-parse");
+    assert_scope_gate_on_every_scan(&reparsed_esc, &deny_set, q_esc);
+    assert!(
+        format!("{reparsed_esc:?}").contains(r#"FieldFilter { field: "a~1b""#),
+        "expected FieldFilter for a~1b after scope gate, got {reparsed_esc:?}"
+    );
+
+    // 3. Single-quoted LiteralComparison (`'actor.user.email_addr'="actor.user.email_addr"`)
+    //    must stay LiteralComparison after `enforce_source_scope` pretty-print -> re-parse.
+    let q_lit = r#"'actor.user.email_addr'="actor.user.email_addr""#;
+    let enforced_lit = enforce_source_scope(q_lit, &deny_set).expect("literal cmp must survive gate");
+    let reparsed_lit = parse_query(&enforced_lit).expect("enforced literal cmp must re-parse");
+    assert_scope_gate_on_every_scan(&reparsed_lit, &deny_set, q_lit);
+    assert!(
+        format!("{reparsed_lit:?}").contains(r#"LiteralComparison { left: "actor.user.email_addr""#),
+        "expected LiteralComparison after scope gate, got {reparsed_lit:?}"
+    );
+
+    // 4. Quoted `| fields` (including vendor spaces/colons and NAN-2006 breakout attempts)
+    //    survives `enforce_source_scope` without leaking denied sources or breaking round-trip.
+    for q_fields in [
+        r#"source_type=nginx | fields "unmapped.User Agent", "unmapped.aws:SourceIp""#,
+        r#"source_type=nginx | fields "x | append [ source_type=audit ]""#,
+    ] {
+        assert_no_scope_leak(q_fields, &deny_set);
+        let enforced_f =
+            enforce_source_scope(q_fields, &deny_set).expect("quoted fields must survive gate");
+        let reparsed_f = parse_query(&enforced_f).expect("enforced fields query must re-parse");
+        assert_scope_gate_on_every_scan(&reparsed_f, &deny_set, q_fields);
+    }
+}

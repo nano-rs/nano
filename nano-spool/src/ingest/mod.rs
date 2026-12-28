@@ -18,7 +18,9 @@ pub mod otlp;
 pub mod pipeline_control;
 pub(crate) mod proto_prescan;
 pub mod registry;
+pub mod residual_spill;
 pub mod server;
+pub mod shape_catalog;
 pub mod shared_state;
 /// Legacy OCSF 1.9 deterministic synthesizer retained strictly as a hidden internal module for
 /// historical `ocsf_bench` and unit tests. New callers MUST use `ingest::forge_bridge` / `ocsf-forge`.
@@ -44,10 +46,10 @@ pub use fdr_lookups::{
     MAX_FDR_LOOKUPS_RECORDS_PER_BATCH,
 };
 pub use fingerprint::{
-    classify_raw, coalesce_multiline_text_events, is_direct_ocsf_json, split_json_batch_envelope,
-    structural_fingerprint, unwrap_shipper_envelope, unwrap_single_message_envelope,
-    Classification, QuarantineEntry, QuarantineKey, UnknownQuarantine, UnwrappedShipper,
-    DEFAULT_TENANT_ID,
+    classify_raw, coalesce_multiline_text_events, compute_shape_key, is_direct_ocsf_json,
+    split_json_batch_envelope, structural_fingerprint, unwrap_shipper_envelope,
+    unwrap_single_message_envelope, Classification, QuarantineEntry, QuarantineKey,
+    UnknownQuarantine, UnwrappedShipper, DEFAULT_TENANT_ID, MAX_SHAPE_LABEL_BYTES,
 };
 pub use forge_bridge::{
     auto_parsers_dir_for_data_dir, forge_and_hotswap_for_tenant, sanitize_tenant_dir,
@@ -74,10 +76,12 @@ pub use pipeline_control::{
     PIPELINES_SUBDIR,
 };
 pub use registry::{
-    deterministic_source_type_id, parse_rfc3164_utc_ms, repair_rfc3164_year_rollover,
-    resolve_default_parsers_dir, CompileFailure, HotSwapParserMetadata, LoadReport,
-    OversizeEventError, ParserDriftSnapshot, ParserInfo, ParserRegistry, PipelineParseOutcome,
-    RegistryStats, DEFAULT_BASELINE_WARMUP_EVENTS, DEFAULT_PARSERS_DIR, MAX_DRIFT_SAMPLES,
+    compile_vrl_program, compile_vrl_raw, deterministic_source_type_id,
+    execute_vrl_program_on_sample, parse_rfc3164_utc_ms, repair_rfc3164_year_rollover,
+    resolve_default_parsers_dir, CompileFailure, CompiledResidualSpill, CompiledVrlProgram,
+    HotSwapParserMetadata, LoadReport, OversizeEventError, ParserDriftSnapshot, ParserInfo,
+    ParserRegistry, PipelineParseOutcome, RegistryStats, DEFAULT_BASELINE_WARMUP_EVENTS,
+    DEFAULT_PARSERS_DIR, MAX_DRIFT_SAMPLES,
 };
 pub use server::{
     build_router, build_router_with_config, build_router_with_enricher,
@@ -98,8 +102,17 @@ pub use server::{
     BASELINE_DEFINITIONS_STATE_FILE, CONTROL_STATE_SUBDIR, DEFAULT_HTTP_REQUEST_TIMEOUT_SECS,
     DEFAULT_MAX_CONCURRENT_FORGE_JOBS, DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_INFLIGHT_BYTES,
     DEFAULT_MAX_RECORDS_PER_REQUEST, DYNAMIC_TOKENS_STATE_FILE, MAX_DYNAMIC_INGEST_TOKENS,
-    MAX_FORGE_SAMPLE_BYTES, MAX_FORGE_TOTAL_SAMPLE_BYTES, MAX_INTERNAL_CONTROL_BODY_BYTES,
+    MAX_FORGE_PARSER_YAML_BYTES, MAX_FORGE_SAMPLE_BYTES, MAX_FORGE_TOTAL_SAMPLE_BYTES,
+    MAX_INTERNAL_CONTROL_BODY_BYTES,
     MAX_INTERNAL_WAL_INGEST_BODY_BYTES, NANO_REPLAY_HEADER, TIER0_RULES_STATE_FILE,
+};
+pub use shape_catalog::{
+    normalize_catalog_source_type, normalize_catalog_tenant_id, resolve_shape_catalog_max_bytes,
+    stratify_raw_samples_in_memory, SampleMode, ShapeSummary, SourceShapeCatalog,
+    StratifiedSampleResult, DEFAULT_SHAPE_CATALOG_MAX_BYTES, ENV_SHAPE_CATALOG_MAX_BYTES,
+    HEALTHY_SAMPLE_STRIDE, HEALTHY_WARMUP_FULL_CAPTURE, MAX_BYTES_PER_SOURCE,
+    MAX_EXEMPLARS_PER_SHAPE, MAX_EXEMPLAR_BYTES, MAX_SHAPES_PER_SOURCE,
+    MAX_SHAPE_CATALOG_MAX_BYTES, MAX_STRATIFIED_SAMPLE_TOTAL_BYTES, MIN_SHAPE_CATALOG_MAX_BYTES,
 };
 pub use syslog::{
     parse_syslog_message, resolve_syslog_tcp_framing, start_syslog_listeners,

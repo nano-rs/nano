@@ -373,6 +373,28 @@ impl SourceScopeResolver {
         }
     }
 
+    /// Fresh-only snapshot of the global restricted-`source_type` set
+    /// (NAN-6145).
+    ///
+    /// Unlike [`Self::restricted_snapshot`], a failed PostgreSQL refresh does
+    /// NOT silently succeed with the stale cached snapshot: it returns
+    /// [`SourceScopeError::Unavailable`]. Callers that decide whether to keep
+    /// or widen visibility (such as storm roll-up classification) use this so a
+    /// newly restricted source absent from a stale cache cannot escape a
+    /// fail-closed clamp to `"private"`.
+    pub async fn restricted_snapshot_fresh(&self) -> Result<BTreeSet<String>, SourceScopeError> {
+        self.sync_version().await;
+        match self.restricted_set().await? {
+            RestrictedLookup::Fresh(set) => Ok(set),
+            RestrictedLookup::FallbackAfterError(_) => {
+                tracing::warn!(
+                    "source-scope registry refresh failed — refusing stale snapshot (fail closed)"
+                );
+                Err(SourceScopeError::Unavailable)
+            }
+        }
+    }
+
     /// True if ANY of `source_types` is currently restricted — THE place the
     /// write-side redaction fail-closed policy lives (NAN-1800).
     ///
@@ -394,7 +416,7 @@ impl SourceScopeResolver {
     /// no longer agree about audit:
     ///
     /// * Finding storage keeps the hard-wire, applied by its OWN short-circuit
-    ///   in [`FindingLogger::origin_restricted`](crate::detection::FindingLogger)
+    ///   in `nanosiem_rules::detection::FindingLogger::origin_restricted`
     ///   before it ever calls this method — so moving the check out of here
     ///   leaves finding redaction byte-identical.
     /// * Webhook egress deliberately dropped it (see
@@ -876,5 +898,48 @@ mod tests {
         }
         assert!(resolver.user_cache.contains_key(&latest));
         assert_eq!(MAX_USER_CACHE_ENTRIES, 10_000);
+    }
+
+    #[tokio::test]
+    async fn restricted_snapshot_fresh_rejects_stale_fallback_after_refresh_error() {
+        let resolver = SourceScopeResolver::new(unreachable_pool());
+
+        // Prime a fresh in-TTL snapshot and version check.
+        {
+            let mut v = resolver.version.write().unwrap();
+            v.last = Some(1);
+            v.checked_at = Some(Instant::now());
+        }
+        {
+            let mut r = resolver.restricted.write().unwrap();
+            r.set = Some(set(&["hr_feed"]));
+            r.fetched_at = Some(Instant::now());
+        }
+
+        // Within TTL: both `restricted_snapshot` and `restricted_snapshot_fresh` succeed.
+        assert_eq!(
+            resolver.restricted_snapshot_fresh().await.expect("fresh snapshot"),
+            set(&["hr_feed"])
+        );
+
+        // Invalidate (or expire TTL) so the next read must refresh from PG — which fails.
+        resolver.invalidate();
+
+        // Read-side `restricted_snapshot` still degrades to the last-known set.
+        assert_eq!(
+            resolver
+                .restricted_snapshot()
+                .await
+                .expect("stale fallback for read-side callers"),
+            set(&["hr_feed"])
+        );
+
+        // Strict write-side `restricted_snapshot_fresh` refuses the stale snapshot
+        // so storm roll-up classification fails closed to `private`.
+        let err = resolver
+            .restricted_snapshot_fresh()
+            .await
+            .expect_err("stale fallback must fail closed for fresh-only callers");
+        assert!(matches!(err, SourceScopeError::Unavailable), "{err:?}");
     }
 }

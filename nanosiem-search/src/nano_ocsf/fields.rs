@@ -5,16 +5,16 @@
 //!
 //! Per `CLAUDE.md` backward-compatibility guarantees:
 //! - [`map_udm_to_ocsf_field`] transparently maps canonical engine/system aliases (`timestamp`/
-//!   `_time`/`time` → `event_time_ms`, `id`/`_id` → `metadata.uid`, `_raw` → `raw_data`,
+//!   `_time`/`time` → `event_time_ms`, `id`/`_id` → `_id`, `_raw` → `raw_data`,
 //!   `sourcetype` → `source_type`) AND legacy user-typed UDM field aliases (`src_ip` →
 //!   `src_endpoint.ip`, `dest_ip` → `dst_endpoint.ip`, `user` → `actor.user.name` / `user.name`,
 //!   `host` → `device.hostname`, `process_name` → `process.name`, `command_line` →
-//!   `process.cmd_line`, `action` → `activity_name`, `url` → `http_request.url.url_string`,
+//!   `process.cmd_line`, `url` → `http_request.url.url_string`,
 //!   `domain` → `query.hostname`, `ext.*` → `unmapped.*`, etc.) while passing every native OCSF
 //!   1.9/2.0+ dotted path straight through untouched.
-//! - [`udm_filter_candidate_fields`] expands class-split legacy aliases (`user`, `domain`) across
-//!   relevant OCSF paths on cross-class searches while preserving single-path lookup for native
-//!   OCSF paths.
+//! - [`udm_filter_candidate_fields`] expands class-split legacy aliases (`user`, `domain`,
+//!   `action`) and dual-field ID lookups (`id`/`_id` → `_id` + `metadata.uid`) across relevant
+//!   OCSF paths on cross-class searches while preserving single-path lookup for native OCSF paths.
 //! - [`format_ocsf_row_for_ui`] and [`format_ocsf_row_for_ui_owned`] emit clean pure OCSF 1.9+
 //!   rows without injecting UDM alias keys, fabricated `message` strings, or internal storage
 //!   columns.
@@ -24,129 +24,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-fn map_udm_alias_lowercase(lower: &str) -> Option<&'static str> {
-    Some(match lower {
-        // Engine/system timestamp & identifier aliases
-        "timestamp" | "_time" | "time" => "event_time_ms",
-        "id" | "_id" => "metadata.uid",
-        "sourcetype" => "source_type",
-        "_raw" => "raw_data",
-
-        // Network endpoints & device
-        "src_ip" => "src_endpoint.ip",
-        "dest_ip" | "dst_ip" => "dst_endpoint.ip",
-        "src_port" => "src_endpoint.port",
-        "dest_port" | "dst_port" => "dst_endpoint.port",
-        "src_host" | "dvc" | "host" | "hostname" => "device.hostname",
-        "dest_host" | "dst_host" => "dst_endpoint.hostname",
-
-        // Identity (class-dependent `user.name` on 3002/3003 auth is handled by
-        // `map_udm_to_ocsf_field_for_class` and `udm_filter_candidate_fields`).
-        "user" | "src_user" | "username" => "actor.user.name",
-        "dest_user" | "target_user" => "user.name",
-
-        // Process
-        "command_line" | "cmd_line" | "cmdline" => "process.cmd_line",
-        "process_name" => "process.name",
-        "process_id" | "pid" => "process.pid",
-        "process_path" => "process.file.path",
-        "process_guid" => "process.uid",
-        "process_hash" => "process.file.hashes.value",
-        "parent_process_name" => "process.parent_process.name",
-        "parent_process_id" | "ppid" => "process.parent_process.pid",
-        "parent_command_line" => "process.parent_process.cmd_line",
-
-        // File
-        "file_path" => "file.path",
-        "file_name" => "file.name",
-        "file_hash" => "file.hashes.value",
-
-        // HTTP / Web
-        "url" => "http_request.url.url_string",
-        "uri_path" | "url_path" => "http_request.url.path",
-        "url_domain" | "http_host" => "http_request.url.hostname",
-        "http_method" => "http_request.http_method",
-        "http_user_agent" | "user_agent" => "http_request.user_agent",
-        "http_referrer" | "referrer" => "http_request.referrer",
-        // R3-a4-7: `status_code` is a native OCSF attribute and stays as written; filters also
-        // match the legacy HTTP meaning (`udm_filter_candidate_fields`).
-        "http_status" => "http_response.code",
-
-        // DNS & Traffic
-        "domain" | "query" | "dns_query" => "query.hostname",
-        "protocol" => "connection_info.protocol_name",
-        "bytes_in" => "traffic.bytes_in",
-        "bytes_out" => "traffic.bytes_out",
-
-        // GeoIP & ASN enrichments
-        "enriched_src_country" => "src_endpoint.location.country",
-        "enriched_dest_country" | "enriched_dst_country" => "dst_endpoint.location.country",
-        "enriched_src_country_name" => "src_endpoint.location.country_name",
-        "enriched_dest_country_name" | "enriched_dst_country_name" => {
-            "dst_endpoint.location.country_name"
-        }
-        "enriched_src_asn" => "src_endpoint.autonomous_system.number",
-        "enriched_dest_asn" | "enriched_dst_asn" => "dst_endpoint.autonomous_system.number",
-        "enriched_src_as_name" => "src_endpoint.autonomous_system.name",
-        "enriched_dest_as_name" | "enriched_dst_as_name" => "dst_endpoint.autonomous_system.name",
-
-        // ClickHouse scalar prevalence column aliases -> nano-spool stamped column names
-        "prevalence_dest_ip" => "prevalence_dst_ip",
-        "prevalence_dest_domain" => "prevalence_domain",
-        "prevalence_process_hash" => "prevalence_file_hash",
-
-        // Taxonomy & Cloud — Empirical RC-4: preserve OCSF's native top-level `action` column
-        // instead of rewriting it strictly to `activity_name` (`udm_filter_candidate_fields`
-        // expands `action` to `["action", "activity_name"]` for filter predicates).
-        "action" => "action",
-        "severity" => "severity",
-        "status" => "status",
-        "cloud_provider" => "cloud.provider",
-        "cloud_region" => "cloud.region",
-        "cloud_account_id" => "cloud.account.uid",
-        "cloud_service" => "api.service.name",
-        "api_operation" => "api.operation",
-        "event_code" | "event_id" => "metadata.event_code",
-        _ => return None,
-    })
-}
-
-/// Map canonical engine/system column aliases and legacy NanoSIEM UDM field aliases onto
-/// canonical `nano-ocsf` OCSF 1.9/2.0+ column paths while passing all native OCSF dotted paths
-/// straight through untouched.
-pub fn map_udm_to_ocsf_field(field: &str) -> Cow<'_, str> {
-    let trimmed = field.trim();
-    if let Some(mapped) = map_udm_alias_lowercase(trimmed) {
-        return Cow::Borrowed(mapped);
-    }
-    if let Some(rest) = trimmed.strip_prefix("ext.") {
-        return Cow::Owned(format!("unmapped.{rest}"));
-    }
-    if trimmed.starts_with("unmapped.") {
-        return Cow::Borrowed(field);
-    }
-    // Case-insensitive fallback for known UDM aliases & OCSF paths (`SRC_IP`, `Process.Name`)
-    // before falling through to `unmapped.*` (which preserves exact vendor key casing).
-    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(mapped) = map_udm_alias_lowercase(&lower) {
-            return Cow::Borrowed(mapped);
-        }
-        if let Some(canon) = nanosiem_core::schema::OcsfProfile::canonical_known_ocsf_field(trimmed)
-        {
-            return Cow::Owned(canon);
-        }
-    }
-    // Bare non-colliding vendor fields (e.g. `gcp_resource_type`,
-    // `jsonPayload.backendTargetProjectNumber`) resolve to `unmapped.<field>` for full parity
-    // with ClickHouse (`OcsfProfile::resolve`); all native OCSF/operational/colliding paths
-    // pass through untouched.
-    if !trimmed.is_empty() && !nanosiem_core::schema::OcsfProfile::bare_unmapped_collides(trimmed) {
-        Cow::Owned(format!("unmapped.{trimmed}"))
-    } else {
-        Cow::Borrowed(field)
-    }
-}
+pub use nanosiem_rules::detection::nano_signals::finding_2004::map_udm_to_ocsf_field;
 
 /// Class-aware OCSF field resolution for legacy UDM aliases.
 ///
@@ -222,12 +100,17 @@ pub fn format_ocsf_row_for_ui(
     is_raw_events: bool,
 ) -> Value {
     if !is_raw_events {
+        let has_explicit_id = row.contains_key("id");
         let mut obj = Map::with_capacity(row.len() + 2);
         for (k, v) in row {
             if k.starts_with("__nano_pred_") {
                 continue;
             }
-            obj.insert(k.clone(), v.clone());
+            if !has_explicit_id && k == "_id" {
+                obj.insert("id".to_string(), v.clone());
+            } else {
+                obj.insert(k.clone(), v.clone());
+            }
         }
         if let Some(bucket_ms) = extract_i64(row, "_time_bucket_ms") {
             let iso = format_epoch_ms_rfc3339(bucket_ms);
@@ -296,15 +179,38 @@ pub fn format_ocsf_row_for_ui(
 
 /// Translate internal storage column names in a `column_order` list to the UI
 /// field names emitted by [`format_ocsf_row_for_ui_owned`] (preserving exact
-/// user-declared column positions, e.g. `| table timestamp, activity_name`
-/// maps `event_time_ms` back to `timestamp` in slot 0).
+/// user-declared column positions, e.g. `| table timestamp, id, activity_name`
+/// maps `event_time_ms` -> `timestamp` and `_id` -> `id` in their original slots).
 pub fn normalize_ui_column_order(columns: Vec<String>) -> Vec<String> {
+    let has_explicit_ts = columns.iter().any(|c| c == "timestamp");
+    let has_explicit_id = columns.iter().any(|c| c == "id");
     let mut out = Vec::with_capacity(columns.len());
     for col in columns {
         let mapped = match col.as_str() {
-            "event_time_ms" => "timestamp".to_string(),
+            "event_time_ms" if !has_explicit_ts => "timestamp".to_string(),
+            "_id" if !has_explicit_id => "id".to_string(),
             s if s.contains("[]") => s.replace("[].", ".").replace("[]", ""),
             _ => col,
+        };
+        if !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+/// Translate internal `_id` -> `id` in aggregated `column_order` lists (e.g. `stats count by id`,
+/// `top id`) without rewriting `event_time_ms` on non-table aggregations (NAN-6241).
+pub fn normalize_ui_id_column_order(columns: Vec<String>) -> Vec<String> {
+    if columns.iter().any(|c| c == "id") || !columns.iter().any(|c| c == "_id") {
+        return columns;
+    }
+    let mut out = Vec::with_capacity(columns.len());
+    for col in columns {
+        let mapped = if col == "_id" {
+            "id".to_string()
+        } else {
+            col
         };
         if !out.contains(&mapped) {
             out.push(mapped);
@@ -322,12 +228,17 @@ pub fn format_ocsf_row_for_ui_owned(
 ) -> Value {
     if !is_raw_events {
         let bucket_ms = extract_i64(&row, "_time_bucket_ms");
+        let has_explicit_id = row.contains_key("id");
         let mut obj = Map::with_capacity(row.len() + 2);
         for (k, v) in row {
             if k.starts_with("__nano_pred_") {
                 continue;
             }
-            obj.insert(k, v);
+            if !has_explicit_id && k == "_id" {
+                obj.insert("id".to_string(), v);
+            } else {
+                obj.insert(k, v);
+            }
         }
         if let Some(ms) = bucket_ms {
             let iso = format_epoch_ms_rfc3339(ms);
@@ -429,8 +340,8 @@ mod tests {
             ("timestamp", "event_time_ms"),
             ("_time", "event_time_ms"),
             ("time", "event_time_ms"),
-            ("id", "metadata.uid"),
-            ("_id", "metadata.uid"),
+            ("id", "_id"),
+            ("_id", "_id"),
             ("sourcetype", "source_type"),
             ("_raw", "raw_data"),
             ("src_ip", "src_endpoint.ip"),
@@ -1162,6 +1073,7 @@ mod tests {
                 custom_privileged: None,
                 definition_id: Some("def-cloud-priv".to_string()),
                 definition_version: Some(2),
+                subject_display: None,
             }
             .to_ocsf_record(1, seq)
         };
@@ -1401,6 +1313,883 @@ mod tests {
             .results
             .iter()
             .all(|r| r["deviation.origin_source_type"] == json!("public_src")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nan_6241_id_alias_normalization_and_filter_candidates() {
+        // Projection / aggregation resolution maps `id` / `_id` -> canonical `_id` (UUIDv8),
+        // while keeping explicit `metadata.uid` untouched.
+        assert_eq!(map_udm_to_ocsf_field("id"), "_id");
+        assert_eq!(map_udm_to_ocsf_field("_id"), "_id");
+        assert_eq!(map_udm_to_ocsf_field("ID"), "_id");
+        assert_eq!(map_udm_to_ocsf_field("metadata.uid"), "metadata.uid");
+
+        // Filter predicates still match BOTH canonical `_id` AND vendor `metadata.uid`.
+        let id_cands: Vec<String> = udm_filter_candidate_fields("id", None)
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect();
+        assert_eq!(id_cands, vec!["_id", "metadata.uid"]);
+        let uscore_cands: Vec<String> = udm_filter_candidate_fields("_id", None)
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect();
+        assert_eq!(uscore_cands, vec!["_id", "metadata.uid"]);
+
+        // UI column order & non-raw tabular formatting rewrite `_id` -> `id` when no explicit `id` exists.
+        assert_eq!(
+            normalize_ui_column_order(vec![
+                "_id".to_string(),
+                "event_time_ms".to_string(),
+                "src_endpoint.ip".to_string(),
+            ]),
+            vec!["id", "timestamp", "src_endpoint.ip"]
+        );
+        assert_eq!(
+            normalize_ui_id_column_order(vec!["_id".to_string(), "count".to_string()]),
+            vec!["id", "count"]
+        );
+        // Preserves explicit `id` without clobbering if both exist.
+        assert_eq!(
+            normalize_ui_id_column_order(vec!["id".to_string(), "_id".to_string()]),
+            vec!["id", "_id"]
+        );
+
+        let mut tab_row = BTreeMap::new();
+        tab_row.insert(
+            "_id".to_string(),
+            json!("0192a3b4-c5d6-8000-8000-000000000001"),
+        );
+        tab_row.insert("src_endpoint.ip".to_string(), json!("10.1.2.3"));
+        let ui_ref = format_ocsf_row_for_ui(&tab_row, false);
+        assert_eq!(ui_ref["id"], json!("0192a3b4-c5d6-8000-8000-000000000001"));
+        assert!(ui_ref.get("_id").is_none());
+        let ui_owned = format_ocsf_row_for_ui_owned(tab_row, false);
+        assert_eq!(ui_owned, ui_ref);
+    }
+
+    #[tokio::test]
+    async fn nan_6241_stats_dedup_table_and_evidence_resolve_canonical_uuidv8_across_gears() {
+        use crate::nano_ocsf::backend::NanoOcsfBackend;
+        use chrono::{TimeZone, Utc};
+        use nano_spool::storage::{
+            ManifestCoordinator, ManifestSegmentEntry, SegmentWriter, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::{SearchRequest, TimeRangeInput};
+        use std::collections::{BTreeMap, HashSet};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nan_6241_canonical_uuidv8_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let now_ms: i64 = 1_767_560_000_000;
+
+        // 4 events across 2 source IPs, EACH having BOTH a canonical RFC 9562 UUIDv8 `_id`
+        // AND a distinct UUIDv4 `metadata.uid` (matching Etch / `nano-platform-api` / `aws_waf`).
+        let fixtures: Vec<(&str, i64, u64)> = vec![
+            ("10.10.0.1", now_ms - 4_000, 1),
+            ("10.10.0.1", now_ms - 3_000, 2),
+            ("10.10.0.2", now_ms - 2_000, 3),
+            ("10.10.0.2", now_ms - 1_000, 4),
+        ];
+
+        let mut recs = Vec::with_capacity(fixtures.len());
+        let mut expected_v8_by_ip: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+        let mut expected_v4_by_ip: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+        let mut all_v8: Vec<String> = Vec::new();
+        let mut all_v4: Vec<String> = Vec::new();
+
+        for (ip, ts, seq) in fixtures {
+            let v8_bytes = mint_uuidv8(ts, 6003, 1, seq);
+            let v8_uuid = uuid::Uuid::from_bytes(v8_bytes);
+            assert_eq!(v8_uuid.get_version_num(), 8, "canonical _id must be UUIDv8");
+            let v8_str = v8_uuid.to_string();
+
+            let v4_uuid = uuid::Uuid::new_v4();
+            assert_eq!(v4_uuid.get_version_num(), 4, "metadata.uid must be UUIDv4");
+            let v4_str = v4_uuid.to_string();
+            assert_ne!(v8_str, v4_str);
+
+            expected_v8_by_ip.entry(ip).or_default().insert(v8_str.clone());
+            expected_v4_by_ip.entry(ip).or_default().insert(v4_str.clone());
+            all_v8.push(v8_str);
+            all_v4.push(v4_str.clone());
+
+            recs.push(OcsfRecord {
+                id: v8_bytes,
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "nano-platform-api".to_string(),
+                wire_bytes: 256,
+                payload: json!({
+                    "class_uid": 6003,
+                    "metadata": {
+                        "uid": v4_str,
+                        "log_source": "nano-platform-api"
+                    },
+                    "src_endpoint": { "ip": ip },
+                    "api": { "operation": format!("op_{seq}") },
+                    "status": "Success"
+                }),
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let seg_path = dir.join("seg_nan_6241.seg");
+        let meta = SegmentWriter::write_to_file(
+            &seg_path,
+            recs,
+            WriterConfig {
+                segment_id: "seg_nan_6241".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_nan_6241.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = std::sync::Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            Utc.timestamp_millis_opt(now_ms - 60_000).unwrap(),
+            Utc.timestamp_millis_opt(now_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        let run = |q: &str| {
+            let backend = std::sync::Arc::clone(&backend);
+            let tr = tr.clone();
+            let scope = scope.clone();
+            let q = q.to_string();
+            async move {
+                let req = SearchRequest {
+                    query: q,
+                    time_range: tr,
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_sql: Some(true),
+                    skip_histogram: true,
+                    skip_field_stats: true,
+                    use_cache: false,
+                    table_view: false,
+                    request_id: None,
+                    async_mode: false,
+                    priority: None,
+                    dataset: None,
+                };
+                backend.execute_search(&req, &scope).await.unwrap()
+            }
+        };
+
+        let assert_gear = |label: &str, sql_str: &str, expected_substr: &str| {
+            assert!(
+                sql_str.contains(expected_substr),
+                "{label}: expected executed_gear `{expected_substr}` in generated_sql, got: {sql_str}"
+            );
+        };
+
+        let all_v8_set: HashSet<String> = all_v8.iter().cloned().collect();
+        let all_v4_set: HashSet<String> = all_v4.iter().cloned().collect();
+
+        // 1. Direct `stats` aggregations (`first`, `last`, `values`, `list`, `earliest`, `latest`, `dc`)
+        //    in BOTH Gear-1 and Gear-2 DuckDB return canonical UUIDv8 `_id` (NEVER UUIDv4 `metadata.uid`).
+        for (label, prefix, expected_gear) in [
+            ("gear1", "*", "executed_gear=gear1-rust"),
+            (
+                "gear2",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR""#,
+                "executed_gear=gear2-duckdb",
+            ),
+        ] {
+            let q = format!(
+                "{prefix} | stats first(id) as eid, last(id) as lid, values(id) as eids, \
+                 list(id) as lid_list, earliest(id) as early_id, latest(id) as late_id, \
+                 dc(id) as distinct_ids by src_endpoint.ip | sort src_endpoint.ip"
+            );
+            let resp = run(&q).await;
+            assert_gear(
+                &format!("stats({label})"),
+                resp.generated_sql.as_ref().map(|s| s.as_str()).unwrap_or(""),
+                expected_gear,
+            );
+            assert_eq!(resp.results.len(), 2, "stats({label}) rows: {:?}", resp.results);
+            for row in &resp.results {
+                let ip = row["src_endpoint.ip"].as_str().unwrap();
+                let exp_v8 = &expected_v8_by_ip[ip];
+                let exp_v4 = &expected_v4_by_ip[ip];
+                for col in ["eid", "lid", "early_id", "late_id"] {
+                    let val = row[col].as_str().unwrap_or_else(|| {
+                        panic!("stats({label}) ip={ip} missing string col `{col}`: {row:?}")
+                    });
+                    assert!(
+                        exp_v8.contains(val),
+                        "stats({label}) ip={ip} `{col}`={val} must be canonical UUIDv8 in {exp_v8:?} (not UUIDv4 {exp_v4:?})"
+                    );
+                    assert!(!exp_v4.contains(val));
+                }
+                for arr_col in ["eids", "lid_list"] {
+                    let arr = row[arr_col].as_array().unwrap_or_else(|| {
+                        panic!("stats({label}) ip={ip} expected array for `{arr_col}`: {row:?}")
+                    });
+                    assert_eq!(arr.len(), 2, "stats({label}) ip={ip} `{arr_col}`: {arr:?}");
+                    for item in arr {
+                        let s = item.as_str().unwrap();
+                        assert!(
+                            exp_v8.contains(s),
+                            "stats({label}) ip={ip} `{arr_col}` item {s} must be canonical UUIDv8"
+                        );
+                    }
+                }
+                assert_eq!(row["distinct_ids"].as_u64(), Some(2));
+            }
+        }
+
+        // 2. Exact production hunt shape: `dedup src_endpoint.ip | stats first(id) as eid, first(timestamp) as t by src_endpoint.ip`
+        //    in Gear-1, Gear-2 DuckDB, AND `pipes.rs` post-pipeline!
+        let mut dedup_eids: Vec<String> = Vec::new();
+        for (label, q, expected_gear) in [
+            (
+                "gear1-dedup-stats",
+                "* | dedup src_endpoint.ip | stats first(id) as eid, first(timestamp) as t by src_endpoint.ip | sort src_endpoint.ip",
+                Some("executed_gear=gear1-rust"),
+            ),
+            (
+                "gear2-dedup-stats",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" | dedup src_endpoint.ip | stats first(id) as eid, first(timestamp) as t by src_endpoint.ip | sort src_endpoint.ip"#,
+                Some("executed_gear=gear2-duckdb"),
+            ),
+            (
+                "pipes-dedup-stats",
+                "* | dedup src_endpoint.ip | streamstats count as seq | stats first(id) as eid, first(timestamp) as t by src_endpoint.ip | sort src_endpoint.ip",
+                None,
+            ),
+        ] {
+            let resp = run(q).await;
+            if let Some(gear) = expected_gear {
+                assert_gear(
+                    label,
+                    resp.generated_sql.as_ref().map(|s| s.as_str()).unwrap_or(""),
+                    gear,
+                );
+            }
+            assert_eq!(resp.results.len(), 2, "{label}: {:?}", resp.results);
+            for row in &resp.results {
+                let ip = row["src_endpoint.ip"].as_str().unwrap();
+                let eid = row["eid"].as_str().unwrap();
+                let parsed = uuid::Uuid::parse_str(eid).expect("eid must be valid UUID");
+                assert_eq!(
+                    parsed.get_version_num(),
+                    8,
+                    "{label} ip={ip}: eid `{eid}` must be RFC 9562 UUIDv8, NOT metadata.uid UUIDv4!"
+                );
+                assert!(expected_v8_by_ip[ip].contains(eid));
+                assert!(!all_v4_set.contains(eid));
+                if label == "gear1-dedup-stats" || label == "gear2-dedup-stats" {
+                    dedup_eids.push(eid.to_string());
+                }
+            }
+        }
+
+        // 3. Explicit `metadata.uid` STILL returns the UUIDv4 `metadata.uid` in BOTH Gear-1 & Gear-2!
+        for (label, q, expected_gear) in [
+            (
+                "gear1-meta-uid",
+                "* | stats first(metadata.uid) as muid by src_endpoint.ip | sort src_endpoint.ip",
+                "executed_gear=gear1-rust",
+            ),
+            (
+                "gear2-meta-uid",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" | stats first(metadata.uid) as muid by src_endpoint.ip | sort src_endpoint.ip"#,
+                "executed_gear=gear2-duckdb",
+            ),
+        ] {
+            let resp = run(q).await;
+            assert_gear(
+                label,
+                resp.generated_sql.as_ref().map(|s| s.as_str()).unwrap_or(""),
+                expected_gear,
+            );
+            assert_eq!(resp.results.len(), 2);
+            for row in &resp.results {
+                let ip = row["src_endpoint.ip"].as_str().unwrap();
+                let muid = row["muid"].as_str().unwrap();
+                assert!(
+                    expected_v4_by_ip[ip].contains(muid),
+                    "{label} ip={ip}: metadata.uid must still return UUIDv4, got {muid}"
+                );
+            }
+        }
+
+        // 4. Filter predicates `id = "<uuidv8>"` AND `id = "<metadata_uid>"` BOTH still match!
+        for q in [
+            format!(r#"id="{}""#, all_v8[0]),
+            format!(r#"id="{}""#, all_v4[0]),
+            format!(r#"_id="{}""#, all_v8[2]),
+            format!(r#"_id="{}""#, all_v4[2]),
+            format!(
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" AND id="{}""#,
+                all_v8[1]
+            ),
+            format!(
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" AND id="{}""#,
+                all_v4[1]
+            ),
+        ] {
+            let resp = run(&q).await;
+            assert_eq!(resp.results.len(), 1, "filter predicate `{q}` must match 1 row");
+        }
+
+        // 5. `| table id, src_endpoint.ip` and `| fields id, src_endpoint.ip` emit column `"id"`
+        //    (never `"_id"`) holding the canonical UUIDv8 `_id`, in BOTH Gear-1 and Gear-2 DuckDB!
+        for (label, q, expected_gear) in [
+            (
+                "gear1-table",
+                "* | table id, src_endpoint.ip",
+                "executed_gear=gear1-rust",
+            ),
+            (
+                "gear2-table",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" | table id, src_endpoint.ip"#,
+                "executed_gear=gear2-duckdb",
+            ),
+            (
+                "gear1-fields",
+                "* | fields id, src_endpoint.ip",
+                "executed_gear=gear1-rust",
+            ),
+            (
+                "gear2-fields",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" | fields id, src_endpoint.ip"#,
+                "executed_gear=gear2-duckdb",
+            ),
+        ] {
+            let resp = run(q).await;
+            assert_gear(
+                label,
+                resp.generated_sql.as_ref().map(|s| s.as_str()).unwrap_or(""),
+                expected_gear,
+            );
+            assert_eq!(
+                resp.column_order.as_deref(),
+                Some(&["id".to_string(), "src_endpoint.ip".to_string()][..]),
+                "{label} column_order must emit `id`, not `_id`"
+            );
+            assert_eq!(resp.results.len(), 4);
+            for row in &resp.results {
+                let obj = row.as_object().unwrap();
+                assert!(!obj.contains_key("_id"), "{label} must not leak `_id`: {obj:?}");
+                let id_val = obj["id"].as_str().unwrap();
+                assert!(
+                    all_v8_set.contains(id_val),
+                    "{label} id `{id_val}` must be canonical UUIDv8"
+                );
+            }
+        }
+
+        // 6. `table id, metadata.uid`, `eval x=id`, `rename id as eid`, `stats count by id`
+        let tbl_both = run("* | table id, metadata.uid | head 4").await;
+        assert_eq!(
+            tbl_both.column_order.as_deref(),
+            Some(&["id".to_string(), "metadata.uid".to_string()][..])
+        );
+        for row in &tbl_both.results {
+            assert!(all_v8_set.contains(row["id"].as_str().unwrap()));
+            assert!(all_v4_set.contains(row["metadata.uid"].as_str().unwrap()));
+        }
+
+        for (label, q) in [
+            ("eval-x-id", "* | eval x=id | table x"),
+            ("rename-id", "* | rename id as eid | table eid"),
+        ] {
+            let resp = run(q).await;
+            let key = if label == "eval-x-id" { "x" } else { "eid" };
+            assert_eq!(resp.results.len(), 4, "{label}");
+            for row in &resp.results {
+                let v = row[key].as_str().unwrap();
+                assert!(all_v8_set.contains(v), "{label}: got {v}");
+            }
+        }
+
+        let by_id = run("* | stats count by id").await;
+        assert_eq!(
+            by_id.column_order.as_deref(),
+            Some(&["id".to_string(), "count".to_string()][..])
+        );
+        assert_eq!(by_id.results.len(), 4);
+        for row in &by_id.results {
+            assert!(row.get("_id").is_none());
+            assert!(all_v8_set.contains(row["id"].as_str().unwrap()));
+            assert_eq!(row["count"].as_u64(), Some(1));
+        }
+
+        // 7. `fetch_log_by_id` resolves 100% of `eid`s returned by `dedup | stats first(id) as eid`,
+        //    while UUIDv4 `metadata.uid` fails to resolve on hot segments (confirming the root cause).
+        assert!(!dedup_eids.is_empty());
+        for eid in &dedup_eids {
+            let fetched = backend
+                .fetch_log_by_id(eid, &scope)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("fetch_log_by_id MUST resolve canonical UUIDv8 `{eid}`"));
+            assert_eq!(fetched["id"].as_str(), Some(eid.as_str()));
+        }
+        assert!(
+            backend.fetch_log_by_id(&all_v4[0], &scope).await.unwrap().is_none(),
+            "UUIDv4 metadata.uid is not a canonical NanoStore hot-segment _id"
+        );
+
+        // 8. Enterprise E2E: `NanoOcsfEvidenceResolver::resolve` resolves 100% of `eid`s with 0 unresolved!
+        #[cfg(feature = "enterprise")]
+        {
+            use nanosiem_hunts::evidence::EvidenceResolver;
+            use nanosiem_hunts::nano_evidence::NanoOcsfEvidenceResolver;
+            let dual = nanosiem_core::db::DualPool::new_lazy_standalone("postgres://127.0.0.1:1/test")
+                .unwrap();
+            let exec = std::sync::Arc::new(
+                crate::nano_ocsf::backend::NanoOcsfCoreSearchExecutor::new(std::sync::Arc::clone(
+                    &backend,
+                )),
+            );
+            let search_svc =
+                nanosiem_core::SearchService::with_dual_pool(&dual).with_external_executor(exec);
+            let resolver = NanoOcsfEvidenceResolver::new(search_svc);
+            let resolved = resolver.resolve(&dedup_eids, &scope).await.unwrap();
+            assert!(
+                resolved.unresolved.is_empty(),
+                "NanoOcsfEvidenceResolver::resolve must resolve 100% of dedup|stats first(id) eids, unresolved={:?}",
+                resolved.unresolved
+            );
+            let unique_eids: HashSet<&str> = dedup_eids.iter().map(String::as_str).collect();
+            assert_eq!(resolved.events.len(), unique_eids.len());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nan_6241_fable_r1_join_subsearch_fields_drop_rename_and_prefix_table_parity() {
+        use crate::nano_ocsf::backend::NanoOcsfBackend;
+        use chrono::TimeZone;
+        use nano_spool::storage::{
+            ManifestCoordinator, ManifestSegmentEntry, SegmentWriter, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::{SearchRequest, TimeRangeInput};
+        use serde_json::json;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nanosiem_nan_6241_r1_parity_{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+
+        let base_ms: i64 = 1_763_254_800_000;
+        let auth_v8_id = mint_uuidv8(base_ms + 1_000, 3002, 0, 101);
+        let auth_v8_str = Uuid::from_bytes(auth_v8_id).to_string();
+        let auth_v4_uid = Uuid::new_v4().to_string();
+
+        let net_v8_id = mint_uuidv8(base_ms + 2_000, 4001, 0, 202);
+        let net_v8_str = Uuid::from_bytes(net_v8_id).to_string();
+        let net_v4_uid = Uuid::new_v4().to_string();
+
+        let net_other_v8_id = mint_uuidv8(base_ms + 3_000, 4001, 0, 203);
+        let net_other_v8_str = Uuid::from_bytes(net_other_v8_id).to_string();
+        let net_other_v4_uid = Uuid::new_v4().to_string();
+
+        let all_v8_set: HashSet<String> = [
+            auth_v8_str.clone(),
+            net_v8_str.clone(),
+            net_other_v8_str.clone(),
+        ]
+        .into_iter()
+        .collect();
+        let all_v4_set: HashSet<String> = [
+            auth_v4_uid.clone(),
+            net_v4_uid.clone(),
+            net_other_v4_uid.clone(),
+        ]
+        .into_iter()
+        .collect();
+
+        // Segment 1: OCSF 3002 Authentication event
+        {
+            let recs = vec![OcsfRecord {
+                id: auth_v8_id,
+                event_time_ms: base_ms + 1_000,
+                ingest_time_ms: base_ms + 1_500,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "nano-platform-api".to_string(),
+                wire_bytes: 256,
+                payload: json!({
+                    "class_uid": 3002,
+                    "metadata": {
+                        "uid": auth_v4_uid,
+                        "log_source": "nano-platform-api"
+                    },
+                    "src_endpoint": { "ip": "198.51.100.10" },
+                    "user": { "name": "alice" }
+                }),
+                matched_rule_ids: Vec::new(),
+            }];
+            let path = dir.join("seg_r1_auth_3002.seg");
+            let meta = SegmentWriter::write_to_file(
+                &path,
+                recs,
+                WriterConfig {
+                    segment_id: "seg_r1_auth_3002".into(),
+                    tenant_id: "default".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(
+                    ManifestSegmentEntry::from_meta(&meta, "seg_r1_auth_3002.seg".into(), "l0"),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Segment 2: OCSF 4001 Network events (one correlated to `auth_v8_str`, one unrelated)
+        {
+            let mut recs = Vec::new();
+            for (id_bytes, ts, v4_uid, ip, corr_uid) in [
+                (
+                    net_v8_id,
+                    base_ms + 2_000,
+                    &net_v4_uid,
+                    "198.51.100.10",
+                    auth_v8_str.as_str(),
+                ),
+                (
+                    net_other_v8_id,
+                    base_ms + 3_000,
+                    &net_other_v4_uid,
+                    "198.51.100.99",
+                    "unrelated-corr-id",
+                ),
+            ] {
+                recs.push(OcsfRecord {
+                    id: id_bytes,
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 500,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 2,
+                    source_type: "aws_waf".to_string(),
+                    wire_bytes: 256,
+                    payload: json!({
+                        "class_uid": 4001,
+                        "metadata": {
+                            "uid": v4_uid,
+                            "correlation_uid": corr_uid,
+                            "log_source": "aws_waf"
+                        },
+                        "src_endpoint": { "ip": ip }
+                    }),
+                    matched_rule_ids: Vec::new(),
+                });
+            }
+            let path = dir.join("seg_r1_net_4001.seg");
+            let meta = SegmentWriter::write_to_file(
+                &path,
+                recs,
+                WriterConfig {
+                    segment_id: "seg_r1_net_4001".into(),
+                    tenant_id: "default".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(
+                    ManifestSegmentEntry::from_meta(&meta, "seg_r1_net_4001.seg".into(), "l0"),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let scope = ScopeSet::unrestricted();
+        let tr = TimeRangeInput::new(
+            Utc.timestamp_millis_opt(base_ms - 60_000).unwrap(),
+            Utc.timestamp_millis_opt(base_ms + 60_000).unwrap(),
+        );
+        let run = |q: &str| {
+            let backend = Arc::clone(&backend);
+            let scope = scope.clone();
+            let tr = tr.clone();
+            let q = q.to_string();
+            async move {
+                backend
+                    .execute_search(
+                        &SearchRequest {
+                            query: q,
+                            time_range: tr,
+                            limit: Some(50),
+                            offset: Some(0),
+                            include_sql: Some(true),
+                            skip_histogram: true,
+                            skip_field_stats: true,
+                            use_cache: false,
+                            table_view: false,
+                            request_id: None,
+                            async_mode: false,
+                            priority: None,
+                            dataset: None,
+                        },
+                        &scope,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // P1-1: `join` + `| table id` & `| fields id` — both matching rows and 0-row empty fallback.
+        for (label, q) in [
+            (
+                "join-table-id",
+                "class_uid=4001 | join type=inner src_endpoint.ip [ search class_uid=3002 | stats count by src_endpoint.ip ] | table id, src_endpoint.ip, count",
+            ),
+            (
+                "join-fields-id",
+                "class_uid=4001 | join type=inner src_endpoint.ip [ search class_uid=3002 | stats count by src_endpoint.ip ] | fields id, src_endpoint.ip, count",
+            ),
+        ] {
+            let resp = run(q).await;
+            assert_eq!(
+                resp.column_order.as_deref(),
+                Some(&[
+                    "id".to_string(),
+                    "src_endpoint.ip".to_string(),
+                    "count".to_string()
+                ][..]),
+                "{label} column_order={:?}",
+                resp.column_order
+            );
+            assert_eq!(resp.results.len(), 1, "{label} rows={:?}", resp.results);
+            let row = &resp.results[0];
+            assert_eq!(row["id"].as_str(), Some(net_v8_str.as_str()), "{label} row={row:?}");
+            assert!(row.get("_id").is_none(), "{label} must not leak `_id`: {row:?}");
+            assert!(
+                row.get("class_uid").is_none() && row.get("source_type").is_none(),
+                "{label} explicit table/fields projection must not inject raw envelope keys: {row:?}"
+            );
+        }
+        let join_empty = run(
+            r#"class_uid=4001 src_endpoint.ip="198.51.100.250" | join type=inner src_endpoint.ip [ search class_uid=3002 | stats count by src_endpoint.ip ] | table id, src_endpoint.ip, count"#,
+        )
+        .await;
+        assert!(join_empty.results.is_empty());
+        assert_eq!(
+            join_empty.column_order.as_deref(),
+            Some(&[
+                "id".to_string(),
+                "src_endpoint.ip".to_string(),
+                "count".to_string()
+            ][..]),
+            "0-row join table fallback must normalize `_id` -> `id`, got {:?}",
+            join_empty.column_order
+        );
+
+        // P1-2: `IN [ search ... | table id ]` / `| fields id` (DuckDB & post-pipeline) and RHS `join` projecting `id`.
+        for (label, q) in [
+            (
+                "in-subsearch-table-id",
+                "class_uid=4001 metadata.correlation_uid IN [ search class_uid=3002 | table id ]",
+            ),
+            (
+                "in-subsearch-fields-id",
+                "class_uid=4001 metadata.correlation_uid IN [ search class_uid=3002 | fields id ]",
+            ),
+            (
+                "in-subsearch-post-pipe-table-id",
+                "class_uid=4001 | streamstats count as seq | where metadata.correlation_uid IN [ search class_uid=3002 | table id ]",
+            ),
+        ] {
+            let resp = run(q).await;
+            assert_eq!(
+                resp.results.len(),
+                1,
+                "{label} must match correlated 4001 event, got {:?}",
+                resp.results
+            );
+            assert_eq!(resp.results[0]["id"].as_str(), Some(net_v8_str.as_str()), "{label}");
+        }
+
+        let stats_join_rhs_id = run(
+            "class_uid=4001 | stats count by src_endpoint.ip | join type=inner src_endpoint.ip [ search class_uid=3002 | table src_endpoint.ip, id ]",
+        )
+        .await;
+        assert_eq!(stats_join_rhs_id.results.len(), 1, "{:?}", stats_join_rhs_id.results);
+        let sj_row = &stats_join_rhs_id.results[0];
+        assert_eq!(
+            sj_row["id"].as_str(),
+            Some(auth_v8_str.as_str()),
+            "RHS projected `id` must survive join onto aggregated LHS: {sj_row:?}"
+        );
+        assert!(sj_row.get("_id").is_none(), "must not leak `_id`: {sj_row:?}");
+        if let Some(cols) = stats_join_rhs_id.column_order.as_deref() {
+            assert!(cols.iter().any(|c| c == "id"), "column_order={cols:?}");
+            assert!(!cols.iter().any(|c| c == "_id"), "column_order={cols:?}");
+        }
+
+        // P1-3: `| fields - id` and `| rename id as eid` (without trailing `| table`) across
+        // Gear-1, Gear-2 DuckDB, and `pipes.rs` (`streamstats` before and after).
+        for (label, q) in [
+            ("gear1-fields-drop-id", "* | fields - id"),
+            (
+                "gear2-fields-drop-id",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" | fields - id"#,
+            ),
+            ("pipes-post-fields-drop-id", "* | streamstats count as seq | fields - id"),
+            ("pipes-pre-fields-drop-id", "* | fields - id | streamstats count as seq"),
+        ] {
+            let resp = run(q).await;
+            assert_eq!(resp.results.len(), 3, "{label}");
+            for row in &resp.results {
+                assert!(
+                    row.get("id").is_none(),
+                    "{label} must NOT resurrect `id` (e.g. from UUIDv4 metadata.uid): {row:?}"
+                );
+                assert!(row.get("_id").is_none(), "{label} must not leak `_id`: {row:?}");
+            }
+        }
+
+        for (label, q) in [
+            ("gear1-rename-id", "* | rename id as eid"),
+            (
+                "gear2-rename-id",
+                r#"* | eval _g2="g2" | where typeof(_g2)=="VARCHAR" | rename id as eid"#,
+            ),
+            ("pipes-post-rename-id", "* | streamstats count as seq | rename id as eid"),
+            ("pipes-pre-rename-id", "* | rename id as eid | streamstats count as seq"),
+        ] {
+            let resp = run(q).await;
+            assert_eq!(resp.results.len(), 3, "{label}");
+            for row in &resp.results {
+                let eid = row
+                    .get("eid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{label} missing `eid`: {row:?}"));
+                assert!(
+                    all_v8_set.contains(eid),
+                    "{label} `eid` must be canonical UUIDv8, got `{eid}`"
+                );
+                assert!(
+                    !all_v4_set.contains(eid),
+                    "{label} `eid` must NOT be UUIDv4 metadata.uid"
+                );
+                assert!(
+                    row.get("id").is_none(),
+                    "{label} must NOT resurrect `id` from UUIDv4 metadata.uid: {row:?}"
+                );
+                assert!(row.get("_id").is_none(), "{label} must not leak `_id`: {row:?}");
+            }
+        }
+
+        // P3-1 & Fable R2 P1-1: Prefix `| table timestamp, id, src_endpoint.ip | streamstats count as seq`
+        // must surface RFC3339 `"timestamp"` and canonical UUIDv8 `"id"` without leaking
+        // `"event_time_ms"` or `"_id"`.
+        let prefix_tbl =
+            run("* | table timestamp, id, src_endpoint.ip | streamstats count as seq").await;
+        assert_eq!(prefix_tbl.results.len(), 3);
+        for row in &prefix_tbl.results {
+            let id_val = row
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("prefix table+streamstats missing `id`: {row:?}"));
+            assert!(all_v8_set.contains(id_val), "got non-v8 id `{id_val}`");
+            assert!(
+                row.get("_id").is_none(),
+                "prefix table+streamstats must NOT leak `_id` alongside `id`: {row:?}"
+            );
+            let ts_val = row
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("prefix table+streamstats missing RFC3339 `timestamp`: {row:?}"));
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(ts_val).is_ok(),
+                "prefix table+streamstats `timestamp` must be RFC3339, got `{ts_val}`"
+            );
+            assert!(
+                row.get("event_time_ms").is_none(),
+                "prefix table+streamstats must NOT leak raw `event_time_ms`: {row:?}"
+            );
+            assert!(row.get("seq").is_some(), "missing `seq`: {row:?}");
+        }
+
+        // Fable R2 P1-2: LHS drops/renames `id` BEFORE joining RHS that explicitly projects `id`
+        // — live RHS `raw_id` MUST survive into output `"id"` (not be discarded by LHS `id_dropped`!).
+        let drop_then_join = run(
+            "class_uid=4001 | fields - id | join type=inner src_endpoint.ip [ search class_uid=3002 | table src_endpoint.ip, id ]",
+        )
+        .await;
+        assert_eq!(drop_then_join.results.len(), 1, "{:?}", drop_then_join.results);
+        assert_eq!(
+            drop_then_join.results[0].get("id").and_then(Value::as_str),
+            Some(auth_v8_str.as_str()),
+            "fields - id | join [table k, id] must preserve live RHS canonical UUIDv8 `id`: {:?}",
+            drop_then_join.results[0]
+        );
+
+        let rename_then_join = run(
+            "class_uid=4001 | rename id as lhs_id | join type=inner src_endpoint.ip [ search class_uid=3002 | table src_endpoint.ip, id ]",
+        )
+        .await;
+        assert_eq!(rename_then_join.results.len(), 1, "{:?}", rename_then_join.results);
+        assert_eq!(
+            rename_then_join.results[0].get("lhs_id").and_then(Value::as_str),
+            Some(net_v8_str.as_str()),
+            "rename id as lhs_id must keep LHS UUIDv8 in `lhs_id`: {:?}",
+            rename_then_join.results[0]
+        );
+        assert_eq!(
+            rename_then_join.results[0].get("id").and_then(Value::as_str),
+            Some(auth_v8_str.as_str()),
+            "rename id as lhs_id | join [table k, id] must preserve live RHS canonical UUIDv8 `id`: {:?}",
+            rename_then_join.results[0]
+        );
+
+        // Fable R2 P3-1: Case-insensitive `fields - ID` and `rename ID as eid` in post-pipeline.
+        let ci_drop = run("* | streamstats count as seq | fields - ID").await;
+        assert_eq!(ci_drop.results.len(), 3);
+        for row in &ci_drop.results {
+            assert!(row.get("id").is_none() && row.get("_id").is_none(), "fields - ID failed: {row:?}");
+        }
+        let ci_rename = run("* | streamstats count as seq | rename ID as eid").await;
+        assert_eq!(ci_rename.results.len(), 3);
+        for row in &ci_rename.results {
+            assert!(all_v8_set.contains(row["eid"].as_str().unwrap()));
+            assert!(row.get("id").is_none() && row.get("_id").is_none(), "rename ID as eid failed: {row:?}");
+        }
+
+        // Fable R2 P3-2: RHS `stats count as _id` with `join overwrite=true` coerces cleanly (no DuckDB type error).
+        let rhs_int_id = run(
+            "class_uid=4001 | join type=inner overwrite=true src_endpoint.ip [ search class_uid=3002 | stats count as _id by src_endpoint.ip ]",
+        )
+        .await;
+        assert_eq!(rhs_int_id.results.len(), 1, "non-VARCHAR RHS _id join must not fail: {:?}", rhs_int_id.results);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

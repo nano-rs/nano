@@ -8,7 +8,7 @@
  * The design is mock-fixture driven (OBS_MONITORS); here we ADAPT nano's REAL
  * alerting subsystem into the design's monitor shape client-side — there is NO
  * new alert backend. Data comes from:
- *   - api.getAlertCounts()    → the summary header counts
+ *   - api.getAlertCounts()    → the status tab counts
  *   - api.listAlerts({...})   → the monitors table + active incidents
  *   - api.getAlertVelocity()  → the shared hourly eval sparkline
  *
@@ -22,7 +22,7 @@
 
 import { useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertTriangle, Bell, CircleCheck, Eye, Search as SearchIcon } from 'lucide-react';
+import { AlertTriangle, CircleCheck, Eye, Search as SearchIcon } from 'lucide-react';
 
 import { useAlertCounts, useAlerts } from '@/hooks/use-api';
 import type { Alert } from '@/lib/api/types';
@@ -62,6 +62,10 @@ import {
 import { SegmentedSev, FilterSelect } from '@/components/rules/RulesToolbarChips';
 import { normalizeSeverity } from '@/components/matches/helpers';
 import { Term } from '@/components/ui/term';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { SeverityBadge, StatusText, type StatusTone } from '@/components/ui/status-text';
+import { LoadErrorBanner } from '@/components/ui/load-error-banner';
+import { InputGroup } from '@/components/ui/input-group';
 
 // ---------------------------------------------------------------------------
 // adapter — alert → monitor
@@ -85,7 +89,7 @@ interface Monitor {
   breachSecondary: string;
   status: MonStatus;
   sev: Alert['severity'];
-  for: string; // human age, or '—'
+  for: string; // human age, or '-'
 }
 
 const STATUS_OF: Record<Alert['status'], MonStatus> = {
@@ -94,25 +98,17 @@ const STATUS_OF: Record<Alert['status'], MonStatus> = {
   closed: 'ok',
 };
 
-const MON_STATUS: Record<MonStatus, { dot: string; text: string; label: string; bg: string }> = {
-  alerting: { dot: 'bg-danger', text: 'text-danger', label: 'Firing', bg: 'bg-danger/12 border-danger/30' },
-  warn: { dot: 'bg-warn', text: 'text-warn', label: 'Acknowledged', bg: 'bg-warn/12 border-warn/30' },
-  ok: { dot: 'bg-good', text: 'text-good', label: 'Resolved', bg: 'bg-good/10 border-good/30' },
+const MON_STATUS: Record<MonStatus, { tone: StatusTone; label: string }> = {
+  alerting: { tone: 'danger', label: 'Firing' },
+  warn: { tone: 'warning', label: 'Acknowledged' },
+  ok: { tone: 'success', label: 'Resolved' },
 };
 
-const SEV_TONE: Record<Alert['severity'], string> = {
-  critical: 'text-danger',
-  high: 'text-warn',
-  medium: 'text-warn',
-  low: 'text-fg-3',
-  informational: 'text-fg-3',
-};
-
-/** Compact age, e.g. "14m", "3h", "2d". '—' when unparseable. */
+/** Compact age, e.g. "14m", "3h", "2d". '-' when unparseable. */
 function ageOf(iso?: string): string {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return '—';
+  if (Number.isNaN(t)) return '-';
   const s = Math.max(0, Math.floor((Date.now() - t) / 1000));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
@@ -126,17 +122,17 @@ function ageOf(iso?: string): string {
 export function breachFigures(m: MonitorAlertView): { primary: string; secondary: string } {
   if (m.kind === 'synthetic') {
     if (m.status === 'recovered') {
-      return { primary: 'recovered', secondary: `exp ${m.expectedStatus ?? '—'}` };
+      return { primary: 'recovered', secondary: `exp ${m.expectedStatus ?? '-'}` };
     }
     const observed = m.observedStatus && m.observedStatus > 0 ? String(m.observedStatus) : 'down';
-    return { primary: observed, secondary: `exp ${m.expectedStatus ?? '—'}` };
+    return { primary: observed, secondary: `exp ${m.expectedStatus ?? '-'}` };
   }
   if (m.kind === 'slo' && (m.current != null || m.target != null || m.burnRate != null)) {
-    const primary = m.current != null ? `${(m.current * 100).toFixed(2)}%` : '—';
+    const primary = m.current != null ? `${(m.current * 100).toFixed(2)}%` : '-';
     const parts: string[] = [];
     if (m.target != null) parts.push(`target ${(m.target * 100).toFixed(2)}%`);
     if (m.burnRate != null) parts.push(`${m.burnRate.toFixed(1)}×`);
-    return { primary, secondary: parts.join(' · ') };
+    return { primary, secondary: parts.join(', ') };
   }
   return {
     primary: formatMetricValue(m.value),
@@ -148,20 +144,20 @@ function toMonitor(a: Alert): Monitor {
   // NAN-1547: read the monitor's identity + breach from the spine payload, not
   // the (NULL) rule. Falls back to rule fields for any stray detection row.
   const mv = parseMonitorAlert(a);
-  const figures = mv ? breachFigures(mv) : { primary: '—', secondary: '' };
+  const figures = mv ? breachFigures(mv) : { primary: '-', secondary: '' };
   return {
     id: a.id,
     name: mv?.title ?? a.rule_name ?? a.rule_id ?? a.id,
     kind: mv?.kind,
     kindLabel: mv ? MONITOR_KIND_LABEL[mv.kind] : 'Monitor',
-    scope: mv ? monitorScope(mv) : a.rule_id ?? '—',
+    scope: mv ? monitorScope(mv) : a.rule_id ?? '-',
     labels: mv ? monitorLabelText(mv) : '',
     evaluatedAt: mv?.evaluatedAt,
     breachPrimary: figures.primary,
     breachSecondary: figures.secondary,
     status: STATUS_OF[a.status],
     sev: a.severity,
-    for: a.status === 'new' ? ageOf(a.created_at) : '—',
+    for: a.status === 'new' ? ageOf(a.created_at) : '-',
   };
 }
 
@@ -176,30 +172,8 @@ const MONITOR_KINDS: string[] = [...MONITOR_KIND_TUPLE];
 
 type FilterKey = 'all' | 'new' | 'acknowledged' | 'closed';
 
-const SUMMARY: Array<{ k: Exclude<FilterKey, 'all'> | 'total'; label: string; tone: 'danger' | 'warn' | 'good' | 'brand' }> = [
-  { k: 'new', label: 'Firing', tone: 'danger' },
-  { k: 'acknowledged', label: 'Acknowledged', tone: 'warn' },
-  { k: 'closed', label: 'Resolved', tone: 'good' },
-  // O55 (NAN-1721): this card reads `counts.total` from `useAlertCounts` — the
-  // total monitor-alert count, NOT a count of monitors. Label it honestly.
-  { k: 'total', label: 'Total alerts', tone: 'brand' },
-];
-
-const HEALTH_BG: Record<'danger' | 'warn' | 'good' | 'brand', string> = {
-  danger: 'bg-danger/12 border-danger/30',
-  warn: 'bg-warn/12 border-warn/30',
-  good: 'bg-good/10 border-good/30',
-  brand: 'bg-brand/10 border-brand/30',
-};
-const HEALTH_DOT: Record<'danger' | 'warn' | 'good' | 'brand', string> = {
-  danger: 'bg-danger',
-  warn: 'bg-warn',
-  good: 'bg-good',
-  brand: 'bg-brand',
-};
-
 // NAN-1547: client-side search/filter over the fetched slice. The status filter
-// stays server-side (the summary cards); kind/severity/text refine the result
+// stays server-side (the status tabs); kind/severity/text refine the result
 // in-memory — instant, and the slice is already bounded at 200 rows.
 type SevFilter = 'all' | 'critical' | 'high' | 'medium' | 'low' | 'info';
 type KindFilter = 'all' | MonitorKind;
@@ -332,108 +306,47 @@ export function AlertsMonitors() {
   // A failed load is said out loud: never a silent 0 or "No alerts yet".
   const loadError = alertsError ?? countsError ?? activeError;
 
-  const summary = SUMMARY.map((s) => ({
-    ...s,
-    v:
-      s.k === 'total'
-        ? counts?.total ?? 0
-        : s.k === 'new'
-          ? counts?.new ?? 0
-          : s.k === 'acknowledged'
-            ? counts?.acknowledged ?? 0
-            : counts?.closed ?? 0,
-  }));
-
-  const onSummaryClick = (k: (typeof SUMMARY)[number]['k']) => {
-    if (k === 'total') {
-      setFilter('all');
-      return;
-    }
-    setFilter((cur) => (cur === k ? 'all' : k));
-  };
+  const countOf = (n: number | undefined) => (countsError ? undefined : (n ?? 0));
 
   // Shared column template — the trailing actions column only exists when the
   // viewer can triage (keeps the table from reserving dead space otherwise).
   // O55 (NAN-1721): the per-row "Eval" sparkline column was dropped (it showed
   // the same global velocity on every row), so its 56px track is gone too.
   const gridCols = showActions
-    ? '18px minmax(0,1.4fr) 88px minmax(120px,1.3fr) 72px minmax(110px,1fr) 64px'
-    : '18px minmax(0,1.4fr) 88px minmax(120px,1.3fr) 72px minmax(110px,1fr)';
+    ? 'minmax(0,1.4fr) 130px 100px minmax(120px,1.3fr) 72px minmax(110px,1fr) 64px'
+    : 'minmax(0,1.4fr) 130px 100px minmax(120px,1.3fr) 72px minmax(110px,1fr)';
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className="flex flex-col gap-4">
       {loadError && (
-        <div
-          role="alert"
-          data-testid="monitor-alerts-error"
-          className="rounded-md border border-destructive/30 bg-destructive/[0.05] px-3 py-2 flex items-center gap-2"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 text-destructive shrink-0" strokeWidth={1.5} />
-          <span className="text-[12px] text-foreground">Could not load monitor alerts.</span>
-          <span className="font-mono text-[10.5px] text-muted-foreground truncate">{loadError.message}</span>
-          <div className="flex-1" />
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            className="h-6 px-2 rounded-sm border border-border text-[11px] text-foreground hover:bg-foreground/5"
-          >
-            Retry
-          </button>
+        <div data-testid="monitor-alerts-error">
+          <LoadErrorBanner what="monitor alerts" error={loadError} onRetry={() => void refetch()} />
         </div>
       )}
-      {/* summary cards */}
-      <div className="grid grid-cols-4 gap-2.5">
-        {summary.map((s) => {
-          const activeFilter = filter === s.k;
-          return (
-            <button
-              key={s.k}
-              onClick={() => onSummaryClick(s.k)}
-              className={cn(
-                'rounded-lg border bg-card px-3.5 py-3 flex flex-col gap-1.5 text-left transition-colors',
-                activeFilter ? HEALTH_BG[s.tone] : 'border-border hover:border-border-2',
-              )}
-            >
-              <div className="flex items-center gap-2">
-                <span
-                  className={cn(
-                    'w-1.5 h-1.5 rounded-full',
-                    HEALTH_DOT[s.tone],
-                    s.tone === 'danger' && s.v > 0 && 'animate-pulse',
-                  )}
-                />
-                <span className="text-[10px] uppercase tracking-[0.1em] text-fg-3 font-medium">{s.label}</span>
-              </div>
-              <span
-                className={cn(
-                  'text-[26px] font-mono font-semibold leading-none tabular-nums',
-                  s.v > 0
-                    ? s.tone === 'danger'
-                      ? 'text-danger'
-                      : s.tone === 'warn'
-                        ? 'text-warn'
-                        : 'text-fg'
-                    : 'text-fg',
-                )}
-              >
-                {countsError ? '—' : s.v}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {/* Counts are monitor ALERTS by status, not a count of monitors (O55, NAN-1721). */}
+      <FilterTabs
+        aria-label="Alert status"
+        value={filter}
+        // Clicking the active status again goes back to all alerts.
+        onValueChange={(next) => setFilter((cur) => (cur === next ? 'all' : next))}
+        options={[
+          { value: 'all', label: 'All alerts', count: countOf(counts?.total) },
+          { value: 'new', label: 'Firing', count: countOf(counts?.new) },
+          { value: 'acknowledged', label: 'Acknowledged', count: countOf(counts?.acknowledged) },
+          { value: 'closed', label: 'Resolved', count: countOf(counts?.closed) },
+        ]}
+      />
 
       {/* toolbar — text search + kind + severity (client-side refine) */}
       <div className="flex items-center gap-2 flex-wrap">
-        <div className="relative flex-1 min-w-[180px] max-w-[320px]">
-          <SearchIcon className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+        <InputGroup icon={SearchIcon} className="flex-1 min-w-[180px] max-w-[320px]">
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search monitors…"
-            className="h-8 w-full pl-8 pr-3 rounded-md border border-border bg-transparent text-[11.5px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary/60"
+            className="h-8 w-full pr-3 rounded-md border border-border bg-transparent text-[11.5px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary/60"
           />
-        </div>
+        </InputGroup>
         <FilterSelect<KindFilter>
           label="Kind"
           value={kindFilter}
@@ -442,8 +355,8 @@ export function AlertsMonitors() {
         />
         <SegmentedSev value={sevFilter} onChange={setSevFilter} />
         {hasFilters && (
-          <button onClick={clearFilters} className="text-[11px] text-fg-3 hover:text-brand h-8 px-1.5">
-            clear
+          <button onClick={clearFilters} className="text-[11px] text-muted-foreground hover:text-primary h-8 px-1.5">
+            Clear
           </button>
         )}
       </div>
@@ -451,44 +364,32 @@ export function AlertsMonitors() {
       {/* active incidents */}
       {visibleActive.length > 0 && (
         <div>
-          <div className="flex items-center gap-2 mb-2">
-            <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-danger">Active · firing now</span>
-            <span className="font-mono text-[10px] text-fg-4">{visibleActive.length}</span>
-            <div className="flex-1 h-px bg-border/60" />
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
+          <h2 className="border-b border-border pb-2 text-[12.5px] font-semibold text-foreground">
+            Firing now
+            <span className="ml-1.5 text-[11px] font-normal tabular-nums text-muted-foreground">{visibleActive.length}</span>
+          </h2>
+          <div className="divide-y divide-border/60 border-b border-border/60">
             {visibleActive.map((m) => (
               <button
                 key={m.id}
                 onClick={() => navigate(`/alerts/${m.id}`)}
-                className="rounded-lg border border-danger/30 bg-danger/[0.06] p-3 flex flex-col gap-2.5 text-left transition-colors hover:border-danger/50"
+                className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-card/50"
               >
-                <div className="flex items-start gap-2.5">
-                  <span className="w-6 h-6 rounded-md bg-danger/15 text-danger flex items-center justify-center shrink-0 mt-0.5">
-                    <AlertTriangle className="w-[13px] h-[13px]" />
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-destructive" strokeWidth={1.5} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[12.5px] font-medium text-foreground">{m.name}</span>
+                  <span className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[11px] text-muted-foreground">
+                    <span className="truncate font-mono">{m.scope}</span>
+                    {m.labels && <span className="truncate font-mono" title={m.labels}>{m.labels}</span>}
+                    <span>Firing for {m.for}</span>
+                    {m.evaluatedAt && <span>Last seen <span className="font-mono">{formatUTC(m.evaluatedAt)}</span></span>}
                   </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] text-fg font-medium leading-tight truncate">{m.name}</div>
-                    {m.labels && <div className="font-mono text-[10.5px] text-fg-2 truncate mt-1" title={m.labels}>{m.labels}</div>}
-                    {m.evaluatedAt && <div className="font-mono text-[10px] text-fg-3 mt-1">Last seen {formatUTC(m.evaluatedAt)}</div>}
-                    <div className="flex items-center gap-2 mt-1 text-[10.5px] text-fg-3">
-                      <span className={cn('font-mono uppercase tracking-wider', SEV_TONE[m.sev])}>{m.sev}</span>
-                      <span className="text-fg-4">·</span>
-                      <span className="font-mono text-fg-2 truncate">{m.scope}</span>
-                      <span className="text-fg-4">·</span>
-                      <span className="font-mono">firing {m.for}</span>
-                    </div>
-                  </div>
-                </div>
-                {/* O55 (NAN-1721): dropped the per-incident velocity sparkline —
-                    it plotted the single global alert-velocity series on every
-                    card, implying a per-incident trend that didn't exist. */}
-                <div className="flex items-center justify-end">
-                  <div className="text-right shrink-0">
-                    <div className="font-mono text-[15px] text-danger tabular-nums leading-none">{m.breachPrimary}</div>
-                    <div className="font-mono text-[9.5px] text-fg-4 mt-0.5">{m.breachSecondary || 'breach'}</div>
-                  </div>
-                </div>
+                </span>
+                <SeverityBadge severity={m.sev} />
+                <span className="shrink-0 text-right">
+                  <span className="block font-mono text-[12.5px] tabular-nums text-destructive">{m.breachPrimary}</span>
+                  <span className="block font-mono text-[11px] text-muted-foreground">{m.breachSecondary || 'breach'}</span>
+                </span>
               </button>
             ))}
           </div>
@@ -496,27 +397,22 @@ export function AlertsMonitors() {
       )}
 
       {/* monitors table */}
-      <div className="rounded-lg border border-border bg-card overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-border flex items-center gap-2">
-          <Bell className="w-[13px] h-[13px] text-brand" />
-          <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold">Monitors</span>
-          <span className="text-[10.5px] text-fg-4">
-            {visibleMonitors.length}
-            {hasFilters ? ` of ${monitors.length}` : counts ? ` of ${counts.total}` : ''}
-          </span>
-          <div className="flex-1" />
-          {filter !== 'all' && (
-            <button onClick={() => setFilter('all')} className="text-[11px] text-fg-3 hover:text-brand">
-              clear filter
-            </button>
+      <div className="overflow-x-auto">
+        <div className="min-w-[820px]">
+        <h2 className="text-[12.5px] font-semibold text-foreground">
+          Monitors
+          {(hasFilters || (counts && visibleMonitors.length < counts.total && filter === 'all')) && (
+            <span className="ml-1.5 text-[11px] font-normal tabular-nums text-muted-foreground">
+              {visibleMonitors.length} of {hasFilters ? monitors.length : counts?.total}
+            </span>
           )}
-        </div>
+        </h2>
         <div
-          className="grid gap-3 px-3.5 py-2 border-b border-border bg-panel/40 font-mono text-[9px] uppercase tracking-[0.1em] text-fg-4"
+          className="grid h-8 items-center gap-3 border-b border-border text-[11.5px] font-medium text-muted-foreground"
           style={{ gridTemplateColumns: gridCols }}
         >
-          <span />
           <span>Monitor</span>
+          <span>Status</span>
           <span>Kind</span>
           <span>Metric / target</span>
           <span>Severity</span>
@@ -525,10 +421,10 @@ export function AlertsMonitors() {
         </div>
 
         {loading && monitors.length === 0 && (
-          <div className="px-3.5 py-8 text-center text-[12px] text-fg-3">Loading monitors…</div>
+          <div className="py-8 text-center text-[12.5px] text-muted-foreground">Loading monitors…</div>
         )}
         {!loading && visibleMonitors.length === 0 && (
-          <div className="px-3.5 py-8 text-center text-[12px] text-fg-3">
+          <div className="py-8 text-center text-[12.5px] text-muted-foreground">
             {alertsError
               ? 'Could not load alerts.'
               : monitors.length === 0
@@ -556,26 +452,23 @@ export function AlertsMonitors() {
                   open();
                 }
               }}
-              className="group w-full grid gap-3 px-3.5 py-2 border-b border-border/50 hover:bg-foreground/[0.03] items-center text-left cursor-pointer"
+              className="group w-full grid gap-3 py-2 border-b border-border/60 hover:bg-card/50 items-center text-left cursor-pointer"
               style={{ gridTemplateColumns: gridCols }}
             >
-              <span className="flex justify-center">
-                <span className={cn('w-2 h-2 rounded-full', st.dot, m.status === 'alerting' && 'animate-pulse')} />
-              </span>
               <div className="min-w-0">
-                <div className="text-[12px] text-fg truncate">{m.name}</div>
-                {m.labels && <div className="font-mono text-[10.5px] text-fg-2 truncate" title={m.labels}>{m.labels}</div>}
-                <div className={cn('text-[10px]', st.text)}>
-                  {st.label}
-                  {m.for !== '—' && ` · ${m.for}`}
-                </div>
+                <div className="text-[12.5px] font-medium text-foreground truncate">{m.name}</div>
+                {m.labels && <div className="font-mono text-[11px] text-muted-foreground truncate" title={m.labels}>{m.labels}</div>}
               </div>
-              <span className="font-mono text-[10px] text-fg-3 uppercase tracking-wider truncate">{m.kindLabel}</span>
-              <span className="font-mono text-[11px] text-fg-2 truncate">{m.scope}</span>
-              <span className={cn('text-[10.5px] font-mono uppercase tracking-wider', SEV_TONE[m.sev])}>{m.sev}</span>
+              <span className="flex items-baseline gap-2 whitespace-nowrap">
+                <StatusText tone={st.tone} className="text-[12px]">{st.label}</StatusText>
+                {m.for !== '-' && <span className="text-[11px] tabular-nums text-muted-foreground">{m.for}</span>}
+              </span>
+              <span className="text-[11px] text-muted-foreground truncate">{m.kindLabel}</span>
+              <span className="font-mono text-[11px] text-foreground truncate">{m.scope}</span>
+              <SeverityBadge severity={m.sev} />
               <span className="text-right font-mono text-[11px] tabular-nums truncate">
-                <span className={cn(m.status === 'alerting' ? 'text-danger' : 'text-fg')}>{m.breachPrimary}</span>
-                {m.breachSecondary && <span className="text-fg-4"> {m.breachSecondary}</span>}
+                <span className={cn(m.status === 'alerting' ? 'text-destructive' : 'text-foreground')}>{m.breachPrimary}</span>
+                {m.breachSecondary && <span className="text-muted-foreground"> {m.breachSecondary}</span>}
               </span>
               {showActions && (
                 <span className="flex justify-end items-center gap-0.5">
@@ -588,9 +481,9 @@ export function AlertsMonitors() {
                         e.stopPropagation();
                         acknowledge(m.id);
                       }}
-                      className="h-6 w-6 rounded flex items-center justify-center text-fg-3 hover:text-fg hover:bg-foreground/5 disabled:opacity-40"
+                      className="h-6 w-6 rounded flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5 disabled:opacity-40"
                     >
-                      <Eye className="w-3.5 h-3.5" strokeWidth={2} />
+                      <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
                     </button>
                   )}
                   {canCloseRow && (
@@ -603,9 +496,9 @@ export function AlertsMonitors() {
                         setCloseDisposition('true_positive');
                         setCloseDialog({ id: m.id, name: m.name });
                       }}
-                      className="h-6 w-6 rounded flex items-center justify-center text-fg-3 hover:text-good hover:bg-foreground/5 disabled:opacity-40"
+                      className="h-6 w-6 rounded flex items-center justify-center text-muted-foreground hover:text-success hover:bg-foreground/5 disabled:opacity-40"
                     >
-                      <CircleCheck className="w-3.5 h-3.5" strokeWidth={2} />
+                      <CircleCheck className="w-3.5 h-3.5" strokeWidth={1.5} />
                     </button>
                   )}
                   {/* Resolved rows have no pending action — show a muted marker
@@ -613,9 +506,9 @@ export function AlertsMonitors() {
                   {m.status === 'ok' && (
                     <span
                       title="Resolved"
-                      className="h-6 w-6 flex items-center justify-center text-good/45"
+                      className="h-6 w-6 flex items-center justify-center text-muted-foreground"
                     >
-                      <CircleCheck className="w-3.5 h-3.5" strokeWidth={2} />
+                      <CircleCheck className="w-3.5 h-3.5" strokeWidth={1.5} />
                     </span>
                   )}
                 </span>
@@ -623,13 +516,14 @@ export function AlertsMonitors() {
             </div>
           );
         })}
+        </div>
       </div>
 
       {/* Close-with-disposition dialog (mirrors the SIEM Alerts page). */}
       <Dialog open={closeDialog != null} onOpenChange={(o) => !o && setCloseDialog(null)}>
         <DialogContent className="sm:max-w-[420px]">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">Close monitor alert</DialogTitle>
+            <DialogTitle >Close monitor alert</DialogTitle>
             <DialogDescription className="text-[11.5px]">
               {closeDialog?.name ? (
                 <span className="font-mono">{closeDialog.name}</span>
@@ -645,9 +539,9 @@ export function AlertsMonitors() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="true_positive" className="text-[11.5px]">True positive</SelectItem>
-                <SelectItem value="false_positive" className="text-[11.5px]">False positive (noise)</SelectItem>
-                <SelectItem value="benign" className="text-[11.5px]">Benign</SelectItem>
+                <SelectItem value="true_positive">True positive</SelectItem>
+                <SelectItem value="false_positive">False positive (noise)</SelectItem>
+                <SelectItem value="benign">Benign</SelectItem>
               </SelectContent>
             </Select>
           </div>

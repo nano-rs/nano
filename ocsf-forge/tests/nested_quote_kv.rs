@@ -11,7 +11,7 @@ use ocsf_forge::vrl_compiler::compile_framing_only_vrl;
 use regex::Regex;
 use serde_json::Value;
 
-/// Mirror every static safety & warning gate in `nanosiem-core/src/parsers/validator.rs` so
+/// Mirror every static safety & warning gate in `nanosiem-parsers/src/parsers/validator.rs` so
 /// generated Etch VRL is guaranteed to pass `VrlValidator::validate_vrl` with ZERO hex-obfuscation
 /// warnings, ZERO blocked functions, ZERO E651 warnings, and nesting depth <= 20.
 fn assert_nanosiem_core_vrl_validator_clean(vrl_code: &str) {

@@ -11,7 +11,11 @@ use axum::{
 };
 use futures::StreamExt;
 use nanosiem_api_lib::ApiError;
-use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
+use sqlx::{
+    pool::MaybePoolConnection,
+    postgres::{PgConnection, PgPoolOptions},
+    PgPool, Postgres, Transaction,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -24,9 +28,12 @@ const BACKUP_MUTATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock_shared($1)"
 /// The previous per-request pool had four connections, so request five waited
 /// for an entire earlier handler (including uploads and streams) to finish.
 const FENCE_LOCK_POOL_CONNECTIONS: u32 = 1;
-const FENCE_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const FENCE_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keep idle lock-pool sockets below PlanetScale's ~60s proxy recycle window.
 const FENCE_LOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Up to 2 retries (3 attempts) so a mid-idle proxy recycle followed by a
+/// fresh-connect `SSLRequest: 0x00` recovers cleanly without a false 503.
+const FENCE_TRANSIENT_MAX_RETRIES: usize = 2;
 
 #[derive(Default)]
 struct FenceState {
@@ -37,6 +44,7 @@ struct FenceState {
 struct FenceInner {
     check_pool: PgPool,
     lock_pool: PgPool,
+    lock_acquire_timeout: Duration,
     state: Mutex<FenceState>,
 }
 
@@ -54,23 +62,46 @@ pub struct BackupMutationFence {
 
 impl BackupMutationFence {
     pub fn new(check_pool: PgPool, database_url: &str) -> Self {
+        Self::build(check_pool, database_url, FENCE_LOCK_ACQUIRE_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    fn new_with_lock_timeout(
+        check_pool: PgPool,
+        database_url: &str,
+        lock_acquire_timeout: Duration,
+    ) -> Self {
+        Self::build(check_pool, database_url, lock_acquire_timeout)
+    }
+
+    fn build(check_pool: PgPool, database_url: &str, lock_acquire_timeout: Duration) -> Self {
         let lock_pool = PgPoolOptions::new()
             .max_connections(FENCE_LOCK_POOL_CONNECTIONS)
-            .acquire_timeout(FENCE_LOCK_ACQUIRE_TIMEOUT)
+            .acquire_timeout(lock_acquire_timeout)
             .idle_timeout(FENCE_LOCK_IDLE_TIMEOUT)
+            // Skip sqlx's extra pre-acquire PING round-trip: `enter()` runs a
+            // timeout-bounded liveness flag read before `BEGIN` and retries on
+            // transient socket errors, avoiding an extra cold-wake RTT while
+            // deterministically discarding sockets aged >= FENCE_LOCK_IDLE_TIMEOUT
+            // via `before_acquire` (closes sqlx's 2x maintenance-reaper window).
+            .test_before_acquire(false)
+            .before_acquire(|_conn, meta| {
+                Box::pin(async move { Ok(meta.idle_for < FENCE_LOCK_IDLE_TIMEOUT) })
+            })
             .connect_lazy(database_url)
             .expect("validated DATABASE_URL must create the backup mutation lock pool");
         Self {
             inner: Arc::new(FenceInner {
                 check_pool,
                 lock_pool,
+                lock_acquire_timeout,
                 state: Mutex::new(FenceState::default()),
             }),
         }
     }
 
     async fn enter(&self) -> Result<Option<MutationLease>, sqlx::Error> {
-        retry_once_on_transient_fence_error(|| self.enter_once()).await
+        retry_on_transient_fence_error(FENCE_TRANSIENT_MAX_RETRIES, || self.enter_once()).await
     }
 
     async fn enter_once(&self) -> Result<Option<MutationLease>, sqlx::Error> {
@@ -86,18 +117,70 @@ impl BackupMutationFence {
             return Ok(Some(MutationLease::new(self.clone())));
         }
 
-        let mut transaction = self.inner.lock_pool.begin().await?;
-        if fence_active_in_transaction(&mut transaction).await? {
-            return Ok(None);
+        let mut conn = self.inner.lock_pool.acquire().await?;
+        // Probe liveness + fence flag with an explicit timeout while we still
+        // own `conn`: on a black-holed / half-open proxy socket we mark
+        // `close_on_drop()` so PoolConnection::drop runs bounded `take_and_close`
+        // instead of timeout-less `return_to_pool()` (avoiding 1-conn starvation).
+        match tokio::time::timeout(
+            self.inner.lock_acquire_timeout,
+            fence_active_on_conn(&mut conn),
+        )
+        .await
+        {
+            Ok(Ok(true)) => return Ok(None),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                if is_transient_fence_db_error(&err) {
+                    conn.close_on_drop();
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                conn.close_on_drop();
+                return Err(sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "backup mutation fence lock connection timed out",
+                )));
+            }
         }
-        sqlx::query(BACKUP_MUTATION_LOCK_SQL)
-            .bind(BACKUP_MUTATION_LOCK_ID)
-            .execute(&mut *transaction)
-            .await?;
-        // The coordinator sets the flag before taking its exclusive lock. If
-        // it won the advisory-lock race, this recheck rejects the request.
-        if fence_active_in_transaction(&mut transaction).await? {
-            return Ok(None);
+
+        let mut transaction = match tokio::time::timeout(
+            self.inner.lock_acquire_timeout,
+            Transaction::begin(MaybePoolConnection::PoolConnection(conn), None),
+        )
+        .await
+        {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "backup mutation fence BEGIN timed out",
+                )));
+            }
+        };
+
+        let lock_and_recheck = async {
+            sqlx::query(BACKUP_MUTATION_LOCK_SQL)
+                .bind(BACKUP_MUTATION_LOCK_ID)
+                .execute(&mut *transaction)
+                .await?;
+            // The coordinator sets the flag before taking its exclusive lock. If
+            // it won the advisory-lock race, this recheck rejects the request.
+            fence_active_in_transaction(&mut transaction).await
+        };
+
+        match tokio::time::timeout(self.inner.lock_acquire_timeout, lock_and_recheck).await {
+            Ok(Ok(true)) => return Ok(None),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "backup mutation fence advisory lock acquisition timed out",
+                )));
+            }
         }
 
         state.in_flight = 1;
@@ -121,10 +204,17 @@ impl BackupMutationFence {
             return;
         };
         // Rollback is intentional: this transaction only owns the shared xact
-        // lock. Hold the local mutex until release completes so the next first
-        // mutation cannot queue behind the one-connection lock pool.
-        if let Err(error) = transaction.rollback().await {
-            tracing::error!(%error, "backup mutation fence transaction rollback failed");
+        // lock. Hold the local mutex until release completes (bounded by
+        // `lock_acquire_timeout`) so the next first mutation cannot queue behind
+        // the one-connection lock pool or wedge forever on a dead proxy socket.
+        match tokio::time::timeout(self.inner.lock_acquire_timeout, transaction.rollback()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "backup mutation fence transaction rollback failed");
+            }
+            Err(_) => {
+                tracing::error!("backup mutation fence transaction rollback timed out");
+            }
         }
     }
 }
@@ -208,89 +298,128 @@ fn is_authentication_lifecycle(method: &Method, path: &str) -> bool {
         || is_mssp_enclave_session_revocation(method, path)
 }
 
+/// Strictly zero-write `POST` routes that carry query/code payloads in the
+/// request body (to avoid URL/proxy logs or length limits) and never write to
+/// PostgreSQL, ClickHouse, or `nano/spool` (NANO-SERVER-21, NANO-SERVER-3R).
+///
+/// Note: `POST /api/log-sources/test-vrl` stays fenced because it may persist
+/// an OCSF attestation receipt when `log_source_id` is provided.
+fn is_readonly_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/log-sources/validate-vrl"
+            | "/api/log-sources/validate-namespace"
+            | "/api/log-sources/test-vrl-batch"
+            | "/api/fields/ext"
+            | "/api/rules/format"
+            | "/api/rules/validate"
+            | "/api/rules/test"
+            | "/api/prevalence/scatter"
+            | "/api/prevalence/query-artifacts"
+    )
+}
+
+/// `POST` routes that perform only PG-only bookkeeping writes with zero
+/// PG-to-ClickHouse/nano-spool pointer invariants, so landing on either side of
+/// a snapshot boundary cannot create a torn cross-store recovery set:
+///
+/// - `/api/internal/backup-status` (NAN-5204): writes only `backup_status`.
+/// - `/api/internal/storage-migration/{start,pause}`: authenticated by
+///   `X-Nano-Internal-Token`; writes only `storage_migration_jobs`.
+/// - `AGENTLANE_GATE_STATUS_PATH` (NAN-5880): authenticated by its own bearer;
+///   writes only `agentlane_gates` heartbeat bookkeeping.
+/// - `/api/search/explanation/lookup`: body-carrying sibling of already-exempt
+///   `GET /api/search/explanation`; updates only `access_count` /
+///   `last_accessed_at` on the PG-only `query_explanations` cache table
+///   (`POST /api/search/explanation` stays fenced because it inserts cache rows).
+fn is_pg_only_bookkeeping_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/internal/backup-status"
+            | "/api/internal/storage-migration/start"
+            | "/api/internal/storage-migration/pause"
+            | AGENTLANE_GATE_STATUS_PATH
+            | "/api/search/explanation/lookup"
+    )
+}
+
 fn is_fence_exempt(method: &Method, path: &str) -> bool {
     // Authentication remains available during backup. Its authoritative
     // credential/session/MFA state is PostgreSQL-only, and its audit events
     // are append-only records with no PG-to-CH pointer invariant. Landing
     // those writes on either side of a snapshot boundary cannot create a torn
     // business object in the recovery set.
-    //
-    // NAN-5204: the backup sidecar's status report writes only the PG-only
-    // `backup_status` singleton (no PG-to-CH pointer). It must get through
-    // even when a failed backup left the fence active, or the failure report
-    // that would surface the problem is itself refused.
-    //
-    // NAN-5880 (review P3): the Agent Lane gates' heartbeat is authenticated
-    // by its own bearer (checked before anything else in the handler), and an
-    // unauthenticated POST must cost no database round trip, which the fence
-    // (a PostgreSQL flag read, and the shared lock) would add before the
-    // bearer check. The heartbeat writes only PG-only gate bookkeeping
-    // (`agentlane_gates`, its event log and login-audit marks, append-only
-    // audit; no PG-to-CH pointer), like the backup status above. Its sibling
-    // `GET .../gate-config` is a safe method. Like the Vector config delivery
-    // GETs (NAN-1931), these internal routes then never touch the fence.
-    // Automated ClickHouse -> nanostore cutover backfill handoff: authenticated
-    // by X-Nano-Internal-Token before parsing or touching PostgreSQL, so an
-    // unauthenticated POST must cost zero fence DB round-trips. Writes only
-    // PG-only `storage_migration_jobs` bookkeeping (no PG-to-CH pointer).
-    // Strictly read-only VRL sandbox endpoints (`validate-vrl`, `test-vrl-batch`)
-    // never write to PostgreSQL or ClickHouse, so they cannot create a torn
-    // snapshot and skip the fence's DB round-trips (NANO-SERVER-21).
-    // Note: `POST /api/log-sources/test-vrl` stays fenced because it may persist
-    // an OCSF attestation receipt when `log_source_id` is provided.
     is_safe_method(method)
         || is_authentication_lifecycle(method, path)
-        || (*method == Method::POST && path == "/api/internal/backup-status")
-        || (*method == Method::POST && path == "/api/internal/storage-migration/start")
-        || (*method == Method::POST && path == "/api/internal/storage-migration/pause")
-        || (*method == Method::POST && path == AGENTLANE_GATE_STATUS_PATH)
-        || (*method == Method::POST && path == "/api/log-sources/validate-vrl")
-        || (*method == Method::POST && path == "/api/log-sources/test-vrl-batch")
+        || (*method == Method::POST && (is_readonly_post(path) || is_pg_only_bookkeeping_post(path)))
+}
+
+fn has_transient_connection_loss_message(lower: &str) -> bool {
+    lower.contains("57p01")
+        || lower.contains("terminating connection")
+        || lower.contains("connection closed")
+        || lower.contains("server closed the connection")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
+        || lower.contains("reset by peer")
 }
 
 /// Returns `true` for transient PG transport, protocol/SSL handshake, or
-/// admin-termination (`57P01`) errors (e.g. a remote PlanetScale proxy recycle
-/// or `unexpected response from SSLRequest: 0x00`) where a single retry on a
-/// fresh socket avoids a false 503.
+/// connection-loss / admin-termination (`57P01`–`57P05`, Class `08*`) errors
+/// (e.g. a remote PlanetScale proxy recycle or `unexpected response from
+/// SSLRequest: 0x00`) where retrying on a fresh socket avoids a false 503.
 fn is_transient_fence_db_error(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Tls(_) => true,
         sqlx::Error::Database(db_err) => {
-            if db_err.code().as_deref() == Some("57P01") {
+            if matches!(
+                db_err.code().as_deref(),
+                Some(
+                    "57P01"
+                        | "57P02"
+                        | "57P03"
+                        | "57P05"
+                        | "08000"
+                        | "08003"
+                        | "08006"
+                        | "08P01"
+                )
+            ) {
                 return true;
             }
-            db_err
-                .message()
-                .to_ascii_lowercase()
-                .contains("terminating connection")
+            let lower = db_err.message().to_ascii_lowercase();
+            has_transient_connection_loss_message(&lower)
         }
         _ => {
             let lower = err.to_string().to_ascii_lowercase();
-            lower.contains("57p01")
-                || lower.contains("terminating connection")
-                || lower.contains("connection closed")
-                || lower.contains("unexpected eof")
-                || lower.contains("broken pipe")
-                || lower.contains("reset by peer")
+            has_transient_connection_loss_message(&lower)
         }
     }
 }
 
-async fn retry_once_on_transient_fence_error<T, F, Fut>(mut op: F) -> Result<T, sqlx::Error>
+async fn retry_on_transient_fence_error<T, F, Fut>(
+    max_retries: usize,
+    mut op: F,
+) -> Result<T, sqlx::Error>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
 {
-    match op().await {
-        Ok(value) => Ok(value),
-        Err(err) if is_transient_fence_db_error(&err) => {
-            tracing::warn!(
-                error = %err,
-                "transient database error in backup mutation fence; retrying once"
-            );
-            op().await
+    let mut retries_done = 0usize;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if retries_done < max_retries && is_transient_fence_db_error(&err) => {
+                retries_done += 1;
+                tracing::warn!(
+                    error = %err,
+                    attempt = retries_done,
+                    max_retries,
+                    "transient database error in backup mutation fence; retrying"
+                );
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -301,6 +430,12 @@ const AGENTLANE_GATE_STATUS_PATH: &str = "/api/internal/agentlane/gate-status";
 async fn fence_active_on_pool(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar::<_, bool>("SELECT active FROM backup_mutation_fence WHERE singleton = true")
         .fetch_one(pool)
+        .await
+}
+
+async fn fence_active_on_conn(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>("SELECT active FROM backup_mutation_fence WHERE singleton = true")
+        .fetch_one(conn)
         .await
 }
 
@@ -449,7 +584,11 @@ mod tests {
             .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
             .unwrap();
-        let fence = BackupMutationFence::new(check_pool, "postgres://unused@127.0.0.1:1/unused");
+        let fence = BackupMutationFence::new_with_lock_timeout(
+            check_pool,
+            "postgres://unused@127.0.0.1:1/unused",
+            Duration::from_millis(200),
+        );
         let app = Router::new()
             .route(AGENTLANE_GATE_STATUS_PATH, post(|| async { axum::http::StatusCode::UNAUTHORIZED }))
             .route(
@@ -507,7 +646,134 @@ mod tests {
             fence.inner.lock_pool.options().get_idle_timeout(),
             Some(FENCE_LOCK_IDLE_TIMEOUT)
         );
+        assert!(
+            !fence.inner.lock_pool.options().get_test_before_acquire(),
+            "lock_pool must skip pre-acquire PING; retry_once handles stale proxy sockets"
+        );
+        assert_eq!(FENCE_LOCK_ACQUIRE_TIMEOUT, Duration::from_secs(10));
         assert_eq!(FENCE_LOCK_POOL_CONNECTIONS, 1);
+    }
+
+    #[test]
+    fn readonly_post_query_and_validation_routes_bypass_the_fence() {
+        for path in [
+            "/api/fields/ext",
+            "/api/search/explanation/lookup",
+            "/api/rules/format",
+            "/api/rules/validate",
+            "/api/rules/test",
+            "/api/log-sources/validate-namespace",
+            "/api/prevalence/scatter",
+            "/api/prevalence/query-artifacts",
+        ] {
+            assert!(is_fence_exempt(&Method::POST, path), "POST {path}");
+            assert!(!is_fence_exempt(&Method::PUT, path), "PUT {path}");
+            assert!(!is_fence_exempt(&Method::PATCH, path), "PATCH {path}");
+            assert!(!is_fence_exempt(&Method::DELETE, path), "DELETE {path}");
+            assert!(
+                !is_fence_exempt(&Method::POST, &format!("{path}/extra")),
+                "POST {path}/extra"
+            );
+        }
+
+        // Mutating siblings must remain fenced.
+        for path in [
+            "/api/search/explanation",
+            "/api/search/share",
+            "/api/search/history",
+            "/api/rules",
+            "/api/rules/123/test",
+            "/api/rules/import",
+            "/api/rules/bulk-update",
+            "/api/log-sources",
+            "/api/log-sources/test-vrl",
+            "/api/prevalence/settings",
+        ] {
+            assert!(!is_fence_exempt(&Method::POST, path), "POST {path} must stay fenced");
+        }
+    }
+
+    /// Middleware integration test: newly exempted read-only/lookup POST routes
+    /// must never touch the fence DB (so an unreachable DB pool returns 200),
+    /// while mutating siblings still fail closed with 503.
+    #[tokio::test]
+    async fn readonly_post_routes_skip_fence_db_while_mutations_fail_closed() {
+        use axum::{routing::post, Router};
+        use tower::ServiceExt;
+
+        let check_pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let fence = BackupMutationFence::new_with_lock_timeout(
+            check_pool,
+            "postgres://unused@127.0.0.1:1/unused",
+            Duration::from_millis(200),
+        );
+        let exempt_paths = [
+            "/api/fields/ext",
+            "/api/search/explanation/lookup",
+            "/api/rules/format",
+            "/api/rules/validate",
+            "/api/rules/test",
+            "/api/log-sources/validate-namespace",
+            "/api/prevalence/scatter",
+            "/api/prevalence/query-artifacts",
+        ];
+        let fenced_paths = [
+            "/api/search/explanation",
+            "/api/rules",
+            "/api/log-sources/test-vrl",
+        ];
+
+        let mut app = Router::new();
+        for path in exempt_paths.into_iter().chain(fenced_paths) {
+            app = app.route(path, post(|| async { axum::http::StatusCode::OK }));
+        }
+        let app = app.layer(axum::middleware::from_fn_with_state(
+            fence,
+            backup_mutation_fence,
+        ));
+
+        for path in exempt_paths {
+            let status = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "POST {path} must bypass the backup mutation fence"
+            );
+        }
+
+        for path in fenced_paths {
+            let status = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "POST {path} must remain fenced and fail closed when DB is unreachable"
+            );
+        }
     }
 
     #[test]
@@ -529,6 +795,12 @@ mod tests {
         assert!(is_transient_fence_db_error(&sqlx::Error::Io(
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset by peer")
         )));
+        assert!(is_transient_fence_db_error(&sqlx::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected eof")
+        )));
+        assert!(is_transient_fence_db_error(&sqlx::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "socket timed out")
+        )));
         assert!(is_transient_fence_db_error(&sqlx::Error::Tls(
             Box::new(std::io::Error::other("tls unexpected eof"))
         )));
@@ -537,36 +809,42 @@ mod tests {
                 "57P01: terminating connection due to administrator command"
             ))
         )));
+        assert!(has_transient_connection_loss_message(
+            "server closed the connection unexpectedly"
+        ));
         assert!(!is_transient_fence_db_error(&sqlx::Error::RowNotFound));
         assert!(!is_transient_fence_db_error(&sqlx::Error::PoolTimedOut));
     }
 
     #[tokio::test]
-    async fn retries_once_on_transient_fence_protocol_or_io_error_only() {
+    async fn retries_up_to_max_retries_on_transient_fence_errors_only() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // 1. Protocol error on attempt 1 -> retries once and succeeds.
+        // 1. Stale socket (UnexpectedEof) on attempt 1 + SSLRequest on attempt 2 -> attempt 3 succeeds.
         let attempts = AtomicUsize::new(0);
-        let ok = retry_once_on_transient_fence_error(|| {
+        let ok = retry_on_transient_fence_error(FENCE_TRANSIENT_MAX_RETRIES, || {
             let n = attempts.fetch_add(1, Ordering::SeqCst);
             async move {
-                if n == 0 {
-                    Err(sqlx::Error::Protocol(
+                match n {
+                    0 => Err(sqlx::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected eof",
+                    ))),
+                    1 => Err(sqlx::Error::Protocol(
                         "unexpected response from SSLRequest: 0x00".into(),
-                    ))
-                } else {
-                    Ok(42usize)
+                    )),
+                    _ => Ok(42usize),
                 }
             }
         })
         .await
-        .expect("single retry after transient protocol error must succeed");
+        .expect("two transient errors must recover within FENCE_TRANSIENT_MAX_RETRIES");
         assert_eq!(ok, 42);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
 
-        // 2. Persistent transient error stops after 1 retry (2 attempts total).
+        // 2. Persistent transient error stops after max_retries (3 attempts total).
         let persistent = AtomicUsize::new(0);
-        let err = retry_once_on_transient_fence_error(|| {
+        let err = retry_on_transient_fence_error(FENCE_TRANSIENT_MAX_RETRIES, || {
             persistent.fetch_add(1, Ordering::SeqCst);
             async {
                 Err::<(), _>(sqlx::Error::Io(std::io::Error::new(
@@ -576,13 +854,13 @@ mod tests {
             }
         })
         .await
-        .expect_err("persistent error must fail closed after 1 retry");
+        .expect_err("persistent error must fail closed after max_retries");
         assert!(matches!(err, sqlx::Error::Io(_)));
-        assert_eq!(persistent.load(Ordering::SeqCst), 2);
+        assert_eq!(persistent.load(Ordering::SeqCst), 3);
 
         // 3. Non-transient error fails closed immediately (1 attempt total).
         let non_transient = AtomicUsize::new(0);
-        let err = retry_once_on_transient_fence_error(|| {
+        let err = retry_on_transient_fence_error(FENCE_TRANSIENT_MAX_RETRIES, || {
             non_transient.fetch_add(1, Ordering::SeqCst);
             async { Err::<(), _>(sqlx::Error::PoolTimedOut) }
         })
@@ -597,7 +875,11 @@ mod tests {
         let check_pool = PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
             .unwrap();
-        let fence = BackupMutationFence::new(check_pool, "postgres://unused@127.0.0.1:1/unused");
+        let fence = BackupMutationFence::new_with_lock_timeout(
+            check_pool,
+            "postgres://unused@127.0.0.1:1/unused",
+            Duration::from_millis(200),
+        );
         // No database transaction is needed for this ownership test. The
         // missing transaction deliberately exercises only the counter path.
         fence.inner.state.lock().await.in_flight = 1;

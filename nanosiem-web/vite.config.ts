@@ -93,7 +93,9 @@ function cspVerifyPlugin(): Plugin {
 }
 
 const VENDOR_CHUNKS: Record<string, string[]> = {
-  'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+  // clsx is here because Recharts uses it too: in the Recharts chunk it pulled
+  // all of Recharts into the first load of every page (NAN-6183).
+  'vendor-react': ['react', 'react-dom', 'react-router-dom', 'clsx'],
   'vendor-query': ['@tanstack/react-query'],
   'vendor-recharts': ['recharts'],
   'vendor-codemirror': [
@@ -136,7 +138,32 @@ const VENDOR_CHUNKS: Record<string, string[]> = {
     '@radix-ui/react-tooltip',
   ],
   'vendor-date': ['date-fns', 'date-fns-tz'],
+  'vendor-icons': ['lucide-react'],
 };
+
+/** Big libraries only some pages use. They must never join the first load. */
+const LAZY_VENDOR_CHUNKS = ['vendor-recharts', 'vendor-codemirror'];
+
+function vendorGroup(name: string) {
+  const packages = VENDOR_CHUNKS[name].map((pkg) => `/node_modules/${pkg}/`);
+  return { name, test: (id: string) => packages.some((pkg) => id.includes(pkg)) };
+}
+
+/**
+ * How the build is split into files. The first matching group wins.
+ *
+ * `$initial` marks code every page needs before it can start. It goes into two
+ * files instead of dozens of small ones: the app's own code, which changes every
+ * release, and its libraries, which stay cached across releases. The lazy
+ * libraries come last so that code they share with the shell stays in the shell.
+ * scripts/check-bundle-budget.mjs fails the build if that stops working.
+ */
+const CHUNK_GROUPS = [
+  ...Object.keys(VENDOR_CHUNKS).filter((name) => !LAZY_VENDOR_CHUNKS.includes(name)).map(vendorGroup),
+  { name: 'vendor-shell', tags: ['$initial' as const], test: /[\\/]node_modules[\\/]/ },
+  { name: 'app-shell', tags: ['$initial' as const] },
+  ...LAZY_VENDOR_CHUNKS.map(vendorGroup),
+];
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
@@ -233,18 +260,7 @@ export default defineConfig(({ mode }) => {
     sourcemap: hiddenSourcemaps ? 'hidden' : false,
     rollupOptions: {
       output: {
-        // Vite 8 ships rolldown, whose manualChunks only accepts a function
-        // (the rollup object-literal shorthand is gone). This preserves the
-        // same vendor split.
-        manualChunks(id) {
-          if (!id.includes('node_modules/')) return undefined;
-          for (const [chunk, pkgs] of Object.entries(VENDOR_CHUNKS)) {
-            for (const pkg of pkgs) {
-              if (id.includes(`/node_modules/${pkg}/`)) return chunk;
-            }
-          }
-          return undefined;
-        },
+        codeSplitting: { groups: CHUNK_GROUPS },
       },
     },
   },

@@ -5,6 +5,8 @@
  * Tokenizes and highlights detection/search queries
  */
 
+import { findFrontmatterBounds } from './detection-metadata';
+import { withSchemaHighlightFields } from './schema-highlight-fields';
 import * as React from 'react';
 import { UDM_COLUMNS } from './udm-fields';
 import {
@@ -34,20 +36,11 @@ export interface Token {
 }
 
 // Combined set for syntax highlighting (known + OCSF enriched + computed + aliases)
-const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
-
-/**
- * Register additional field names for rendered code-block highlighting
- * (NAN-1241) — e.g. the active schema's OCSF promoted columns from
- * `getSchemaFields()`. `tokenize()` rebuilds its field pattern from this set on
- * each call, so additions take effect on the next render. Under UDM this is
- * never called with new names → highlighting stays byte-identical.
- */
-export function registerHighlightDynamicFields(fields: string[]) {
-  for (const f of fields) {
-    UDM_FIELD_NAMES.add(f);
-  }
-}
+// The active schema's names join it at runtime; `tokenize()` rebuilds its field
+// pattern from this set on each call, so they apply on the next render.
+const UDM_FIELD_NAMES = withSchemaHighlightFields(
+  new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]),
+);
 
 // Required YAML fields - show indicator when empty
 const REQUIRED_YAML_FIELDS = new Set(['title', 'description', 'author', 'severity', 'mitre_tactics', 'mitre_techniques']);
@@ -59,34 +52,87 @@ const FIELD_HINTS: Record<string, string> = {
   mitre_techniques: 'e.g. T1059, T1078',
 };
 
-export function highlightYaml(yaml: string): string {
+const YAML_BLOCK_HEADER_REGEX = /^([|>])(?:([1-9])([-+])?|([-+])([1-9])?)?(?:[ \t]+#[\s\S]*)?$/;
+
+type ClassifiedYamlLine =
+  | { kind: 'blank'; line: string }
+  | { kind: 'block-body'; line: string }
+  | { kind: 'key-value'; indent: string; key: string; value: string; isBlockHeader: boolean }
+  | { kind: 'plain'; line: string };
+
+/**
+ * Classify YAML frontmatter lines with block-scalar state so both `highlightYaml`
+ * and `YamlHighlight` style `description: |-` headers and indented block bodies
+ * identically (and never extract indent digits from trailing `# comments`).
+ */
+function classifyYamlLines(yaml: string): ClassifiedYamlLine[] {
   const lines = yaml.split('\n');
-  return lines.map(line => {
-    // YAML key: value pairs
-    const keyValueMatch = line.match(/^(\s*)([a-z_]+):\s*(.*)$/);
+  let blockIndent: number | null = null;
+
+  return lines.map((line): ClassifiedYamlLine => {
+    if (blockIndent !== null) {
+      if (line.trim() === '') {
+        return { kind: 'blank', line };
+      }
+      const leadSpaces = line.match(/^ */)?.[0].length ?? 0;
+      if (blockIndent === 0 && leadSpaces > 0) {
+        blockIndent = leadSpaces;
+      }
+      if (blockIndent > 0 && leadSpaces >= blockIndent) {
+        return { kind: 'block-body', line };
+      }
+      blockIndent = null;
+    }
+
+    const keyValueMatch = line.match(/^(\s*)([a-z_]+):\s*([\s\S]*)$/);
     if (keyValueMatch) {
       const [, indent, key, value] = keyValueMatch;
-      const isRequired = REQUIRED_YAML_FIELDS.has(key);
-      const isEmpty = !value.trim();
-      const keyHtml = `<span style="color:var(--syntax-field);font-weight:500">${escapeHtml(key)}</span>`;
-      const valueHtml = highlightYamlValue(value, key);
-
-      // Show hint or "required" indicator for empty fields
-      let hint = '';
-      if (isEmpty) {
-        if (isRequired) {
-          const formatHint = FIELD_HINTS[key];
-          hint = formatHint
-            ? `<span style="color:var(--syntax-comment);font-style:italic;opacity:0.7"> required (${formatHint})</span>`
-            : '<span style="color:var(--syntax-comment);font-style:italic;opacity:0.7"> required</span>';
-        } else if (FIELD_HINTS[key]) {
-          hint = `<span style="color:var(--syntax-comment);font-style:italic;opacity:0.5"> ${FIELD_HINTS[key]}</span>`;
-        }
+      const trimmedVal = value.trim();
+      const blockMatch = trimmedVal.match(YAML_BLOCK_HEADER_REGEX);
+      const isBlockHeader = Boolean(blockMatch);
+      if (blockMatch) {
+        const indentStr = blockMatch[2] ?? blockMatch[5];
+        blockIndent = indentStr ? parseInt(indentStr, 10) : 0;
       }
-      return `${indent}${keyHtml}: ${valueHtml}${hint}`;
+      return { kind: 'key-value', indent, key, value, isBlockHeader };
     }
-    return escapeHtml(line);
-  }).join('\n');
+
+    return { kind: 'plain', line };
+  });
+}
+
+export function highlightYaml(yaml: string): string {
+  return classifyYamlLines(yaml)
+    .map((item) => {
+      if (item.kind === 'block-body') {
+        return `<span style="color:var(--syntax-string)">${escapeHtml(item.line)}</span>`;
+      }
+      if (item.kind === 'key-value') {
+        const { indent, key, value, isBlockHeader } = item;
+        const isRequired = REQUIRED_YAML_FIELDS.has(key);
+        const isEmpty = !value.trim();
+        const keyHtml = `<span style="color:var(--syntax-field);font-weight:500">${escapeHtml(key)}</span>`;
+        const valueHtml = isBlockHeader
+          ? `<span style="color:var(--syntax-comment)">${escapeHtml(value)}</span>`
+          : highlightYamlValue(value, key);
+
+        // Show hint or "required" indicator for empty fields
+        let hint = '';
+        if (isEmpty) {
+          if (isRequired) {
+            const formatHint = FIELD_HINTS[key];
+            hint = formatHint
+              ? `<span style="color:var(--syntax-comment);font-style:italic;opacity:0.7"> required (${formatHint})</span>`
+              : '<span style="color:var(--syntax-comment);font-style:italic;opacity:0.7"> required</span>';
+          } else if (FIELD_HINTS[key]) {
+            hint = `<span style="color:var(--syntax-comment);font-style:italic;opacity:0.5"> ${FIELD_HINTS[key]}</span>`;
+          }
+        }
+        return `${indent}${keyHtml}: ${valueHtml}${hint}`;
+      }
+      return escapeHtml(item.line);
+    })
+    .join('\n');
 }
 
 function highlightYamlValue(value: string, key?: string): string {
@@ -430,10 +476,11 @@ export function QueryHighlight({ code, className }: { code: string; className?: 
   }
 
   // Check if this is YAML frontmatter format
-  const yamlMatch = code.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
-  if (yamlMatch) {
-    const yamlSection = yamlMatch[1];
-    const querySection = yamlMatch[2];
+  const bounds = findFrontmatterBounds(code);
+  if (bounds) {
+    const rawYaml = code.slice(bounds.openEnd, bounds.closeStart);
+    const yamlSection = rawYaml.replace(/\r?\n$/, '');
+    const querySection = code.slice(bounds.queryStart);
 
     return React.createElement('span', { className }, [
       React.createElement('span', { key: 'yaml-start', style: { color: 'var(--syntax-comment)' } }, '---'),
@@ -473,12 +520,19 @@ function YamlHighlight({ code }: { code: string }): React.ReactElement {
     mitre_techniques: 'e.g. T1059, T1078',
   };
 
-  const lines = code.split('\n');
+  const classified = classifyYamlLines(code);
+
   return React.createElement(React.Fragment, null,
-    lines.map((line, lineIdx) => {
-      const keyValueMatch = line.match(/^(\s*)([a-z_]+):\s*(.*)$/);
-      if (keyValueMatch) {
-        const [, indent, key, value] = keyValueMatch;
+    classified.map((item, lineIdx) => {
+      const nl = lineIdx < classified.length - 1 ? '\n' : null;
+      if (item.kind === 'block-body') {
+        return React.createElement(React.Fragment, { key: lineIdx }, [
+          React.createElement('span', { key: 'block', style: { color: 'var(--syntax-string)' } }, item.line),
+          nl,
+        ]);
+      }
+      if (item.kind === 'key-value') {
+        const { indent, key, value, isBlockHeader } = item;
         const isRequired = REQUIRED_YAML_FIELDS.has(key);
         const isEmpty = !value.trim();
 
@@ -486,7 +540,9 @@ function YamlHighlight({ code }: { code: string }): React.ReactElement {
           indent,
           React.createElement('span', { key: 'key', style: { color: 'var(--syntax-field)', fontWeight: 500 } }, key),
           ': ',
-          React.createElement(YamlValueHighlight, { key: 'value', value, fieldKey: key }),
+          isBlockHeader
+            ? React.createElement('span', { key: 'value', style: { color: 'var(--syntax-comment)' } }, value)
+            : React.createElement(YamlValueHighlight, { key: 'value', value, fieldKey: key }),
         ];
 
         if (isEmpty) {
@@ -510,12 +566,12 @@ function YamlHighlight({ code }: { code: string }): React.ReactElement {
 
         return React.createElement(React.Fragment, { key: lineIdx }, [
           ...elements,
-          lineIdx < lines.length - 1 ? '\n' : null
+          nl
         ]);
       }
       return React.createElement(React.Fragment, { key: lineIdx }, [
-        line,
-        lineIdx < lines.length - 1 ? '\n' : null
+        item.line,
+        nl
       ]);
     })
   );

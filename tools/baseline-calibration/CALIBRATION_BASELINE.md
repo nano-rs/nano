@@ -122,12 +122,12 @@
 
 ---
 
-## 7. Compiled Rust Scorer Verification (`nanosiem-core::behavior`)
+## 7. Compiled Rust Scorer Verification (`nanosiem-behavior`)
 
-Verified end-to-end against the real compiled Rust library (`nanosiem_core::behavior::{canon, scorers, static_priors, packet}`) via `nanosiem-core/examples/behavior_scorer_cli.rs` (zero new dependencies) on the identical 30-day `enterprise-30d-standard-seed273` (`26,861`-event) corpus at the calibrated defaults (`alpha=3.0`, `beta=10.0`, `M_max=25.0`, `ewma_z=4.5`, `mad_floor=2.5`, `surprise_floor=8.0`):
+Verified end-to-end against the real compiled Rust library (`nanosiem_behavior::{canon, scorers, static_priors, packet}`) via `nanosiem-behavior/examples/behavior_scorer_cli.rs` (zero new dependencies) on the identical 30-day `enterprise-30d-standard-seed273` (`26,861`-event) corpus at the calibrated defaults (`alpha=3.0`, `beta=10.0`, `M_max=25.0`, `ewma_z=4.5`, `mad_floor=2.5`, `surprise_floor=8.0`):
 
 ```bash
-scripts/capped-run.sh cargo build --release -p nanosiem-core --example behavior_scorer_cli
+scripts/capped-run.sh cargo build --release -p nanosiem-behavior --example behavior_scorer_cli
 scripts/capped-run.sh python3 tools/baseline-calibration/calibrate.py \
   --scale standard --no-write \
   --rust-scorer-cmd "target/release/examples/behavior_scorer_cli"
@@ -137,11 +137,11 @@ scripts/capped-run.sh python3 tools/baseline-calibration/calibrate.py \
 scripts/capped-run.sh python3 -m unittest discover -s tools/baseline-calibration -p 'test_*.py' -v
 ```
 
-- **Compiled Rust Runtime (`--release`):** `~65 ms` internal streaming score + correlate + packet-verify (`~410k events/s` single-threaded; both standard and `--strict-rust-canon` modes run pure unguarded `nanosiem_core::behavior::canon` with zero harness workarounds)
+- **Compiled Rust Runtime (`--release`):** `~65 ms` internal streaming score + correlate + packet-verify (`~410k events/s` single-threaded; both standard and `--strict-rust-canon` modes run pure unguarded `nanosiem_behavior::canon` with zero harness workarounds)
 - **Numerical & Panic Safety:** `0` `NaN`, `0` `Inf`, `0` panics across `17,677` finite-checked Rust scorer evaluations (`score_calls_checked = 17,677`)
 - **Prompt-Injection & Server Closure Contract (`packet`):** `5/5` (`100%`) `fence_untrusted` / `BaselineEvidencePacket` single-fence + rank-blind checks, `1/1` (`100%`) `build_redacted_packet` + `redaction_stability_escalates` checks, `1/1` (`100%`) `verify_benign_closure` adversarial rejection checks (malicious User-Agents, URLs, cmdlines, and Email subjects)
 
-### Rust (`nanosiem-core::behavior`, `--strict-rust-canon`) vs. Python Reference Parity
+### Rust (`nanosiem-behavior`, `--strict-rust-canon`) vs. Python Reference Parity
 
 | Metric / Gate | Python Reference | Rust `--strict-rust-canon` (Pre-WS-G) | Rust `--strict-rust-canon` (Post-WS-G) | Gate | Status |
 | --- | ---: | ---: | ---: | ---: | :---: |
@@ -171,5 +171,5 @@ scripts/capped-run.sh python3 -m unittest discover -s tools/baseline-calibration
 2. **All 3 WS-F `--strict-rust-canon` audit bugs resolved in WS-G (improving `--strict-rust-canon` from `41.7%` precision / `1.54x` lift / `56` BG FPs → `86.0%` precision / `2.31x` lift / `6` BG FPs, `11/11` gates PASS):**
    - **`canon::canonical_subject` StatefulSet & AWS SSO over-folding (FIXED):** Gated StatefulSet numeric ordinal folding strictly behind explicit `pod:` / `k8s:` context prefixes while keeping unprefixed Deployment/ReplicaSet (`<deploy>-<8..10 alnum>-<5 alnum>`) and random hex-hash pod folding so numbered users (`dev-01..12`, `fin-01..08`, `sre-01..06`, `alice-01`) and workstations (`ws-fin-01..06`) are never collapsed; updated AWS STS/IAM parsing in both `canon.rs` and `nano-spool/src/storage/behavior_ledger.rs` to preserve human SSO AssumedRole sessions (`.../AWSReservedSSO_.../alice@corp`, `.../sre-ops/sre-02`) and IAM users while folding ephemeral machine/SDK/CI/pod sessions onto their role. Restored `subject_table_size` `32 → 56`, `hub_pivots_split` `0 → 1`, and `late_arrival_merges` `1 → 4`.
    - **Routine `ssm:GetParameter` FP storm (FIXED):** Removed bare `getparameter` / `getparameters` / `getparametersbypath` from `secret:read` so routine config reads classify as non-privileged `data:read` (with parameter-aware `is_privileged_ssm_parameter_read` available when `WithDecryption=true` or secret-path context is supplied), eliminating 50 daily FPs (`56 → 6`).
-   - **Missing AWS & Okta privileged operations (FIXED & synced with `nano-spool`):** Added `iam:PassRole`, `kms:CreateGrant`, `kms:Decrypt`, `kms:DisableKey`, `kms:ScheduleKeyDeletion`, `kms:PutKeyPolicy`, `secretsmanager:BatchGetSecretValue`, `s3:DeletePublicAccessBlock`, `s3:DeleteAccountPublicAccessBlock`, `s3:PutAccountPublicAccessBlock`, `s3:DeleteBucketPolicy`, `ec2:ModifySnapshotAttribute`, `ec2:ModifyImageAttribute`, `rds:ModifyDBSnapshotAttribute`, `rds:ModifyDBClusterSnapshotAttribute`, Okta `group.user_membership.add`, `policy.rule.update`, `application.oauth2.grant`, `user.lifecycle.unsuspend`, `user.mfa.factor.reset` (alongside `system.api_token.create`), Windows `special_privileges_assigned`, and `<service>:` prefix stripping across both `nanosiem-core/src/behavior/canon.rs` and `nano-spool/src/storage/behavior_ledger.rs`.
+   - **Missing AWS & Okta privileged operations (FIXED & synced with `nano-spool`):** Added `iam:PassRole`, `kms:CreateGrant`, `kms:Decrypt`, `kms:DisableKey`, `kms:ScheduleKeyDeletion`, `kms:PutKeyPolicy`, `secretsmanager:BatchGetSecretValue`, `s3:DeletePublicAccessBlock`, `s3:DeleteAccountPublicAccessBlock`, `s3:PutAccountPublicAccessBlock`, `s3:DeleteBucketPolicy`, `ec2:ModifySnapshotAttribute`, `ec2:ModifyImageAttribute`, `rds:ModifyDBSnapshotAttribute`, `rds:ModifyDBClusterSnapshotAttribute`, Okta `group.user_membership.add`, `policy.rule.update`, `application.oauth2.grant`, `user.lifecycle.unsuspend`, `user.mfa.factor.reset` (alongside `system.api_token.create`), Windows `special_privileges_assigned`, and `<service>:` prefix stripping across both `nanosiem-behavior/src/canon.rs` and `nano-spool/src/storage/behavior_ledger.rs`.
 

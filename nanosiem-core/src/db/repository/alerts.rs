@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -263,6 +263,54 @@ pub fn kinds_filter_sql(column: &str, param: u16) -> String {
     format!("((${param}::text[] IS NULL AND {column} <> 'hunt_finding') OR {column} = ANY(${param}))")
 }
 
+/// NAN-6182: the newest completed AI verdict of alert `a`, looked up per alert
+/// through `idx_triage_alert_created`. The earlier `DISTINCT ON` derived table
+/// ranked every verdict in the database for every page. `id` settles verdicts
+/// written at the same instant, so repeated reads agree.
+const LATEST_TRIAGE_JOIN_SQL: &str = "\
+LEFT JOIN LATERAL (
+                SELECT tr.verdict_type, tr.confidence, tr.verdict
+                FROM alert_triage_results tr
+                WHERE tr.alert_id = a.id AND tr.status = 'completed'
+                ORDER BY tr.created_at DESC, tr.id DESC
+                LIMIT 1
+            ) t ON TRUE";
+
+/// NAN-6182: the `WHERE` clause of a query whose filters are optional. Only
+/// the filters in use reach PostgreSQL. `$1 IS NULL OR col = $1` for each
+/// unused one hides the column from the planner once it switches to a generic
+/// plan (the sixth run of a prepared statement), which costs it the index.
+struct ActiveFilters {
+    sql: String,
+    args: sqlx::postgres::PgArguments,
+}
+
+impl ActiveFilters {
+    fn new() -> Self {
+        Self { sql: "TRUE".to_string(), args: sqlx::postgres::PgArguments::default() }
+    }
+
+    /// Bind `value` and return its parameter number.
+    fn bind<'q, T>(&mut self, value: T) -> Result<usize, sqlx::Error>
+    where
+        T: sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    {
+        use sqlx::Arguments as _;
+        self.args.add(value).map_err(sqlx::Error::Encode)?;
+        Ok(self.args_len())
+    }
+
+    fn args_len(&self) -> usize {
+        use sqlx::Arguments as _;
+        self.args.len()
+    }
+
+    fn and(&mut self, condition: &str) {
+        self.sql.push_str("\n              AND ");
+        self.sql.push_str(condition);
+    }
+}
+
 /// NAN-1541: normalize an optional kinds filter into the `Option<Vec<String>>`
 /// the queries bind. An absent filter OR an empty slice both mean "all kinds"
 /// (bound as SQL NULL so the `$N::text[] IS NULL OR ...` guard short-circuits).
@@ -296,21 +344,36 @@ fn apply_safety_lag(now: DateTime<Utc>, lag_secs: i64) -> DateTime<Utc> {
     now - chrono::Duration::seconds(lag_secs.max(0))
 }
 
-/// Map raw `(status_text, count)` rows into `(AlertStatus, count)`, dropping any
-/// unrecognized status. Shared by the count-by-status queries.
-fn map_status_counts(results: Vec<(String, i64)>) -> Vec<(AlertStatus, i64)> {
-    results
-        .into_iter()
-        .filter_map(|(status, count)| {
-            let status = match status.as_str() {
-                "new" => Some(AlertStatus::New),
-                "acknowledged" => Some(AlertStatus::Acknowledged),
-                "closed" => Some(AlertStatus::Closed),
-                _ => None,
-            };
-            status.map(|s| (s, count))
-        })
-        .collect()
+/// Alert counts of [`AlertRepository::count_totals`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlertTotals {
+    pub by_status: Vec<(AlertStatus, i64)>,
+    pub by_severity: Vec<(String, i64)>,
+}
+
+impl AlertTotals {
+    /// Fold `(status, severity, count)` groups into the two totals.
+    fn from_rows(rows: Vec<(String, String, i64)>) -> Self {
+        let mut status: BTreeMap<String, i64> = BTreeMap::new();
+        let mut severity: BTreeMap<String, i64> = BTreeMap::new();
+        for (row_status, row_severity, count) in rows {
+            *status.entry(row_status).or_default() += count;
+            *severity.entry(row_severity).or_default() += count;
+        }
+        let by_status = status
+            .into_iter()
+            .filter_map(|(name, count)| {
+                let status = match name.as_str() {
+                    "new" => AlertStatus::New,
+                    "acknowledged" => AlertStatus::Acknowledged,
+                    "closed" => AlertStatus::Closed,
+                    _ => return None,
+                };
+                Some((status, count))
+            })
+            .collect();
+        Self { by_status, by_severity: severity.into_iter().collect() }
+    }
 }
 
 /// Sort order of the alert list.
@@ -743,11 +806,57 @@ impl AlertRepository {
         offset: i64,
         deny: &BTreeSet<String>,
     ) -> Result<Vec<Alert>, AlertRepositoryError> {
-        let kinds_filter = normalize_kinds(filter.kinds);
-        let (scope_sql, scope_bind) = scope_clause(deny, "a.source_types", 12);
-        let kinds_sql = kinds_filter_sql("a.kind", 6);
-        let order_sql = filter.sort.order_by_sql();
-        let (q_pattern, q_id) = search_terms(filter.q);
+        let mut active = ActiveFilters::new();
+        if let Some(status) = filter.status {
+            let n = active.bind(format!("{status:?}").to_lowercase())?;
+            active.and(&format!("a.status = ${n}"));
+        }
+        if let Some(severity) = filter.severity {
+            let n = active.bind(format!("{severity:?}").to_lowercase())?;
+            active.and(&format!("a.severity = ${n}"));
+        }
+        if let Some(rule_id) = filter.rule_id {
+            let n = active.bind(rule_id)?;
+            active.and(&format!("a.rule_id = ${n}"));
+        }
+        // NAN-5577: no kind named means every kind except hunt findings.
+        match normalize_kinds(filter.kinds) {
+            Some(kinds) => {
+                let n = active.bind(kinds)?;
+                active.and(&format!("a.kind = ANY(${n}::text[])"));
+            }
+            None => active.and("a.kind <> 'hunt_finding'"),
+        }
+        if !filter.exclude_rule_ids.is_empty() {
+            let n = active.bind(filter.exclude_rule_ids)?;
+            active.and(&format!("(a.rule_id IS NULL OR NOT (a.rule_id = ANY(${n}::uuid[])))"));
+        }
+        if let Some(created_after) = filter.created_after {
+            let n = active.bind(created_after)?;
+            active.and(&format!("a.created_at >= ${n}"));
+        }
+        if let Some(created_before) = filter.created_before {
+            let n = active.bind(created_before)?;
+            active.and(&format!("a.created_at < ${n}"));
+        }
+        if let (Some(pattern), id) = search_terms(filter.q) {
+            let p = active.bind(pattern)?;
+            let id = active.bind(id)?;
+            active.and(&format!(
+                r#"(r.name ILIKE ${p} ESCAPE '\'
+                   OR a.source_id ILIKE ${p} ESCAPE '\'
+                   OR a.matched_events::text ILIKE ${p} ESCAPE '\'
+                   OR a.id = ${id}::uuid)"#
+            ));
+        }
+        // Per-source RBAC: same clause as every other read of `alerts`.
+        let (scope_sql, scope_bind) = scope_clause(deny, "a.source_types", active.args_len() + 1);
+        if let Some(denied) = scope_bind {
+            active.bind(denied)?;
+            active.sql.push_str(&scope_sql);
+        }
+        let limit = active.bind(limit)?;
+        let offset = active.bind(offset)?;
         let sql = format!(
             r#"
             SELECT
@@ -765,44 +874,17 @@ impl AlertRepository {
                 t.verdict as triage_verdict_details
             FROM alerts a
             LEFT JOIN detection_rules r ON a.rule_id = r.id
-            LEFT JOIN (
-                SELECT DISTINCT ON (alert_id) alert_id, verdict_type, confidence, verdict
-                FROM alert_triage_results
-                WHERE status = 'completed'
-                ORDER BY alert_id, created_at DESC
-            ) t ON t.alert_id = a.id
-            WHERE ($1::text IS NULL OR a.status = $1)
-              AND ($2::text IS NULL OR a.severity = $2)
-              AND ($5::uuid IS NULL OR a.rule_id = $5)
-              AND (a.rule_id IS NULL OR NOT (a.rule_id = ANY($7::uuid[])))
-              AND ($8::timestamptz IS NULL OR a.created_at >= $8)
-              AND ($9::timestamptz IS NULL OR a.created_at < $9)
-              AND ($10::text IS NULL
-                   OR r.name ILIKE $10 ESCAPE '\'
-                   OR a.source_id ILIKE $10 ESCAPE '\'
-                   OR a.matched_events::text ILIKE $10 ESCAPE '\'
-                   OR a.id = $11::uuid)
-              AND {kinds_sql}{scope_sql}
+            {LATEST_TRIAGE_JOIN_SQL}
+            WHERE {filters}
             ORDER BY {order_sql}
-            LIMIT $3 OFFSET $4
-            "#
+            LIMIT ${limit} OFFSET ${offset}
+            "#,
+            filters = active.sql,
+            order_sql = filter.sort.order_by_sql(),
         );
-        let mut query = sqlx::query_as::<_, Alert>(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(filter.status.map(|s| format!("{:?}", s).to_lowercase()))
-            .bind(filter.severity.map(|s| format!("{:?}", s).to_lowercase()))
-            .bind(limit)
-            .bind(offset)
-            .bind(filter.rule_id)
-            .bind(kinds_filter)
-            .bind(filter.exclude_rule_ids)
-            .bind(filter.created_after)
-            .bind(filter.created_before)
-            .bind(q_pattern)
-            .bind(q_id);
-        if let Some(denied) = &scope_bind {
-            query = query.bind(denied);
-        }
-        let results = query.fetch_all(&self.pool).await?;
+        let results = sqlx::query_as_with::<_, Alert, _>(sqlx::AssertSqlSafe(sql.as_str()), active.args)
+            .fetch_all(&self.pool)
+            .await?;
 
         Ok(results)
     }
@@ -1119,88 +1201,31 @@ impl AlertRepository {
         Ok(result.rows_affected() as usize)
     }
 
-    /// Count alerts by status.
+    /// Count alerts by status and by severity in one scan (NAN-6182), so both
+    /// sets of numbers describe the same rows.
     ///
-    /// A12 (NAN-1747): the counts are now UNBOUNDED in time to match
-    /// `list` / `GET /api/alerts` (which has no time window). Previously this
-    /// silently applied a `created_at >= NOW() - 90 days` window, so the header
-    /// counts and the list disagreed on any deployment older than 90 days. The
-    /// query is a `GROUP BY status` aggregate over the metadata `alerts` table
-    /// (not the ClickHouse log firehose), so a full scan here is acceptable.
+    /// A12 (NAN-1747): unbounded in time, to match `list` / `GET /api/alerts`,
+    /// and counted in SQL. The table holds alert metadata, not the log
+    /// firehose, so a full scan is acceptable.
     ///
-    /// NAN-1541: `kinds` scopes the counts to the spine discriminator (`None`
-    /// = all kinds).
-    pub async fn count_by_status(
-        &self,
-        kinds: Option<&[String]>,
-        deny: &BTreeSet<String>,
-    ) -> Result<Vec<(AlertStatus, i64)>, AlertRepositoryError> {
-        let kinds_filter = normalize_kinds(kinds);
-        let (scope_sql, scope_bind) = scope_clause(deny, "source_types", 2);
-        let kinds_sql = kinds_filter_sql("kind", 1);
-        let sql = format!(
-            r#"SELECT status, COUNT(*) FROM alerts
-               WHERE {kinds_sql}{scope_sql}
-               GROUP BY status"#
-        );
-        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str())).bind(kinds_filter);
-        if let Some(denied) = &scope_bind {
-            query = query.bind(denied);
-        }
-        let results: Vec<(String, i64)> = query.fetch_all(&self.pool).await?;
-
-        Ok(map_status_counts(results))
-    }
-
-    /// A12 (NAN-1747): count alerts by status, excluding alerts whose `rule_id`
-    /// is in `exclude_rule_ids` (demo-isolation). Runs a single SQL aggregate
-    /// so the demo counts path no longer materializes a 10k-row list in memory
-    /// and then counts in Rust.
-    ///
-    /// NULL `rule_id` rows (observability alerts) are always kept — mirroring
-    /// the handler filter `rule_id.map_or(true, |rid| !exclude.contains(&rid))`.
-    pub async fn count_by_status_excluding_rules(
+    /// Scoped by the `kinds` filter (`None` = every kind but `hunt_finding`),
+    /// the demo-isolation rule exclusion (empty = none; rule-less alerts are
+    /// always kept) and the viewer's per-source deny set. Severity keys are the
+    /// lowercase names (`critical` … `informational`).
+    pub async fn count_totals(
         &self,
         kinds: Option<&[String]>,
         exclude_rule_ids: &[Uuid],
         deny: &BTreeSet<String>,
-    ) -> Result<Vec<(AlertStatus, i64)>, AlertRepositoryError> {
+    ) -> Result<AlertTotals, AlertRepositoryError> {
         let kinds_filter = normalize_kinds(kinds);
         let (scope_sql, scope_bind) = scope_clause(deny, "source_types", 3);
         let kinds_sql = kinds_filter_sql("kind", 1);
         let sql = format!(
-            r#"SELECT status, COUNT(*) FROM alerts
-               WHERE {kinds_sql}
-                 AND (rule_id IS NULL OR NOT (rule_id = ANY($2))){scope_sql}
-               GROUP BY status"#
-        );
-        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str())).bind(kinds_filter).bind(exclude_rule_ids);
-        if let Some(denied) = &scope_bind {
-            query = query.bind(denied);
-        }
-        let results: Vec<(String, i64)> = query.fetch_all(&self.pool).await?;
-
-        Ok(map_status_counts(results))
-    }
-
-    /// Count alerts by severity under the same scoping as the status counts:
-    /// the `kinds` filter, the demo-isolation rule exclusion (empty = none;
-    /// rule-less alerts always kept) and the viewer's per-source deny set.
-    /// Keys are the lowercase severity names (`critical` … `informational`).
-    pub async fn count_by_severity(
-        &self,
-        kinds: Option<&[String]>,
-        exclude_rule_ids: &[Uuid],
-        deny: &BTreeSet<String>,
-    ) -> Result<Vec<(String, i64)>, AlertRepositoryError> {
-        let kinds_filter = normalize_kinds(kinds);
-        let (scope_sql, scope_bind) = scope_clause(deny, "source_types", 3);
-        let kinds_sql = kinds_filter_sql("kind", 1);
-        let sql = format!(
-            r#"SELECT severity::text, COUNT(*) FROM alerts
+            r#"SELECT status, severity::text, COUNT(*) FROM alerts
                WHERE {kinds_sql}
                  AND (rule_id IS NULL OR NOT (rule_id = ANY($2::uuid[]))){scope_sql}
-               GROUP BY severity"#
+               GROUP BY status, severity"#
         );
         let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(kinds_filter)
@@ -1208,8 +1233,8 @@ impl AlertRepository {
         if let Some(denied) = &scope_bind {
             query = query.bind(denied);
         }
-        let results: Vec<(String, i64)> = query.fetch_all(&self.pool).await?;
-        Ok(results)
+        let rows: Vec<(String, String, i64)> = query.fetch_all(&self.pool).await?;
+        Ok(AlertTotals::from_rows(rows))
     }
 
     /// List alerts created after a specific timestamp and ID (for cursor-based
@@ -1259,13 +1284,11 @@ impl AlertRepository {
                 t.verdict as triage_verdict_details
             FROM alerts a
             LEFT JOIN detection_rules r ON a.rule_id = r.id
-            LEFT JOIN (
-                SELECT DISTINCT ON (alert_id) alert_id, verdict_type, confidence, verdict
-                FROM alert_triage_results
-                WHERE status = 'completed'
-                ORDER BY alert_id, created_at DESC
-            ) t ON t.alert_id = a.id
-            WHERE ((a.created_at > $1) OR (a.created_at = $1 AND a.id > $2))
+            {LATEST_TRIAGE_JOIN_SQL}
+            -- The first bound repeats what the OR implies, in a form an index
+            -- on created_at can start from (NAN-6182).
+            WHERE a.created_at >= $1
+              AND (a.created_at > $1 OR a.id > $2)
               AND a.created_at <= $4
               AND (a.rule_id IS NULL OR NOT (a.rule_id = ANY($5::uuid[]))){kind_sql}{scope_sql}
             ORDER BY a.created_at ASC, a.id ASC
@@ -1300,6 +1323,10 @@ mod alerts_hunt_finding_metrics_tests;
 #[cfg(test)]
 #[path = "alerts_hunt_finding_scope_live_tests.rs"]
 mod alerts_hunt_finding_scope_live_tests;
+
+#[cfg(test)]
+#[path = "alerts_nan6182_equivalence_live_tests.rs"]
+mod alerts_nan6182_equivalence_live_tests;
 
 #[cfg(test)]
 mod tests {

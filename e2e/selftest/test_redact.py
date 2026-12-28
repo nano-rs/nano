@@ -185,7 +185,7 @@ def test_every_cookie_header_form_is_redacted(text: str) -> None:
     "token",
     [
         "nit_" + "a1b2c3d4e5f6" * 3,  # ingest token: nanosiem-core/src/ingest_tokens/mod.rs TOKEN_MARKER
-        "nal_" + "0123456789abcdefghjk" + "_" + "s3cr3t" * 4,  # Agent Lane: nanosiem-enterprise/src/agentlane/token.rs
+        "nal_" + "0123456789abcdefghjk" + "_" + "s3cr3t" * 4,  # Agent Lane: nanosiem-melod/src/agentlane/token.rs
         "nscim_" + "AbC-dEf_0123456789xyzXYZ",  # SCIM: nanosiem-enterprise/src/scim/token.rs
         "nsk_" + "planted0123456789abc",  # API-key shape in e2e fixtures and docs
         "sntrys_" + "eyJpYXQiOjE3MDAwMDAwMDB9",  # Sentry org auth token

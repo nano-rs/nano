@@ -17,7 +17,8 @@
 
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle, Eye, RefreshCw,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { DetailSheet } from '@/components/ui/detail-sheet';
@@ -31,6 +32,7 @@ import {
 import { api } from '@/lib/api';
 import type { PreviewResponse } from '@/lib/api/marketplace';
 import { cn } from '@/lib/utils';
+import { StatusText } from '@/components/ui/status-text';
 
 const ARTIFACT_TYPES = [
   { value: 'ip',       label: 'IP',       sample: '8.8.8.8' },
@@ -103,16 +105,15 @@ export function PreviewModal({ slug, name, open, onOpenChange }: PreviewModalPro
       onOpenChange={onOpenChange}
       size="md"
       breadcrumb={['Marketplace', name ?? slug ?? undefined]}
-      icon={<Eye className="w-[14px] h-[14px] text-primary" />}
       title="Preview output"
       description="Runs once on a sample artifact in the sandbox, with the saved credentials and allowed domains."
       meta={slug ? <span>{slug}</span> : undefined}
       bodyClassName="p-0"
     >
         {/* Inputs row */}
-        <div className="sticky top-0 z-10 bg-card px-4 py-3 border-b border-border/60 flex items-end gap-2">
+        <div className="sticky top-0 z-10 bg-card px-6 py-3 border-b border-border/60 flex items-end gap-2">
           <div className="w-[110px]">
-            <Label className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+            <Label className="text-[11px] text-muted-foreground">
               Type
             </Label>
             <Select value={artifactType} onValueChange={setArtifactType}>
@@ -121,7 +122,7 @@ export function PreviewModal({ slug, name, open, onOpenChange }: PreviewModalPro
               </SelectTrigger>
               <SelectContent>
                 {ARTIFACT_TYPES.map(t => (
-                  <SelectItem key={t.value} value={t.value} className="text-[12px]">
+                  <SelectItem key={t.value} value={t.value}>
                     {t.label}
                   </SelectItem>
                 ))}
@@ -129,7 +130,7 @@ export function PreviewModal({ slug, name, open, onOpenChange }: PreviewModalPro
             </Select>
           </div>
           <div className="flex-1">
-            <Label className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+            <Label className="text-[11px] text-muted-foreground">
               Artifact
             </Label>
             <Input
@@ -159,8 +160,8 @@ export function PreviewModal({ slug, name, open, onOpenChange }: PreviewModalPro
         {/* Result body */}
         <div>
           {!response && running && (
-            <div className="px-4 py-12 flex items-center justify-center text-[12px] text-muted-foreground">
-              <LoadingIcon className="w-4 h-4 mr-2" /> running sandbox…
+            <div className="px-6 py-12 flex items-center justify-center text-[12px] text-muted-foreground">
+              <LoadingIcon className="w-4 h-4 mr-2" /> Running sandbox…
             </div>
           )}
           {response && (
@@ -175,9 +176,9 @@ function PreviewResultBody({ response }: { response: PreviewResponse }) {
   // 1. Backend-declined preview (native / identity / missing code) — show note.
   if (response.note) {
     return (
-      <div className="px-4 py-4 text-[12.5px] text-muted-foreground" style={{ textWrap: 'pretty' }}>
+      <div className="px-6 py-4 text-[12.5px] text-muted-foreground" style={{ textWrap: 'pretty' }}>
         <div className="flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+          <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" />
           <span>{response.note}</span>
         </div>
       </div>
@@ -185,29 +186,24 @@ function PreviewResultBody({ response }: { response: PreviewResponse }) {
   }
 
   return (
-    <div className="px-4 py-3 space-y-3">
+    <div className="px-6 py-4 space-y-3">
       {/* Status row */}
-      <div className="flex items-center gap-2 text-[11px] font-mono">
+      <div className="flex items-center gap-3 text-[11px]">
         {response.success ? (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-emerald-500/10 border-emerald-500/30 text-emerald-500 uppercase tracking-[0.1em]">
-            <CheckCircle className="w-[10px] h-[10px]" /> ok
-          </span>
+          <StatusText tone="success">OK</StatusText>
         ) : (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-red-500/10 border-red-500/30 text-red-500 uppercase tracking-[0.1em]">
-            <AlertTriangle className="w-[10px] h-[10px]" /> failed
-          </span>
+          <StatusText tone="danger">Failed</StatusText>
         )}
         <span className="text-muted-foreground">
-          ran <span className="text-foreground">{response.artifact_type}</span> ={' '}
-          <span className="text-foreground">{response.artifact}</span>
+          Ran <span className="font-mono text-foreground">{response.artifact_type}</span> ={' '}
+          <span className="font-mono text-foreground">{response.artifact}</span>
         </span>
-        <span className="text-muted-foreground/60">·</span>
         <span className="text-muted-foreground tabular-nums">{response.duration_ms} ms</span>
       </div>
 
       {/* Error banner */}
       {response.error && (
-        <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-[11.5px] text-red-500 font-mono whitespace-pre-wrap break-words">
+        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive font-mono whitespace-pre-wrap break-words">
           {response.error}
         </div>
       )}
@@ -215,7 +211,7 @@ function PreviewResultBody({ response }: { response: PreviewResponse }) {
       {/* Output JSON */}
       {response.output && (
         <div>
-          <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground mb-1.5">
+          <div className="text-[11px] font-medium text-muted-foreground mb-1.5">
             Output
           </div>
           <CodeBlock
@@ -233,7 +229,7 @@ function PreviewResultBody({ response }: { response: PreviewResponse }) {
         <details className="group">
           <summary
             className={cn(
-              'cursor-pointer font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground',
+              'cursor-pointer text-[11px] font-medium text-muted-foreground',
               'hover:text-foreground select-none',
             )}
           >

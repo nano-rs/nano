@@ -283,7 +283,7 @@ export function SupportDialog({
                     : 'border-border text-muted-foreground hover:text-foreground',
                 )}
               >
-                <span className="font-mono text-[10.5px]">{s.value}</span>
+                <span className="font-mono text-[11px]">{s.value}</span>
                 {s.label}
               </button>
             ))}
@@ -323,16 +323,16 @@ export function SupportDialog({
         </label>
       </div>
 
-      <details className="rounded-md border border-border">
-        <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11.5px] text-muted-foreground">
+      <details className="border-y border-border">
+        <summary className="cursor-pointer select-none py-1.5 text-[12px] text-muted-foreground">
           Attached context
-          <span className="ml-2 font-mono text-[10.5px]">
-            v{fullContext.appVersion} · {fullContext.edition} · {fullContext.failedCalls.length} failed calls ·{' '}
+          <span className="ml-2 text-[11px]">
+            v{fullContext.appVersion}, {fullContext.edition}, {fullContext.failedCalls.length} failed calls,{' '}
             {fullContext.consoleErrors.length} console errors
           </span>
         </summary>
-        <div className="space-y-2 border-t border-border px-2.5 py-2">
-          <dl className="grid grid-cols-[96px_1fr] gap-x-2 gap-y-0.5 font-mono text-[10.5px]">
+        <div className="space-y-2 pb-2">
+          <dl className="grid grid-cols-[96px_1fr] gap-x-2 gap-y-0.5 font-mono text-[11px]">
             <dt className="text-muted-foreground">page</dt><dd className="break-all">{fullContext.route}</dd>
             <dt className="text-muted-foreground">browser</dt><dd className="break-all">{fullContext.userAgent}</dd>
             <dt className="text-muted-foreground">timezone</dt><dd>{fullContext.timezone}</dd>
@@ -342,7 +342,7 @@ export function SupportDialog({
             )}
           </dl>
           {fullContext.failedCalls.length > 0 && (
-            <table className="w-full font-mono text-[10.5px]">
+            <table className="w-full font-mono text-[11px]">
               <thead className="text-left text-muted-foreground">
                 <tr><th className="pr-2 font-normal">time</th><th className="pr-2 font-normal">status</th>
                   <th className="pr-2 font-normal">endpoint</th><th className="font-normal">request id</th></tr>
@@ -355,14 +355,14 @@ export function SupportDialog({
                       {f.status || 'net'}
                     </td>
                     <td className="break-all pr-2">{f.method} {f.path}</td>
-                    <td className="break-all">{f.requestId ?? '–'}</td>
+                    <td className="break-all">{f.requestId ?? '-'}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
           {fullContext.consoleErrors.length > 0 && (
-            <ul className="space-y-0.5 font-mono text-[10.5px]">
+            <ul className="space-y-0.5 font-mono text-[11px]">
               {fullContext.consoleErrors.slice(-5).map((e, i) => (
                 <li key={`${e.at}-${i}`} className="break-all"><span className="text-muted-foreground">{e.at.slice(11, 19)}</span> {e.message}</li>
               ))}
@@ -374,7 +374,7 @@ export function SupportDialog({
         </div>
       </details>
 
-      <div className="space-y-1.5 rounded-md border border-border px-2.5 py-2">
+      <div className="space-y-1.5">
         <p className="text-[11.5px]">
           Install, ingest or performance problem? Run this on any install host and attach the archive it
           prints (redacted, no event data; review it before sending):
@@ -382,10 +382,10 @@ export function SupportDialog({
         {(['compose', 'helm'] as const).map((key) => (
           <div key={key} className="flex items-center gap-2">
             <span className="w-[72px] shrink-0 text-[11px] text-muted-foreground">{key === 'compose' ? 'Compose' : 'Kubernetes'}</span>
-            <code className="min-w-0 flex-1 truncate rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px]">
+            <code className="min-w-0 flex-1 truncate font-mono text-[11px]">
               {SUPPORT_BUNDLE_COMMANDS[key]}
             </code>
-            <Button variant="ghost" size="icon" className="h-6 w-6" aria-label={`Copy ${key} command`} onClick={() => void copyCommand(key)}>
+            <Button variant="ghost" size="icon" className="h-7 w-7" aria-label={`Copy ${key} command`} onClick={() => void copyCommand(key)}>
               {copied === key ? <Check className={ICON} strokeWidth={1.5} /> : <Copy className={ICON} strokeWidth={1.5} />}
             </Button>
           </div>

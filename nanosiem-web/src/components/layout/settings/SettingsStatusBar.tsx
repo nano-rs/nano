@@ -6,6 +6,7 @@
  */
 
 import { Link } from 'react-router-dom';
+import { StatusText } from '@/components/ui/status-text';
 import { useSiemHealthLatest } from '@/hooks/use-api';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
@@ -35,31 +36,33 @@ export function SettingsStatusBar() {
   const isUnhealthy = overallStatus === 'unhealthy' || overallStatus === 'critical';
   const showHealth = canReadHealth && !!health;
 
-  // Right-side trail: `nano · settings`. The previous `{section} · {child}`
+  // Right-side trail: `nano settings`. The previous section/child
   // suffix duplicated the SettingsTopbar breadcrumb directly above it
   // (NAN-911 F-13); the topbar is the source of truth for "where am I in
   // settings", and the status-bar trail is just a brand anchor matching the
-  // global `nano · {pagename}` pattern used elsewhere.
-  const trailText = 'nano · settings';
+  // global `nano {pagename}` pattern used elsewhere.
+  const trailText = 'nano settings';
 
   return (
     <div
-      className="col-start-1 md:col-start-2 row-start-3 flex items-center px-3.5 border-t border-border font-mono text-[10.5px] text-muted-foreground gap-[18px] tracking-wide h-[22px]"
+      className="col-start-1 md:col-start-2 row-start-3 flex items-center px-3.5 border-t border-border text-[11px] text-muted-foreground gap-[18px] h-[22px]"
       style={{ background: 'var(--panel)' }}
     >
       {showHealth && (
         <Link
           to="/platform/health"
-          className={`hover:underline ${isHealthy ? 'text-emerald-700 dark:text-emerald-400' : isUnhealthy ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}`}
+          className="inline-flex hover:underline"
         >
-          ● {isHealthy ? 'platform healthy' : isUnhealthy ? 'platform unhealthy' : 'platform warning'}
+          <StatusText tone={isHealthy ? 'success' : isUnhealthy ? 'danger' : 'warning'} className="font-normal">
+            {isHealthy ? 'Platform healthy' : isUnhealthy ? 'Platform unhealthy' : 'Platform warning'}
+          </StatusText>
         </Link>
       )}
       {license?.entitlement?.kind === 'trial' && (
-        <span className={license.state === 'locked' ? 'text-red-700 dark:text-red-400' : license.state === 'grace_period' ? 'text-amber-700 dark:text-amber-400' : 'text-foreground'}>
+        <span className={license.state === 'locked' ? 'text-destructive' : license.state === 'grace_period' ? 'text-warning' : 'text-foreground'}>
           {license.state === 'locked'
             ? 'Trial expired'
-            : `Trial — ${license.entitlement.days_remaining} day${license.entitlement.days_remaining === 1 ? '' : 's'} left`}
+            : `Trial: ${license.entitlement.days_remaining} day${license.entitlement.days_remaining === 1 ? '' : 's'} left`}
         </span>
       )}
       <span className="flex-1" />

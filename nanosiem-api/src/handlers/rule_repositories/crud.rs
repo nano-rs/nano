@@ -10,7 +10,7 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::typeid::TypeIdParam;
-use nanosiem_core::{NewRuleRepository, RuleRepository, UpdateRuleRepository};
+use nanosiem_rules::{NewRuleRepository, RuleRepository, UpdateRuleRepository};
 
 use super::{
     get_rule_repo_service,

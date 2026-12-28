@@ -7,10 +7,10 @@ use axum::{
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, VERSION_REVERTED};
 use nanosiem_core::auth::permissions;
 use nanosiem_core::models::detection_rule::{DetectionMode, RuleMode, Severity};
-use nanosiem_core::tuning::versions::{
+use nanosiem_rules::tuning::versions::{
     RuleVersionManager, VersionManagerError, VersionRevertResult,
 };
-use nanosiem_core::tuning::RuleVersion;
+use nanosiem_rules::tuning::RuleVersion;
 use nanosiem_core::typeid::TypeIdParam;
 use uuid::Uuid;
 
@@ -182,7 +182,7 @@ pub(crate) async fn reconcile_reverted_runtime(
         ));
     }
 
-    let pending = nanosiem_core::tuning::versions::PendingRuntimeSync {
+    let pending = nanosiem_rules::tuning::versions::PendingRuntimeSync {
         rule_id,
         desired_version_id: result.version_id,
     };
@@ -341,7 +341,7 @@ pub async fn activate_version(
         message: "Rule version activated and auto-tuning paused for 7 days".to_string(),
         version_id: Some(result.version_id),
         outcome: Some(super::types::ApprovalOutcome::Applied),
-        status: Some(nanosiem_core::tuning::TuningStatus::Reverted),
+        status: Some(nanosiem_rules::tuning::TuningStatus::Reverted),
         pr_url: None,
         effective_query: None,
         runtime_sync_pending: false,

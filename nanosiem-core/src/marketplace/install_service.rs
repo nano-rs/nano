@@ -684,16 +684,16 @@ impl MarketplaceInstallService {
     }
 
     /// Verify a vault `connection_id` exists AND belongs to an HTTP-compatible provider in
-    /// [`crate::parsers::CONNECTOR_CREDENTIAL_PROVIDERS`] (Fable R3-10), rejecting SMTP,
+    /// [`crate::credentials::CONNECTOR_CREDENTIAL_PROVIDERS`] (Fable R3-10), rejecting SMTP,
     /// cloud-storage, ClickHouse, or database credentials with 422 `InvalidCredential`.
     async fn validate_bulk_feed_connection_id(&self, cid: Uuid) -> Result<(), MarketplaceError> {
-        let cred_repo = crate::parsers::CredentialRepository::with_crypto(
+        let cred_repo = crate::credentials::CredentialRepository::with_crypto(
             self.pool.clone(),
             self.encryption.clone(),
         );
         let cred = match cred_repo.get(cid).await {
             Ok(c) => c,
-            Err(crate::parsers::CredentialRepositoryError::NotFound(_)) => {
+            Err(crate::credentials::CredentialRepositoryError::NotFound(_)) => {
                 return Err(MarketplaceError::InvalidCredential {
                     field: "connection_id".to_string(),
                     reason: format!("Credential '{cid}' not found"),
@@ -1547,7 +1547,7 @@ impl MarketplaceInstallService {
         // Resolve credentials: connection_id (fail-closed) > marketplace_catalog encrypted credentials.
         let mut creds = std::collections::HashMap::<String, String>::new();
         if let Some(cid) = connection_id {
-            let cred_repo = crate::parsers::CredentialRepository::with_crypto(
+            let cred_repo = crate::credentials::CredentialRepository::with_crypto(
                 self.pool.clone(),
                 self.encryption.clone(),
             );
@@ -2130,17 +2130,17 @@ const COMPENSATE_POST_WITHDRAW_DISABLE_SQL: &str = r#"
 "#;
 
 /// Validate that a vault credential's `provider` is in the positive HTTP allow-list
-/// ([`crate::parsers::CONNECTOR_CREDENTIAL_PROVIDERS`], Fable R3-10), preventing SMTP,
+/// ([`crate::credentials::CONNECTOR_CREDENTIAL_PROVIDERS`], Fable R3-10), preventing SMTP,
 /// cloud-storage, ClickHouse, or database credentials from being bound to a BulkFeed.
 pub(crate) fn validate_bulk_feed_credential_provider(provider: &str) -> Result<(), MarketplaceError> {
-    if crate::parsers::CONNECTOR_CREDENTIAL_PROVIDERS.contains(&provider) {
+    if crate::credentials::CONNECTOR_CREDENTIAL_PROVIDERS.contains(&provider) {
         return Ok(());
     }
     Err(MarketplaceError::InvalidCredential {
         field: "connection_id".to_string(),
         reason: format!(
             "Vault connection provider '{provider}' cannot be used for BulkFeed ingestion (allowed: {})",
-            crate::parsers::CONNECTOR_CREDENTIAL_PROVIDERS.join(", ")
+            crate::credentials::CONNECTOR_CREDENTIAL_PROVIDERS.join(", ")
         ),
     })
 }
@@ -2553,7 +2553,7 @@ mod bulk_feed_r2_tests {
 
     #[test]
     fn fable_r3_10_bulk_feed_credential_provider_enforces_http_allowlist() {
-        for allowed in crate::parsers::CONNECTOR_CREDENTIAL_PROVIDERS {
+        for allowed in crate::credentials::CONNECTOR_CREDENTIAL_PROVIDERS {
             assert!(
                 validate_bulk_feed_credential_provider(allowed).is_ok(),
                 "expected CONNECTOR_CREDENTIAL_PROVIDERS entry '{allowed}' to be accepted"

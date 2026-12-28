@@ -154,12 +154,12 @@ fn main() -> Result<()> {
     // a resource-limited worker of this executable, dispatched before
     // configuration, tracing or pools exist.
     if std::env::args().nth(1).as_deref()
-        == Some(nanosiem_core::parsers::test_sandbox::WORKER_ARGUMENT)
+        == Some(nanosiem_parsers::parsers::test_sandbox::WORKER_ARGUMENT)
     {
-        return nanosiem_core::parsers::test_sandbox::worker_main()
+        return nanosiem_parsers::parsers::test_sandbox::worker_main()
             .map_err(|error| anyhow::anyhow!("{error}"));
     }
-    nanosiem_core::parsers::test_sandbox::register_current_executable();
+    nanosiem_parsers::parsers::test_sandbox::register_current_executable();
     // NAN-4917 + cgroup-bounded Tokio runtime: preserve the 8 MiB AST stack while
     // bounding worker + blocking thread pools to container CPU/RAM instead of
     // Tokio's default 512 blocking threads.
@@ -223,8 +223,6 @@ async fn async_main() -> Result<()> {
         return ingest_watchdog_cli(&args[1..]).await;
     }
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-jobs");
-    // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
-    let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-jobs");
 
     tracing::info!("Starting NanoSIEM Jobs Service");
     // NAN-5892: background work that pins a pooled connection takes turns,
@@ -476,7 +474,7 @@ async fn async_main() -> Result<()> {
     // sessions nobody saved for RETENTION_DAYS (hourly; idempotent, so every
     // jobs replica may run it).
     {
-        let sessions = nanosiem_core::log_sources::add_feed_sessions::AddFeedSessionRepository::new(state.pool.clone());
+        let sessions = nanosiem_parsers::log_sources::add_feed_sessions::AddFeedSessionRepository::new(state.pool.clone());
         let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {

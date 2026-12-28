@@ -31,6 +31,7 @@ import {
   ArrowUpRight,
   Activity,
 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import type { SemanticField } from '@/lib/schema-fields';
@@ -162,17 +163,17 @@ const COVERAGE: Record<
 > = {
   sufficient: {
     label: 'sufficient',
-    cls: 'text-emerald-600 dark:text-emerald-400 border-emerald-500/40 bg-emerald-500/10',
-    dot: 'bg-emerald-500',
-    text: 'text-emerald-600 dark:text-emerald-400',
+    cls: 'text-success border-success/40 bg-success/10',
+    dot: 'bg-success',
+    text: 'text-success',
     hint: 'Enough history to trust a "never seen before" call.',
     body: 'enough history to trust these as first sightings.',
   },
   thin: {
     label: 'thin',
-    cls: 'text-amber-600 dark:text-amber-400 border-amber-500/40 bg-amber-500/10',
-    dot: 'bg-amber-500',
-    text: 'text-amber-600 dark:text-amber-400',
+    cls: 'text-warning border-warning/40 bg-warning/10',
+    dot: 'bg-warning',
+    text: 'text-warning',
     hint: 'Limited history: treat new values as leads, not verdicts.',
     body: 'limited history; treat these as leads, not verdicts.',
   },
@@ -311,7 +312,7 @@ export function BaselineView({
         </span>
         {anyUnknown && (
           <span
-            className="flex items-center gap-1 text-amber-600 dark:text-amber-400 normal-case tracking-normal"
+            className="flex items-center gap-1 text-warning normal-case tracking-normal"
             title="Every value in the lookback was new, so there is no normal to compare with. These may not really be first sightings."
           >
             <TriangleAlert className="w-[11px] h-[11px]" />
@@ -319,13 +320,15 @@ export function BaselineView({
           </span>
         )}
         {fieldsCollapsed && onExpandFields && (
-          <button
+          <Button
             type="button"
             onClick={onExpandFields}
-            className="ml-1 px-1.5 py-px rounded-sm border border-border text-[10px] font-mono normal-case tracking-normal text-muted-foreground hover:text-foreground hover:bg-muted"
+            variant="outline"
+            size="xs"
+            className="ml-1 h-5 px-1.5 font-mono text-[10px] font-normal normal-case tracking-normal text-muted-foreground hover:text-foreground"
           >
             {fieldsCount != null ? `${fieldsCount} fields` : 'fields'}
-          </button>
+          </Button>
         )}
         <span className="flex-1" aria-hidden />
         <span className="normal-case tracking-normal text-muted-foreground/70">
@@ -386,9 +389,9 @@ export function BaselineView({
               </div>
               {anyUnknown && (
                 <div className="flex items-center gap-1.5 text-[11px] leading-snug">
-                  <TriangleAlert className="w-[11px] h-[11px] text-amber-500 shrink-0" />
+                  <TriangleAlert className="w-[11px] h-[11px] text-warning shrink-0" />
                   <span className="text-muted-foreground">
-                    <span className="font-medium text-amber-600 dark:text-amber-400">baseline incomplete</span>
+                    <span className="font-medium text-warning">baseline incomplete</span>
                     {': the comparison cap filled with new values; some may not be first sightings.'}
                   </span>
                 </div>
@@ -453,7 +456,7 @@ export function BaselineView({
                       </span>
                       {r.baselineUnknown && (
                         <TriangleAlert
-                          className="w-[11px] h-[11px] text-amber-500 shrink-0"
+                          className="w-[11px] h-[11px] text-warning shrink-0"
                           aria-label="baseline unknown"
                         />
                       )}

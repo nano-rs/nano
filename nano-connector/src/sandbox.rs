@@ -192,10 +192,24 @@ pub const fn clamp_rlimit(soft: u64, hard: u64, inherited_hard: u64) -> (u64, u6
     (soft, hard)
 }
 
-/// Configure `cmd` for a sandboxed child: cleared env, null stderr, rlimits,
-/// `no_new_privs`, new session.
+/// Configure `cmd` for a sandboxed child: cleared env, minimal allocator
+/// overrides so jemalloc-linked host binaries (e.g. `nanosiem-api`) do not
+/// spawn background threads under `RLIMIT_NPROC=0`/seccomp, null stderr,
+/// rlimits, `no_new_privs`, new session.
 pub fn harden_command(cmd: &mut tokio::process::Command, lim: Rlimits) {
-    cmd.env_clear().current_dir("/").kill_on_drop(true);
+    cmd.env_clear()
+        // Disable jemalloc background threads and cap arenas to 1 so a worker
+        // re-exec'd from a jemalloc-linked host (like `nanosiem-api` with
+        // `_rjem_malloc_conf = "background_thread:true"`) never calls `clone()`
+        // under `RLIMIT_NPROC=0`/seccomp on Linux and keeps `RLIMIT_AS` small.
+        // `_RJEM_MALLOC_CONF` overrides `_rjem_malloc_conf` in `tikv-jemalloc-sys`
+        // (source 3 > source 1 in jemalloc `conf.c`); `MALLOC_CONF` covers unprefixed
+        // jemalloc builds and `MALLOC_ARENA_MAX` caps glibc arenas.
+        .env("_RJEM_MALLOC_CONF", "background_thread:false,narenas:1")
+        .env("MALLOC_CONF", "background_thread:false,narenas:1")
+        .env("MALLOC_ARENA_MAX", "1")
+        .current_dir("/")
+        .kill_on_drop(true);
     let Rlimits { address_space_bytes, cpu_secs, stack_bytes } = lim;
     #[cfg(not(target_os = "linux"))]
     let _ = address_space_bytes;

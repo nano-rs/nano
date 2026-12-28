@@ -39,3 +39,44 @@ it.each(['bar', 'line', 'area'] as const)('%s renders the histogram edge contrac
     expect(curves[2].getAttribute('d')).toMatch(/L895,/);
   }
 });
+
+it('omits bars on zero-event buckets and does not repeat the event count in the timeline header', async () => {
+  const sparse = [
+    { time: '0', timestamp: start, events: 0 },
+    { time: '1', timestamp: start + 300000, events: 1 },
+    { time: '2', timestamp: start + 600000, events: 0 },
+    { time: '3', timestamp: start + 900000, events: 500 },
+  ];
+  const { container } = render(
+    <MemoryRouter>
+      <TimelineVisualization
+        timelineData={sparse}
+        eventCount={501}
+        collapsed={false}
+        onToggleCollapsed={noop}
+        chartType="bar"
+        onChartTypeChange={noop}
+        onZoomIn={noop}
+        onZoomOut={noop}
+        onResetZoom={noop}
+        onTimelineClick={noop}
+        refAreaLeft={null}
+        refAreaRight={null}
+        onMouseDown={noop}
+        onMouseMove={noop}
+        onMouseUp={noop}
+        results={[]}
+        hasSearched
+        timeRange={{ start: new Date(start).toISOString(), end: new Date(start + 1200000).toISOString() }}
+      />
+    </MemoryRouter>,
+  );
+  await waitFor(() => expect(container.querySelector('.recharts-surface')).not.toBeNull());
+  const rects = Array.from(container.querySelectorAll('.recharts-bar-rectangle path'));
+  // Only the two non-zero buckets (1 and 500) should render visible bars; 0-event buckets must not draw dashes.
+  const nonEmptyHeights = rects
+    .map((p) => Number(p.getAttribute('height') ?? '0'))
+    .filter((h) => h > 0);
+  expect(nonEmptyHeights.length).toBeLessThanOrEqual(2);
+  expect(container.textContent).not.toContain('501 events');
+});

@@ -15,8 +15,8 @@
 //!   isolation and atomic evaluation telemetry.
 
 use crate::query::compat::{
-    extract_array_elems_owned, extract_json_leaf_strings, json_value_to_canonical_string,
-    CompatAdapter,
+    canonical_number_string, extract_array_elems_owned, extract_json_leaf_strings,
+    json_value_to_canonical_string, CompatAdapter, ValueTransform,
 };
 use crate::query::filter_eval::{
     split_array_bracket_path, CompiledFilterNode, CompiledOp,
@@ -25,13 +25,14 @@ use crate::query::npl::{
     is_ip_field, optimize_plan, parse_and_optimize, parse_ip_cidr, parse_npl, CiCompiledFilter,
     CiFilterNode, CiOp, EvalExpr, NplPlan, OptimizedNplPlan, PipeStage,
 };
-use crate::types::{CmpOp, FilterExpr, OcsfRecord};
+use crate::types::{CmpOp, FilterExpr, OcsfRecord, OcsfVersion};
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{anyhow, Result};
 use arc_swap::ArcSwap;
 use regex_syntax::hir::{self, literal, Hir, HirKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -715,6 +716,128 @@ struct LiteralSlotBuilder {
     non_ascii_fallback_rules: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EnvelopeFieldKind {
+    ClassUid,
+    SourceType,
+    SourceTypeId,
+    EventTimeMs,
+    IngestTimeMs,
+    OcsfVersion,
+}
+
+impl EnvelopeFieldKind {
+    #[inline]
+    fn from_field(field: &str) -> Option<Self> {
+        match field {
+            "class_uid" | "_class_uid" => Some(Self::ClassUid),
+            "source_type" => Some(Self::SourceType),
+            "source_type_id" | "_source_type_id" => Some(Self::SourceTypeId),
+            "event_time_ms" | "_event_time_ms" => Some(Self::EventTimeMs),
+            "ingest_time_ms" | "_ingest_time_ms" => Some(Self::IngestTimeMs),
+            "ocsf_version" | "_ocsf_version" => Some(Self::OcsfVersion),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn extract<'a>(self, record: &'a OcsfRecord) -> Option<Cow<'a, str>> {
+        match self {
+            Self::ClassUid => Some(Cow::Owned(record.class_uid.to_string())),
+            Self::SourceType => (!record.source_type.is_empty())
+                .then_some(Cow::Borrowed(record.source_type.as_str())),
+            Self::SourceTypeId => Some(Cow::Owned(record.source_type_id.to_string())),
+            Self::EventTimeMs => Some(Cow::Owned(record.event_time_ms.to_string())),
+            Self::IngestTimeMs => Some(Cow::Owned(record.ingest_time_ms.to_string())),
+            Self::OcsfVersion => Some(Cow::Borrowed(record.ocsf_version.as_str())),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PrecomputedCandidate {
+    physical_path: String,
+    /// Pre-split segments (`physical_path.split('.')`) with trailing `[]` stripped.
+    segments: Vec<String>,
+    /// Byte offset of each segment inside `physical_path` for zero-alloc flat dotted-key checks.
+    segment_offsets: Vec<usize>,
+    has_brackets: bool,
+    transform: ValueTransform,
+}
+
+impl PrecomputedCandidate {
+    fn from_resolved(physical_path: String, transform: ValueTransform) -> Self {
+        let has_brackets = physical_path.contains("[]");
+        let mut segments = Vec::new();
+        let mut segment_offsets = Vec::new();
+        let mut offset = 0usize;
+        for part in physical_path.split('.') {
+            segments.push(part.strip_suffix("[]").unwrap_or(part).to_string());
+            segment_offsets.push(offset);
+            offset += part.len() + 1;
+        }
+        Self {
+            physical_path,
+            segments,
+            segment_offsets,
+            has_brackets,
+            transform,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PrefilterFieldPlan {
+    field: String,
+    envelope: Option<EnvelopeFieldKind>,
+    /// Pre-resolved candidates for OCSF 1.x when independent of dynamic `source_type` / `class_uid`.
+    v1_candidates: Option<Vec<PrecomputedCandidate>>,
+    /// Pre-resolved candidates for OCSF 2.0 when independent of dynamic `source_type` / `class_uid`.
+    v2_candidates: Option<Vec<PrecomputedCandidate>>,
+}
+
+impl PrefilterFieldPlan {
+    fn build(field: String, bucket_class_uid: Option<u32>) -> Self {
+        let envelope = EnvelopeFieldKind::from_field(&field);
+        let is_source_dependent = matches!(
+            field.as_str(),
+            "auth_factor.name" | "auth_factor.type_id" | "kerberos.ticket_encryption_type"
+        );
+        let is_class_dependent = matches!(
+            field.as_str(),
+            "url.hostname"
+                | "http_request.url.hostname"
+                | "http_request.url.url_string"
+                | "http_request.url.full_url"
+                | "url.url_string"
+                | "url.full_url"
+        );
+        let can_precompute = !is_source_dependent && (bucket_class_uid.is_some() || !is_class_dependent);
+        let (v1_candidates, v2_candidates) = if can_precompute {
+            let class_uid = bucket_class_uid.unwrap_or(0);
+            let build_for = |ver: OcsfVersion| -> Vec<PrecomputedCandidate> {
+                CompatAdapter::resolve_field(&field, ver, class_uid, None)
+                    .candidates
+                    .into_iter()
+                    .map(|c| PrecomputedCandidate::from_resolved(c.physical_path, c.transform))
+                    .collect()
+            };
+            (
+                Some(build_for(OcsfVersion::V1_10)),
+                Some(build_for(OcsfVersion::V2_0)),
+            )
+        } else {
+            (None, None)
+        };
+        Self {
+            field,
+            envelope,
+            v1_candidates,
+            v2_candidates,
+        }
+    }
+}
+
 /// Per-bucket exact-value `(field, value_hash)` + SIMD `AhoCorasick` literal prefilter index.
 ///
 /// Partitioning rules by exact equality / literal tokens vs fallback wildcard rules lets 1,400+
@@ -724,8 +847,8 @@ struct BucketPrefilter {
     total_rule_count: usize,
     global_rule_count: usize,
     tenant_rule_counts: HashMap<String, usize>,
-    /// Deduplicated scalar field names referenced by `exact_fields` and/or `literal_fields`.
-    fields: Vec<String>,
+    /// Deduplicated scalar field plans referenced by `exact_fields` and/or `literal_fields`.
+    fields: Vec<PrefilterFieldPlan>,
     exact_fields: Vec<ExactFieldIndex>,
     literal_fields: Vec<LiteralFieldIndex>,
     keyword_index: Option<KeywordPrefilterIndex>,
@@ -734,7 +857,8 @@ struct BucketPrefilter {
 }
 
 impl BucketPrefilter {
-    fn build(rules: &[CompiledTier0Rule], skip_class_uid: bool) -> Self {
+    fn build(rules: &[CompiledTier0Rule], bucket_class_uid: Option<u32>) -> Self {
+        let skip_class_uid = bucket_class_uid.is_some();
         let mut global_rule_count = 0usize;
         let mut tenant_rule_counts: HashMap<String, usize> = HashMap::new();
         for rule in rules {
@@ -749,13 +873,13 @@ impl BucketPrefilter {
         }
 
         let mut field_to_slot: HashMap<String, usize> = HashMap::new();
-        let mut fields: Vec<String> = Vec::new();
+        let mut fields: Vec<PrefilterFieldPlan> = Vec::new();
         let mut intern_field = |name: &str| -> usize {
             if let Some(&slot) = field_to_slot.get(name) {
                 slot
             } else {
                 let slot = fields.len();
-                fields.push(name.to_string());
+                fields.push(PrefilterFieldPlan::build(name.to_string(), bucket_class_uid));
                 field_to_slot.insert(name.to_string(), slot);
                 slot
             }
@@ -925,22 +1049,55 @@ impl BucketPrefilter {
         }
     }
 
-    /// Collect deduplicated, sorted candidate rule indices for `record`.
-    fn collect_candidates(
+    /// Collect deduplicated, sorted candidate rule indices for `record` with zero-alloc
+    /// field borrowing for string/bool/missing OCSF leaves (`NAN-6235`).
+    fn collect_candidates<'a>(
         &self,
-        record: &OcsfRecord,
+        record: &'a OcsfRecord,
         scratch: &mut PrefilterScratch,
     ) {
-        scratch.reset_for_bucket(self.total_rule_count, self.fields.len());
+        scratch.reset_for_bucket(self.total_rule_count);
+
+        const INLINE_FIELD_SLOTS: usize = 64;
+        let mut inline_cache: [Option<BorrowedFieldValues<'a>>; INLINE_FIELD_SLOTS] =
+            [const { None }; INLINE_FIELD_SLOTS];
+        let mut overflow_cache: Vec<Option<BorrowedFieldValues<'a>>> =
+            if self.fields.len() > INLINE_FIELD_SLOTS {
+                let mut v = Vec::with_capacity(self.fields.len() - INLINE_FIELD_SLOTS);
+                v.resize_with(self.fields.len() - INLINE_FIELD_SLOTS, || None);
+                v
+            } else {
+                Vec::new()
+            };
+
+        #[inline]
+        fn get_or_extract<'b, 'a>(
+            slot: usize,
+            fields: &[PrefilterFieldPlan],
+            record: &'a OcsfRecord,
+            inline: &'b mut [Option<BorrowedFieldValues<'a>>; INLINE_FIELD_SLOTS],
+            overflow: &'b mut [Option<BorrowedFieldValues<'a>>],
+        ) -> &'b [Cow<'a, str>] {
+            let entry = if slot < INLINE_FIELD_SLOTS {
+                &mut inline[slot]
+            } else {
+                &mut overflow[slot - INLINE_FIELD_SLOTS]
+            };
+            entry
+                .get_or_insert_with(|| extract_field_values_with_plan(&fields[slot], record))
+                .as_slice()
+        }
 
         // 1. Exact `(field, xxh3_64(value))` hash lookups (O(1) per distinct indexed field,
         //    probing every extracted leaf when the field traverses a JSON array like `file.hashes.value`).
         for exact in &self.exact_fields {
-            scratch.ensure_field(exact.field_slot, &self.fields, record);
-            let vals = scratch.field_cache[exact.field_slot]
-                .as_ref()
-                .map(CachedFieldValues::as_slice)
-                .unwrap_or(&[]);
+            let vals = get_or_extract(
+                exact.field_slot,
+                &self.fields,
+                record,
+                &mut inline_cache,
+                &mut overflow_cache,
+            );
             if vals.is_empty() {
                 let h = xxh3_64(b"");
                 if let Some(rule_idxs) = exact.by_hash.get(&h) {
@@ -953,7 +1110,7 @@ impl BucketPrefilter {
                 }
             } else {
                 for val in vals {
-                    let h = xxh3_64_ci(val);
+                    let h = xxh3_64_ci(val.as_ref());
                     if let Some(rule_idxs) = exact.by_hash.get(&h) {
                         mark_candidates_raw(
                             &mut scratch.seen_mark,
@@ -968,27 +1125,32 @@ impl BucketPrefilter {
 
         // 2. SIMD Aho-Corasick literal substring scans (1 scan per extracted leaf value).
         for lit in &self.literal_fields {
-            scratch.ensure_field(lit.field_slot, &self.fields, record);
+            let vals = get_or_extract(
+                lit.field_slot,
+                &self.fields,
+                record,
+                &mut inline_cache,
+                &mut overflow_cache,
+            );
             let mut is_non_ascii = false;
-            if let Some(cached) = scratch.field_cache[lit.field_slot].as_ref() {
-                for val in cached.as_slice() {
-                    if val.is_empty() {
-                        continue;
+            for val in vals {
+                let s = val.as_ref();
+                if s.is_empty() {
+                    continue;
+                }
+                for m in lit.ac.find_overlapping_iter(s) {
+                    let pat_id = m.pattern().as_usize();
+                    if let Some(rule_idxs) = lit.pattern_rules.get(pat_id) {
+                        mark_candidates_raw(
+                            &mut scratch.seen_mark,
+                            &mut scratch.candidates,
+                            scratch.mark_gen,
+                            rule_idxs,
+                        );
                     }
-                    for m in lit.ac.find_overlapping_iter(val) {
-                        let pat_id = m.pattern().as_usize();
-                        if let Some(rule_idxs) = lit.pattern_rules.get(pat_id) {
-                            mark_candidates_raw(
-                                &mut scratch.seen_mark,
-                                &mut scratch.candidates,
-                                scratch.mark_gen,
-                                rule_idxs,
-                            );
-                        }
-                    }
-                    if !val.is_ascii() {
-                        is_non_ascii = true;
-                    }
+                }
+                if !s.is_ascii() {
+                    is_non_ascii = true;
                 }
             }
             if is_non_ascii && !lit.non_ascii_fallback_rules.is_empty() {
@@ -1018,15 +1180,15 @@ impl BucketPrefilter {
     }
 }
 
-enum CachedFieldValues {
+enum BorrowedFieldValues<'a> {
     Empty,
-    Scalar(String),
-    Multi(Vec<String>),
+    Scalar(Cow<'a, str>),
+    Multi(Vec<Cow<'a, str>>),
 }
 
-impl CachedFieldValues {
+impl<'a> BorrowedFieldValues<'a> {
     #[inline]
-    fn as_slice(&self) -> &[String] {
+    fn as_slice(&self) -> &[Cow<'a, str>] {
         match self {
             Self::Empty => &[],
             Self::Scalar(s) => std::slice::from_ref(s),
@@ -1036,7 +1198,6 @@ impl CachedFieldValues {
 }
 
 struct PrefilterScratch {
-    field_cache: Vec<Option<CachedFieldValues>>,
     candidates: Vec<usize>,
     seen_mark: Vec<u32>,
     mark_gen: u32,
@@ -1045,17 +1206,14 @@ struct PrefilterScratch {
 impl PrefilterScratch {
     fn new() -> Self {
         Self {
-            field_cache: Vec::new(),
             candidates: Vec::new(),
             seen_mark: Vec::new(),
             mark_gen: 0,
         }
     }
 
-    fn reset_for_bucket(&mut self, rule_count: usize, field_count: usize) {
+    fn reset_for_bucket(&mut self, rule_count: usize) {
         self.candidates.clear();
-        self.field_cache.clear();
-        self.field_cache.resize_with(field_count, || None);
         if self.seen_mark.len() < rule_count {
             self.seen_mark.resize(rule_count, 0);
         }
@@ -1074,13 +1232,6 @@ impl PrefilterScratch {
             self.mark_gen,
             idxs,
         );
-    }
-
-    #[inline]
-    fn ensure_field(&mut self, slot: usize, fields: &[String], record: &OcsfRecord) {
-        if self.field_cache[slot].is_none() {
-            self.field_cache[slot] = Some(extract_field_values_for_record(&fields[slot], record));
-        }
     }
 }
 
@@ -1866,7 +2017,7 @@ impl Tier0DetectionEngine {
             HashMap::with_capacity(by_class.len());
         let mut prefilter_stats = Tier0PrefilterStats::default();
         for (&bucket_key, bucket_rules) in &by_class {
-            let pf = BucketPrefilter::build(bucket_rules, bucket_key.is_some());
+            let pf = BucketPrefilter::build(bucket_rules, bucket_key);
             prefilter_stats.exact_indexed_rules += pf.stats.exact_indexed_rules;
             prefilter_stats.literal_indexed_rules += pf.stats.literal_indexed_rules;
             prefilter_stats.keyword_indexed_rules += pf.stats.keyword_indexed_rules;
@@ -3705,16 +3856,348 @@ fn push_leaf_values(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+enum FastLookup<'a> {
+    Hit(Cow<'a, str>),
+    Missing,
+    Fallback,
+}
+
+#[inline]
+fn leaf_to_fast_lookup<'a>(v: &'a Value, transform: ValueTransform) -> FastLookup<'a> {
+    match v {
+        Value::Null => FastLookup::Missing,
+        Value::String(s) => {
+            if s.is_empty() {
+                return FastLookup::Missing;
+            }
+            let st = s.trim();
+            if st.starts_with('[') && st.ends_with(']') {
+                return FastLookup::Fallback;
+            }
+            match transform {
+                ValueTransform::Identity => FastLookup::Hit(Cow::Borrowed(s.as_str())),
+                other => {
+                    let transformed = other.apply(s);
+                    if transformed.is_empty() {
+                        FastLookup::Missing
+                    } else {
+                        FastLookup::Hit(Cow::Owned(transformed))
+                    }
+                }
+            }
+        }
+        Value::Bool(b) => {
+            let raw = if *b { "true" } else { "false" };
+            match transform {
+                ValueTransform::Identity => FastLookup::Hit(Cow::Borrowed(raw)),
+                other => {
+                    let transformed = other.apply(raw);
+                    if transformed.is_empty() {
+                        FastLookup::Missing
+                    } else {
+                        FastLookup::Hit(Cow::Owned(transformed))
+                    }
+                }
+            }
+        }
+        Value::Number(n) => {
+            let raw = canonical_number_string(n);
+            match transform {
+                ValueTransform::Identity => FastLookup::Hit(Cow::Owned(raw)),
+                other => {
+                    let transformed = other.apply(&raw);
+                    if transformed.is_empty() {
+                        FastLookup::Missing
+                    } else {
+                        FastLookup::Hit(Cow::Owned(transformed))
+                    }
+                }
+            }
+        }
+        Value::Array(_) | Value::Object(_) => FastLookup::Fallback,
+    }
+}
+
+/// Zero-allocation dotted path lookup for standard JSON objects (`NAN-6235`).
+/// Returns `FastLookup::Fallback` for arrays, JSON-string containers, object leaves, or
+/// multi-prefix flat dotted keys so `CompatAdapter` semantics stay 100% identical.
+#[inline]
+fn fast_lookup_precomputed<'a>(
+    payload: &'a Value,
+    cand: &PrecomputedCandidate,
+) -> FastLookup<'a> {
+    let path = cand.physical_path.as_str();
+    if path.is_empty() {
+        return FastLookup::Missing;
+    }
+    if cand.has_brackets {
+        return FastLookup::Fallback;
+    }
+    if let Some(obj) = payload.as_object() {
+        if let Some(v) = obj.get(path) {
+            if !v.is_null() && v.as_str() != Some("") {
+                return leaf_to_fast_lookup(v, cand.transform);
+            }
+        }
+    }
+
+    const MAX_TRACKED_ANCESTORS: usize = 8;
+    let mut ancestors: [Option<&serde_json::Map<String, Value>>; MAX_TRACKED_ANCESTORS] =
+        [None; MAX_TRACKED_ANCESTORS];
+    let mut ancestor_count = 0usize;
+    let mut cur = payload;
+    let seg_count = cand.segments.len();
+    for (idx, seg) in cand.segments.iter().enumerate() {
+        match cur {
+            Value::Object(obj) => {
+                let remaining = seg_count - idx - 1;
+                if let Some(next) = obj.get(seg.as_str()) {
+                    if remaining == 0 {
+                        return leaf_to_fast_lookup(next, cand.transform);
+                    }
+                    if matches!(next, Value::Object(_)) {
+                        // Track ancestors that could still resolve a flat dotted prefix key
+                        // (e.g. `unmapped["a.b"]` when `unmapped["a"]` exists without `"b"`).
+                        // For `idx == 0` with `remaining == 1`, `payload.get(path)` already
+                        // checked the only possible flat dotted key.
+                        if (idx > 0 || remaining >= 2) && ancestor_count < MAX_TRACKED_ANCESTORS {
+                            ancestors[ancestor_count] = Some(obj);
+                            ancestor_count += 1;
+                        } else if idx > 0 || remaining >= 2 {
+                            return FastLookup::Fallback;
+                        }
+                        cur = next;
+                        continue;
+                    }
+                    if matches!(next, Value::Array(_) | Value::String(_)) {
+                        return FastLookup::Fallback;
+                    }
+                    // `next` is Null/Bool/Number with remaining segments: check flat dotted keys
+                    // (matching `visit_json_path_values`) before treating as missing.
+                    let rest = &path[cand.segment_offsets[idx]..];
+                    if let Some(flat) = obj.get(rest) {
+                        if !flat.is_null() && flat.as_str() != Some("") {
+                            return leaf_to_fast_lookup(flat, cand.transform);
+                        }
+                    }
+                    if (idx > 0 || remaining >= 2) && obj.keys().any(|k| k.contains('.')) {
+                        return FastLookup::Fallback;
+                    }
+                    for anc in ancestors[..ancestor_count].iter().flatten() {
+                        if anc.keys().any(|k| k.contains('.')) {
+                            return FastLookup::Fallback;
+                        }
+                    }
+                    return FastLookup::Missing;
+                } else {
+                    if remaining > 0 {
+                        let rest = &path[cand.segment_offsets[idx]..];
+                        if let Some(flat) = obj.get(rest) {
+                            if !flat.is_null() && flat.as_str() != Some("") {
+                                return leaf_to_fast_lookup(flat, cand.transform);
+                            }
+                        }
+                        if (idx > 0 || remaining >= 2) && obj.keys().any(|k| k.contains('.')) {
+                            return FastLookup::Fallback;
+                        }
+                    }
+                    for anc in ancestors[..ancestor_count].iter().flatten() {
+                        if anc.keys().any(|k| k.contains('.')) {
+                            return FastLookup::Fallback;
+                        }
+                    }
+                    return FastLookup::Missing;
+                }
+            }
+            Value::Array(_) | Value::String(_) => return FastLookup::Fallback,
+            _ => {
+                for anc in ancestors[..ancestor_count].iter().flatten() {
+                    if anc.keys().any(|k| k.contains('.')) {
+                        return FastLookup::Fallback;
+                    }
+                }
+                return FastLookup::Missing;
+            }
+        }
+    }
+    leaf_to_fast_lookup(cur, cand.transform)
+}
+
+#[inline]
+fn fast_lookup_path_str<'a>(
+    payload: &'a Value,
+    path: &str,
+    transform: ValueTransform,
+) -> FastLookup<'a> {
+    if path.is_empty() {
+        return FastLookup::Missing;
+    }
+    if path.contains("[]") || path.ends_with('.') {
+        return FastLookup::Fallback;
+    }
+    if let Some(obj) = payload.as_object() {
+        if let Some(v) = obj.get(path) {
+            if !v.is_null() && v.as_str() != Some("") {
+                return leaf_to_fast_lookup(v, transform);
+            }
+        }
+    }
+
+    const MAX_TRACKED_ANCESTORS: usize = 8;
+    let mut ancestors: [Option<&serde_json::Map<String, Value>>; MAX_TRACKED_ANCESTORS] =
+        [None; MAX_TRACKED_ANCESTORS];
+    let mut ancestor_count = 0usize;
+    let mut cur = payload;
+    let mut rest = path;
+    let mut depth = 0usize;
+    while !rest.is_empty() {
+        let (seg, next_rest) = match rest.split_once('.') {
+            Some((head, tail)) => (head, tail),
+            None => (rest, ""),
+        };
+        let has_more_dots = next_rest.contains('.');
+        match cur {
+            Value::Object(obj) => {
+                if let Some(next) = obj.get(seg) {
+                    if next_rest.is_empty() {
+                        return leaf_to_fast_lookup(next, transform);
+                    }
+                    if matches!(next, Value::Object(_)) {
+                        if (depth > 0 || has_more_dots) && ancestor_count < MAX_TRACKED_ANCESTORS {
+                            ancestors[ancestor_count] = Some(obj);
+                            ancestor_count += 1;
+                        } else if depth > 0 || has_more_dots {
+                            return FastLookup::Fallback;
+                        }
+                        cur = next;
+                        rest = next_rest;
+                        depth += 1;
+                        continue;
+                    }
+                    if matches!(next, Value::Array(_) | Value::String(_)) {
+                        return FastLookup::Fallback;
+                    }
+                    if let Some(flat) = obj.get(rest) {
+                        if !flat.is_null() && flat.as_str() != Some("") {
+                            return leaf_to_fast_lookup(flat, transform);
+                        }
+                    }
+                    if (depth > 0 || has_more_dots) && obj.keys().any(|k| k.contains('.')) {
+                        return FastLookup::Fallback;
+                    }
+                    for anc in ancestors[..ancestor_count].iter().flatten() {
+                        if anc.keys().any(|k| k.contains('.')) {
+                            return FastLookup::Fallback;
+                        }
+                    }
+                    return FastLookup::Missing;
+                } else {
+                    if !next_rest.is_empty() {
+                        if let Some(flat) = obj.get(rest) {
+                            if !flat.is_null() && flat.as_str() != Some("") {
+                                return leaf_to_fast_lookup(flat, transform);
+                            }
+                        }
+                        if (depth > 0 || has_more_dots) && obj.keys().any(|k| k.contains('.')) {
+                            return FastLookup::Fallback;
+                        }
+                    }
+                    for anc in ancestors[..ancestor_count].iter().flatten() {
+                        if anc.keys().any(|k| k.contains('.')) {
+                            return FastLookup::Fallback;
+                        }
+                    }
+                    return FastLookup::Missing;
+                }
+            }
+            Value::Array(_) | Value::String(_) => return FastLookup::Fallback,
+            _ => {
+                for anc in ancestors[..ancestor_count].iter().flatten() {
+                    if anc.keys().any(|k| k.contains('.')) {
+                        return FastLookup::Fallback;
+                    }
+                }
+                return FastLookup::Missing;
+            }
+        }
+    }
+    leaf_to_fast_lookup(cur, transform)
+}
+
+#[inline]
+fn extract_field_values_with_plan<'a>(
+    plan: &PrefilterFieldPlan,
+    record: &'a OcsfRecord,
+) -> BorrowedFieldValues<'a> {
+    if let Some(kind) = plan.envelope {
+        if let Some(val) = kind.extract(record) {
+            return BorrowedFieldValues::Scalar(val);
+        }
+    }
+    let precomputed = if CompatAdapter::is_v2(record.ocsf_version) {
+        plan.v2_candidates.as_deref()
+    } else {
+        plan.v1_candidates.as_deref()
+    };
+    if let Some(cands) = precomputed {
+        for cand in cands {
+            match fast_lookup_precomputed(&record.payload, cand) {
+                FastLookup::Hit(cow) => return BorrowedFieldValues::Scalar(cow),
+                FastLookup::Missing => continue,
+                FastLookup::Fallback => {
+                    return extract_field_values_compat_fallback(&plan.field, record);
+                }
+            }
+        }
+        return BorrowedFieldValues::Empty;
+    }
+    extract_field_values_for_record(&plan.field, record)
+}
+
 /// Extract all canonical values for `field` on `record`, combining:
 /// 1. Direct [`OcsfRecord`] envelope fields (`class_uid`, `source_type`, etc.),
-/// 2. OCSF 1.8/1.9 <-> 2.0 `CompatAdapter` scalar resolution & transforms,
-/// 3. Dotted array-leaf traversal (`file.hashes.value`, `observables.value`, `enrichments.value`,
+/// 2. Zero-alloc borrowed `Value::String` / `Value::Bool` JSON leaf lookup (`NAN-6235`),
+/// 3. OCSF 1.8/1.9 <-> 2.0 `CompatAdapter` scalar resolution & transforms,
+/// 4. Dotted array-leaf traversal (`file.hashes.value`, `observables.value`, `enrichments.value`,
 ///    and primitive arrays) when intermediate/leaf nodes are JSON arrays (NEW-P1-7a).
 #[inline]
-fn extract_field_values_for_record(field: &str, record: &OcsfRecord) -> CachedFieldValues {
-    if let Some(envelope_val) = extract_envelope_value(field, record) {
-        return CachedFieldValues::Scalar(envelope_val);
+fn extract_field_values_for_record<'a>(
+    field: &str,
+    record: &'a OcsfRecord,
+) -> BorrowedFieldValues<'a> {
+    if let Some(kind) = EnvelopeFieldKind::from_field(field) {
+        if let Some(val) = kind.extract(record) {
+            return BorrowedFieldValues::Scalar(val);
+        }
     }
+    // Fast zero-alloc check for the common 1.x direct field case (no renames/transforms/provenance).
+    let src_opt = (!record.source_type.is_empty()).then_some(record.source_type.as_str());
+    let resolved = CompatAdapter::resolve_field(
+        field,
+        record.ocsf_version,
+        record.class_uid,
+        src_opt,
+    );
+    let has_source_hints = resolved.candidates.iter().any(|c| c.source_type_hint.is_some());
+    if !has_source_hints {
+        for cand in &resolved.candidates {
+            match fast_lookup_path_str(&record.payload, &cand.physical_path, cand.transform) {
+                FastLookup::Hit(cow) => return BorrowedFieldValues::Scalar(cow),
+                FastLookup::Missing => continue,
+                FastLookup::Fallback => {
+                    return extract_field_values_compat_fallback(field, record);
+                }
+            }
+        }
+        return BorrowedFieldValues::Empty;
+    }
+    extract_field_values_compat_fallback(field, record)
+}
+
+fn extract_field_values_compat_fallback<'a>(
+    field: &str,
+    record: &'a OcsfRecord,
+) -> BorrowedFieldValues<'a> {
     let src_opt = (!record.source_type.is_empty()).then_some(record.source_type.as_str());
     let scalar = CompatAdapter::extract_value_from_json(
         &record.payload,
@@ -3738,10 +4221,10 @@ fn extract_field_values_for_record(field: &str, record: &OcsfRecord) -> CachedFi
                 if !vals.iter().any(|v| v == &scalar) {
                     vals.push(scalar);
                 }
-                return CachedFieldValues::Multi(vals);
+                return BorrowedFieldValues::Multi(vals.into_iter().map(Cow::Owned).collect());
             }
         }
-        return CachedFieldValues::Scalar(scalar);
+        return BorrowedFieldValues::Scalar(Cow::Owned(scalar));
     }
     let mut vals = collect_compat_array_values(
         &record.payload,
@@ -3751,9 +4234,9 @@ fn extract_field_values_for_record(field: &str, record: &OcsfRecord) -> CachedFi
         src_opt,
     );
     match vals.len() {
-        0 => CachedFieldValues::Empty,
-        1 => CachedFieldValues::Scalar(vals.pop().unwrap()),
-        _ => CachedFieldValues::Multi(vals),
+        0 => BorrowedFieldValues::Empty,
+        1 => BorrowedFieldValues::Scalar(Cow::Owned(vals.pop().unwrap())),
+        _ => BorrowedFieldValues::Multi(vals.into_iter().map(Cow::Owned).collect()),
     }
 }
 
@@ -3768,14 +4251,14 @@ fn collect_compat_array_values(
 }
 
 #[inline]
-fn eval_op_on_values(op: &CiOp, slice: &[String]) -> bool {
+fn eval_op_on_values<S: AsRef<str>>(op: &CiOp, slice: &[S]) -> bool {
     if slice.is_empty() {
         return op.eval_str("");
     }
     if op.is_negated_neq() {
-        slice.iter().all(|v| op.eval_str(v))
+        slice.iter().all(|v| op.eval_str(v.as_ref()))
     } else {
-        slice.iter().any(|v| op.eval_str(v))
+        slice.iter().any(|v| op.eval_str(v.as_ref()))
     }
 }
 
@@ -3866,7 +4349,7 @@ fn snapshot_rename_source(
     let slice = vals.as_slice();
     match slice.len() {
         0 => None,
-        1 => Some(Value::String(slice[0].clone())),
+        1 => Some(Value::String(slice[0].as_ref().to_owned())),
         _ => {
             // Strip any trailing raw JSON-array string appended by
             // `extract_field_values_for_record` for primitive arrays so the renamed
@@ -3875,7 +4358,7 @@ fn snapshot_rename_source(
                 && slice
                     .last()
                     .is_some_and(|last| last.starts_with('[') && last.ends_with(']'))
-                && serde_json::from_str::<Value>(slice.last().unwrap())
+                && serde_json::from_str::<Value>(slice.last().unwrap().as_ref())
                     .ok()
                     .and_then(|v| v.as_array().map(|a| a.len()))
                     == Some(slice.len() - 1)
@@ -3885,10 +4368,13 @@ fn snapshot_rename_source(
                 slice
             };
             if elems.len() == 1 {
-                Some(Value::String(elems[0].clone()))
+                Some(Value::String(elems[0].as_ref().to_owned()))
             } else {
                 Some(Value::Array(
-                    elems.iter().cloned().map(Value::String).collect(),
+                    elems
+                        .iter()
+                        .map(|s| Value::String(s.as_ref().to_owned()))
+                        .collect(),
                 ))
             }
         }
@@ -3957,7 +4443,10 @@ fn lookup_tier0_scalar(
         return String::new();
     }
     let vals = extract_field_values_for_record(field, record);
-    vals.as_slice().first().cloned().unwrap_or_default()
+    vals.as_slice()
+        .first()
+        .map(|s| s.as_ref().to_owned())
+        .unwrap_or_default()
 }
 
 fn eval_node_on_record_with_overlay(
@@ -4076,18 +4565,6 @@ fn json_any_leaf_matches_excluding(
                 json_any_leaf_matches(v, pred)
             }
         }),
-    }
-}
-
-fn extract_envelope_value(field: &str, record: &OcsfRecord) -> Option<String> {
-    match field {
-        "class_uid" | "_class_uid" => Some(record.class_uid.to_string()),
-        "source_type" if !record.source_type.is_empty() => Some(record.source_type.clone()),
-        "source_type_id" | "_source_type_id" => Some(record.source_type_id.to_string()),
-        "event_time_ms" | "_event_time_ms" => Some(record.event_time_ms.to_string()),
-        "ingest_time_ms" | "_ingest_time_ms" => Some(record.ingest_time_ms.to_string()),
-        "ocsf_version" | "_ocsf_version" => Some(record.ocsf_version.as_str().to_string()),
-        _ => None,
     }
 }
 
@@ -5981,5 +6458,93 @@ mod tests {
             engine.evaluate_batch(std::slice::from_ref(&rec)).is_empty(),
             "unscoped batch must fail closed for tenant-pinned rule"
         );
+    }
+
+    #[test]
+    fn nan_6235_bucket_prefilter_borrows_strings_zero_alloc_and_matches_compat_adapter_parity() {
+        let rec = make_record(
+            1_765_100_000_000,
+            1_765_100_000_010,
+            1007,
+            OcsfVersion::V1_10,
+            serde_json::json!({
+                "class_uid": 1007,
+                "process": {
+                    "name": "powershell.exe",
+                    "cmd_line": "powershell.exe -enc SQBFAFgA",
+                    "pid": 4242.0,
+                    "exit_code": -0.0,
+                    "is_elevated": true
+                },
+                "file": {
+                    "hashes": [
+                        { "algorithm": "SHA-256", "value": "deadbeef1234" }
+                    ]
+                },
+                "unmapped": {
+                    "flat.dotted": "hit_flat",
+                    "sib": { "other": 1 },
+                    "sib.leaf": "hit_sibling_flat",
+                    "json_arr_str": "[\"gamma\",\"delta\"]",
+                    "tags": ["alpha", "beta"]
+                }
+            }),
+        );
+
+        // Verify `extract_field_values_for_record` borrows directly for Value::String / Value::Bool / envelope.
+        let proc_name = extract_field_values_for_record("process.name", &rec);
+        assert!(matches!(
+            proc_name,
+            BorrowedFieldValues::Scalar(Cow::Borrowed("powershell.exe"))
+        ));
+
+        let elevated = extract_field_values_for_record("process.is_elevated", &rec);
+        assert!(matches!(
+            elevated,
+            BorrowedFieldValues::Scalar(Cow::Borrowed("true"))
+        ));
+
+        let ver = extract_field_values_for_record("ocsf_version", &rec);
+        assert!(matches!(
+            ver,
+            BorrowedFieldValues::Scalar(Cow::Borrowed("1.10.0"))
+        ));
+
+        let missing = extract_field_values_for_record("process.parent_process.name", &rec);
+        assert!(matches!(missing, BorrowedFieldValues::Empty));
+
+        // P1-1: Whole-float JSON numbers (`4242.0` -> `"4242"`, `-0.0` -> `"0"`) must match
+        // `CompatAdapter::extract_value_from_json`'s `canonical_number_string` parity.
+        let pid_val = extract_field_values_for_record("process.pid", &rec);
+        assert_eq!(pid_val.as_slice().first().map(Cow::as_ref), Some("4242"));
+        let exit_val = extract_field_values_for_record("process.exit_code", &rec);
+        assert_eq!(exit_val.as_slice().first().map(Cow::as_ref), Some("0"));
+
+        // Verify full prefilter + AST parity across exact, literal, bool, numeric, array, and flat dotted keys.
+        let (engine, rep) = Tier0DetectionEngine::with_rules(vec![
+            rule(301, "exact_str", r#"class_uid=1007 AND process.name="POWERSHELL.EXE""#),
+            rule(302, "lit_cmd", r#"class_uid=1007 AND process.cmd_line="*SQBFAFgA*""#),
+            rule(303, "exact_bool", r#"class_uid=1007 AND process.is_elevated="true""#),
+            rule(304, "exact_num", r#"class_uid=1007 AND process.pid=4242"#),
+            rule(305, "arr_leaf", r#"class_uid=1007 AND file.hashes.value="deadbeef1234""#),
+            rule(306, "flat_dot", r#"class_uid=1007 AND unmapped.flat.dotted="hit_flat""#),
+            rule(307, "prim_arr", r#"class_uid=1007 AND unmapped.tags="beta""#),
+            rule(308, "no_match", r#"class_uid=1007 AND process.name="cmd.exe""#),
+            rule(309, "sib_flat", r#"class_uid=1007 AND unmapped.sib.leaf="hit_sibling_flat""#),
+            rule(310, "json_arr", r#"class_uid=1007 AND unmapped.json_arr_str="delta""#),
+            rule(311, "neg_zero", r#"class_uid=1007 AND process.exit_code=0"#),
+        ])
+        .unwrap();
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+
+        let hits: Vec<u32> = engine
+            .evaluate_batch(&[rec])
+            .into_iter()
+            .map(|m| m.rule_id)
+            .collect();
+        for expected in [301, 302, 303, 304, 305, 306, 307, 309, 310, 311] {
+            assert!(hits.contains(&expected), "missing rule {expected} in {hits:?}");
+        }
+        assert!(!hits.contains(&308), "non-matching rule 308 must not match");
     }
 }

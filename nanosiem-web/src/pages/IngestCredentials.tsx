@@ -14,7 +14,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
-import { KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { InfoTip } from '@/components/ui/info-tip';
@@ -199,14 +199,13 @@ export function IngestCredentials() {
   return (
     <LogSourcesPageShell active="credentials" testId="ingest-credentials-page">
       <LogSourcesPageHeader
-        icon={KeyRound}
         title={<Term id="ingest-credential">Credentials</Term>}
         description="Issue and rotate HEC tokens, mTLS certificates, and connector credentials for log ingestion."
         actions={
           <Button
             variant="outline"
             size="sm"
-            className="h-7 gap-1.5 text-[11.5px]"
+            className="h-8 gap-1.5 text-[12px]"
             onClick={handleRefresh}
           >
             <RefreshCw className="w-3 h-3" strokeWidth={1.5} /> Refresh
@@ -214,17 +213,10 @@ export function IngestCredentials() {
         }
         meta={
           <>
-            {tokens.isSuccess && (
-              <>
-                <span>{activeTokens} active tokens</span>
-                {unboundTokens > 0 && (
-                  <span className="text-amber-500">{unboundTokens} unbound</span>
-                )}
-              </>
+            {tokens.isSuccess && unboundTokens > 0 && (
+              <span className="text-warning">{unboundTokens} unbound</span>
             )}
-            {vectorMtls.isSuccess && <span>{activeVectorCerts} Vector mTLS certs</span>}
-            {savedCreds.isSuccess && <span>{secretsCount} vault secrets</span>}
-            {endpoint.data && <span className="truncate">endpoint {endpoint.data.hostname}</span>}
+            {endpoint.data && <span className="truncate">Endpoint <span className="font-mono">{endpoint.data.hostname}</span></span>}
             <InfoTip label="About credentials" side="bottom" contentClassName="max-w-[300px]">
               Manage push ingest tokens (used by external senders to authenticate to HTTP, HEC, or
               OTLP) separately from encrypted cloud &amp; 3rd-party connector secrets (used by Nano
@@ -240,7 +232,7 @@ export function IngestCredentials() {
         className="flex flex-col flex-1 min-h-0"
       >
         {availableTabs.length > 1 && (
-          <div className="shrink-0 border-b border-border bg-background/60 px-5 overflow-x-auto">
+          <div className="shrink-0 border-b border-border overflow-x-auto">
             <TabsPrimitive.List
               aria-label="Credentials sections"
               className="inline-flex items-end gap-4 whitespace-nowrap"
@@ -251,16 +243,15 @@ export function IngestCredentials() {
                   value="tokens"
                   data-testid="credentials-tab-tokens"
                   className={cn(
-                    'relative inline-flex items-center gap-1.5 py-2.5 text-[12px] font-medium transition-colors',
+                    'relative inline-flex items-center gap-1.5 py-2 text-[12px] font-medium transition-colors',
                     'text-muted-foreground hover:text-foreground',
                     'data-[state=active]:text-foreground',
                     'after:content-[""] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:bg-transparent data-[state=active]:after:bg-primary',
                   )}
                 >
-                  <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />
                   <span>Ingest tokens</span>
                   {tokens.isSuccess && (
-                    <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
                       {tokenList.length}
                     </span>
                   )}
@@ -271,16 +262,15 @@ export function IngestCredentials() {
                   value="vector-mtls"
                   data-testid="credentials-tab-vector-mtls"
                   className={cn(
-                    'relative inline-flex items-center gap-1.5 py-2.5 text-[12px] font-medium transition-colors',
+                    'relative inline-flex items-center gap-1.5 py-2 text-[12px] font-medium transition-colors',
                     'text-muted-foreground hover:text-foreground',
                     'data-[state=active]:text-foreground',
                     'after:content-[""] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:bg-transparent data-[state=active]:after:bg-primary',
                   )}
                 >
-                  <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.5} />
                   <span>Vector mTLS</span>
                   {vectorMtls.isSuccess && (
-                    <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
                       {activeVectorCerts}
                     </span>
                   )}
@@ -291,16 +281,15 @@ export function IngestCredentials() {
                   value="secrets"
                   data-testid="credentials-tab-secrets"
                   className={cn(
-                    'relative inline-flex items-center gap-1.5 py-2.5 text-[12px] font-medium transition-colors',
+                    'relative inline-flex items-center gap-1.5 py-2 text-[12px] font-medium transition-colors',
                     'text-muted-foreground hover:text-foreground',
                     'data-[state=active]:text-foreground',
                     'after:content-[""] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:bg-transparent data-[state=active]:after:bg-primary',
                   )}
                 >
-                  <Lock className="w-3.5 h-3.5" strokeWidth={1.5} />
                   <span>Cloud &amp; connector secrets</span>
                   {savedCreds.isSuccess && (
-                    <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
                       {secretsCount}
                     </span>
                   )}
@@ -310,7 +299,7 @@ export function IngestCredentials() {
           </div>
         )}
 
-        <div className="px-5 py-4" data-testid="ingest-credentials-region">
+        <div className={availableTabs.length > 1 ? 'pt-4' : undefined} data-testid="ingest-credentials-region">
           {canTokens && (
             <TabsPrimitive.Content value="tokens" className="focus-visible:outline-none">
               <IngestTokensPanel />

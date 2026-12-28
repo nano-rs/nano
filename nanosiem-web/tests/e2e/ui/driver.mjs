@@ -810,8 +810,20 @@ const OPS = {
   async clipboard({ sid }) {
     const { page } = sess(sid);
     await page.bringToFront();
-    const text = await page.evaluate(() => navigator.clipboard.readText());
+    const text = await page.evaluate(() => (window.__e2eClipboard ?? navigator.clipboard).readText());
     return text;
+  },
+  // Make every later page load look like plain http on a LAN address: not a
+  // secure context, and no Clipboard API (NAN-6262). The real object is kept
+  // aside so `clipboard` can still read what the page copied.
+  async insecure_context({ sid }) {
+    const { page } = sess(sid);
+    await page.evaluateOnNewDocument(() => {
+      window.__e2eClipboard = navigator.clipboard;
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, get: () => false });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => undefined });
+    });
+    return true;
   },
   // Click a download control; returns {name, text} of the file it produced.
   // The page's `<a download>` click is captured in the page (blob/data URL

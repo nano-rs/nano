@@ -548,7 +548,7 @@ pub struct NanostoreGuardrailTelemetry {
     /// Continuous baselines ledger & AI triage queue health (Opus P0-7, `nano/spool`-only).
     /// Tenant-safe operational scalars only (zero entity names).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baselines: Option<nanosiem_core::siem_health::baseline_findings::BaselineHealthSnapshot>,
+    pub baselines: Option<nanosiem_behavior::baseline_findings::BaselineHealthSnapshot>,
 }
 
 /// Probe Tier-0 ingest `/health` across all configured ingest nodes for `tier0_breaker` metrics.
@@ -729,7 +729,7 @@ pub(crate) async fn probe_search_workload_pressure(
 /// breaker snapshot with open PostgreSQL `SystemHealth` breaker alerts (covering split-process
 /// `nanosiem-jobs` deployments).
 pub(crate) fn summarize_rule_circuit_breaker(
-    rule_breaker: Option<&nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker>,
+    rule_breaker: Option<&nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker>,
     open_system_health_events: usize,
 ) -> RuleCircuitBreakerGuardrail {
     let entries = rule_breaker.map(|b| b.snapshot()).unwrap_or_default();
@@ -825,7 +825,7 @@ async fn load_latest_storage_migration_guardrail(pool: &sqlx::PgPool) -> Storage
 async fn collect_nanostore_guardrail_telemetry(
     pool: &sqlx::PgPool,
     nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
-    rule_breaker: Option<&nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker>,
+    rule_breaker: Option<&nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker>,
 ) -> NanostoreGuardrailTelemetry {
     let client = nanosiem_core::internal_tls_client::nanostore_client_builder()
         .timeout(std::time::Duration::from_secs(3))
@@ -840,7 +840,7 @@ async fn collect_nanostore_guardrail_telemetry(
         probe_search_workload_pressure(&client, None, local_pressure),
         count_open_rule_breaker_health_events(pool),
         load_latest_storage_migration_guardrail(pool),
-        nanosiem_core::siem_health::baseline_findings::collect(pool),
+        nanosiem_behavior::baseline_findings::collect(pool),
     );
     let rule_circuit_breaker = summarize_rule_circuit_breaker(rule_breaker, open_breaker_events);
 
@@ -862,7 +862,7 @@ pub(crate) async fn run_nano_siem_health_check(
     ai_analyzer: &dyn nanosiem_core::extensions::SiemHealthAiAnalyzer,
     scope: &ScopeSet,
     triggered_by: Option<Uuid>,
-    rule_breaker: Option<&nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker>,
+    rule_breaker: Option<&nanosiem_rules::detection::service::circuit_breaker::RuleCircuitBreaker>,
 ) -> Result<
     (
         SiemHealthReport,
@@ -928,7 +928,7 @@ pub(crate) async fn run_nano_siem_health_check(
     // sync, capacity/quota, and AI triage queue findings on every nano/spool
     // SIEM Health report (both AI and heuristic fallback paths).
     if let Some(ref baseline_health) = guardrails.baselines {
-        nanosiem_core::siem_health::baseline_findings::ensure_baseline_findings(
+        nanosiem_behavior::baseline_findings::ensure_baseline_findings(
             &mut analysis,
             baseline_health,
         );
@@ -2012,7 +2012,7 @@ mod tests {
     #[tokio::test]
     async fn nan_6099_guardrail_telemetry_probes_ingest_search_breaker_and_migration() {
         use axum::{routing::get, Router};
-        use nanosiem_core::detection::service::circuit_breaker::{
+        use nanosiem_rules::detection::service::circuit_breaker::{
             RuleCircuitBreaker, RuleCircuitBreakerConfig,
         };
 
@@ -2155,10 +2155,10 @@ mod tests {
         // 4. filter_report_for_viewer preserves nanostore_guardrails on valid typed metrics
         //    without leaking denied source_types, and still fails closed on malformed payloads.
         let mut metrics = metrics_fixture();
-        let baseline_snap = nanosiem_core::siem_health::baseline_findings::build_snapshot(
-            Some(Ok(nanosiem_core::behavior::SpoolBaselineStatus::unknown())),
+        let baseline_snap = nanosiem_behavior::baseline_findings::build_snapshot(
+            Some(Ok(nanosiem_behavior::SpoolBaselineStatus::unknown())),
             Some(2),
-            nanosiem_core::siem_health::baseline_findings::BaselineTriageQueueHealth::default(),
+            nanosiem_behavior::baseline_findings::BaselineTriageQueueHealth::default(),
         );
         metrics["nanostore_guardrails"] = serde_json::to_value(&NanostoreGuardrailTelemetry {
             tier0_breaker: tier0,

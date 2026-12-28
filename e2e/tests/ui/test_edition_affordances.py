@@ -17,6 +17,7 @@ regression can't silently ship in the paid build.
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 import pytest
 
@@ -37,7 +38,9 @@ ENTERPRISE_ROUTES = [
     "/rules/tuning",
     "/cases/search",
     "/playbooks",
+    "/playbooks/new",
     "/playbooks/repositories",
+    "/automation/playbooks",
     "/notebooks",
     "/settings/ai",
     "/settings/risk",
@@ -48,6 +51,14 @@ ENTERPRISE_ROUTES = [
     "/enrichments/custom/new",
     "/integrations/custom/new",
 ]
+
+
+LEGACY_PLAYBOOK_REDIRECT_ROUTES = frozenset({
+    "/playbooks",
+    "/playbooks/new",
+    "/playbooks/repositories",
+    "/automation/playbooks",
+})
 
 
 def _settle(page: uilib.UiPage) -> str:
@@ -75,18 +86,29 @@ def test_enterprise_route_by_edition(stack: Stack, page: uilib.UiPage, path: str
             f"{path}: license panel without its copy: {text[:300]}"
         )
     gated = PLACEHOLDER in text or SSO_PANEL in text or unlicensed
+    if path in LEGACY_PLAYBOOK_REDIRECT_ROUTES:
+        assert urlparse(url).path == "/automation/flows", (
+            f"{path}: expected legacy Playbooks redirect to /automation/flows, landed on {url}"
+        )
     if stack.edition == "open":
         if not gated and "Access Denied" in text:
             # Absent from the rail (test_every_rail_link_opens_a_page), but a
             # direct URL tells the ADMIN they lack a permission instead of
             # showing the entitlement panel: the open build never defines the
-            # enterprise permission its route guard checks.
+            # enterprise permission its route guard checks. Legacy Playbook
+            # redirects land on /automation/flows and therefore inherit this
+            # exact NAN-4937 route-guard behavior on open builds.
             pytest.xfail(
                 f"product finding (NAN-4937): open build answers {path} with 'Access Denied … you don't have "
                 "permission' for the admin instead of the 'Available in nano paid plans' panel"
             )
-        moved = path not in url
-        assert gated or moved, f"{path}: open build shows neither the entitlement panel nor a redirect: {text[:300]}"
+        if path in LEGACY_PLAYBOOK_REDIRECT_ROUTES:
+            assert gated, (
+                f"{path}: open build redirected to {url} but did not show the entitlement panel: {text[:300]}"
+            )
+        else:
+            moved = path not in url
+            assert gated or moved, f"{path}: open build shows neither the entitlement panel nor a redirect: {text[:300]}"
     else:
         assert PLACEHOLDER not in text, f"{path}: the enterprise build serves the open-build placeholder"
         assert not unlicensed, f"{path}: the enterprise build shows the license panel: {text[:300]}"

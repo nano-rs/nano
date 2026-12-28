@@ -10,7 +10,7 @@ export function VrlErrorText({ error }: { error: string }) {
   return (
     <pre
       data-testid="vrl-error-text"
-      className="font-mono text-red-400 text-[11px] leading-relaxed whitespace-pre overflow-x-auto px-3 py-2 m-0"
+      className="font-mono text-destructive text-[11px] leading-relaxed whitespace-pre overflow-x-auto px-3 py-2 m-0"
     >
       {error}
     </pre>

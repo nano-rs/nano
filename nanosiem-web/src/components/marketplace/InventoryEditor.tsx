@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { lazyWithRetry } from '@/lib/lazyWithRetry';
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { DetailSheet } from '@/components/ui/detail-sheet';
 
 const CustomEnrichmentWizard = lazyWithRetry(() => import('@/enterprise/pages/CustomEnrichmentWizard').then(m => ({ default: m.CustomEnrichmentWizard })));
 
@@ -35,15 +35,13 @@ export function InventoryEditor({ definitionId, onClose, onSaved, initialMode }:
   const [mode, setMode] = useState<InventoryEditorMode>(definitionId !== 'new' ? 'provider'
     : initialMode === 'lookup' && canLookup ? 'lookup'
     : canProvider ? 'provider' : 'lookup');
-  const tab = (value: InventoryEditorMode) => `h-7 text-[11.5px] ${mode === value ? 'border-primary/50 text-primary' : ''}`;
+  const tab = (value: InventoryEditorMode) => `h-8 text-[12px] ${mode === value ? 'bg-muted text-foreground' : 'text-muted-foreground'}`;
   const [lookupSaved, setLookupSaved] = useState<string>();
-  return <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-    <SheetContent className="w-full overflow-y-auto text-[12px] sm:max-w-5xl">
-      <SheetHeader>
-        <SheetTitle>Marketplace · {definitionId === 'new' ? 'Create / Connect' : 'Custom provider'}</SheetTitle>
-        <SheetDescription>{licenceBlocked && definitionId === 'new' ? 'Add a lookup table.' : 'Author a provider or add a lookup table.'} Marketplace integrations come from nano's catalogs.</SheetDescription>
-      </SheetHeader>
-      {definitionId === 'new' && <div className="my-3 flex gap-2">
+  return <DetailSheet open onOpenChange={open => { if (!open) onClose(); }} size="xl"
+    breadcrumb={['Marketplace']}
+    title={definitionId === 'new' ? 'Create / Connect' : 'Custom provider'}
+    description={<>{licenceBlocked && definitionId === 'new' ? 'Add a lookup table.' : 'Author a provider or add a lookup table.'} Marketplace integrations come from nano's catalogs.</>}>
+      {definitionId === 'new' && <div className="mb-3 flex gap-2">
         {canProvider && <Button size="sm" variant="outline" className={tab('provider')} aria-pressed={mode === 'provider'} onClick={() => setMode('provider')}>TI / Asset provider</Button>}
         {licenceBlocked && <Button size="sm" variant="outline" className={tab('provider')} disabled aria-describedby="provider-licence-note">TI / Asset provider</Button>}
         {canLookup && <Button size="sm" variant="outline" className={tab('lookup')} aria-pressed={mode === 'lookup'} onClick={() => setMode('lookup')}>Lookup table</Button>}
@@ -56,9 +54,8 @@ export function InventoryEditor({ definitionId, onClose, onSaved, initialMode }:
       </p>}
       {lookupSaved && <p role="status">Saved lookup <span className="font-mono">{lookupSaved}</span></p>}
       <Suspense fallback={<p role="status">Loading provider editor…</p>}>
-        {definitionId === 'new' && !canProvider && !canLookup ? (licenceBlocked ? null : <p role="alert">Authoring permission required.</p>) : mode === 'lookup' ? <div className="min-h-[600px] p-3"><LookupEditor key={lookupSaved ?? 'new'} tableName={lookupSaved} onClose={onClose} onSaved={setLookupSaved} /></div>
+        {definitionId === 'new' && !canProvider && !canLookup ? (licenceBlocked ? null : <p role="alert">Authoring permission required.</p>) : mode === 'lookup' ? <div className="min-h-[600px]"><LookupEditor key={lookupSaved ?? 'new'} tableName={lookupSaved} onClose={onClose} onSaved={setLookupSaved} /></div>
           : <CustomEnrichmentWizard key={definitionId} definitionId={definitionId} onClose={onClose} onSaved={onSaved} />}
       </Suspense>
-    </SheetContent>
-  </Sheet>;
+  </DetailSheet>;
 }

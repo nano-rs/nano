@@ -28,10 +28,11 @@ import {
   Users,
   Globe,
   Lock,
-  CircleAlert,
 } from 'lucide-react';
+import { Notice } from '@/components/ui/notice';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { api, GroupDetail, SharedGroup, DashboardVisibility, DashboardShareResult } from '@/lib/api';
+import { useAuthOptional } from '@/contexts/AuthContext';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 
@@ -64,9 +65,16 @@ export function DashboardShareDialog({
   isAdmin,
   onShare,
 }: DashboardShareDialogProps) {
+  const auth = useAuthOptional();
+  const canEdit = isOwner || Boolean(isAdmin);
+  // Mirror NotebookShareDialog / UsersView (NAN-5713): GET /api/groups requires
+  // `groups:view`. Non-admin dashboard owners (e.g. Editors) must not trigger a
+  // 403 error banner just by opening Permissions.
+  const canViewGroups = auth ? auth.hasPermission('groups:view') : false;
+
   const [visibility, setVisibility] = useState<DashboardVisibility>(currentVisibility);
-  const [selectedGroups, setSelectedGroups] = useState<string[]>(
-    currentSharedGroups.map(g => g.id)
+  const [selectedGroups, setSelectedGroups] = useState<string[]>(() =>
+    Array.from(new Set(currentSharedGroups.map(g => g.id)))
   );
   const [availableGroups, setAvailableGroups] = useState<GroupDetail[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -79,31 +87,48 @@ export function DashboardShareDialog({
 
   // Reset state when dialog opens
   useEffect(() => {
-    if (open) {
-      setVisibility(currentVisibility);
-      setSelectedGroups(currentSharedGroups.map(g => g.id));
-      setError(null);
-      setAffectedUsers([]);
-      setPendingResult(null);
-      loadGroups();
-    }
-  }, [open, currentVisibility, currentSharedGroups]);
+    if (!open) return;
 
-  const loadGroups = async () => {
-    setIsLoading(true);
-    try {
-      const response = await api.listGroups();
-      setAvailableGroups(response.groups);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load groups');
-    } finally {
+    let cancelled = false;
+    setVisibility(currentVisibility);
+    setSelectedGroups(Array.from(new Set(currentSharedGroups.map(g => g.id))));
+    setError(null);
+    setAffectedUsers([]);
+    setPendingResult(null);
+
+    if (!canEdit || !canViewGroups) {
+      setAvailableGroups([]);
       setIsLoading(false);
+      return;
     }
-  };
+
+    setIsLoading(true);
+    api
+      .listGroups()
+      .then(response => {
+        if (!cancelled) {
+          setAvailableGroups(response.groups);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to load groups');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, currentVisibility, currentSharedGroups, canEdit, canViewGroups]);
 
   const handleGroupToggle = (groupId: string, checked: boolean) => {
     if (checked) {
-      setSelectedGroups(prev => [...prev, groupId]);
+      setSelectedGroups(prev => (prev.includes(groupId) ? prev : [...prev, groupId]));
     } else {
       setSelectedGroups(prev => prev.filter(id => id !== groupId));
     }
@@ -147,8 +172,8 @@ export function DashboardShareDialog({
   const hasChanges =
     visibility !== currentVisibility ||
     (visibility === 'group' &&
-      JSON.stringify(selectedGroups.sort()) !==
-        JSON.stringify(currentSharedGroups.map(g => g.id).sort()));
+      JSON.stringify([...selectedGroups].sort()) !==
+        JSON.stringify(Array.from(new Set(currentSharedGroups.map(g => g.id))).sort()));
 
   // Centered share dialog (NAN-3209): a ≤3-field share form stays a Dialog,
   // matching Case / Notebook share. Header + footer strips are shared by the
@@ -170,7 +195,7 @@ export function DashboardShareDialog({
 
   // DSH42: owners edit their own dashboards; admins may re-share any dashboard.
   // Everyone else sees the view-only block.
-  if (!isOwner && !isAdmin) {
+  if (!canEdit) {
     return (
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent className={contentCls}>
@@ -179,11 +204,11 @@ export function DashboardShareDialog({
             <Lock className="h-6 w-6 text-muted-foreground/50" />
             <div className="text-[12.5px] font-medium text-foreground">View only</div>
             <div className="text-[11.5px] text-muted-foreground">
-              Only the dashboard owner can change permissions.
+              Only the dashboard owner or an administrator can change permissions.
             </div>
           </div>
           <div className={footerCls}>
-            <Button variant="ghost" size="sm" className="h-7 text-[11.5px]" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" size="sm" className="h-8 text-[12px]" onClick={() => onOpenChange(false)}>
               Close
             </Button>
           </div>
@@ -200,12 +225,12 @@ export function DashboardShareDialog({
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-3">
           {isLoading ? (
             <div className="flex items-center justify-center py-8">
-              <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+              <LoadingIcon variant="stripes" className="w-5 h-5 text-muted-foreground" />
             </div>
           ) : (
             <>
               <div className="flex flex-col gap-1.5">
-                <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                <Label className="text-[11px] text-muted-foreground font-medium">
                   <Term id="dashboard-visibility">Visibility</Term>
                 </Label>
                 <RadioGroup
@@ -215,8 +240,8 @@ export function DashboardShareDialog({
                 >
                   {[
                     { id: 'private' as DashboardVisibility, icon: Lock, iconClass: 'text-muted-foreground', label: 'Private', desc: 'Only you can view this dashboard.' },
-                    { id: 'group' as DashboardVisibility, icon: Users, iconClass: 'text-sky-700 dark:text-sky-400', label: 'Share with groups', desc: 'Members of selected groups can view.' },
-                    { id: 'public' as DashboardVisibility, icon: Globe, iconClass: 'text-emerald-700 dark:text-emerald-400', label: 'Public', desc: 'All users with dashboard access can view.' },
+                    { id: 'group' as DashboardVisibility, icon: Users, iconClass: 'text-muted-foreground', label: 'Share with groups', desc: 'Members of selected groups can view.' },
+                    { id: 'public' as DashboardVisibility, icon: Globe, iconClass: 'text-muted-foreground', label: 'Public', desc: 'All users with dashboard access can view.' },
                   ].map(opt => {
                     const Icon = opt.icon;
                     const selected = visibility === opt.id;
@@ -232,7 +257,7 @@ export function DashboardShareDialog({
                         onClick={() => setVisibility(opt.id)}
                       >
                         <RadioGroupItem value={opt.id} id={opt.id} className="border-border" />
-                        <Icon className={cn('w-[13px] h-[13px] shrink-0', opt.iconClass)} />
+                        <Icon className={cn('w-[13px] h-[13px] shrink-0', opt.iconClass)} strokeWidth={1.5} />
                         <div className="flex-1 min-w-0">
                           <Label
                             htmlFor={opt.id}
@@ -240,7 +265,7 @@ export function DashboardShareDialog({
                           >
                             {opt.label}
                           </Label>
-                          <p className="text-[10.5px] text-muted-foreground leading-[1.35]">
+                          <p className="text-[11px] text-muted-foreground leading-[1.35]">
                             {opt.desc}
                           </p>
                         </div>
@@ -252,13 +277,35 @@ export function DashboardShareDialog({
 
               {visibility === 'group' && (
                 <div className="flex flex-col gap-1.5">
-                  <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                  <Label className="text-[11px] text-muted-foreground font-medium">
                     Select groups
                   </Label>
                   <ScrollArea className="h-[180px] border border-border rounded-md">
                     {availableGroups.length === 0 ? (
-                      <div className="p-3 text-center text-[11.5px] text-muted-foreground">
-                        No groups available. Create groups in Settings to share dashboards.
+                      <div className="p-3 text-center text-[11.5px] text-muted-foreground flex flex-col gap-2">
+                        <p>
+                          {canViewGroups
+                            ? 'No groups available. Create groups in Settings to share dashboards.'
+                            : 'You do not have permission to list groups.'}
+                        </p>
+                        {!canViewGroups && currentSharedGroups.length > 0 && (
+                          <div className="border-t border-border/60 pt-2 text-left">
+                            <p className="text-[11px] font-medium text-muted-foreground mb-1">
+                              Currently shared with
+                            </p>
+                            <ul className="flex flex-col gap-1">
+                              {currentSharedGroups.map(group => (
+                                <li
+                                  key={group.id}
+                                  className="flex items-center gap-1.5 text-[12px] text-foreground"
+                                >
+                                  <Users className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
+                                  <span className="truncate">{group.name}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="p-1.5 flex flex-col gap-0.5">
@@ -275,8 +322,10 @@ export function DashboardShareDialog({
                             >
                               <Checkbox
                                 checked={isSelected}
+                                aria-label={group.name}
+                                onClick={e => e.stopPropagation()}
                                 onCheckedChange={checked =>
-                                  handleGroupToggle(group.id, checked as boolean)
+                                  handleGroupToggle(group.id, checked === true)
                                 }
                                 className="border-border"
                               />
@@ -286,7 +335,7 @@ export function DashboardShareDialog({
                                   {group.name}
                                 </p>
                                 {group.description && (
-                                  <p className="text-[10.5px] text-muted-foreground truncate">
+                                  <p className="text-[11px] text-muted-foreground truncate">
                                     {group.description}
                                   </p>
                                 )}
@@ -298,7 +347,7 @@ export function DashboardShareDialog({
                     )}
                   </ScrollArea>
                   {selectedGroups.length > 0 && (
-                    <p className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                    <p className="text-[11px] text-muted-foreground tabular-nums">
                       {selectedGroups.length} group{selectedGroups.length !== 1 ? 's' : ''} selected
                     </p>
                   )}
@@ -306,22 +355,13 @@ export function DashboardShareDialog({
               )}
 
               {affectedUsers.length > 0 && (
-                <div className="rounded-md bg-amber-500/10 border border-amber-500/30 px-3 py-2 flex items-start gap-2">
-                  <CircleAlert className="w-[13px] h-[13px] text-amber-500 shrink-0 mt-0.5" />
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[12px] font-semibold text-amber-700 dark:text-amber-400">Users lost access</p>
-                    <p className="text-[10.5px] text-muted-foreground mt-0.5">
-                      {affectedUsers.map(u => u.user_name).join(', ')}
-                    </p>
-                  </div>
-                </div>
+                <Notice tone="warning" role="status" title="Users lost access">
+                  {affectedUsers.map(u => u.user_name).join(', ')}
+                </Notice>
               )}
 
               {error && (
-                <div className="rounded-md bg-rose-500/10 border border-rose-500/30 px-3 py-2 flex items-start gap-2">
-                  <CircleAlert className="w-[13px] h-[13px] text-rose-700 dark:text-rose-400 shrink-0 mt-0.5" />
-                  <p className="text-[11.5px] text-rose-700 dark:text-rose-400">{error}</p>
-                </div>
+                <Notice tone="danger" role="alert">{error}</Notice>
               )}
             </>
           )}
@@ -333,7 +373,7 @@ export function DashboardShareDialog({
             // visible; dismiss explicitly, handing the result to the parent now.
             <Button
               size="sm"
-              className="h-7 text-[11.5px]"
+              className="h-8 text-[12px]"
               onClick={() => {
                 if (pendingResult) onShare(pendingResult);
                 onOpenChange(false);
@@ -343,18 +383,18 @@ export function DashboardShareDialog({
             </Button>
           ) : (
             <>
-              <Button variant="ghost" size="sm" className="h-7 text-[11.5px]" onClick={() => onOpenChange(false)}>
+              <Button variant="ghost" size="sm" className="h-8 text-[12px]" onClick={() => onOpenChange(false)}>
                 Cancel
               </Button>
               <Button
                 size="sm"
-                className="h-7 gap-1.5 text-[11.5px]"
+                className="h-8 gap-1.5 text-[12px]"
                 onClick={handleSave}
                 disabled={isSaving || !hasChanges || isLoading}
               >
                 {isSaving ? (
                   <>
-                    <LoadingIcon className="w-[12px] h-[12px]" />
+                    <LoadingIcon variant="stripes" className="w-[12px] h-[12px]" />
                     Saving…
                   </>
                 ) : (

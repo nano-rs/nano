@@ -683,7 +683,7 @@ pub async fn list_ingest_tokens(
             .map(|src| {
                 let mut denied = is_source_type_denied(Some(&src.source_type), &deny_set);
                 if !denied {
-                    denied = nanosiem_core::log_sources::pipe_route_keys(src)
+                    denied = nanosiem_parsers::log_sources::pipe_route_keys(src)
                         .iter()
                         .any(|key| is_source_type_denied(Some(key), &deny_set));
                 }

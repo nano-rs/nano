@@ -5,6 +5,7 @@ import { Check, ChevronLeft, ChevronRight, Copy, WrapText } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 
 interface FormattedSample {
   text: string;
@@ -71,13 +72,9 @@ export function PullSampleViewer({
   const effectiveWrap = wrap || !formatted.isJson;
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard?.writeText(formatted.text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      setCopied(false);
-    }
+    const ok = await copyText(formatted.text);
+    setCopied(ok);
+    if (ok) setTimeout(() => setCopied(false), 1500);
   };
 
   if (samples.length === 0) return null;
@@ -86,12 +83,12 @@ export function PullSampleViewer({
     <div
       data-testid="pull-sample-viewer"
       className={cn(
-        'rounded-md border border-border bg-background/95 overflow-hidden',
+        'rounded-md border border-border overflow-hidden',
         className,
       )}
     >
       {/* Toolbar: event switcher + Pretty/Raw + Wrap + Copy */}
-      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-border bg-muted/30 flex-wrap">
+      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-border flex-wrap">
         <div className="flex items-center gap-1 min-w-0">
           {samples.length > 1 ? (
             <>
@@ -117,9 +114,9 @@ export function PullSampleViewer({
                     aria-current={i === safeIndex ? 'true' : undefined}
                     data-testid={`sample-tab-${i + 1}`}
                     className={cn(
-                      'h-5 min-w-[20px] px-1.5 rounded font-mono text-[10.5px] tabular-nums transition-colors',
+                      'h-5 min-w-[20px] px-1.5 rounded font-mono text-[11px] tabular-nums transition-colors',
                       i === safeIndex
-                        ? 'bg-primary/15 text-primary font-medium'
+                        ? 'bg-muted text-foreground font-medium'
                         : 'text-muted-foreground hover:text-foreground hover:bg-muted',
                     )}
                   >
@@ -141,7 +138,7 @@ export function PullSampleViewer({
               </Button>
             </>
           ) : (
-            <span className="font-mono text-[10.5px] text-muted-foreground px-1">
+            <span className="font-mono text-[11px] text-muted-foreground px-1">
               Sample 1 of 1
             </span>
           )}
@@ -149,15 +146,15 @@ export function PullSampleViewer({
 
         <div className="flex items-center gap-1 shrink-0">
           {formatted.isJson && (
-            <div className="inline-flex rounded border border-border bg-background p-0.5 text-[10px] font-mono">
+            <div className="inline-flex items-center gap-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setPretty(true)}
                 data-testid="sample-format-pretty"
                 className={cn(
-                  'px-1.5 py-px rounded-[3px] transition-colors',
+                  'h-6 px-1.5 rounded-sm transition-colors',
                   pretty
-                    ? 'bg-primary/15 text-primary font-medium'
+                    ? 'bg-muted text-foreground font-medium'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -168,9 +165,9 @@ export function PullSampleViewer({
                 onClick={() => setPretty(false)}
                 data-testid="sample-format-raw"
                 className={cn(
-                  'px-1.5 py-px rounded-[3px] transition-colors',
+                  'h-6 px-1.5 rounded-sm transition-colors',
                   !pretty
-                    ? 'bg-primary/15 text-primary font-medium'
+                    ? 'bg-muted text-foreground font-medium'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -187,7 +184,7 @@ export function PullSampleViewer({
               aria-pressed={wrap}
               title={wrap ? 'Disable line wrap' : 'Wrap long lines'}
               className={cn(
-                'h-6 px-1.5 text-[10.5px] gap-1',
+                'h-6 px-1.5 text-[11px] gap-1',
                 wrap ? 'text-primary bg-primary/10' : 'text-muted-foreground',
               )}
             >
@@ -199,10 +196,10 @@ export function PullSampleViewer({
             variant="ghost"
             size="sm"
             onClick={() => void handleCopy()}
-            className="h-6 px-2 text-[10.5px] gap-1 text-muted-foreground hover:text-foreground"
+            className="h-6 px-2 text-[11px] gap-1 text-muted-foreground hover:text-foreground"
             data-testid="sample-copy"
           >
-            {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+            {copied ? <Check className="w-3 h-3 text-success" /> : <Copy className="w-3 h-3" />}
             {copied ? 'Copied' : 'Copy'}
           </Button>
         </div>
@@ -231,13 +228,15 @@ export function PullSampleViewer({
       </div>
 
       {/* Compact metadata footer */}
-      <div className="flex items-center justify-between gap-2 px-3 py-1 border-t border-border bg-muted/20 font-mono text-[10px] text-muted-foreground tabular-nums">
+      <div className="flex items-center gap-4 px-3 py-1 text-[11px] text-muted-foreground tabular-nums">
         <span>
           Event {safeIndex + 1} / {samples.length}
         </span>
+        <span>{formatted.isJson ? 'JSON' : 'Text'}</span>
         <span>
-          {formatted.isJson ? 'JSON' : 'Text'} · {formatted.lineCount} line{formatted.lineCount === 1 ? '' : 's'} · {formatBytes(formatted.bytes)}
+          {formatted.lineCount} line{formatted.lineCount === 1 ? '' : 's'}
         </span>
+        <span>{formatBytes(formatted.bytes)}</span>
       </div>
     </div>
   );

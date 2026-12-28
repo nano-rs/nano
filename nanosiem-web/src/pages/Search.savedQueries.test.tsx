@@ -132,6 +132,13 @@ function renderSearch() {
   );
 }
 
+// The dialog's checkbox measures itself; jsdom has no ResizeObserver.
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+} as unknown as typeof ResizeObserver;
+
 afterEach(cleanup);
 
 beforeEach(() => {

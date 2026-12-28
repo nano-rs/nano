@@ -595,7 +595,50 @@ impl AddFeedSessionRepository {
             .await?;
         row.map(Into::into).ok_or(AddFeedSessionError::NotFound)
     }
+
+    /// NAN-6208: Clear any superseded Add Feed wizard sessions once Etch auto-heal
+    /// activates or publishes a parser for `log_source_id`.
+    ///
+    /// Removes rows directly attached to `log_source_id` as well as abandoned early-step
+    /// sessions (`log_source_id IS NULL`) that have been idle for at least 15 minutes
+    /// (`updated_at < NOW() - INTERVAL '15 minutes'`) whose `title` matches one of
+    /// `fallback_titles` (case-insensitive exact match on source name / route key, e.g.
+    /// `github_webhook`) so live operator wizard sessions are never deleted mid-edit.
+    pub async fn delete_for_log_source(
+        &self,
+        log_source_id: Uuid,
+        fallback_titles: &[String],
+    ) -> Result<u64, AddFeedSessionError> {
+        let normalized_titles: Vec<String> = fallback_titles
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let done = if normalized_titles.is_empty() {
+            sqlx::query(DELETE_FOR_LOG_SOURCE_ONLY_SQL)
+                .bind(log_source_id)
+                .execute(&self.pool)
+                .await?
+        } else {
+            sqlx::query(DELETE_FOR_LOG_SOURCE_WITH_TITLES_SQL)
+                .bind(log_source_id)
+                .bind(&normalized_titles)
+                .execute(&self.pool)
+                .await?
+        };
+        Ok(done.rows_affected())
+    }
 }
+
+const DELETE_FOR_LOG_SOURCE_ONLY_SQL: &str =
+    "DELETE FROM add_feed_sessions WHERE log_source_id = $1";
+
+const DELETE_FOR_LOG_SOURCE_WITH_TITLES_SQL: &str =
+    "DELETE FROM add_feed_sessions
+     WHERE log_source_id = $1
+        OR (log_source_id IS NULL
+            AND updated_at < NOW() - INTERVAL '15 minutes'
+            AND lower(btrim(title)) = ANY($2::text[]))";
 
 #[cfg(test)]
 #[path = "add_feed_sessions_tests.rs"]

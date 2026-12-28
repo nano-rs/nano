@@ -69,16 +69,7 @@ import {
   DeleteConfirmDialog,
   ArchiveConfirmDialog,
 } from '@/components/detection';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 
 import {
   RuleRail,
@@ -108,9 +99,7 @@ import type {
   AiTriageHints,
   CaseVisibility,
   RuleVersionResponse,
-  TestDetectionResult,
 } from '@/lib/api/types';
-import type { PlaybookSelectorMode } from '@/enterprise/components/detection/editor/RulePlaybookSelector';
 
 export function RuleEditorRedesign() {
   const navigate = useNavigate();
@@ -193,10 +182,10 @@ export function RuleEditorRedesign() {
   const folderSettings = folderSettingsData ?? {};
   const { data: mitreData } = useMitreData();
   const { data: melodStatus } = useMelodStatus();
-  const { mutate: testDetectionMut, loading: testRunningSaved } = useTestDetection();
-  const { mutate: testQueryMut, loading: testRunningUnsaved } = useTestQuery();
+  const { mutate: testDetectionMut } = useTestDetection();
+  const { mutate: testQueryMut } = useTestQuery();
 
-  useDocumentTitle(isNewMode ? 'Editor · New Rule' : apiRule?.name ? `Editor · ${apiRule.name}` : 'Rule Editor');
+  useDocumentTitle(isNewMode ? 'Editor: New rule' : apiRule?.name ? `Editor: ${apiRule.name}` : 'Rule Editor');
   useBreadcrumbTitle(isNewMode ? 'New Rule' : apiRule?.name || null);
 
   const editorRef = useRef<CodeMirrorEditorRef>(null);
@@ -236,8 +225,6 @@ export function RuleEditorRedesign() {
   const [inspectorCollapsed, setInspectorCollapsed] = useState(() => !isNewMode);
   const [triageHints, setTriageHints] = useState<AiTriageHints>({ ignore_when: [], suspicious_when: [] });
   const [triageHintsChanged, setTriageHintsChanged] = useState(false);
-  const [playbookMode, setPlaybookMode] = useState<PlaybookSelectorMode>('none');
-  const [playbookPickId, setPlaybookPickId] = useState<string | null>(null);
   // Case-permissions state — surfaced via the Inspector Cases tab. Rule load
   // seeds these from apiRule (see the load effect); save payload includes
   // them so the backend writes visibility / group_ids / assigned_group.
@@ -245,7 +232,6 @@ export function RuleEditorRedesign() {
   const [caseGroupIds, setCaseGroupIds] = useState<string[]>([]);
   const [caseAssignedGroupId, setCaseAssignedGroupId] = useState<string | null>(null);
   const [caseChanged, setCaseChanged] = useState(false);
-  const [lastTest, setLastTest] = useState<TestDetectionResult | null>(null);
   const [testDrawerOpen, setTestDrawerOpen] = useState(false);
   const [validationDetailsOpen, setValidationDetailsOpen] = useState(false);
   // NAN-4595: drafting a new rule from a narrative runs in the pivt panel
@@ -491,8 +477,6 @@ export function RuleEditorRedesign() {
         setTriageHints({ ignore_when: [], suspicious_when: [] });
       }
       setTriageHintsChanged(false);
-      setPlaybookMode(apiRule.playbook_selector_mode || 'none');
-      setPlaybookPickId(apiRule.playbook_id ?? null);
     }
   }, [apiRule, user?.name]);
 
@@ -546,16 +530,6 @@ export function RuleEditorRedesign() {
   const actualQuery = parsed.query;
   const titleValid = !metadata.title || /^[a-z0-9_-]+$/.test(metadata.title);
   const saving = updating || creating;
-
-  // YAML → Inspector playbook picker sync. When the user edits `playbook:` in
-  // the YAML (via CODE or FORM), the picker reflects it. Form→YAML sync lives
-  // on the Inspector's onPlaybookModeChange / onPlaybookIdChange handlers.
-  useEffect(() => {
-    const { mode, playbookId: parsedId } = decodePlaybookField(metadata.playbook);
-    if (mode !== playbookMode) setPlaybookMode(mode);
-    if ((parsedId ?? null) !== (playbookPickId ?? null)) setPlaybookPickId(parsedId ?? null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [metadata.playbook]);
 
   const hasChanges = useMemo(() => {
     if (!isNewMode && ruleLoading) return false;
@@ -624,7 +598,7 @@ export function RuleEditorRedesign() {
     const name = metadata.title?.trim();
     if (!name || !actualQuery.trim()) return 'Title and query are required.';
     if (!titleValid) {
-      return 'Title must use snake_case (lowercase, numbers, underscores, hyphens only — no spaces).';
+      return 'Title must use snake_case (lowercase, numbers, underscores, hyphens only, no spaces).';
     }
     const missing: string[] = [];
     if (!metadata.description?.trim()) missing.push('description');
@@ -641,13 +615,13 @@ export function RuleEditorRedesign() {
     // field references like `| where risk_score > 10` (word boundary fails
     // before the underscore).
     if (metadata.dataset === 'risk' && /\|\s*risk\b/.test(actualQuery)) {
-      return 'Risk rules query accumulated risk — they cannot contain a `| risk` command (it would feed the rule\'s own input). Remove the `| risk` pipe.';
+      return 'Risk rules query accumulated risk; they cannot contain a `| risk` command (it would feed the rule\'s own input). Remove the `| risk` pipe.';
     }
     if (isDeviationsRule(metadata.dataset, actualQuery) && metadata.mode === 'alerting') {
       return DEVIATIONS_ALERTING_DISABLED_REASON;
     }
     if (metadata.dataset === 'deviations' && hasDisallowedDeviationRankReference(actualQuery)) {
-      return 'Deviations rules cannot reference `deviation.rank` or `deviation.priority_score` — filter on stable baseline measurements (`deviation.observed`, `deviation.expected`, `deviation.surprise_bits`, `deviation.active_days`, `deviation.coverage`) instead.';
+      return 'Deviations rules cannot reference `deviation.rank` or `deviation.priority_score`. Filter on stable baseline measurements (`deviation.observed`, `deviation.expected`, `deviation.surprise_bits`, `deviation.active_days`, `deviation.coverage`) instead.';
     }
     if (metadata.lookback) {
       const m = parseLookbackToMinutes(metadata.lookback);
@@ -711,10 +685,14 @@ export function RuleEditorRedesign() {
       // separate eager-save, so dropping a value here just keeps the body
       // and column in lock-step on full saves.
       folder: metadata.folder?.trim() || undefined,
-      // Explicit form state from the Inspector wins — the YAML ↔ form sync
-      // effects upstream keep the two in lock-step. Mirrors legacy.
-      playbook_selector_mode: playbookMode,
-      playbook_id: playbookMode === 'specific' ? playbookPickId : null,
+      // Preserve any legacy `playbook:` YAML frontmatter when saving an edited rule.
+      ...(() => {
+        const { mode, playbookId } = decodePlaybookField(metadata.playbook);
+        return {
+          playbook_selector_mode: mode,
+          playbook_id: mode === 'specific' ? playbookId : null,
+        };
+      })(),
       // AI triage hints — editable via the Inspector AI tab.
       ai_triage_hints: triageHints,
       // Case-permissions round-trip — editable via the Inspector Cases tab.
@@ -725,8 +703,6 @@ export function RuleEditorRedesign() {
   }, [
     metadata,
     actualQuery,
-    playbookMode,
-    playbookPickId,
     triageHints,
     caseVisibility,
     caseGroupIds,
@@ -934,8 +910,8 @@ export function RuleEditorRedesign() {
 
   const handleOpenTune = useCallback(() => {
     if (!aiTuningAvailable) {
-      toast.error('AI tuning is not available', {
-        description: 'This workspace has no AI provider or AI tuning entitlement.',
+      toast.error('pivt tuning is not available', {
+        description: 'This workspace has no AI provider or pivt tuning entitlement.',
       });
       return;
     }
@@ -1051,7 +1027,7 @@ export function RuleEditorRedesign() {
 
   const handleOpenTest = useCallback(() => {
     if (!actualQuery.trim()) {
-      toast.error('Nothing to test', { description: 'Query is empty — write one in CODE first.' });
+      toast.error('Nothing to test', { description: 'Query is empty. Write one in Code first.' });
       return;
     }
     setTestDrawerOpen(true);
@@ -1060,35 +1036,6 @@ export function RuleEditorRedesign() {
   const handleViewMode = useCallback((m: ViewMode) => {
     setViewMode(m);
   }, []);
-
-  // Inspector → YAML playbook sync. When the picker changes, we mirror the
-  // shorthand into `playbook:` so the CODE / FORM lens shows it in sync. The
-  // YAML → picker direction is handled by the `metadata.playbook` effect above.
-  const updatePlaybookYaml = useCallback(
-    (mode: PlaybookSelectorMode, picked: string | null) => {
-      const shorthand = encodePlaybookField(mode, picked);
-      const current = metadata.playbook || '';
-      if (current === shorthand) return;
-      setEditorContent(serializeDetectionMetadata({ ...metadata, playbook: shorthand }, actualQuery));
-    },
-    [metadata, actualQuery],
-  );
-
-  const handlePlaybookModeChange = useCallback(
-    (m: PlaybookSelectorMode) => {
-      setPlaybookMode(m);
-      updatePlaybookYaml(m, m === 'specific' ? playbookPickId : null);
-    },
-    [updatePlaybookYaml, playbookPickId],
-  );
-
-  const handlePlaybookIdChange = useCallback(
-    (pid: string | null) => {
-      setPlaybookPickId(pid);
-      if (playbookMode === 'specific') updatePlaybookYaml('specific', pid);
-    },
-    [updatePlaybookYaml, playbookMode],
-  );
 
   const handleHintsChange = useCallback((next: AiTriageHints) => {
     // NAN-5683: hints are part of the rule; a read-only rule takes no edit.
@@ -1186,7 +1133,7 @@ export function RuleEditorRedesign() {
     icon: 'Shield',
     getContext: () => ({
       pageKey: 'rule-editor',
-      title: savedRule ? `Rule · ${savedRule.name}` : isNewMode ? 'New rule' : 'Rule editor',
+      title: savedRule ? `Rule: ${savedRule.name}` : isNewMode ? 'New rule' : 'Rule editor',
       entity: savedRule ? { kind: 'rule', id: savedRule.id, name: savedRule.name } : undefined,
       facts: noRuleSelected
         ? []
@@ -1224,30 +1171,6 @@ export function RuleEditorRedesign() {
     };
   }, [metadata.dataset, metadata.detection_mode, metadata.schedule, metadata.lookback]);
 
-  const handleRunTest = useCallback(async () => {
-    try {
-      let result: TestDetectionResult;
-      // NAN-5501: unsaved edits must be tested as edited, not as persisted.
-      if (id && !isNewMode && editorContent === savedContent) {
-        result = await testDetectionMut({ id, days: 7 });
-      } else {
-        if (!actualQuery.trim()) {
-          toast.error('Query is empty');
-          return;
-        }
-        result = await testQueryMut({ query: actualQuery, days: 7, ...unsavedTestTarget });
-      }
-      setLastTest(result);
-      if (result.total_matches === 0) {
-        toast.message('Test run complete — 0 matches in last 7 days');
-      } else {
-        toast.success(`Test run complete — ${result.total_matches} match${result.total_matches === 1 ? '' : 'es'}`);
-      }
-    } catch (e: unknown) {
-      toast.error('Test failed', { description: e instanceof Error ? e.message : 'Unknown error' });
-    }
-  }, [id, isNewMode, actualQuery, editorContent, savedContent, testDetectionMut, testQueryMut, unsavedTestTarget]);
-
   const lastSavedLabel = useMemo(() => {
     if (!apiRule?.updated_at) return undefined;
     return relativeTime(apiRule.updated_at);
@@ -1257,7 +1180,7 @@ export function RuleEditorRedesign() {
   if (ruleLoading && !isNewMode && id) {
     return (
       <div className="h-full flex items-center justify-center">
-        <LoadingIcon className="w-8 h-8 text-muted-foreground" />
+        <LoadingIcon variant="tail" className="w-8 h-8 text-muted-foreground" />
       </div>
     );
   }
@@ -1417,13 +1340,13 @@ export function RuleEditorRedesign() {
               <div
                 role="alert"
                 data-testid="deviations-rank-warning"
-                className="flex items-center gap-2 border-b border-amber-500/40 bg-amber-500/10 px-4 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300 shrink-0"
+                className="flex items-center gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-[11.5px] text-warning shrink-0"
               >
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                 <span>
                   <span className="font-mono font-semibold">dataset=deviations</span> rules must query stable measurements (
                   <span className="font-mono">deviation.observed</span>, <span className="font-mono">deviation.expected</span>,{' '}
-                  <span className="font-mono">deviation.surprise_bits</span>, <span className="font-mono">deviation.active_days</span>) — never{' '}
+                  <span className="font-mono">deviation.surprise_bits</span>, <span className="font-mono">deviation.active_days</span>), never{' '}
                   <span className="font-mono">deviation.rank</span> or <span className="font-mono">deviation.priority_score</span>.
                 </span>
               </div>
@@ -1483,28 +1406,8 @@ export function RuleEditorRedesign() {
                 : [],
             }}
             melodConnected={melodStatus?.connected}
-            playbookMode={playbookMode}
-            onPlaybookModeChange={handlePlaybookModeChange}
-            playbookId={playbookPickId}
-            onPlaybookIdChange={handlePlaybookIdChange}
             ruleId={id}
             readOnly={!canWrite}
-            lastTest={lastTest}
-            onRunTest={handleRunTest}
-            testRunning={testRunningSaved || testRunningUnsaved}
-            isUnsaved={isNewMode}
-            referenceUrl={metadata.reference_url}
-            mitreTactics={
-              metadata.mitre_tactics
-                ? metadata.mitre_tactics.split(',').map((s) => s.trim()).filter(Boolean)
-                : []
-            }
-            mitreTechniques={
-              metadata.mitre_techniques
-                ? metadata.mitre_techniques.split(',').map((s) => s.trim()).filter(Boolean)
-                : []
-            }
-            description={metadata.description}
             caseVisibility={caseVisibility}
             caseGroupIds={caseGroupIds}
             caseAssignedGroupId={caseAssignedGroupId}
@@ -1611,41 +1514,22 @@ export function RuleEditorRedesign() {
         />
       )}
 
-      <AlertDialog
+      <ConfirmDialog
         open={pendingNavPath !== null}
         onOpenChange={(open) => {
           if (!open) setPendingNavPath(null);
         }}
-      >
-        <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
-          <AlertDialogHeader className="border-b border-border px-5 py-4">
-            <AlertDialogTitle className="text-[14px] font-semibold">
-              Discard unsaved changes?
-            </AlertDialogTitle>
-            <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground leading-relaxed">
-              Leaving now loses your unsaved edits.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter className="border-t border-border px-5 py-3">
-            <AlertDialogCancel
-              className="h-8 text-[11.5px] bg-accent/50 border-border text-foreground hover:bg-accent"
-              onClick={() => setPendingNavPath(null)}
-            >
-              Keep editing
-            </AlertDialogCancel>
-            <AlertDialogAction
-              className="h-8 text-[11.5px]"
-              onClick={() => {
-                const target = pendingNavPath;
-                setPendingNavPath(null);
-                if (target !== null) goTo(target);
-              }}
-            >
-              Discard and leave
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        variant="warning"
+        title="Discard unsaved changes?"
+        description="Leaving now loses your unsaved edits."
+        cancelLabel="Keep editing"
+        confirmLabel="Discard and leave"
+        onConfirm={() => {
+          const target = pendingNavPath;
+          setPendingNavPath(null);
+          if (target !== null) goTo(target);
+        }}
+      />
     </div>
   );
 }

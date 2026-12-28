@@ -18,8 +18,8 @@
 //! far beyond anything shipped, so a debug run measures nothing useful.
 //!   cargo test --release -p nanosiem-api --test parser_test_worker_large_parser -- --nocapture
 
-use nanosiem_core::parser_repository::parse_parser_yaml;
-use nanosiem_core::parsers::{
+use nanosiem_parsers::parser_repository::parse_parser_yaml;
+use nanosiem_parsers::parsers::{
     test_sandbox::{
         run_with_executable, Outcome, ParserTestJob, Work, WORKER_ARGUMENT,
         WORKER_COMPILE_CPU_SECONDS,

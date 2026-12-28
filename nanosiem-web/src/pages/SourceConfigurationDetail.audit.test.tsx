@@ -2,7 +2,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
@@ -154,5 +154,46 @@ describe('SourceConfigurationDetail audit fixes', () => {
     await screen.findByText('CloudTrail Direct Bucket');
     expect(mocks.listLogSources).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /View logs/i })).toBeNull();
+  });
+
+  it('keeps connection edits on Esc but drops them on Cancel, and hides Save without edit rights (NAN-6169)', async () => {
+    renderDetail();
+    const open = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Connection' }));
+      return screen.findByRole('dialog', { name: 'Connection' });
+    };
+    const nameIn = (sheet: HTMLElement) =>
+      within(sheet).getAllByRole('textbox')[0] as HTMLInputElement;
+
+    let sheet = await open();
+    expect(nameIn(sheet).value).toBe('CloudTrail Direct Bucket');
+    fireEvent.change(nameIn(sheet), { target: { value: 'Renamed' } });
+    fireEvent.keyDown(sheet, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Connection' })).toBeNull());
+
+    sheet = await open();
+    expect(nameIn(sheet).value).toBe('Renamed');
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Connection' })).toBeNull());
+
+    sheet = await open();
+    expect(nameIn(sheet).value).toBe('CloudTrail Direct Bucket');
+    expect(within(sheet).getByRole('button', { name: 'Save' })).toBeTruthy();
+
+    cleanup();
+    state.permissions = new Set(['source_configs:view']);
+    renderDetail();
+    sheet = await open();
+    expect(within(sheet).queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+
+  it('confirms before undeploying (NAN-6169)', async () => {
+    renderDetail();
+    fireEvent.click(await screen.findByRole('button', { name: 'Undeploy' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(within(dialog).getByText('Undeploy source config')).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: 'Undeploy' })).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
   });
 });

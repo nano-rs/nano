@@ -131,8 +131,8 @@ pub async fn register_starting_node(
 ) {
     let res = sqlx::query(
         "INSERT INTO nanostore_ingest_nodes
-             (node_id, base_url, boot_id, state, paused, control_version, dirty_pending_retries, started_at, last_heartbeat_at)
-         VALUES ($1, $2, $3, 'starting', FALSE, 0, 0, NOW(), NOW())
+             (node_id, base_url, boot_id, state, paused, control_version, dirty_pending_retries, headroom_json, started_at, last_heartbeat_at)
+         VALUES ($1, $2, $3, 'starting', FALSE, 0, 0, jsonb_build_object('baselines_engine_version', '2.7.4', 'baselines_engine_boot_id', $3), NOW(), NOW())
          ON CONFLICT (node_id) DO UPDATE
             SET base_url = EXCLUDED.base_url,
                 started_at = CASE
@@ -142,6 +142,7 @@ pub async fn register_starting_node(
                 boot_id = EXCLUDED.boot_id,
                 state = 'starting',
                 dirty_pending_retries = 0,
+                headroom_json = COALESCE(nanostore_ingest_nodes.headroom_json, '{}'::jsonb) || jsonb_build_object('baselines_engine_version', '2.7.4', 'baselines_engine_boot_id', EXCLUDED.boot_id),
                 last_heartbeat_at = NOW()",
     )
     .bind(node_id)
@@ -789,8 +790,8 @@ async fn upsert_node_heartbeat(
     let ver = control_version.load(Ordering::Acquire);
     let res = sqlx::query(
         "INSERT INTO nanostore_ingest_nodes
-             (node_id, base_url, boot_id, state, paused, control_version, dirty_pending_retries, started_at, last_heartbeat_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 0, NOW(), NOW())
+             (node_id, base_url, boot_id, state, paused, control_version, dirty_pending_retries, headroom_json, started_at, last_heartbeat_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, jsonb_build_object('baselines_engine_version', '2.7.4', 'baselines_engine_boot_id', $3), NOW(), NOW())
          ON CONFLICT (node_id) DO UPDATE
             SET base_url = EXCLUDED.base_url,
                 started_at = CASE
@@ -802,6 +803,7 @@ async fn upsert_node_heartbeat(
                 paused = EXCLUDED.paused,
                 control_version = EXCLUDED.control_version,
                 dirty_pending_retries = 0,
+                headroom_json = COALESCE(nanostore_ingest_nodes.headroom_json, '{}'::jsonb) || jsonb_build_object('baselines_engine_version', '2.7.4', 'baselines_engine_boot_id', EXCLUDED.boot_id),
                 last_heartbeat_at = NOW()",
     )
     .bind(node_id)

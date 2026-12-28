@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use nanosiem_core::auth::CredentialUseGrant;
 use nanosiem_core::crypto::EncryptionService;
-use nanosiem_core::parsers::CredentialRepository;
+use nanosiem_core::credentials::CredentialRepository;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::{PgPool, Row};

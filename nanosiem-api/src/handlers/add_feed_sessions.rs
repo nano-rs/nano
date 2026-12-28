@@ -18,14 +18,14 @@
 //! is its owner's user id, so a key would otherwise act as that human.
 //!
 //! The state never holds secrets: the repository strips secret-looking keys
-//! before writing (see `nanosiem_core::log_sources::add_feed_sessions`).
+//! before writing (see `nanosiem_parsers::log_sources::add_feed_sessions`).
 
 use axum::{
     extract::{Path, Query, State},
     Extension, Json,
 };
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, ADD_FEED_SESSION_DISCARDED};
-use nanosiem_core::log_sources::add_feed_sessions::{
+use nanosiem_parsers::log_sources::add_feed_sessions::{
     AddFeedSession, AddFeedSessionError, AddFeedSessionRepository, AddFeedSessionSummary, SaveAddFeedSession,
     SaveOutcome,
 };

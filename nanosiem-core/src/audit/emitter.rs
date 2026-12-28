@@ -1836,7 +1836,7 @@ mod nano_ocsf_sink_tests {
         if let Some(obj) = stripped.as_object_mut() {
             obj.remove("source_type");
         }
-        let res = crate::parsers::validate_ocsf_event(&stripped);
+        let res = crate::schema::ocsf_validation::validate_ocsf_event(&stripped);
         assert!(
             res.valid,
             "{label}: failed OCSF 1.10.0 schema validation: {:#?}\n{stripped:#}",

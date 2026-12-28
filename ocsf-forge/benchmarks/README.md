@@ -34,6 +34,21 @@ For every feed in `corpus/*.json`, [`../tests/torture_benchmark.rs`](../tests/to
 
 ---
 
+## Performance Baseline (`etch-perf.sh`)
+
+The scorecard above judges correctness. [`etch-perf.sh`](etch-perf.sh) measures speed for Etch output and the 64 shipped parsers (`deploy/parsers-ocsf`): time and allocations per event, compile and synthesis latency, the rendered Vector lane, and cold and warm deploys. It takes two to five minutes once built, depending on machine load.
+
+```bash
+# Before a change, then after it. The shared cache makes both runs time the same Etch parsers.
+ocsf-forge/benchmarks/etch-perf.sh --out /path/before --etch-cache /path/etch-parsers.json
+ocsf-forge/benchmarks/etch-perf.sh --out /path/after  --etch-cache /path/etch-parsers.json
+python3 -I ocsf-forge/benchmarks/etch_perf_summary.py /path/after /path/before
+```
+
+The comparison fails when a parser allocates over 2% more per event, or when compile results, diagnostics or parsed output differ. Time is reported but never fails it: two runs of one build differed by up to 1.33x on a shared machine.
+
+---
+
 ## Corpus Breakdown (120 Committed Feeds + 508 On-Demand Full External)
 
 All committed fixtures live in [`corpus/`](corpus/) (**120 feeds, ~872 KiB total**) and use **strictly synthetic or deterministically sanitized data** (RFC 5737 / RFC 1918 / RFC 3849 IPs, RFC 2606 domains, synthetic tokens/hashes/usernames, with zero customer PII or real secrets).

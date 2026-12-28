@@ -8,16 +8,22 @@
  * changes in Safari or embedded frames. Falling back to an off-screen readonly
  * textarea + `document.execCommand('copy')` keeps every Copy button working.
  */
+const FOCUS_TRAP_SELECTOR =
+  '[role="menu"], [role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]';
+const OPEN_OVERLAY_SELECTOR =
+  '[role="alertdialog"][data-state="open"], [role="dialog"][data-state="open"], [role="menu"][data-state="open"]';
+
 function fallbackCopyText(text: string): boolean {
   if (typeof document === 'undefined' || !document.body) return false;
   const previousActive =
     document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // Mount inside an active Radix focus-trapped portal (menu / dialog) when one
-  // owns focus, otherwise Radix FocusScope immediately steals focus back from a
+  // owns focus — or the topmost open overlay when focus fell to document.body —
+  // otherwise Radix FocusScope immediately steals focus back from a
   // document.body textarea before execCommand('copy') runs.
-  const host =
-    previousActive?.closest('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]') ??
-    document.body;
+  const activeHost = previousActive?.closest(FOCUS_TRAP_SELECTOR);
+  const openOverlays = activeHost ? null : document.querySelectorAll(OPEN_OVERLAY_SELECTOR);
+  const host = activeHost ?? openOverlays?.[openOverlays.length - 1] ?? document.body;
   const textarea = document.createElement('textarea');
   textarea.value = text;
   textarea.setAttribute('readonly', '');

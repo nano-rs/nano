@@ -5,7 +5,7 @@ import { Clock, Pin, Search, X, Settings2, Trash2, Info } from 'lucide-react';
 import type { SearchHistoryEntry } from '@/hooks/useSearchHistory';
 import { formatRelativeCompact } from '@/lib/date-utils';
 import { SearchQueryEditor, type SearchQueryEditorRef } from '@/components/editor';
-import type { EditorView } from '@codemirror/view';
+import { Kbd } from '@/components/ui/kbd';
 import { setAutocompleteTimeRange } from '@/lib/query-autocomplete';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
 
@@ -172,7 +172,7 @@ export function SearchQueryInput({
   }, [historySuggestions]);
 
   const placeholder = queryMode === 'piped'
-    ? 'Search logs… try metadata.log_source=windows_sysmon or class_uid=3002 status_id=2'
+    ? 'Search logs… e.g. metadata.log_source=windows_sysmon'
     : 'SELECT … FROM ocsf_logs';
 
 
@@ -186,7 +186,7 @@ export function SearchQueryInput({
 
   // Handle keyboard events from CodeMirror - return true to prevent CodeMirror from handling
   // Autocomplete keyboard navigation is now handled by CodeMirror's autocompletion extension
-  const handleEditorKeyDown = useCallback((event: KeyboardEvent, _view: EditorView): boolean => {
+  const handleEditorKeyDown = useCallback((event: KeyboardEvent): boolean => {
     // Down arrow at start of input or empty field triggers history
     if (event.key === 'ArrowDown' && !showHistorySuggestions) {
       const pos = editorRef.current?.getCursorPosition() || 0;
@@ -297,17 +297,17 @@ export function SearchQueryInput({
         <div className="pointer-events-none select-none absolute top-1.5 right-2.5 hidden md:flex items-center gap-1 text-[10px]">
           {aiMode ? (
             <>
-              <kbd className="px-1 py-0.5 bg-ai-bg border border-ai-border rounded-[3px] font-mono text-[9.5px] leading-none text-ai">⌘↵</kbd>
+              <Kbd className="border-ai-border bg-ai-bg text-ai">⌘↵</Kbd>
               <span className="text-ai/80">translate &amp; run</span>
             </>
           ) : (
             <>
-              <kbd className="px-1 py-0.5 bg-foreground/5 border border-border rounded-[3px] font-mono text-[9.5px] leading-none text-muted-foreground">⌘↵</kbd>
+              <Kbd>⌘↵</Kbd>
               <span className="text-muted-foreground/60">run</span>
             </>
           )}
           <span className="text-muted-foreground/40 mx-0.5">·</span>
-          <kbd className="px-1 py-0.5 bg-foreground/5 border border-border rounded-[3px] font-mono text-[9.5px] leading-none text-muted-foreground">↓</kbd>
+          <Kbd>↓</Kbd>
           <span className="text-muted-foreground/60">history</span>
         </div>
         </div>
@@ -332,13 +332,13 @@ export function SearchQueryInput({
             <Clock className="w-[11px] h-[11px]" />
             <span>Search history</span>
             <span className="ml-auto normal-case tracking-normal font-medium text-muted-foreground/60 flex items-center gap-1">
-              <kbd className="px-1 py-0.5 bg-foreground/5 border border-border rounded-[3px] text-[9.5px] leading-none">↑↓</kbd>
+              <Kbd>↑↓</Kbd>
               <span>navigate</span>
               <span className="text-muted-foreground/40 mx-0.5">·</span>
-              <kbd className="px-1 py-0.5 bg-foreground/5 border border-border rounded-[3px] text-[9.5px] leading-none">↵</kbd>
+              <Kbd>↵</Kbd>
               <span>select</span>
               <span className="text-muted-foreground/40 mx-0.5">·</span>
-              <kbd className="px-1 py-0.5 bg-foreground/5 border border-border rounded-[3px] text-[9.5px] leading-none">esc</kbd>
+              <Kbd>esc</Kbd>
               <span>close</span>
             </span>
             <button

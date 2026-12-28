@@ -17,8 +17,8 @@ use nanosiem_core::auth::api_key::ApiKeyInfo;
 use nanosiem_core::auth::permissions;
 use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
 use nanosiem_core::auth::{TargetEffect, TokenClaims};
-use nanosiem_core::parser_repository::ParserImportPlan;
-use nanosiem_core::rule_repository::{RuleImportAction, RuleImportPlan};
+use nanosiem_parsers::parser_repository::ParserImportPlan;
+use nanosiem_rules::rule_repository::{RuleImportAction, RuleImportPlan};
 use uuid::Uuid;
 
 use super::{ensure_target_effects, held_target_grants};
@@ -386,7 +386,7 @@ mod live_inventory_gate {
     use crate::handlers::rule_repositories::live_inventory_access;
     use nanosiem_api_lib::{permits_source_inventory, SOURCE_INVENTORY_CAPS};
     use nanosiem_core::auth::ScopeSet;
-    use nanosiem_core::rule_repository::LiveInventoryAccess;
+    use nanosiem_rules::rule_repository::LiveInventoryAccess;
 
     #[test]
     fn repository_view_alone_does_not_unlock_live_telemetry() {

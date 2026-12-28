@@ -16,6 +16,7 @@ import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSche
 import { formatVendorField } from '@/lib/vendor-fields';
 import { buildSecondaryPrefs, TRANSACTION_SECONDARY_BASE } from '@/lib/secondary-identity-prefs';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
 
 interface SearchResult {
   id: string;
@@ -682,15 +683,14 @@ export function TransactionCards({
 
       {/* toolbar */}
       <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-border bg-muted/30">
-        <div className="relative min-w-0 flex-1 max-w-[220px] basis-[140px]">
-          <SearchIcon className="w-[11px] h-[11px] absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
+        <InputGroup icon={SearchIcon} size="sm" className="min-w-0 flex-1 max-w-[220px] basis-[140px]">
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter by user or host"
-            className="bg-transparent outline-none text-[11px] pl-7 pr-2 py-1 rounded border border-border focus:border-primary/60 placeholder:text-muted-foreground w-full"
+            className="bg-transparent outline-none text-[11px] pr-2 py-1 rounded border border-border focus:border-primary/60 placeholder:text-muted-foreground w-full"
           />
-        </div>
+        </InputGroup>
         <button
           type="button"
           onClick={() => setNotableOnly((v) => !v)}

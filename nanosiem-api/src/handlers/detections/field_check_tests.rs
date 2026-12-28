@@ -215,7 +215,7 @@ fn new_rule_template_is_valid_ocsf_npl() {
     assert!(check.errors.is_empty(), "{:?}", check.errors);
     assert!(check.warnings.is_empty(), "{:?}", check.warnings);
     assert!(
-        nanosiem_core::detection::materialized_view::MaterializedViewGenerator::check_query_realtime_eligible(&parsed).is_err(),
+        nanosiem_rules::detection::materialized_view::MaterializedViewGenerator::check_query_realtime_eligible(&parsed).is_err(),
         "a `| risk` pipe is scheduled-only, matching the template's detection_mode"
     );
 }

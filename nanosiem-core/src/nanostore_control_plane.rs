@@ -328,6 +328,33 @@ pub async fn list_gdpr_acked_nodes(
     }
 }
 
+/// Live (non-sticky) check of whether any Multi-VM ingest pod has heartbeated into
+/// `nanostore_ingest_nodes` within [`INGEST_NODE_LEASE_TTL_SECS`].
+///
+/// Unlike [`has_active_pg_ingest_nodes`], this does NOT latch permanently for the
+/// lifetime of the process and surfaces transient PostgreSQL errors as `Err` so
+/// callers (such as `IngestTokenService::sample_nanostore_usage_from`) can fail
+/// closed without double-counting while still resuming scraping automatically if
+/// a deployment transitions off Multi-VM HPA.
+pub async fn check_pg_ingest_nodes_live(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    match sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM nanostore_ingest_nodes
+             WHERE state IN ('starting', 'ready', 'draining')
+               AND last_heartbeat_at > NOW() - ($1 * INTERVAL '1 second')
+         )",
+    )
+    .bind(INGEST_NODE_LEASE_TTL_SECS)
+    .fetch_one(pool)
+    .await
+    {
+        Ok(active) => Ok(active),
+        Err(err) if is_undefined_table_error(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// True when at least one Multi-VM ingest pod has heartbeated into `nanostore_ingest_nodes`
 /// within [`INGEST_NODE_LEASE_TTL_SECS`] (including pods currently `draining`), OR when PG
 /// ingest node mode has already been observed in this process (sticky so transient PG errors

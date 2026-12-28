@@ -14,13 +14,15 @@
  * Under UDM the schema set is a subset of the UDM columns, so the register calls
  * are no-ops and highlighting stays byte-identical. Mount this once high in the
  * tree (App) so highlighting works on every editor surface, not just Search.
+ *
+ * App loads this file on every page, so it must never import an editor: that
+ * would put all of CodeMirror in the first load (NAN-6183).
  */
 
 import { useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
-import { registerDynamicFields, registerDetectionDynamicFields } from '@/components/editor';
-import { registerHighlightDynamicFields } from '@/lib/syntax-highlight';
+import { registerSchemaHighlightFields } from '@/lib/schema-highlight-fields';
 
 export function useRegisterSchemaHighlightFields(enabled = true): void {
   const { data: schemaFields } = useQuery({
@@ -33,10 +35,6 @@ export function useRegisterSchemaHighlightFields(enabled = true): void {
 
   useEffect(() => {
     if (!schemaFields) return;
-    const names = schemaFields.fields.map((f) => f.name);
-    if (names.length === 0) return;
-    registerDynamicFields(names);
-    registerDetectionDynamicFields(names);
-    registerHighlightDynamicFields(names);
+    registerSchemaHighlightFields(schemaFields.fields.map((f) => f.name));
   }, [schemaFields]);
 }

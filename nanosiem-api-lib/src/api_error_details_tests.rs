@@ -55,31 +55,11 @@ async fn conflict_with_details_is_a_409_with_its_details() {
     assert_eq!(body["error"]["details"]["gate"]["sample"], 3);
 }
 
-/// NAN-5561: a refused policy B opt-in carries the gate's numbers as fields.
-#[cfg(feature = "enterprise")]
-#[tokio::test]
-async fn a_refused_gate_serves_its_numbers_as_fields() {
-    use nanosiem_core::hunts::review::{calibrate, gate};
-    let g = gate(&calibrate(&[]), Some("m1"), 0.9, 20);
-    let err: ApiError = nanosiem_core::hunts::HuntError::GateRefused {
-        message: "case mode refused".into(),
-        gate: Box::new(g),
-    }
-    .into();
-    let response = err.into_response();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let bytes = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["error"]["code"], "ESCALATION_GATE_NOT_MET");
-    assert_eq!(body["error"]["details"]["gate"]["min_sample"], 20);
-    assert_eq!(body["error"]["details"]["gate"]["passes"], false);
-}
-
 /// NAN-5789: a fetch source saved without its source configuration is a 400
 /// naming the field, not a 422 or a 500.
 #[tokio::test]
 async fn a_missing_source_configuration_is_a_400_with_a_field_error() {
-    let err: ApiError = nanosiem_core::LogSourceServiceError::MissingSourceConfiguration {
+    let err: ApiError = nanosiem_parsers::LogSourceServiceError::MissingSourceConfiguration {
         field: "dispatch_source_config_id",
         message: "a Kafka log source needs a source configuration".into(),
     }

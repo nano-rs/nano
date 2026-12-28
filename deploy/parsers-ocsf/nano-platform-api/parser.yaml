@@ -5,14 +5,17 @@ description: >
   Parses nano platform API logs (pino/Node.js JSON) into complete OCSF 1.10.0
   records. The stream is mixed, so routing is per event:
     HTTP access lines (method/path present) -> API Activity 6003
-    everything else (startup, worker, error lines) -> Base Event 0
+    non-HTTP valid pino JSON lines (startup, shutdown, worker, errors, fatal) -> Application Lifecycle 6002
+    invalid non-JSON lines -> Base Event 0
   API Activity 6003 is the correct class rather than HTTP Activity 4002: this is
   a control-plane REST API and every access line carries the authenticated
-  principal (userEmail/userId). OCSF 1.9 defines NO `actor` or `user` attribute
+  principal (userEmail/userId). OCSF 1.10 defines NO `actor` or `user` attribute
   on 4002 (verified against the 1.10.0 contract) — the identity would be lost to
   `unmapped`, whereas 6003 promotes it to `actor.user.name` / `actor.user.uid`,
-  the fields analysts pivot on. Non-HTTP pino lines stay OCSF Base Event
-  (class_uid 0) rather than being forced into a security class.
+  the fields analysts pivot on. Non-HTTP pino JSON lines map to Application
+  Lifecycle 6002 with `application.name: "platform-api"`, lifecycle activity_id
+  (3 Start, 4 Stop, 5 Restart, 99 Other), and optional `device.hostname` under
+  the `host` profile. Only malformed non-JSON lines stay Base Event (0).
   Mirrors the UDM nano-platform-api parser but targets OCSF instead of `.udm.*`.
 ocsf_version: "1.10.0"
 match_values:
@@ -73,7 +76,8 @@ parser_vrl: |
       if lvl < 30 { level_name = "debug" }
       if lvl < 20 { level_name = "trace" }
 
-      msg = string(p.msg) ?? ""
+      raw_msg = string(p.msg) ?? ""
+      msg = raw_msg
       if msg == "" { msg = raw_log }
 
       # ---- identity ----
@@ -169,24 +173,47 @@ parser_vrl: |
           if dur != 0 { ocsf.duration = dur }
           if req_id != "" { ocsf.metadata = { "correlation_uid": req_id } }
       } else {
-          # ---- non-request pino line -> Base Event 0 ----
-          # Keep service/host/client/user context in unmapped on the Base Event branch
-          # (where class 0 lacks http_request / dst_endpoint / src_endpoint attributes).
-          um = { "service_name": "platform-api" }
-          if replica != "" { um = set!(um, ["host_name"], replica) }
-          if user_id != "" { um = set!(um, ["enduser_id"], user_id) }
-          if raw_ip != "" { um = set!(um, ["client_address"], raw_ip) }
-          ocsf.class_uid = 0
-          ocsf.class_name = "Base Event"
-          ocsf.category_uid = 0
-          ocsf.category_name = "Uncategorized"
-          ocsf.activity_id = 0
-          ocsf.activity_name = "Unknown"
+          # ---- non-request pino JSON line -> Application Lifecycle 6002 ----
+          msg_lc = downcase(raw_msg)
+          activity_id = 99
+          activity_name = "Other"
+          if match(msg_lc, r'\b(?:restarting|restarted|restart|rebooting|reboot)\b') {
+              activity_id = 5
+              activity_name = "Restart"
+          } else if match(msg_lc, r'\b(?:shutdown|shutting down|stopping|stopped|exiting)\b') {
+              activity_id = 4
+              activity_name = "Stop"
+          } else if match(msg_lc, r'\b(?:listening|started|starting|boot|booting|booted|bootstrap)\b') {
+              activity_id = 3
+              activity_name = "Start"
+          }
+
+          ocsf.class_uid = 6002
+          ocsf.class_name = "Application Lifecycle"
+          ocsf.category_uid = 6
+          ocsf.category_name = "Application Activity"
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          ocsf.application = { "name": "platform-api" }
           ocsf.status_id = 1
           ocsf.status = "Success"
           if severity_id >= 4 { ocsf.status_id = 2; ocsf.status = "Failure" }
+
+          replica_trimmed = strip_whitespace(replica)
+          if replica_trimmed != "" {
+              replica_lc = downcase(replica_trimmed)
+              if length(replica_lc) <= 255 && !is_ipv4(replica_lc) && !is_ipv6(replica_lc) && match(replica_lc, r'^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*$') {
+                  ocsf.device = { "hostname": replica_lc, "type_id": 0 }
+              } else {
+                  um = set!(um, ["replica_raw"], replica_trimmed)
+              }
+          }
+
           err_msg = string(p.err.message) ?? string(p.error) ?? ""
-          if err_msg != "" { um = set!(um, ["details", "error"], err_msg) }
+          if err_msg != "" { ocsf.status_detail = err_msg }
+
+          if user_id != "" { um = set!(um, ["enduser_id"], user_id) }
+          if raw_ip != "" { um = set!(um, ["client_address"], raw_ip) }
       }
 
       # ---- common envelope ----
@@ -210,6 +237,7 @@ parser_vrl: |
           "event_code": event_code,
           "product": { "name": "platform-api", "vendor_name": "nano" }
       }
+      if exists(ocsf.device) { md = set!(md, ["profiles"], ["host"]) }
       if correlation_uid != "" { md = set!(md, ["correlation_uid"], correlation_uid) }
       ocsf.metadata = md
 
@@ -220,18 +248,23 @@ samples:
   # from samples/application_log_error.json
   - raw: '{"level": 50, "time": 1787083150000, "msg": "postgres pool acquire failed", "replica": "platform-api-7d9c8b6f5-x2kqz", "err": {"message": "connection timed out"}}'
     expect:
-      class_uid: 0
-      activity_id: 0
+      class_uid: 6002
+      activity_id: 99
   # from samples/application_log_fatal.json
   - raw: '{"level": 60, "time": 1787083160000, "msg": "unrecoverable: license check-in failed", "error": "license server unreachable"}'
     expect:
-      class_uid: 0
-      activity_id: 0
+      class_uid: 6002
+      activity_id: 99
   # from samples/application_log_startup.json
   - raw: '{"level": 30, "time": 1787083100000, "msg": "platform-api listening on :8080", "replica": "platform-api-7d9c8b6f5-x2kqz"}'
     expect:
-      class_uid: 0
-      activity_id: 0
+      class_uid: 6002
+      activity_id: 3
+  # from samples/application_log_shutdown.json
+  - raw: '{"level": 30, "time": 1787083190000, "msg": "platform-api shutting down gracefully", "replica": "platform-api-7d9c8b6f5-x2kqz"}'
+    expect:
+      class_uid: 6002
+      activity_id: 4
   # HTTP access log -> canonical OCSF 6003 with zero redundant unmapped.* copies
   - raw: '{"level":30,"time":1796342766643,"replica":"api-649ccd978c-d6pdp","component":"http","event":"http.request","method":"GET","path":"/health","status":200,"ms":1,"ip":"35.191.237.164","ua":"GoogleHC/1.0","msg":"GET /health 200 1ms"}'
     expect:

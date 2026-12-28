@@ -117,7 +117,7 @@ export function ChoiceList({
       role="group"
       aria-label={info.label}
       data-testid={`choices-${info.key}`}
-      className="grid grid-cols-2 gap-x-3 gap-y-0.5 rounded-md border border-border px-2.5 py-1.5"
+      className="grid grid-cols-2 gap-x-3 gap-y-0.5"
     >
       {info.choices.map((c) => {
         const cid = `${id}-${c.value}`;
@@ -131,7 +131,7 @@ export function ChoiceList({
               onCheckedChange={(v) => toggle(c.value, v === true)}
             />
             <span className="truncate">{c.label}</span>
-            <span className="ml-auto font-mono text-[10.5px] text-muted-foreground">{c.value}</span>
+            <span className="ml-auto font-mono text-[11px] text-muted-foreground">{c.value}</span>
           </label>
         );
       })}
@@ -314,7 +314,7 @@ export function useLaneSetup() {
             ))}
         </ul>
         {pending.plan.log_sources.some((s) => s.action === 'reuse') && (
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-[11.5px] text-muted-foreground">
             Already set up:{' '}
             {pending.plan.log_sources
               .filter((s) => s.action === 'reuse')
@@ -323,16 +323,16 @@ export function useLaneSetup() {
             .
           </p>
         )}
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-[11.5px] text-muted-foreground">
           nano checks each new log source with its parser&apos;s sample events before turning it on.
         </p>
         {busy && (
-          <p role="status" data-testid="feed-setup-progress" className="text-[11px] text-foreground">
+          <p role="status" data-testid="feed-setup-progress" className="text-[11.5px] text-foreground">
             Setting up log sources… this can take a few minutes.
           </p>
         )}
         {pending.plan.missing_permissions.length > 0 && (
-          <p role="alert" className="text-[11px] text-destructive">
+          <p role="alert" className="text-[11.5px] text-destructive">
             {permissionMessage(pending.plan.missing_permissions)}
           </p>
         )}

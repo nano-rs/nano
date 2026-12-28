@@ -161,7 +161,7 @@ function SsoButtons({
             <Icon className="h-[18px] w-[18px] shrink-0 text-muted-foreground" />
             <span className="min-w-0 truncate">{single ? `Continue with ${p.name}` : p.name}</span>
             {savedDefault === p.slug && <DefaultPill />}
-            {busy && <LoadingIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+            {busy && <LoadingIcon variant="nano" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
           </button>
         );
       })}
@@ -521,7 +521,7 @@ export function Login() {
   if (authLoading && !shownRef.current) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background">
-        <LoadingIcon className="h-6 w-6 text-primary" />
+        <LoadingIcon variant="nano" className="h-6 w-6 text-primary" />
       </div>
     );
   }
@@ -614,7 +614,7 @@ export function Login() {
         return (
           <div className={SSO_PANEL_CLASS}>
             <div className="flex h-10 items-center gap-2 rounded-lg border border-border bg-[var(--card-2)] px-3 text-[12px] text-muted-foreground">
-              <LoadingIcon className="h-3.5 w-3.5" />
+              <LoadingIcon variant="nano" className="h-3.5 w-3.5" />
               Checking single sign-on providers…
             </div>
           </div>
@@ -657,7 +657,7 @@ export function Login() {
       case 'loading':
         return (
           <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
-            <LoadingIcon className="h-3.5 w-3.5" />
+            <LoadingIcon variant="nano" className="h-3.5 w-3.5" />
             Checking sign-in options…
           </div>
         );
@@ -667,7 +667,7 @@ export function Login() {
           <div className="flex flex-col gap-5">
             <StepHeader title="Sign in to nano" subtitle="Your organization requires single sign-on." />
             <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
-              <LoadingIcon className="h-3.5 w-3.5" />
+              <LoadingIcon variant="nano" className="h-3.5 w-3.5" />
               Loading single sign-on providers…
             </div>
           </div>
@@ -865,7 +865,7 @@ export function Login() {
               </div>
             )}
             <button type="submit" disabled={busy} className={PRIMARY_BUTTON}>
-              {busy && <LoadingIcon className="h-3.5 w-3.5" />}
+              {busy && <LoadingIcon variant="nano" className="h-3.5 w-3.5" />}
               Sign in
             </button>
             {showSsoPanel(step) && ssoProviders.length > 0 && (
@@ -935,7 +935,7 @@ export function Login() {
               disabled={busy || (backupMode ? code.trim().length === 0 : code.length !== 6)}
               className={PRIMARY_BUTTON}
             >
-              {busy && <LoadingIcon className="h-3.5 w-3.5" />}
+              {busy && <LoadingIcon variant="nano" className="h-3.5 w-3.5" />}
               Verify
             </button>
             <button

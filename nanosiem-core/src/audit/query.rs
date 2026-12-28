@@ -21,6 +21,27 @@ pub enum AuditQueryError {
     NotAvailable,
 }
 
+/// Actions that record routine access when they succeed: API-key use and
+/// session refreshes. A feed of recent changes leaves them out (NAN-6182). A
+/// failure of the same action is never routine: a rejected key or refresh is
+/// security-relevant (NAN-3031). Mirrored by `ROUTINE_AUDIT_ACTIONS` in the
+/// web client's `audit-feed.ts`.
+pub const ROUTINE_AUDIT_ACTIONS: [&str; 3] = ["apikey_authenticated", "auth_session_refreshed", "token_refresh"];
+
+pub(crate) const NOT_ROUTINE_CONDITION: &str = "NOT (status = 'success' AND lower(action) IN \
+     ('apikey_authenticated', 'auth_session_refreshed', 'token_refresh'))";
+
+impl ClickHouseAuditEntry {
+    /// Whether this is a successful [`ROUTINE_AUDIT_ACTIONS`] row.
+    pub fn is_routine(&self) -> bool {
+        self.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("success"))
+            && self
+                .action
+                .as_deref()
+                .is_some_and(|a| ROUTINE_AUDIT_ACTIONS.iter().any(|r| a.eq_ignore_ascii_case(r)))
+    }
+}
+
 /// Query parameters for audit log search
 #[derive(Debug, Clone, Default)]
 pub struct ClickHouseAuditQuery {
@@ -43,6 +64,8 @@ pub struct ClickHouseAuditQuery {
     /// NAN-5308: the audit page's search box filters server-side through this,
     /// so it covers every matching row, not only the loaded page.
     pub search: Option<String>,
+    /// Leave out routine rows: successful [`ROUTINE_AUDIT_ACTIONS`].
+    pub exclude_routine: bool,
     /// Result limit
     pub limit: Option<i64>,
     /// Result offset
@@ -215,6 +238,9 @@ fn resolve_filters(query: &ClickHouseAuditQuery) -> ResolvedFilters {
     let search = normalize_audit_search(query.search.as_deref());
     if search.is_some() {
         conditions.push(AUDIT_SEARCH_CONDITION);
+    }
+    if query.exclude_routine {
+        conditions.push(NOT_ROUTINE_CONDITION);
     }
 
     ResolvedFilters {

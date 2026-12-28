@@ -49,7 +49,7 @@ export function IpIdentityPopover({ ip, timestamp }: IpIdentityPopoverProps) {
       >
         {isLoading && (
           <div className="flex items-center gap-2 p-3 text-muted-foreground text-xs">
-            <LoadingIcon className="w-3 h-3" />
+            <LoadingIcon variant="tail" className="w-3 h-3" />
             <span>Resolving identity...</span>
           </div>
         )}

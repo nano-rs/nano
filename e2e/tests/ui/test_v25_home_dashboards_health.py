@@ -151,12 +151,16 @@ def test_v25_log_sources_multi_alias_and_parser_test_lab_ocsf(
             assert alias_a in slugs_text, f"primary alias {alias_a} missing in {slugs_text[:300]}"
             assert page.count({"testid": "connect-line"}) >= 1
 
-            # Open the log source detail and exercise ParserTestLab with an OCSF sample.
-            page.goto(f"/ingestion/log-sources/{src_id}")
-            sample_box = {"placeholder": "Paste 1+ raw events, one per line. Cmd/Ctrl+Enter to run."}
+            # Open the log source detail VRL tab and exercise ParserTestLab with an OCSF sample.
+            page.goto(f"/ingestion/log-sources/{src_id}?tab=vrl")
+            page.click({"testid": "parser-panel-tab-events"})
+            sample_box = {"testid": "parser-paste-textarea"}
+            if not page.count(sample_box):
+                page.click({"testid": "parser-source-select"})
+                page.click({"role": "option", "name": "Paste raw logs", "exact": True})
             page.wait_for(sample_box, timeout_ms=30_000)
             page.fill(uilib.field(sample_box, '{"usr":"alice.ocsf","ip":"198.51.100.99"}'))
-            page.click({"role": "button", "name": uilib.rx(r"^Test(\s+parser)?$|^Run test$")})
+            page.click({"testid": "parser-paste-test-btn"})
             page.wait_for({"testid": "parser-test-summary"}, timeout_ms=30_000)
             eventually(
                 lambda: page.attr({"testid": "parser-test-summary"}, "data-passed"),

@@ -6,7 +6,7 @@ import { CloudCard, fmtCount } from './shared';
 
 interface ServiceHealthProps {
   services: CloudOverviewServiceHealth[];
-  /** Click a service row to scope the base search by cloud_service= */
+  /** Click a service row to scope the base search by api.service.name= */
   onPivotService?: (id: string) => void;
 }
 
@@ -45,7 +45,7 @@ export function ServiceHealth({ services, onPivotService }: ServiceHealthProps) 
               onClick={() => onPivotService?.(s.id)}
               disabled={!onPivotService}
               className="w-full grid grid-cols-[120px_80px_80px_1fr_120px] gap-3 px-3 py-2 items-center hover:bg-foreground/[0.03] text-left enabled:cursor-pointer enabled:hover:text-primary"
-              title={onPivotService ? `Filter by cloud_service=${s.id}` : undefined}
+              title={onPivotService ? `Filter by api.service.name=${s.id}` : undefined}
             >
               <div className="flex items-center gap-1.5 min-w-0">
                 <span

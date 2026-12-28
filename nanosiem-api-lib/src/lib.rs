@@ -22,6 +22,12 @@ pub mod api_cache_control;
 pub mod api_error;
 pub mod audit_ext;
 pub mod auth_context;
+#[cfg(feature = "enterprise")]
+mod case_error_impls;
+#[cfg(feature = "enterprise")]
+mod hunt_error_impls;
+#[cfg(feature = "enterprise")]
+mod soar_error_impls;
 pub mod cookies;
 pub mod grant_authz;
 pub mod headers;

@@ -22,6 +22,11 @@ use crate::query::gear2_duckdb::{
     execute_federated_npl_with_cache, summarize_cold_parquet_metadata,
 };
 use crate::query::{DuckDbConfig, QueryEngine};
+use crate::storage::adaptive_flush::{
+    resolve_hot_tail_max_flush_secs, AdaptiveFlushConfig, AdaptiveFlushSnapshot,
+    AdaptiveFlushTuner, HotTailPressureSample, DEFAULT_FLUSH_ROWS,
+};
+use crate::storage::buffer_budget::IngestBufferBudget;
 use crate::storage::catalog::{
     build_object_uri, collect_promoted_parquet_columns, format_utc_date, generate_ulid,
     now_unix_ms, sanitize_key_component, serialize_segment_payload,
@@ -38,6 +43,7 @@ use crate::storage::entity_directory::{
     entity_dir_delta_prefix, entity_dir_object_key, scrub_entity_directory_snapshot_with,
     EntityDirectorySnapshot, SegmentIdentitySidecar,
 };
+use crate::storage::hot_tail::{HotTailConfig, HotTailRing};
 use crate::storage::live_store::{
     append_gdpr_erasure_rule, decode_prevalence_snapshot_bytes, event_utc_day_bucket,
     finalize_verified_gdpr_erasure, query_fs_stats, read_stripe_records,
@@ -48,10 +54,15 @@ use crate::storage::live_store::{
     WAL_RECOVERY_MAX_BUFFERED_BYTES, WAL_RECOVERY_MAX_BUFFERED_ROWS,
 };
 use crate::storage::object_store::{
-    extract_tenant_from_object_key, CachedObjectSource, ColdTierConfig, ColdTierProvider,
-    NvmeRangeCache, ObjectMeta, ObjectStore, DEFAULT_COLD_CACHE_MAX_BYTES,
+    extract_tenant_from_object_key, normalize_etag, validate_object_key, CachedObjectSource,
+    ColdTierConfig, ColdTierProvider, NvmeRangeCache, ObjectMeta, ObjectStore, SegmentByteSource,
+    DEFAULT_COLD_CACHE_MAX_BYTES,
 };
 use crate::storage::otel_store::OtelStore;
+use crate::storage::peer_cache::{
+    process_peer_node_id, PeerRangeCacheClient, MAX_PEER_CACHE_RANGE_BYTES,
+    NANO_CACHE_STATUS_HEADER, NANO_PEER_HOP_HEADER, NANO_PEER_NODE_ID_HEADER,
+};
 use crate::storage::reader::SegmentReader;
 use crate::storage::writer::{
     build_identity_sidecar_for_records, SegmentWriter, StreamingSegmentWriter, WriterConfig,
@@ -59,6 +70,7 @@ use crate::storage::writer::{
 use crate::storage::{hex_encode, sha256, StorageError, SEGMENT_MAGIC};
 use crate::types::{OcsfRecord, OcsfVersion, PrevalenceSnapshot, RbacScope, MS_PER_DAY};
 use anyhow::{anyhow, bail, Context, Result};
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -416,8 +428,36 @@ async fn persist_behavior_delta_before_wal_ack(
     store: &Arc<dyn ObjectStore>,
     key_prefix: &str,
     segment_id: &str,
-    bhd_ref: &mut crate::storage::behavior_ledger::SegmentBehaviorDelta,
+    bhd_slot: &mut Option<crate::storage::behavior_ledger::SegmentBehaviorDelta>,
 ) -> Result<()> {
+    enum RestoreState {
+        Owned(crate::storage::behavior_ledger::SegmentBehaviorDelta),
+        Shared(Arc<crate::storage::behavior_ledger::SegmentBehaviorDelta>),
+    }
+    struct RestoreOnDrop<'a> {
+        slot: &'a mut Option<crate::storage::behavior_ledger::SegmentBehaviorDelta>,
+        state: Option<RestoreState>,
+    }
+    impl Drop for RestoreOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(st) = self.state.take() {
+                *self.slot = Some(match st {
+                    RestoreState::Owned(bhd) => bhd,
+                    RestoreState::Shared(arc) => {
+                        Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
+                    }
+                });
+            }
+        }
+    }
+
+    let Some(bhd) = bhd_slot.take() else {
+        return Ok(());
+    };
+    let mut guard = RestoreOnDrop {
+        slot: bhd_slot,
+        state: Some(RestoreState::Owned(bhd)),
+    };
     let bhl_ns = crate::storage::catalog::normalize_prevalence_namespace(
         &crate::storage::behavior_ledger::behavior_ledger_manifest_object_key(key_prefix),
     );
@@ -425,18 +465,28 @@ async fn persist_behavior_delta_before_wal_ack(
         .prevalence_erasure_generation(&bhl_ns)
         .await
         .context("query behavior ledger erasure generation before WAL ack")?;
-    bhd_ref.erasure_generation = bhl_gen;
-    let bhd_clone = bhd_ref.clone();
+    let mut bhd = match guard.state.take() {
+        Some(RestoreState::Owned(b)) => b,
+        _ => unreachable!("RestoreOnDrop holds Owned before spawn_blocking"),
+    };
+    bhd.segment_id = segment_id.to_string();
+    bhd.erasure_generation = bhl_gen;
+    // NAN-6267: Transfer ownership into `spawn_blocking` via `Arc` with ZERO deep clones on the
+    // happy path AND cancel-safe ownership recovery via `RestoreOnDrop` + `Arc::try_unwrap`.
+    let bhd_arc = Arc::new(bhd);
+    let bhd_task = Arc::clone(&bhd_arc);
+    guard.state = Some(RestoreState::Shared(bhd_arc));
     let store_bhd = Arc::clone(store);
     let prefix_owned = key_prefix.to_string();
     let seg_id_owned = segment_id.to_string();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let join_res = tokio::task::spawn_blocking(move || -> Result<()> {
         let encoded_chunks =
             crate::storage::behavior_ledger::encode_behavior_delta_chunks_zstd(
-                &bhd_clone,
-                crate::storage::behavior_ledger::MAX_ENCODED_DELTA_RAW_BYTES,
+                &bhd_task,
+                crate::storage::behavior_ledger::DEFAULT_INGEST_BEHAVIOR_DELTA_CHUNK_RAW_BYTES,
             )
             .with_context(|| format!("encode chunked OCSFBHD1 behavior delta {seg_id_owned}"))?;
+        drop(bhd_task);
         for (chunk_seg_id, zst) in encoded_chunks {
             let chunk_key = crate::storage::behavior_ledger::behavior_delta_object_key(
                 &prefix_owned,
@@ -454,8 +504,15 @@ async fn persist_behavior_delta_before_wal_ack(
         }
         Ok(())
     })
-    .await
-    .map_err(|join_err| anyhow!("join OCSFBHD1 behavior delta upload: {join_err}"))?
+    .await;
+    match join_res {
+        Ok(Ok(())) => {
+            guard.state = None;
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err),
+        Err(join_err) => Err(anyhow!("join OCSFBHD1 behavior delta upload: {join_err}")),
+    }
 }
 
 fn is_safe_verbatim_tenant_component(raw: &str) -> bool {
@@ -480,6 +537,10 @@ fn is_partition_dir_marker(p: &str) -> bool {
         || p.starts_with("node=")
         || p.starts_with("class=")
         || p.starts_with("day=")
+        || p.strip_prefix("d=")
+            .is_some_and(|v| !v.is_empty() && !v.starts_with('+') && v.parse::<i64>().is_ok())
+        || p.strip_prefix("c=")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<u32>().is_ok())
 }
 
 /// Find the starting directory index past an explicitly configured storage prefix `fallback_prefix`
@@ -793,6 +854,21 @@ pub struct MultiVmFlusherConfig {
     pub wal_enabled: bool,
     pub flush_rows: usize,
     pub flush_secs: u64,
+    /// When `true`, `flush_secs` is operator-pinned and the live EWMA adaptive tuner leaves
+    /// time-based flush cadence fixed. Defaults to `true` in [`Self::new`] for deterministic
+    /// backward compatibility; call [`Self::with_adaptive_flush`] to opt into adaptive tuning.
+    pub flush_secs_pinned: bool,
+    /// When `true`, `flush_rows` is operator-pinned and the live EWMA adaptive tuner leaves
+    /// row-based flush sizing fixed. Defaults to `true` in [`Self::new`] for deterministic
+    /// backward compatibility; call [`Self::with_adaptive_flush`] to opt into adaptive tuning.
+    pub flush_rows_pinned: bool,
+    /// Upper per-bucket row ceiling for the live EWMA adaptive flusher (defaults to
+    /// [`nano_budget::RuntimeResourceBudget::ingest_max_adaptive_flush_rows`]).
+    pub max_adaptive_flush_rows: usize,
+    /// Upper periodic flush interval ceiling (seconds) when Mirrored In-Memory Hot Tail is active
+    /// and `flush_secs_pinned == false` (`NAN-6247`; defaults to
+    /// [`nano_budget::RuntimeResourceBudget::ingest_hot_tail_max_adaptive_flush_secs`]).
+    pub hot_tail_max_adaptive_flush_secs: u64,
     pub max_upload_retries: usize,
     pub retry_backoff_ms: u64,
     /// Hard RAM cap in bytes for pending upload retries (default `64 MiB`); any overflow retry
@@ -800,8 +876,9 @@ pub struct MultiVmFlusherConfig {
     pub max_retry_queue_bytes: usize,
     /// Hard estimated RAM cap in bytes for live un-flushed in-memory ingest buckets before
     /// shedding load with HTTP `429 Too Many Requests` (`NANO_OCSF_MAX_BUFFER_BYTES`, auto-sized
-    /// to `25%` of container/host RAM clamped `[512 MiB, 6 GiB]` when unset; `0` = disabled).
-    /// Keeps ingest pods bounded safely below container OOM limits.
+    /// via [`nano_budget::RuntimeResourceBudget::multivm_ingest_buffer_bytes`] to `3/8` of
+    /// container/host RAM clamped `[128 MiB, 16 GiB]` when unset; `0` = disabled). Keeps ingest
+    /// pods bounded safely below container OOM limits.
     pub max_buffered_bytes: usize,
     /// Hard row count cap for live un-flushed in-memory ingest buckets before shedding load with
     /// HTTP `429 Too Many Requests` (`NANO_OCSF_MAX_BUFFER_ROWS`, scaled proportionally to
@@ -811,6 +888,11 @@ pub struct MultiVmFlusherConfig {
     /// concurrently (`NANO_OCSF_FLUSH_CONCURRENCY`, default `(effective_cpus / 2).clamp(4, 12)`,
     /// explicit override clamped `1..=16`).
     pub flush_concurrency: usize,
+    /// Working memory that concurrent seals may use together, on top of the buffered rows they
+    /// encode (`NANO_OCSF_MAX_SEAL_SCRATCH_BYTES`, default 1/8 of container/host RAM, `0` =
+    /// unlimited). A bucket that needs more than the whole budget seals alone, so none ever waits
+    /// forever.
+    pub max_seal_scratch_bytes: usize,
     /// Zstd compression level used for ephemeral Multi-VM L1 `.seg` flushes
     /// (`NANO_OCSF_L1_ZSTD_LEVEL`, default `1`, clamped `1..=9`). L2 compaction & Cold `.seg`
     /// always keep full default compression (`Zstd-6/9 + CLP + FSST`).
@@ -826,6 +908,8 @@ pub struct MultiVmFlusherConfig {
     pub fs_stats_override: Option<FsDiskStats>,
     /// Optional per-WAL file rotation threshold in bytes (defaults to `WalWriter`'s 64 MiB).
     pub wal_max_file_bytes: Option<u64>,
+    /// Mirrored in-memory hot-tail configuration (`NAN-6224`; disabled by default).
+    pub hot_tail: HotTailConfig,
 }
 
 impl MultiVmFlusherConfig {
@@ -840,24 +924,62 @@ impl MultiVmFlusherConfig {
             format: SegmentFormat::Seg,
             local_dir: local_dir.as_ref().to_path_buf(),
             wal_enabled: true,
-            flush_rows: 65_536,
+            flush_rows: DEFAULT_FLUSH_ROWS,
             flush_secs: DEFAULT_FLUSH_SECS,
+            flush_secs_pinned: true,
+            flush_rows_pinned: true,
+            max_adaptive_flush_rows: nano_budget::RuntimeResourceBudget::detect()
+                .ingest_max_adaptive_flush_rows(),
+            hot_tail_max_adaptive_flush_secs: nano_budget::RuntimeResourceBudget::detect()
+                .ingest_hot_tail_max_adaptive_flush_secs(),
             max_upload_retries: DEFAULT_UPLOAD_MAX_RETRIES,
             retry_backoff_ms: 50,
             max_retry_queue_bytes: configured_max_retry_queue_bytes(),
             max_buffered_bytes,
             max_buffered_rows,
             flush_concurrency: configured_flush_concurrency(),
+            max_seal_scratch_bytes: resolve_max_seal_scratch_bytes(
+                std::env::var("NANO_OCSF_MAX_SEAL_SCRATCH_BYTES").ok().as_deref(),
+                crate::sizing::effective_container_memory_bytes(),
+            ),
             l1_zstd_level: configured_l1_zstd_level(),
             fast_l1_flush: configured_fast_l1_flush(),
             disk_pressure: DiskPressureConfig::default(),
             fs_stats_override: None,
             wal_max_file_bytes: None,
+            hot_tail: HotTailConfig::from_env(),
         }
+    }
+
+    /// Override mirrored in-memory hot-tail settings (`NAN-6224`).
+    pub fn with_hot_tail(mut self, hot_tail: HotTailConfig) -> Self {
+        self.hot_tail = hot_tail;
+        self
+    }
+
+    /// Override the Hot-Tail-aware adaptive flush ceiling in seconds (`NAN-6247`, useful for
+    /// deterministic tests across synthetic RAM tiers).
+    pub fn with_hot_tail_max_adaptive_flush_secs(mut self, secs: u64) -> Self {
+        self.hot_tail_max_adaptive_flush_secs = secs.max(1);
+        self
     }
 
     pub fn with_l1_zstd_level(mut self, level: i32) -> Self {
         self.l1_zstd_level = level.clamp(MIN_L1_ZSTD_LEVEL, MAX_L1_ZSTD_LEVEL);
+        self
+    }
+
+    /// Opt into live EWMA adaptive flush tuning per axis while bounding adaptive row targets to
+    /// `max_adaptive_flush_rows`.
+    pub fn with_adaptive_flush(
+        mut self,
+        adapt_secs: bool,
+        adapt_rows: bool,
+        max_adaptive_flush_rows: usize,
+    ) -> Self {
+        self.flush_secs_pinned = !adapt_secs;
+        self.flush_rows_pinned = !adapt_rows;
+        self.max_adaptive_flush_rows = max_adaptive_flush_rows.max(1);
         self
     }
 
@@ -1099,8 +1221,8 @@ fn resolve_record_tenant_id(rec: &OcsfRecord, fallback_tenant: &str) -> String {
     }
 }
 
-const MIN_AUTO_MAX_BUFFERED_BYTES: usize = 512 * 1024 * 1024;
-const MAX_AUTO_MAX_BUFFERED_BYTES: usize = 6 * 1024 * 1024 * 1024;
+/// Buffered bytes that pair with `DEFAULT_MAX_BUFFERED_ROWS` when the row cap is auto-sized.
+const BYTES_PER_DEFAULT_MAX_BUFFERED_ROWS: usize = 768 * 1024 * 1024;
 const DEFAULT_MAX_BUFFERED_ROWS: usize = 250_000;
 const MAX_AUTO_MAX_BUFFERED_ROWS: usize = 2_500_000;
 pub const FLUSH_CONCURRENCY_ENV: &str = "NANO_OCSF_FLUSH_CONCURRENCY";
@@ -1115,22 +1237,197 @@ const WAL_COMMITTED_FRAMES_FILE: &str = "committed_frames.jsonl";
 const WAL_COMMITTED_FRAMES_PREFIX: &str = "committed_frames_";
 const WAL_COMMITTED_FRAMES_SUFFIX: &str = ".jsonl";
 
+/// Proactive high-water mark (`55%` of cap) for selective largest-bucket draining (`NAN-6274`):
+/// sits cleanly below both the `80%` `AdaptiveFlushTuner` `buf_pressure` clamp and the `100%`
+/// HTTP `429` cap so hot buckets drain selectively down to `40%` while leaving `45-60%` headroom
+/// for concurrent `in_flight_sealing` buckets without slamming smaller `class_uid` buckets.
 #[inline]
 fn high_water_threshold(cap: usize) -> usize {
     if cap == 0 {
         0
     } else {
-        ((cap as u128).saturating_mul(60) / 100).max(1) as usize
+        ((cap as u128).saturating_mul(55) / 100).max(1) as usize
     }
 }
 
+/// Selective high-water drain release target (`40%` of cap; `NAN-6274`): draining only the
+/// largest bucket(s) from `55%` down to `<= 40%` preserves large segment sizes for low-volume
+/// `class_uid` buckets while doubling `in_flight_sealing` headroom vs `70%/60%`.
+/// Clamped strictly below [`high_water_threshold`] so tiny synthetic caps (`< 10`) can never spin.
 #[inline]
 fn low_water_target(cap: usize) -> usize {
     if cap == 0 {
         0
     } else {
-        ((cap as u128).saturating_mul(40) / 100) as usize
+        let high = high_water_threshold(cap);
+        ((cap as u128).saturating_mul(40) / 100)
+            .min(high.saturating_sub(1) as u128) as usize
     }
+}
+
+/// In-flight-discounted weighted buffer pressure (`queued + in_flight / 2`; `NAN-6274`):
+/// because moving a bucket `b` from `queued` to `in_flight_sealing` leaves `total = queued +
+/// in_flight` conserved until sealing completes, discounting `in_flight` by half makes `weighted`
+/// drop immediately by `b / 2` both inside Pass B's drain loop and in the live atomic counters
+/// observed by concurrent flushers and wakeups — preventing concurrent Pass B cascades!
+#[inline]
+fn weighted_buffer_usage(queued: usize, total: usize) -> usize {
+    let in_flight = total.saturating_sub(queued);
+    queued.saturating_add(in_flight / 2)
+}
+
+/// Weighted (`queued + in_flight / 2`) proactive pressure threshold (`60%` of cap; `NAN-6274`):
+/// closes the stall window where `queued` alone is `< 55%` while `queued + in_flight_sealing`
+/// climbs toward `100%` (e.g. `45%` queued + `40%` in-flight → `weighted = 65% >= 60%`),
+/// starting largest-bucket seals early on idle CPUs without cascading across concurrent flushers.
+#[inline]
+fn weighted_high_water_threshold(cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else {
+        let high = high_water_threshold(cap);
+        ((cap as u128).saturating_mul(60) / 100)
+            .max(high as u128)
+            .min(cap as u128) as usize
+    }
+}
+
+/// Minimum queued floor (`low_water_target(cap) / 2` = `20%` of cap for normal caps; `NAN-6274`)
+/// below which weighted buffer pressure will NOT drain remaining small buckets while another
+/// bucket is already in-flight sealing. Preserves `NAN-6266` micro-segment-storm protection and
+/// prevents busy-spins when `in_flight_sealing` alone is large.
+#[inline]
+fn total_pressure_min_queued(cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else {
+        low_water_target(cap) / 2
+    }
+}
+
+/// Shared Pass B eligibility evaluation used identically by `has_ready_or_high_water_work`,
+/// `has_due_or_retry_work`, `ingest_batch` wakeups, and `Pass B` in
+/// `flush_ready_with_gdpr_retry_scrub` so wakeups and drains can never disagree or busy-spin.
+#[derive(Debug, Clone, Copy)]
+struct PassBDecision {
+    over_high_bytes: bool,
+    over_high_rows: bool,
+    over_weighted_bytes: bool,
+    over_weighted_rows: bool,
+    fallback_backpressured: bool,
+}
+
+impl PassBDecision {
+    #[inline]
+    fn any(self) -> bool {
+        self.over_high_bytes
+            || self.over_high_rows
+            || self.over_weighted_bytes
+            || self.over_weighted_rows
+            || self.fallback_backpressured
+    }
+
+    #[inline]
+    fn prioritize_rows(self) -> bool {
+        (self.over_high_rows || self.over_weighted_rows)
+            && !(self.over_high_bytes || self.over_weighted_bytes)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pass_b(
+    max_buffered_bytes: usize,
+    max_buffered_rows: usize,
+    queued_bytes: usize,
+    queued_rows: usize,
+    total_bytes: usize,
+    total_rows: usize,
+    other_in_flight: usize,
+    taken_empty: bool,
+    backpressured: bool,
+) -> PassBDecision {
+    let high_bytes = high_water_threshold(max_buffered_bytes);
+    let high_rows = high_water_threshold(max_buffered_rows);
+    let weighted_high_bytes = weighted_high_water_threshold(max_buffered_bytes);
+    let weighted_high_rows = weighted_high_water_threshold(max_buffered_rows);
+    let min_queued_bytes = total_pressure_min_queued(max_buffered_bytes);
+    let min_queued_rows = total_pressure_min_queued(max_buffered_rows);
+    let weighted_bytes = weighted_buffer_usage(queued_bytes, total_bytes);
+    let weighted_rows = weighted_buffer_usage(queued_rows, total_rows);
+
+    let over_high_bytes = high_bytes > 0 && queued_bytes >= high_bytes && queued_rows > 0;
+    let over_high_rows = high_rows > 0 && queued_rows >= high_rows;
+    let over_weighted_bytes = weighted_high_bytes > 0
+        && weighted_bytes >= weighted_high_bytes
+        && queued_bytes > min_queued_bytes
+        && queued_rows > 0;
+    let over_weighted_rows = weighted_high_rows > 0
+        && weighted_rows >= weighted_high_rows
+        && queued_rows > min_queued_rows;
+    let fallback_backpressured =
+        backpressured && other_in_flight == 0 && taken_empty && queued_rows > 0;
+
+    PassBDecision {
+        over_high_bytes,
+        over_high_rows,
+        over_weighted_bytes,
+        over_weighted_rows,
+        fallback_backpressured,
+    }
+}
+
+/// Deterministic per-bucket Pass A flush age (`NAN-6274`):
+/// - For fast flush intervals (`base_flush_secs < 10`), returns
+///   `Duration::from_secs(base_flush_secs.max(1))` verbatim so low-latency tiers and short-interval
+///   tests behave unchanged.
+/// - For `base_flush_secs >= 10`, hashes `(tenant_id, class_uid, ocsf_version, utc_day)` via
+///   `xxh3_64` and maps it linearly onto `[65% * base_ms, 100% * base_ms]` (e.g.
+///   `[19_500ms, 30_000ms]` for `30s`). This spreads multi-class Pass A waves across a 35% window
+///   instead of colliding simultaneously at `t = flush_secs` while strictly preserving the
+///   `<= flush_secs` freshness SLA and `>= 65% * flush_secs` segment sizing.
+fn effective_bucket_flush_age(base_flush_secs: u64, key: &BucketKey) -> Duration {
+    let clamped_secs = base_flush_secs.max(1);
+    if clamped_secs < 10 {
+        return Duration::from_secs(clamped_secs);
+    }
+    let base_ms = clamped_secs.saturating_mul(1_000);
+    let min_ms = ((base_ms as u128).saturating_mul(65) / 100) as u64;
+    let span_ms = base_ms.saturating_sub(min_ms);
+    if span_ms == 0 {
+        return Duration::from_millis(base_ms);
+    }
+    let (tenant_id, class_uid, ocsf_version, utc_day) = key;
+    let ver = ocsf_version.as_str().as_bytes();
+    let needed = tenant_id.len().saturating_add(14 + ver.len());
+    let hash = if needed <= 128 {
+        let mut buf = [0u8; 128];
+        let mut pos = 0usize;
+        buf[pos..pos + tenant_id.len()].copy_from_slice(tenant_id.as_bytes());
+        pos += tenant_id.len();
+        buf[pos] = 0;
+        pos += 1;
+        buf[pos..pos + 4].copy_from_slice(&class_uid.to_le_bytes());
+        pos += 4;
+        buf[pos..pos + ver.len()].copy_from_slice(ver);
+        pos += ver.len();
+        buf[pos] = 0;
+        pos += 1;
+        buf[pos..pos + 8].copy_from_slice(&utc_day.to_le_bytes());
+        pos += 8;
+        xxhash_rust::xxh3::xxh3_64(&buf[..pos])
+    } else {
+        let mut seed = Vec::with_capacity(needed);
+        seed.extend_from_slice(tenant_id.as_bytes());
+        seed.push(0);
+        seed.extend_from_slice(&class_uid.to_le_bytes());
+        seed.extend_from_slice(ver);
+        seed.push(0);
+        seed.extend_from_slice(&utc_day.to_le_bytes());
+        xxhash_rust::xxh3::xxh3_64(&seed)
+    };
+    let offset_ms = ((hash as u128).saturating_mul(span_ms as u128) / (u64::MAX as u128)) as u64;
+    Duration::from_millis(min_ms.saturating_add(offset_ms).min(base_ms))
 }
 
 /// Pure resolver for `NANO_OCSF_FLUSH_CONCURRENCY`:
@@ -1236,8 +1533,9 @@ fn configured_max_retry_queue_bytes() -> usize {
 /// Pure auto-sizer for `NANO_OCSF_MAX_BUFFER_BYTES`:
 /// - Explicit integer (including `0` = disabled) or human memory size (e.g. `"1GiB"`) is
 ///   preserved verbatim.
-/// - When unset, empty, or `"auto"`, allocates `25%` of `effective_memory_bytes`, clamped to
-///   `[512 MiB, 6 GiB]`.
+/// - When unset, empty, or `"auto"`, delegates to
+///   [`nano_budget::RuntimeResourceBudget::multivm_ingest_buffer_bytes`] (`3/8` of
+///   `effective_memory_bytes`, clamped `[128 MiB, 16 GiB]`; `NAN-6178` / `NAN-6266`).
 pub fn resolve_max_buffered_bytes(raw: Option<&str>, effective_memory_bytes: u64) -> usize {
     if let Some(s) = raw
         .map(str::trim)
@@ -1250,8 +1548,41 @@ pub fn resolve_max_buffered_bytes(raw: Option<&str>, effective_memory_bytes: u64
             return human;
         }
     }
-    let quarter = usize::try_from(effective_memory_bytes / 4).unwrap_or(MAX_AUTO_MAX_BUFFERED_BYTES);
-    quarter.clamp(MIN_AUTO_MAX_BUFFERED_BYTES, MAX_AUTO_MAX_BUFFERED_BYTES)
+    // 3/8 of memory in real heap bytes holds about the rows 1/4 did while the estimate ran a third
+    // low (NAN-6178). Sealing no longer copies those rows, so the peak is lower than before.
+    nano_budget::RuntimeResourceBudget::for_testing(effective_memory_bytes, 1)
+        .multivm_ingest_buffer_bytes()
+}
+
+/// Pure auto-sizer for `NANO_OCSF_MAX_SEAL_SCRATCH_BYTES`:
+/// - Explicit bytes or human memory size (e.g. `"1GiB"`) is clamped to `[32 MiB, all of memory]`;
+///   `0` = unlimited.
+/// - Otherwise 1/8 of memory, clamped `[128 MiB, 8 GiB]`: scales smoothly from 4 GiB pods
+///   (`512 MiB`, two full 65,536-row seals at once) up to 64–128 GiB pods (`8 GiB` cap; `NAN-6274`).
+fn resolve_max_seal_scratch_bytes(raw: Option<&str>, effective_memory_bytes: u64) -> usize {
+    const MIB: usize = 1024 * 1024;
+    let memory = usize::try_from(effective_memory_bytes).unwrap_or(usize::MAX);
+    let explicit = raw
+        .map(str::trim)
+        .and_then(|s| s.parse::<usize>().ok().or_else(|| crate::sizing::parse_human_memory_bytes(s)));
+    match explicit {
+        Some(0) => 0,
+        Some(bytes) => bytes.min(memory).max(32 * MIB),
+        None => (memory / 8).clamp(128 * MIB, 8 * 1024 * MIB),
+    }
+}
+
+/// KiB of the seal scratch budget that a bucket of `est_heap_bytes` takes while it is encoded.
+///
+/// `.seg` was measured at 25 MiB on top of a 47 MiB bucket, 68 on 194, 80 on 636 and 53 on 715: a
+/// fixed part plus a small share. Parquet stages every row again. Capped at the whole budget, so the
+/// largest bucket still seals, alone.
+fn seal_scratch_kib(est_heap_bytes: usize, format: SegmentFormat, budget_kib: u32) -> u32 {
+    let scratch = match format {
+        SegmentFormat::Seg => est_heap_bytes.min(16 * 1024 * 1024) + est_heap_bytes / 4,
+        SegmentFormat::Parquet => est_heap_bytes,
+    };
+    u32::try_from(scratch / 1024).unwrap_or(u32::MAX).clamp(1, budget_kib.max(1))
 }
 
 fn configured_max_buffered_bytes() -> usize {
@@ -1264,7 +1595,7 @@ fn configured_max_buffered_bytes() -> usize {
 /// Pure auto-sizer for `NANO_OCSF_MAX_BUFFER_ROWS`:
 /// - Explicit integer (including `0` = disabled) is preserved verbatim.
 /// - When unset, empty, or `"auto"`, scales proportionally to `resolved_max_buffered_bytes`
-///   (`250_000` rows per `512 MiB`), clamped to `[250_000, 2_500_000]`.
+///   (`250_000` rows per `768 MiB`), clamped to `[250_000, 2_500_000]`.
 pub fn resolve_max_buffered_rows(raw: Option<&str>, resolved_max_buffered_bytes: usize) -> usize {
     if let Some(s) = raw
         .map(str::trim)
@@ -1279,7 +1610,7 @@ pub fn resolve_max_buffered_rows(raw: Option<&str>, resolved_max_buffered_bytes:
     }
     let scaled = ((resolved_max_buffered_bytes as u128)
         .saturating_mul(DEFAULT_MAX_BUFFERED_ROWS as u128)
-        / (MIN_AUTO_MAX_BUFFERED_BYTES as u128)) as usize;
+        / (BYTES_PER_DEFAULT_MAX_BUFFERED_ROWS as u128)) as usize;
     scaled.clamp(DEFAULT_MAX_BUFFERED_ROWS, MAX_AUTO_MAX_BUFFERED_ROWS)
 }
 
@@ -1290,56 +1621,7 @@ fn configured_max_buffered_rows_for(resolved_max_buffered_bytes: usize) -> usize
     )
 }
 
-/// Zero-allocation structural heap estimator for parsed `serde_json::Value` ASTs.
-///
-/// Accounts for `BTreeMap<String, Value>` per-entry overhead (~96 B/entry) and `Vec<Value>`
-/// slots (~32 B/elem) so dense multi-key OCSF events cannot OOM small 4 GiB ingest pods, while
-/// large leaf strings (`raw_data`, `message`) scale near `1×` their length rather than triggering
-/// premature HTTP 429s under the old blunt `4×` wire multiplier.
-fn estimate_json_ast_heap_bytes(val: &Value, depth: usize) -> usize {
-    const MAX_AST_DEPTH: usize = 64;
-    if depth >= MAX_AST_DEPTH {
-        return crate::storage::writer::estimate_json_bytes(val).saturating_mul(2);
-    }
-    match val {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(s) => s.capacity().max(s.len()),
-        Value::Array(items) => {
-            let mut total = items
-                .capacity()
-                .max(items.len())
-                .saturating_mul(std::mem::size_of::<Value>());
-            for item in items {
-                total = total.saturating_add(estimate_json_ast_heap_bytes(item, depth + 1));
-            }
-            total
-        }
-        Value::Object(map) => {
-            let mut total = map.len().saturating_mul(96);
-            for (k, v) in map {
-                total = total
-                    .saturating_add(k.capacity().max(k.len()))
-                    .saturating_add(estimate_json_ast_heap_bytes(v, depth + 1));
-            }
-            total
-        }
-    }
-}
-
-#[inline]
-fn estimate_record_heap_bytes(rec: &OcsfRecord) -> usize {
-    let ast_bytes = estimate_json_ast_heap_bytes(&rec.payload, 0);
-    let extra = rec.source_type.len().saturating_add(
-        rec.matched_rule_ids
-            .len()
-            .saturating_mul(std::mem::size_of::<String>() + 24),
-    );
-    ast_bytes
-        .max(rec.wire_bytes)
-        .saturating_add(extra)
-        .saturating_add(std::mem::size_of::<OcsfRecord>())
-        .saturating_add(128)
-}
+use crate::storage::writer::estimate_record_heap_bytes;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CommittedWalFrameEntry {
@@ -1354,12 +1636,168 @@ struct CommittedWalFrameEntry {
 
 type CommittedFrameKey = (u64, u64, u64, String, u32, OcsfVersion, i64);
 
+/// Append-only batch container for [`BufferedBucket`] (`NAN-6224`, Fable P2-3):
+/// - `ingest_batch` appends `Arc::new(recs)` in O(1) without copying prior rows.
+/// - `emit_hot_tail_chunks` clones ONLY `Arc` pointers under `self.state.lock()` (zero
+///   `OcsfRecord` / `serde_json::Value` deep-clones under the ingest mutex!) and encodes
+///   `.seg` chunks completely lock-free.
+/// - Sealing flattens once outside `self.state.lock()`, using `Arc::try_unwrap` when unshared.
+#[derive(Default, Clone)]
+struct BucketRecords {
+    batches: Vec<Arc<Vec<OcsfRecord>>>,
+    total_rows: usize,
+}
+
+impl BucketRecords {
+    fn from_vec(recs: Vec<OcsfRecord>) -> Self {
+        let total_rows = recs.len();
+        let batches = if recs.is_empty() {
+            Vec::new()
+        } else {
+            vec![Arc::new(recs)]
+        };
+        Self {
+            batches,
+            total_rows,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.total_rows
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.total_rows == 0
+    }
+
+    #[inline]
+    fn batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    #[inline]
+    fn push_batch(&mut self, recs: Vec<OcsfRecord>) {
+        if recs.is_empty() {
+            return;
+        }
+        self.total_rows = self.total_rows.saturating_add(recs.len());
+        self.batches.push(Arc::new(recs));
+    }
+
+    /// Cheap O(#batches) `Arc` handle clone of un-emitted batches (zero `OcsfRecord` clones!).
+    #[inline]
+    fn clone_batches_from(&self, start_batch_idx: usize) -> Vec<Arc<Vec<OcsfRecord>>> {
+        if start_batch_idx >= self.batches.len() {
+            return Vec::new();
+        }
+        self.batches[start_batch_idx..].to_vec()
+    }
+
+    /// Flatten all batches in place into a single `Arc<Vec<OcsfRecord>>` (zero extra copy when
+    /// only 1 unshared batch exists) and return a mutable reference to it. Callers that change
+    /// the Vec length MUST call [`Self::sync_total_rows`] afterward.
+    fn flatten_mut(&mut self) -> &mut Vec<OcsfRecord> {
+        if self.batches.is_empty() {
+            self.batches.push(Arc::new(Vec::new()));
+            self.total_rows = 0;
+            return Arc::make_mut(&mut self.batches[0]);
+        }
+        if self.batches.len() > 1 {
+            let mut flat = Vec::with_capacity(self.total_rows);
+            for batch in self.batches.drain(..) {
+                match Arc::try_unwrap(batch) {
+                    Ok(mut v) => flat.append(&mut v),
+                    Err(shared) => flat.extend(shared.iter().cloned()),
+                }
+            }
+            self.total_rows = flat.len();
+            self.batches.push(Arc::new(flat));
+        }
+        Arc::make_mut(&mut self.batches[0])
+    }
+
+    #[inline]
+    fn sync_total_rows(&mut self) {
+        self.batches.retain(|b| !b.is_empty());
+        self.total_rows = self.batches.iter().map(|b| b.len()).sum();
+    }
+
+    /// Apply active GDPR rules per-batch WITHOUT collapsing `self.batches` when nothing matched
+    /// (`dropped + redacted == 0`), preserving `batch_count()` and the exact
+    /// `[0..hot_tail_emitted_batches][hot_tail_emitted_batches..]` hot-tail emission boundary
+    /// (`NAN-6224`, Fable R2-P1-1).
+    fn apply_gdpr_in_place(
+        &mut self,
+        tenant_id: &str,
+        compiled: &crate::storage::live_store::CompiledGdprRules,
+    ) -> (u64, u64) {
+        let norm_tenant = match tenant_id.trim() {
+            "" => "default",
+            t => t,
+        };
+        if !compiled.has_tenant(norm_tenant) {
+            return (0, 0);
+        }
+        let mut total_dropped = 0u64;
+        let mut total_redacted = 0u64;
+        for batch in &mut self.batches {
+            let (d, r) = compiled.apply_to_records(norm_tenant, Arc::make_mut(batch));
+            total_dropped += d;
+            total_redacted += r;
+        }
+        if total_dropped + total_redacted > 0 {
+            self.sync_total_rows();
+        }
+        (total_dropped, total_redacted)
+    }
+
+    /// Return the single flattened `Arc<Vec<OcsfRecord>>` (must be called after [`Self::flatten_mut`]).
+    fn flattened_arc(&self) -> Arc<Vec<OcsfRecord>> {
+        self.batches
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Vec::new()))
+    }
+
+    /// Consume into a single `Vec<OcsfRecord>` without cloning unshared batches.
+    fn into_vec(mut self) -> Vec<OcsfRecord> {
+        if self.batches.len() == 1 {
+            let b = self.batches.pop().unwrap();
+            return Arc::unwrap_or_clone(b);
+        }
+        let mut flat = Vec::with_capacity(self.total_rows);
+        for batch in self.batches {
+            match Arc::try_unwrap(batch) {
+                Ok(mut v) => flat.append(&mut v),
+                Err(shared) => flat.extend(shared.iter().cloned()),
+            }
+        }
+        flat
+    }
+}
+
 struct BufferedBucket {
-    records: Vec<OcsfRecord>,
+    /// Append-only `Arc`-shared record batches (`NAN-6224`, Fable P2-3): `emit_hot_tail_chunks`
+    /// bumps `Arc` refcounts under lock and encodes lock-free, while sealing flattens once
+    /// outside `self.state.lock()` and stays recoverable on encode error or panic.
+    records: BucketRecords,
     wal_seqs: Vec<u64>,
     wal_refs: Vec<WalBatchRef>,
     est_heap_bytes: usize,
     first_buffered_at: Instant,
+    /// Stable exact-once flush identifier (`"{node_id}:{ulid}"`) minted when `hot_tail_ring` is
+    /// enabled (`NAN-6224`). Persisted in `nanostore_segments.flush_id` and
+    /// `nanostore_committed_flushes` on commit.
+    flush_id: Option<String>,
+    /// Coalesced flush identifiers carried forward if a `SealFailed` / leftover bucket merged
+    /// with a newer bucket (`NAN-6224`).
+    extra_flush_ids: Vec<String>,
+    /// Number of leading `Arc` batches in `records` already emitted into [`HotTailRing`].
+    hot_tail_emitted_batches: usize,
+    /// Number of leading rows in `records` already emitted into [`HotTailRing`].
+    hot_tail_emitted_rows: usize,
 }
 
 /// Persisted JSON metadata sidecar written alongside each spilled `.retry` segment payload so
@@ -1379,6 +1817,8 @@ struct RetrySpillMeta {
     /// `object_key` (A2.10) instead of reminting and double-publishing!
     #[serde(default)]
     uploaded_awaiting_registration: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_flush_ids: Vec<String>,
 }
 
 fn retry_meta_path(retry_path: &Path) -> PathBuf {
@@ -1388,7 +1828,7 @@ fn retry_meta_path(retry_path: &Path) -> PathBuf {
 }
 
 enum PendingPayload {
-    InMemory(Vec<u8>),
+    InMemory(Bytes),
     SpilledToDisk { path: PathBuf, len: usize },
 }
 
@@ -1409,7 +1849,9 @@ impl PendingPayload {
     /// Load pending upload bytes, re-verifying BOTH length AND full SHA-256 against
     /// `expected_sha256` whenever reading a `SpilledToDisk` `.retry` file so same-length on-disk
     /// spill corruption is caught BEFORE upload / WAL pruning (`P1-25`).
-    fn load_bytes_verified(&self, expected_sha256: &str) -> Result<Vec<u8>> {
+    ///
+    /// For `InMemory` payloads this is an O(1) `Bytes` refcount bump with zero memcpy/allocation.
+    fn load_bytes_verified(&self, expected_sha256: &str) -> Result<Bytes> {
         match self {
             Self::InMemory(b) => Ok(b.clone()),
             Self::SpilledToDisk { path, len } => {
@@ -1433,7 +1875,7 @@ impl PendingPayload {
                         );
                     }
                 }
-                Ok(bytes)
+                Ok(Bytes::from(bytes))
             }
         }
     }
@@ -1586,6 +2028,8 @@ struct PendingUpload {
     /// Optional single-pass `OCSFBHD1` segment-local behavioral delta persisted BEFORE WAL ack
     /// so 5s Cloudflare `SIGKILL` can never lose behavioral memory on wake/sleep cycles.
     behavior_delta: Option<crate::storage::behavior_ledger::SegmentBehaviorDelta>,
+    /// Coalesced hot-tail `flush_id`s merged into this segment after a prior seal failure (`NAN-6224`).
+    extra_flush_ids: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1637,13 +2081,32 @@ pub struct MultiVmIngestFlusher {
     /// Bounded concurrency gate (`NANO_OCSF_FLUSH_CONCURRENCY`) capping simultaneously sealing +
     /// uploading buckets across all overlapping `flush_ready` tasks.
     flush_sem: Arc<tokio::sync::Semaphore>,
+    /// `MultiVmFlusherConfig::max_seal_scratch_bytes` in KiB, and the permits left of it. Permits
+    /// are granted in order, so small seals cannot keep a large one waiting.
+    seal_scratch_budget_kib: u32,
+    seal_scratch_sem: Arc<tokio::sync::Semaphore>,
+    /// Optional bounded in-memory hot-tail `.seg` chunk ring (`NAN-6224`; `None` when
+    /// `NANO_HOT_TAIL_ENABLED=false` for zero memory/CPU overhead).
+    hot_tail_ring: Option<Arc<HotTailRing>>,
+    /// Immediate hot-tail chunk wakeup signal when a bucket accumulates `chunk_max_rows`
+    /// un-emitted rows (`None` when disabled).
+    hot_tail_notify: Option<Arc<Notify>>,
     flush_notify: Arc<Notify>,
     committed_frames_lock: Arc<Mutex<()>>,
     buffered_rows: Arc<AtomicUsize>,
     buffered_bytes_est: Arc<AtomicUsize>,
+    /// Room left in the buffer, reserved by requests before they are parsed (NAN-6178).
+    buffer_budget: Arc<IngestBufferBudget>,
+    /// Lock-free live EWMA adaptive flush controller (NAN-6211).
+    adaptive_flush: AdaptiveFlushTuner,
     /// Number of buckets currently removed from `state.buckets` and in-flight sealing (still
     /// counted in `buffered_rows` / `buffered_bytes_est` until their `Vec<OcsfRecord>` drops).
     in_flight_sealing_buckets: Arc<AtomicUsize>,
+    /// Estimated heap bytes of buckets currently removed from `state.buckets` and in-flight
+    /// sealing (`NAN-6266`). Excluded from `AdaptiveFlushTuner` `buf_pressure` (since those
+    /// buckets are already draining) while remaining counted in `buffered_bytes_est` for
+    /// `IngestBufferBudget` and HTTP `429` OOM protection.
+    in_flight_sealing_bytes: Arc<AtomicUsize>,
     buffer_backpressure_rejects: AtomicU64,
     total_wal_batches_fsynced: AtomicU64,
     total_segments_flushed: Arc<AtomicU64>,
@@ -1898,10 +2361,11 @@ fn seal_bucket_with_cfg(
             trimmed.to_string()
         }
     };
-    for rec in &mut bucket.records {
+    let records = bucket.records.flatten_mut();
+    for rec in records.iter_mut() {
         rec.strip_internal_tenant_id();
     }
-    bucket.records.sort_by(|a, b| {
+    records.sort_by(|a, b| {
         a.event_time_ms
             .cmp(&b.event_time_ms)
             .then_with(|| a.id.cmp(&b.id))
@@ -1922,32 +2386,32 @@ fn seal_bucket_with_cfg(
         cfg.format,
     );
 
-    let min_event_time_ms = bucket
-        .records
+    let min_event_time_ms = records
         .iter()
         .map(|r| r.event_time_ms)
         .min()
         .unwrap_or(created_at_ms);
-    let max_event_time_ms = bucket
-        .records
+    let max_event_time_ms = records
         .iter()
         .map(|r| r.event_time_ms)
         .max()
         .unwrap_or(created_at_ms);
-    let row_count = bucket.records.len() as u64;
-    let raw_wire_bytes: u64 = bucket.records.iter().map(|r| r.wire_bytes as u64).sum();
+    let row_count = records.len() as u64;
+    let raw_wire_bytes: u64 = records.iter().map(|r| r.wire_bytes as u64).sum();
     let mut st_ids: BTreeSet<u16> = BTreeSet::new();
     let mut st_names: BTreeMap<u16, String> = BTreeMap::new();
-    for rec in &bucket.records {
+    let mut st_counts: BTreeMap<u16, u64> = BTreeMap::new();
+    for rec in records.iter() {
         st_ids.insert(rec.source_type_id);
         st_names
             .entry(rec.source_type_id)
             .or_insert_with(|| rec.source_type.clone());
+        *st_counts.entry(rec.source_type_id).or_insert(0) += 1;
     }
 
     let scratch_dir = cfg.local_dir.join(".parquet_scratch");
     let bytes = serialize_segment_payload_with_writer_opts(
-        bucket.records,
+        bucket.records.into_vec(),
         &segment_id,
         &bucket_tenant,
         &object_key,
@@ -1976,15 +2440,17 @@ fn seal_bucket_with_cfg(
         raw_wire_bytes,
         source_type_ids: st_ids.into_iter().collect(),
         source_type_names: st_names,
+        source_type_counts: st_counts,
         tenant_ids: vec![bucket_tenant],
         tier: CatalogTier::Hot,
         compaction_level: 1,
         created_at_ms,
         tombstoned_at_ms: None,
+        flush_id: bucket.flush_id,
     };
 
     Ok(PendingUpload {
-        payload: PendingPayload::InMemory(bytes),
+        payload: PendingPayload::InMemory(Bytes::from(bytes)),
         record,
         wal_seqs: bucket.wal_seqs,
         wal_refs: bucket.wal_refs,
@@ -1993,6 +2459,7 @@ fn seal_bucket_with_cfg(
         uploaded_awaiting_registration: false,
         dhcp_identity_sidecar: None,
         behavior_delta: None,
+        extra_flush_ids: bucket.extra_flush_ids,
     })
 }
 
@@ -2013,6 +2480,8 @@ fn remint_upload_identity_with_cfg(
         record.class_uid,
         cfg.format,
     );
+    // NAN-6224: intentionally preserve `record.flush_id` across `segment_id` remints so retries
+    // deduplicate exact-once against already-mirrored hot-tail chunks!
     record.segment_id = segment_id;
     record.object_key = object_key.clone();
     record.object_uri = build_object_uri(&cfg.uri_base, &object_key);
@@ -2024,16 +2493,16 @@ async fn upload_verify_and_register_with_wal_receipts_detached(
     cfg: &MultiVmFlusherConfig,
     store: &Arc<dyn ObjectStore>,
     catalog: &Arc<dyn SegmentCatalog>,
-    bytes: &[u8],
+    bytes: Bytes,
     record: &mut CatalogSegmentRecord,
     utc_day: i64,
     uploaded_awaiting_registration: &mut bool,
     wal_refs: &[WalBatchRef],
     bucket_key: &BucketKey,
+    extra_flush_ids: &[String],
 ) -> Result<()> {
     let attempts = cfg.max_upload_retries.max(1);
     let mut last_err: Option<anyhow::Error> = None;
-    let shared_bytes = Arc::new(bytes.to_vec());
     for attempt in 0..attempts {
         if attempt > 0 {
             if !*uploaded_awaiting_registration {
@@ -2047,7 +2516,7 @@ async fn upload_verify_and_register_with_wal_receipts_detached(
             }
         }
         let store_cl = Arc::clone(store);
-        let bytes_cl = Arc::clone(&shared_bytes);
+        let bytes_cl = bytes.clone();
         let obj_key = record.object_key.clone();
         let expected_len = record.bytes;
         let expected_sha = record.sha256.clone();
@@ -2092,9 +2561,9 @@ async fn upload_verify_and_register_with_wal_receipts_detached(
             continue;
         }
         *uploaded_awaiting_registration = true;
-        // P1-04: persist durable WAL frame provenance atomically in the SAME catalog transaction
-        // as segment registration so a crash before local WAL receipt write/sync NEVER causes
-        // duplicate segment registration on restart.
+        // P1-04 + NAN-6224 Fable P1-3: persist durable WAL frame provenance AND ALL coalesced
+        // `extra_flush_ids` atomically in the SAME PostgreSQL catalog transaction as segment
+        // registration BEFORE `NOTIFY nanostore_segments_changed`!
         let receipts = build_wal_frame_receipts(
             &cfg.node_id,
             &record.segment_id,
@@ -2103,7 +2572,12 @@ async fn upload_verify_and_register_with_wal_receipts_detached(
             record.created_at_ms,
         );
         match catalog
-            .register_segment_with_wal_receipts(record.clone(), &receipts)
+            .register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
+                record.clone(),
+                &receipts,
+                None,
+                extra_flush_ids,
+            )
             .await
         {
             Ok(()) => return Ok(()),
@@ -2181,7 +2655,7 @@ async fn upload_verify_and_register_detached(
     cfg: &MultiVmFlusherConfig,
     store: &Arc<dyn ObjectStore>,
     catalog: &Arc<dyn SegmentCatalog>,
-    bytes: &[u8],
+    bytes: Bytes,
     record: &mut CatalogSegmentRecord,
     utc_day: i64,
     uploaded_awaiting_registration: &mut bool,
@@ -2197,6 +2671,7 @@ async fn upload_verify_and_register_detached(
         uploaded_awaiting_registration,
         &[],
         &empty_bucket_key,
+        &[],
     )
     .await
 }
@@ -2240,13 +2715,47 @@ impl MultiVmIngestFlusher {
         let flush_concurrency = cfg
             .flush_concurrency
             .clamp(MIN_FLUSH_CONCURRENCY, MAX_FLUSH_CONCURRENCY);
+        let seal_scratch_budget_kib = match cfg.max_seal_scratch_bytes / 1024 {
+            0 if cfg.max_seal_scratch_bytes == 0 => u32::MAX,
+            kib => u32::try_from(kib).unwrap_or(u32::MAX).max(1),
+        };
         // P1-25: Scan quarantine subdirectories on EVERY boot so unresolved quarantined WAL or
         // `.retry` spill files keep `/readyz` unhealthy across restarts!
         let initial_quarantine_reasons = scan_unresolved_quarantine_reasons_in_dir(&cfg.local_dir);
+        let buffered_bytes_est = Arc::new(AtomicUsize::new(0));
+        let flush_notify = Arc::new(Notify::new());
+        let buffer_budget = IngestBufferBudget::new(
+            cfg.max_buffered_bytes,
+            Arc::clone(&buffered_bytes_est),
+            Arc::clone(&flush_notify),
+        );
+        let adaptive_flush = AdaptiveFlushTuner::new(AdaptiveFlushConfig {
+            base_flush_secs: cfg.flush_secs,
+            base_flush_rows: cfg.flush_rows,
+            flush_secs_pinned: cfg.flush_secs_pinned,
+            flush_rows_pinned: cfg.flush_rows_pinned,
+            max_adaptive_flush_rows: cfg.max_adaptive_flush_rows,
+            hot_tail_enabled: cfg.hot_tail.enabled,
+            hot_tail_max_flush_secs: resolve_hot_tail_max_flush_secs(
+                cfg.hot_tail_max_adaptive_flush_secs,
+                cfg.hot_tail.grace_secs,
+            ),
+        });
         let initial_unhealthy = if initial_quarantine_reasons.is_empty() {
             None
         } else {
             Some(initial_quarantine_reasons.join("; "))
+        };
+        let (hot_tail_ring, hot_tail_notify) = if cfg.hot_tail.enabled {
+            (
+                Some(Arc::new(HotTailRing::new(
+                    cfg.node_id.clone(),
+                    cfg.hot_tail.clone(),
+                ))),
+                Some(Arc::new(Notify::new())),
+            )
+        } else {
+            (None, None)
         };
         Ok(Self {
             cfg,
@@ -2262,11 +2771,18 @@ impl MultiVmIngestFlusher {
             take_lock: tokio::sync::Mutex::new(()),
             retry_enqueue_lock: tokio::sync::Mutex::new(()),
             flush_sem: Arc::new(tokio::sync::Semaphore::new(flush_concurrency)),
-            flush_notify: Arc::new(Notify::new()),
+            seal_scratch_budget_kib,
+            seal_scratch_sem: Arc::new(tokio::sync::Semaphore::new(seal_scratch_budget_kib as usize)),
+            hot_tail_ring,
+            hot_tail_notify,
+            flush_notify,
             committed_frames_lock,
             buffered_rows: Arc::new(AtomicUsize::new(0)),
-            buffered_bytes_est: Arc::new(AtomicUsize::new(0)),
+            buffered_bytes_est,
+            buffer_budget,
+            adaptive_flush,
             in_flight_sealing_buckets: Arc::new(AtomicUsize::new(0)),
+            in_flight_sealing_bytes: Arc::new(AtomicUsize::new(0)),
             buffer_backpressure_rejects: AtomicU64::new(0),
             total_wal_batches_fsynced: AtomicU64::new(0),
             total_segments_flushed: Arc::new(AtomicU64::new(0)),
@@ -2282,6 +2798,103 @@ impl MultiVmIngestFlusher {
             #[cfg(test)]
             last_prescan_observed_legacy_ids: AtomicUsize::new(0),
         })
+    }
+
+    /// Returns the bounded in-memory [`HotTailRing`] when `NANO_HOT_TAIL_ENABLED=true`, or `None`
+    /// when disabled (zero overhead).
+    pub fn hot_tail_ring(&self) -> Option<Arc<HotTailRing>> {
+        self.hot_tail_ring.clone()
+    }
+
+    /// Freeze and append any newly buffered (un-emitted) rows across all active memtable buckets
+    /// into [`HotTailRing`] as immutable `.seg` chunks tagged with each bucket's stable `flush_id`.
+    ///
+    /// Safe to invoke concurrently with `ingest_batch` and `flush_ready`:
+    /// - Captures `expected_gdpr_epoch` BEFORE reading memtable batches (Fable P0-1).
+    /// - Holds `self.state` ONLY long enough to clone `Arc<Vec<OcsfRecord>>` batch handles (ZERO
+    ///   `OcsfRecord` / `serde_json::Value` deep-clones under lock, Fable P2-3!).
+    /// - Splits batches into `<= chunk_max_rows` slices lock-free before `.seg` encoding (Fable P1-1).
+    pub fn emit_hot_tail_chunks(&self) -> usize {
+        let Some(ref ring) = self.hot_tail_ring else {
+            return 0;
+        };
+        let expected_gdpr_epoch = ring.gdpr_epoch();
+        let max_rows = ring.config().chunk_max_rows.max(1);
+        let pending_batches: Vec<(String, String, u32, OcsfVersion, Vec<Arc<Vec<OcsfRecord>>>)> = {
+            let Ok(mut guard) = self.state.lock() else {
+                return 0;
+            };
+            let mut out = Vec::new();
+            for ((tenant_id, class_uid, ocsf_version, _utc_day), bucket) in guard.buckets.iter_mut()
+            {
+                if bucket.records.batch_count() <= bucket.hot_tail_emitted_batches {
+                    continue;
+                }
+                let fid = bucket.flush_id.get_or_insert_with(|| {
+                    format!("{}:{}", self.cfg.node_id, generate_ulid(now_unix_ms()))
+                });
+                let arc_batches = bucket
+                    .records
+                    .clone_batches_from(bucket.hot_tail_emitted_batches);
+                bucket.hot_tail_emitted_batches = bucket.records.batch_count();
+                bucket.hot_tail_emitted_rows = bucket.records.len();
+                if !arc_batches.is_empty() {
+                    out.push((
+                        fid.clone(),
+                        tenant_id.clone(),
+                        *class_uid,
+                        *ocsf_version,
+                        arc_batches,
+                    ));
+                }
+            }
+            out
+        };
+
+        let mut emitted = 0usize;
+        for (flush_id, tenant_id, class_uid, ocsf_version, arc_batches) in pending_batches {
+            let mut chunk_buf: Vec<OcsfRecord> = Vec::new();
+            let mut flush_chunk = |slice: &mut Vec<OcsfRecord>| {
+                if slice.is_empty() {
+                    return;
+                }
+                let mut to_encode = std::mem::take(slice);
+                self.gdpr_filter(&tenant_id, &mut to_encode);
+                if to_encode.is_empty() {
+                    return;
+                }
+                match ring.append_records_chunk_fenced(
+                    &flush_id,
+                    &tenant_id,
+                    class_uid,
+                    ocsf_version,
+                    to_encode,
+                    Some(expected_gdpr_epoch),
+                ) {
+                    Ok(Some(_seq)) => emitted += 1,
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            node_id = %self.cfg.node_id,
+                            flush_id = %flush_id,
+                            class_uid,
+                            error = %format!("{err:#}"),
+                            "hot-tail chunk encode failed (non-fatal; rows remain WAL-durable for normal flush)"
+                        );
+                    }
+                }
+            };
+            for batch in arc_batches {
+                for rec in batch.iter() {
+                    chunk_buf.push(rec.clone());
+                    if chunk_buf.len() >= max_rows {
+                        flush_chunk(&mut chunk_buf);
+                    }
+                }
+            }
+            flush_chunk(&mut chunk_buf);
+        }
+        emitted
     }
 
     /// Attach a dedicated cold-tier [`ObjectStore`] so GDPR erasure rewrites, verifies, and
@@ -2311,37 +2924,119 @@ impl MultiVmIngestFlusher {
             .clamp(MIN_FLUSH_CONCURRENCY, MAX_FLUSH_CONCURRENCY)
     }
 
-    /// Returns `true` if any queued bucket has crossed `flush_rows` or the 60% proactive
-    /// high-water mark (used by [`MultiVmIngestHandle::spawn_worker`] to chain pipelined flushes
-    /// immediately when an in-flight flush slot frees up).
-    fn has_ready_or_high_water_work(&self) -> bool {
-        let Ok(guard) = self.state.lock() else {
-            return false;
-        };
-        let flush_rows = self.cfg.flush_rows.max(1);
+    /// Current effective periodic flush interval in seconds (adaptive or pinned).
+    #[inline]
+    pub fn effective_flush_secs(&self) -> u64 {
+        self.adaptive_flush.effective_flush_secs()
+    }
+
+    /// Current effective per-bucket row flush threshold (adaptive or pinned).
+    #[inline]
+    pub fn effective_flush_rows(&self) -> usize {
+        self.adaptive_flush.effective_flush_rows()
+    }
+
+    /// Current live EWMA ingest throughput in events per second.
+    #[inline]
+    pub fn ewma_eps(&self) -> f64 {
+        self.adaptive_flush.ewma_eps()
+    }
+
+    /// Sample one `1 Hz` adaptive flush controller tick using current WAL, buffer, disk, and
+    /// Hot Tail uncommitted ring pressure telemetry (with `high_water_pct` -> `low_water_pct` disk
+    /// hysteresis; `NAN-6211` / `NAN-6247`).
+    pub fn sample_adaptive_flush_tick(&self, now: Instant) -> AdaptiveFlushSnapshot {
+        let dp = self.disk_pressure_status.snapshot();
+        let disk_under_pressure = self.adaptive_flush.update_disk_pressure_latch(
+            dp.ingest_backpressured,
+            dp.fs_total_bytes,
+            dp.fs_used_pct,
+            self.cfg.disk_pressure.high_water_pct,
+            self.cfg.disk_pressure.low_water_pct,
+        );
+        let hot_tail = self
+            .hot_tail_ring
+            .as_ref()
+            .map(|r| HotTailPressureSample {
+                uncommitted_bytes: r.uncommitted_bytes(),
+                max_ring_bytes: r.max_ring_bytes(),
+                uncommitted_chunks: r.uncommitted_chunks(),
+                max_chunks: r.max_chunks(),
+            })
+            .unwrap_or_default();
+        self.adaptive_flush.sample_adaptive_flush_tick_with_hot_tail(
+            now,
+            self.wal_bytes(),
+            self.cfg.disk_pressure.max_wal_bytes,
+            self.queued_buffered_bytes_est(),
+            self.cfg.max_buffered_bytes,
+            disk_under_pressure,
+            hot_tail,
+        )
+    }
+
+    /// Shared lock-held check matching `Pass A` + `Pass B` eligibility in
+    /// [`Self::flush_ready_with_gdpr_retry_scrub`] verbatim so returning `true` guarantees a
+    /// non-forced `flush_ready(false)` will take at least one bucket (zero busy-spin).
+    fn has_flushable_bucket_locked(&self, guard: &FlusherState) -> bool {
+        let now_inst = Instant::now();
+        let flush_rows = self.effective_flush_rows().max(1);
+        let base_flush_secs = self.effective_flush_secs().max(1);
         let mut queued_rows = 0usize;
         let mut queued_bytes = 0usize;
-        for b in guard.buckets.values() {
-            if b.records.len() >= flush_rows {
+        for (k, b) in &guard.buckets {
+            if b.records.is_empty() {
+                continue;
+            }
+            if b.records.len() >= flush_rows
+                || now_inst.duration_since(b.first_buffered_at)
+                    >= effective_bucket_flush_age(base_flush_secs, k)
+            {
                 return true;
             }
             queued_rows = queued_rows.saturating_add(b.records.len());
             queued_bytes = queued_bytes.saturating_add(b.est_heap_bytes);
         }
-        let high_bytes = high_water_threshold(self.cfg.max_buffered_bytes);
-        let high_rows = high_water_threshold(self.cfg.max_buffered_rows);
-        let no_in_flight = self.in_flight_sealing_buckets.load(Ordering::Relaxed) == 0;
-        (high_bytes > 0 && queued_bytes >= high_bytes)
-            || (high_rows > 0 && queued_rows >= high_rows)
-            || (no_in_flight && self.is_memory_backpressured() && queued_rows > 0)
+        let total_bytes = self
+            .buffered_bytes_est
+            .load(Ordering::Acquire)
+            .max(queued_bytes);
+        let total_rows = self.buffered_rows.load(Ordering::Acquire).max(queued_rows);
+        let other_in_flight = self.in_flight_sealing_buckets.load(Ordering::Relaxed);
+        let backpressured = self.is_memory_backpressured() || self.buffer_budget.wants_drain();
+        evaluate_pass_b(
+            self.cfg.max_buffered_bytes,
+            self.cfg.max_buffered_rows,
+            queued_bytes,
+            queued_rows,
+            total_bytes,
+            total_rows,
+            other_in_flight,
+            true,
+            backpressured,
+        )
+        .any()
     }
 
-    /// Returns `true` if there is any pending retry payload or non-empty buffered bucket.
-    fn has_pending_flush_work(&self) -> bool {
+    /// Returns `true` if any queued bucket has crossed `effective_flush_rows`, its staggered
+    /// `effective_bucket_flush_age`, the 55% queued / 60% weighted proactive high-water marks, or
+    /// if what is queued keeps a refused request out. Used by [`MultiVmIngestHandle::spawn_worker`]
+    /// to chain pipelined flushes immediately when an in-flight flush slot frees up.
+    fn has_ready_or_high_water_work(&self) -> bool {
         let Ok(guard) = self.state.lock() else {
             return false;
         };
-        !guard.retry_queue.is_empty() || guard.buckets.values().any(|b| !b.records.is_empty())
+        self.has_flushable_bucket_locked(&guard)
+    }
+
+    /// Returns `true` if there is any pending retry payload, any bucket that has reached
+    /// `effective_flush_rows` or its staggered `effective_bucket_flush_age`, or
+    /// high-water/backpressure drain work.
+    fn has_due_or_retry_work(&self) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        !guard.retry_queue.is_empty() || self.has_flushable_bucket_locked(&guard)
     }
 
     /// True when live un-flushed in-memory buckets have reached `max_buffered_bytes` or
@@ -2407,7 +3102,43 @@ impl MultiVmIngestFlusher {
 
     #[inline]
     pub fn buffered_bytes_est(&self) -> usize {
-        self.buffered_bytes_est.load(Ordering::Relaxed)
+        self.buffered_bytes_est.load(Ordering::Acquire)
+    }
+
+    /// Estimated heap bytes of already-taken buckets currently in-flight sealing (`NAN-6266`).
+    #[inline]
+    pub fn in_flight_sealing_bytes_est(&self) -> usize {
+        self.in_flight_sealing_bytes.load(Ordering::Acquire)
+    }
+
+    /// Estimated heap bytes of rows currently queued in `state.buckets` awaiting flush — strictly
+    /// excluding already-taken, in-flight sealing buckets that are already draining (`NAN-6266`).
+    ///
+    /// Briefly acquires `self.state` to sum active bucket estimates (intended for 1 Hz adaptive
+    /// flush ticks and `/metrics`, not per-row hot paths). Used by `AdaptiveFlushTuner` for
+    /// `buf_pressure` while [`Self::buffered_bytes_est`] keeps counting queued + in-flight bytes
+    /// jointly for [`IngestBufferBudget`] and HTTP `429` OOM protection.
+    pub fn queued_buffered_bytes_est(&self) -> usize {
+        if let Ok(guard) = self.state.lock() {
+            guard
+                .buckets
+                .values()
+                .map(|b| b.est_heap_bytes)
+                .fold(0usize, usize::saturating_add)
+        } else {
+            // Load `in_flight_sealing_bytes` FIRST (`Acquire`) so synchronizing with
+            // `BucketAccountingGuard::drop` (which releases `buffered_bytes_est` BEFORE
+            // `in_flight_sealing_bytes`) guarantees `buffered - in_flight` can never spike!
+            let in_flight = self.in_flight_sealing_bytes.load(Ordering::Acquire);
+            self.buffered_bytes_est
+                .load(Ordering::Acquire)
+                .saturating_sub(in_flight)
+        }
+    }
+
+    /// Admission budget over `max_buffered_bytes`, for the ingest servers to reserve from.
+    pub fn buffer_budget(&self) -> &Arc<IngestBufferBudget> {
+        &self.buffer_budget
     }
 
     #[inline]
@@ -2675,15 +3406,35 @@ impl MultiVmIngestFlusher {
 
         let _ = writeln!(out, "# HELP nanostore_ingest_buffered_bytes_est Estimated heap bytes of live un-flushed rows buffered in memory.");
         let _ = writeln!(out, "# TYPE nanostore_ingest_buffered_bytes_est gauge");
-        let _ = writeln!(out, "nanostore_ingest_buffered_bytes_est {}", self.buffered_bytes_est.load(Ordering::Relaxed));
+        let _ = writeln!(out, "nanostore_ingest_buffered_bytes_est {}", self.buffered_bytes_est.load(Ordering::Acquire));
+
+        let _ = writeln!(out, "# HELP nanostore_ingest_queued_buffered_bytes_est Estimated heap bytes of rows queued in memtable buckets awaiting flush (excluding in-flight sealing buckets).");
+        let _ = writeln!(out, "# TYPE nanostore_ingest_queued_buffered_bytes_est gauge");
+        let _ = writeln!(out, "nanostore_ingest_queued_buffered_bytes_est {}", self.queued_buffered_bytes_est());
+
+        let _ = writeln!(out, "# HELP nanostore_ingest_in_flight_sealing_bytes_est Estimated heap bytes of already-taken buckets currently in-flight sealing.");
+        let _ = writeln!(out, "# TYPE nanostore_ingest_in_flight_sealing_bytes_est gauge");
+        let _ = writeln!(out, "nanostore_ingest_in_flight_sealing_bytes_est {}", self.in_flight_sealing_bytes.load(Ordering::Acquire));
 
         let _ = writeln!(out, "# HELP nanostore_ingest_buffer_backpressure_rejects_total Total HTTP ingest batches shed with 429 due to memory buffer cap.");
         let _ = writeln!(out, "# TYPE nanostore_ingest_buffer_backpressure_rejects_total counter");
         let _ = writeln!(out, "nanostore_ingest_buffer_backpressure_rejects_total {}", self.buffer_backpressure_rejects.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP nanostore_ingest_buffer_reserved_bytes Buffer bytes reserved by requests that are still being parsed.");
+        let _ = writeln!(out, "# TYPE nanostore_ingest_buffer_reserved_bytes gauge");
+        let _ = writeln!(out, "nanostore_ingest_buffer_reserved_bytes {}", self.buffer_budget.reserved_bytes());
+        let _ = writeln!(out, "# HELP nanostore_ingest_buffer_reservation_refused_total Requests refused before parsing because the memory buffer had no room for them.");
+        let _ = writeln!(out, "# TYPE nanostore_ingest_buffer_reservation_refused_total counter");
+        let _ = writeln!(out, "nanostore_ingest_buffer_reservation_refused_total {}", self.buffer_budget.refused_total());
 
         let _ = writeln!(out, "# HELP nanostore_ingest_backpressured Whether WAL cap or emergency disk watermark backpressure is active (1=yes, 0=no).");
         let _ = writeln!(out, "# TYPE nanostore_ingest_backpressured gauge");
         let _ = writeln!(out, "nanostore_ingest_backpressured {backpressured}");
+
+        self.adaptive_flush.write_prometheus_metrics(&mut out);
+
+        if let Some(ref ring) = self.hot_tail_ring {
+            out.push_str(&ring.render_prometheus_metrics());
+        }
 
         if let Some(os) = otel {
             let st = os.stats();
@@ -2753,6 +3504,14 @@ impl MultiVmIngestFlusher {
         self.test_seal_fault_mode.store(mode, Ordering::Release);
     }
 
+    /// Like `inject_next_seal_failure_for_test`, but fails after the bucket's rows have been
+    /// stripped, sorted and shared with the encoder (NAN-6178).
+    #[doc(hidden)]
+    pub fn inject_next_encode_failure_for_test(&self, panic_worker: bool) {
+        let mode = if panic_worker { 4u8 } else { 3u8 };
+        self.test_seal_fault_mode.store(mode, Ordering::Release);
+    }
+
     /// Current RAM bytes held by in-memory pending retry payloads (strictly capped by
     /// `MultiVmFlusherConfig::max_retry_queue_bytes`; overflow payloads spill to disk).
     pub fn pending_retry_bytes(&self) -> usize {
@@ -2790,6 +3549,7 @@ impl MultiVmIngestFlusher {
                     &pending.wal_seqs,
                     &pending.wal_refs,
                     pending.uploaded_awaiting_registration,
+                    &pending.extra_flush_ids,
                     &bytes,
                 ) {
                     Ok(path) => {
@@ -2822,6 +3582,7 @@ impl MultiVmIngestFlusher {
             .join(RETRY_SPILL_DIR_NAME)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spill_payload_to_disk(
         &self,
         record: &CatalogSegmentRecord,
@@ -2829,6 +3590,7 @@ impl MultiVmIngestFlusher {
         wal_seqs: &[u64],
         wal_refs: &[WalBatchRef],
         uploaded_awaiting_registration: bool,
+        extra_flush_ids: &[String],
         bytes: &[u8],
     ) -> Result<PathBuf> {
         let dir = self.retry_spill_dir();
@@ -2854,13 +3616,15 @@ impl MultiVmIngestFlusher {
             wal_seqs,
             wal_refs,
             uploaded_awaiting_registration,
+            extra_flush_ids,
         );
         Ok(final_path)
     }
 
     /// Atomically write or update the `.retry.meta.json` sidecar for an existing `.retry` spill
     /// file so A2.10 (`uploaded_awaiting_registration` and reminted `segment_id`/`object_key`)
-    /// survives crashes across retries (Carbon-36 P0-3).
+    /// AND coalesced `extra_flush_ids` (Fable P1-3) survive crashes across retries.
+    #[allow(clippy::too_many_arguments)]
     fn write_retry_spill_meta(
         &self,
         retry_path: &Path,
@@ -2869,6 +3633,7 @@ impl MultiVmIngestFlusher {
         wal_seqs: &[u64],
         wal_refs: &[WalBatchRef],
         uploaded_awaiting_registration: bool,
+        extra_flush_ids: &[String],
     ) {
         let meta = RetrySpillMeta {
             record: record.clone(),
@@ -2880,6 +3645,7 @@ impl MultiVmIngestFlusher {
                 .collect(),
             had_wal: self.wal.is_some() && !wal_seqs.is_empty(),
             uploaded_awaiting_registration,
+            extra_flush_ids: extra_flush_ids.to_vec(),
         };
         if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
             let meta_final = retry_meta_path(retry_path);
@@ -3007,8 +3773,10 @@ impl MultiVmIngestFlusher {
         //    locking while grouping so tenants NEVER co-mingle in one segment!
         let mut grouped: BTreeMap<BucketKey, (Vec<OcsfRecord>, usize)> = BTreeMap::new();
         let mut batch_heap_bytes: usize = 0;
+        let mut batch_wire_bytes: usize = 0;
         for rec in records {
             let est = estimate_record_heap_bytes(&rec);
+            batch_wire_bytes = batch_wire_bytes.saturating_add(rec.wire_bytes);
             batch_heap_bytes = batch_heap_bytes.saturating_add(est);
             let key = (
                 resolve_record_tenant_id(&rec, &self.cfg.tenant_id),
@@ -3034,47 +3802,80 @@ impl MultiVmIngestFlusher {
             .state
             .lock()
             .map_err(|_| anyhow!("MultiVmIngestFlusher state mutex poisoned"))?;
+        let eff_flush_rows = self.effective_flush_rows().max(1);
+        let hot_tail_enabled = self.hot_tail_ring.is_some();
+        let hot_tail_max_rows = self.cfg.hot_tail.chunk_max_rows.max(1);
+        let mut wake_hot_tail = false;
         let mut ready = 0usize;
         for (bkey, (recs, est_bytes)) in grouped {
             let bucket = guard.buckets.entry(bkey).or_insert_with(|| BufferedBucket {
-                records: Vec::new(),
+                records: BucketRecords::default(),
                 wal_seqs: Vec::new(),
                 wal_refs: Vec::new(),
                 est_heap_bytes: 0,
                 first_buffered_at: now_inst,
+                flush_id: hot_tail_enabled
+                    .then(|| format!("{}:{}", self.cfg.node_id, generate_ulid(now_unix_ms()))),
+                extra_flush_ids: Vec::new(),
+                hot_tail_emitted_batches: 0,
+                hot_tail_emitted_rows: 0,
             });
-            bucket.records.extend(recs);
+            bucket.records.push_batch(recs);
             bucket.est_heap_bytes = bucket.est_heap_bytes.saturating_add(est_bytes);
             if let Some(wref) = wal_ref {
                 bucket.wal_seqs.push(wref.file_seq);
                 bucket.wal_refs.push(wref);
             }
-            if bucket.records.len() >= self.cfg.flush_rows.max(1) {
+            if hot_tail_enabled
+                && bucket.records.len().saturating_sub(bucket.hot_tail_emitted_rows)
+                    >= hot_tail_max_rows
+            {
+                wake_hot_tail = true;
+            }
+            if bucket.records.len() >= eff_flush_rows {
                 ready += 1;
             }
         }
         let queued_bytes: usize = guard.buckets.values().map(|b| b.est_heap_bytes).sum();
         let queued_rows: usize = guard.buckets.values().map(|b| b.records.len()).sum();
+        let prev_rows = self
+            .buffered_rows
+            .fetch_add(accepted, Ordering::Release);
+        let prev_bytes = self
+            .buffered_bytes_est
+            .fetch_add(batch_heap_bytes, Ordering::Release);
         drop(guard);
 
-        let _ = self
-            .buffered_rows
-            .fetch_add(accepted, Ordering::Relaxed);
-        let _ = self
-            .buffered_bytes_est
-            .fetch_add(batch_heap_bytes, Ordering::Relaxed);
+        if wake_hot_tail {
+            if let Some(ref notify) = self.hot_tail_notify {
+                notify.notify_one();
+            }
+        }
+
+        self.adaptive_flush.record_ingested_rows(accepted);
+        self.buffer_budget.observe(batch_wire_bytes, batch_heap_bytes);
 
         // Wake the background flusher IMMEDIATELY whenever any bucket hits `flush_rows` or
-        // *queued* buffered memory/rows crosses the 60% proactive high-water mark (gating on
-        // queued buckets avoids spurious wakes/micro-segment storms while a large bucket is
-        // already in-flight sealing!).
-        let high_bytes = high_water_threshold(self.cfg.max_buffered_bytes);
-        let high_rows = high_water_threshold(self.cfg.max_buffered_rows);
-        let no_in_flight = self.in_flight_sealing_buckets.load(Ordering::Relaxed) == 0;
+        // Pass B pressure triggers (`55%` queued high-water, `60%` weighted `queued + in_flight/2`
+        // with `> 20%` queued, or zero-in-flight backpressure fallback — matching `Pass B`
+        // verbatim so wakeups never cause concurrent cascades, micro-segment storms, or spins!).
+        let total_rows = prev_rows.saturating_add(accepted).max(queued_rows);
+        let total_bytes = prev_bytes.saturating_add(batch_heap_bytes).max(queued_bytes);
+        let other_in_flight = self.in_flight_sealing_buckets.load(Ordering::Relaxed);
+        let backpressured = self.is_memory_backpressured() || self.buffer_budget.wants_drain();
         if ready > 0
-            || (high_bytes > 0 && queued_bytes >= high_bytes)
-            || (high_rows > 0 && queued_rows >= high_rows)
-            || (no_in_flight && self.is_memory_backpressured() && queued_rows > 0)
+            || evaluate_pass_b(
+                self.cfg.max_buffered_bytes,
+                self.cfg.max_buffered_rows,
+                queued_bytes,
+                queued_rows,
+                total_bytes,
+                total_rows,
+                other_in_flight,
+                true,
+                backpressured,
+            )
+            .any()
         {
             self.flush_notify.notify_one();
         }
@@ -3087,7 +3888,8 @@ impl MultiVmIngestFlusher {
     }
 
     /// Upload and catalog-register any previously queued retries AND any buffered buckets that
-    /// meet `flush_rows`, `flush_secs`, the proactive 60% high-water mark, or `force_all == true`.
+    /// meet `flush_rows`, staggered `flush_secs`, the proactive 55% queued / 60% weighted
+    /// high-water marks, or `force_all == true`.
     ///
     /// Non-forced flushes (`force_all == false`) hold only a short-lived `take_lock` while taking
     /// ready buckets and rotating the WAL, then run sealing, object-store PUT+HEAD, and catalog
@@ -3121,13 +3923,15 @@ impl MultiVmIngestFlusher {
         let mut report = MultiVmFlushReport::default();
 
         /// RAII guard attached IMMEDIATELY upon removing a bucket from `state.buckets` so
-        /// `(rows, est_bytes)` accounting and `in_flight_sealing_buckets` can NEVER leak even if
-        /// `flush_ready` errors during retries, waits on `flush_sem`, or is cancelled mid-flight.
-        /// Call `disarm()` ONLY after re-inserting an un-processed bucket back into `state.buckets`.
+        /// `(rows, est_bytes)` accounting, `in_flight_sealing_buckets`, and
+        /// `in_flight_sealing_bytes` can NEVER leak even if `flush_ready` errors during retries,
+        /// waits on `flush_sem`, or is cancelled mid-flight. Call `disarm()` ONLY after
+        /// re-inserting an un-processed bucket back into `state.buckets`.
         struct BucketAccountingGuard {
             buffered_rows: Arc<AtomicUsize>,
             buffered_bytes_est: Arc<AtomicUsize>,
             in_flight_sealing_buckets: Arc<AtomicUsize>,
+            in_flight_sealing_bytes: Arc<AtomicUsize>,
             rows: usize,
             est_bytes: usize,
             armed: bool,
@@ -3137,14 +3941,19 @@ impl MultiVmIngestFlusher {
                 buffered_rows: Arc<AtomicUsize>,
                 buffered_bytes_est: Arc<AtomicUsize>,
                 in_flight_sealing_buckets: Arc<AtomicUsize>,
+                in_flight_sealing_bytes: Arc<AtomicUsize>,
                 rows: usize,
                 est_bytes: usize,
             ) -> Self {
                 in_flight_sealing_buckets.fetch_add(1, Ordering::Relaxed);
+                if est_bytes > 0 {
+                    in_flight_sealing_bytes.fetch_add(est_bytes, Ordering::Release);
+                }
                 Self {
                     buffered_rows,
                     buffered_bytes_est,
                     in_flight_sealing_buckets,
+                    in_flight_sealing_bytes,
                     rows,
                     est_bytes,
                     armed: true,
@@ -3159,6 +3968,13 @@ impl MultiVmIngestFlusher {
                         Ordering::Relaxed,
                         |cur| Some(cur.saturating_sub(1)),
                     );
+                    if self.est_bytes > 0 {
+                        let _ = self.in_flight_sealing_bytes.try_update(
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                            |cur| Some(cur.saturating_sub(self.est_bytes)),
+                        );
+                    }
                 }
             }
         }
@@ -3168,25 +3984,32 @@ impl MultiVmIngestFlusher {
                     return;
                 }
                 self.armed = false;
+                if self.rows > 0 {
+                    let _ = self.buffered_rows.try_update(
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(self.rows)),
+                    );
+                }
+                // Release `buffered_bytes_est` BEFORE `in_flight_sealing_bytes` so any concurrent
+                // fallback subtraction (`buffered - in_flight`) never observes a phantom spike.
+                if self.est_bytes > 0 {
+                    let _ = self.buffered_bytes_est.try_update(
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(self.est_bytes)),
+                    );
+                    let _ = self.in_flight_sealing_bytes.try_update(
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(self.est_bytes)),
+                    );
+                }
                 let _ = self.in_flight_sealing_buckets.try_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                     |cur| Some(cur.saturating_sub(1)),
                 );
-                if self.rows > 0 {
-                    let _ = self.buffered_rows.try_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |cur| Some(cur.saturating_sub(self.rows)),
-                    );
-                }
-                if self.est_bytes > 0 {
-                    let _ = self.buffered_bytes_est.try_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |cur| Some(cur.saturating_sub(self.est_bytes)),
-                    );
-                }
             }
         }
 
@@ -3196,19 +4019,24 @@ impl MultiVmIngestFlusher {
         // race on WAL rotation while sealing/uploading runs in parallel!
         let (pending_retries, ready_buckets) = {
             let _take_guard = self.take_lock.lock().await;
-            let flush_age = Duration::from_secs(self.cfg.flush_secs.max(1));
+            let base_flush_secs = self.effective_flush_secs().max(1);
             let high_bytes = high_water_threshold(self.cfg.max_buffered_bytes);
             let high_rows = high_water_threshold(self.cfg.max_buffered_rows);
             let low_bytes = low_water_target(self.cfg.max_buffered_bytes);
             let low_rows = low_water_target(self.cfg.max_buffered_rows);
-            let other_in_flight = self.in_flight_sealing_buckets.load(Ordering::Relaxed);
-            let backpressured = self.is_memory_backpressured();
+            let weighted_high_bytes = weighted_high_water_threshold(self.cfg.max_buffered_bytes);
+            let weighted_high_rows = weighted_high_water_threshold(self.cfg.max_buffered_rows);
+            let min_queued_bytes = total_pressure_min_queued(self.cfg.max_buffered_bytes);
+            let min_queued_rows = total_pressure_min_queued(self.cfg.max_buffered_rows);
 
             let (retries, taken) = {
                 let mut guard = self
                     .state
                     .lock()
                     .map_err(|_| anyhow!("MultiVmIngestFlusher state mutex poisoned"))?;
+                let other_in_flight = self.in_flight_sealing_buckets.load(Ordering::Relaxed);
+                let backpressured =
+                    self.is_memory_backpressured() || self.buffer_budget.wants_drain();
                 let retries = if guard.retry_queue.is_empty() {
                     Vec::new()
                 } else {
@@ -3218,13 +4046,14 @@ impl MultiVmIngestFlusher {
                 };
 
                 let now_inst = Instant::now();
-                let flush_rows = self.cfg.flush_rows.max(1);
+                let flush_rows = self.effective_flush_rows().max(1);
                 let mut taken: Vec<(BucketKey, BufferedBucket, BucketAccountingGuard)> = Vec::new();
                 let wrap_taken = |k: BucketKey, b: BufferedBucket| {
                     let acct = BucketAccountingGuard::new(
                         Arc::clone(&self.buffered_rows),
                         Arc::clone(&self.buffered_bytes_est),
                         Arc::clone(&self.in_flight_sealing_buckets),
+                        Arc::clone(&self.in_flight_sealing_bytes),
                         b.records.len(),
                         b.est_heap_bytes,
                     );
@@ -3245,14 +4074,16 @@ impl MultiVmIngestFlusher {
                         }
                     }
                 } else {
-                    // Pass A: naturally ready buckets (`flush_rows` or `flush_secs`).
+                    // Pass A: naturally ready buckets (`flush_rows` or deterministic per-bucket
+                    // staggered `effective_bucket_flush_age`, breaking 30s thundering herds).
                     let natural_keys: Vec<BucketKey> = guard
                         .buckets
                         .iter()
-                        .filter(|(_, b)| {
+                        .filter(|(k, b)| {
                             !b.records.is_empty()
                                 && (b.records.len() >= flush_rows
-                                    || now_inst.duration_since(b.first_buffered_at) >= flush_age)
+                                    || now_inst.duration_since(b.first_buffered_at)
+                                        >= effective_bucket_flush_age(base_flush_secs, k))
                         })
                         .map(|(k, _)| k.clone())
                         .collect();
@@ -3263,44 +4094,84 @@ impl MultiVmIngestFlusher {
                         }
                     }
 
-                    // Pass B: proactive 60% high-water drain — drain ONLY the largest remaining
-                    // buckets down to the 40% low-water target instead of emergency-flushing all
-                    // tiny buckets at 4.7k rows each! Only fall back to global `backpressured`
-                    // when ZERO buckets are currently in-flight sealing so large in-flight buckets
-                    // never trigger micro-segment storms on tiny remaining buckets.
-                    let mut queued_bytes: usize =
-                        guard.buckets.values().map(|b| b.est_heap_bytes).sum();
-                    let mut queued_rows: usize =
-                        guard.buckets.values().map(|b| b.records.len()).sum();
-                    let over_high_bytes = high_bytes > 0 && queued_bytes >= high_bytes;
-                    let over_high_rows = high_rows > 0 && queued_rows >= high_rows;
-                    let fallback_backpressured =
-                        backpressured && other_in_flight == 0 && taken.is_empty() && queued_rows > 0;
+                    // Pass B: proactive selective largest-bucket drain (`NAN-6274`):
+                    // - Queued high-water (`55% -> 40%`): leaves 45-60% headroom for in-flight
+                    //   sealing while staying well below the 80% `buf_pressure` clamp.
+                    // - In-flight-discounted weighted pressure (`queued + in_flight / 2 >= 60%`
+                    //   while `queued > 20%`): draining bucket `b` drops `queued` by `b` and
+                    //   raises `in_flight` by `b` (`total` conserved), dropping `weighted` by
+                    //   `b / 2` identically inside this loop AND in live atomics seen by
+                    //   concurrent flushers — closing the HTTP 429 stall window with zero
+                    //   concurrent Pass B cascade and zero micro-flushing of `<= 20%` buckets.
+                    // - Zero-in-flight backpressure fallback: drains at least one largest bucket
+                    //   when `other_in_flight == 0 && taken.is_empty()`.
+                    let mut queued_bytes: usize = guard
+                        .buckets
+                        .values()
+                        .filter(|b| !b.records.is_empty())
+                        .map(|b| b.est_heap_bytes)
+                        .fold(0usize, usize::saturating_add);
+                    let mut queued_rows: usize = guard
+                        .buckets
+                        .values()
+                        .map(|b| b.records.len())
+                        .fold(0usize, usize::saturating_add);
+                    let total_bytes = self
+                        .buffered_bytes_est
+                        .load(Ordering::Acquire)
+                        .max(queued_bytes);
+                    let total_rows = self
+                        .buffered_rows
+                        .load(Ordering::Acquire)
+                        .max(queued_rows);
+                    let pass_b = evaluate_pass_b(
+                        self.cfg.max_buffered_bytes,
+                        self.cfg.max_buffered_rows,
+                        queued_bytes,
+                        queued_rows,
+                        total_bytes,
+                        total_rows,
+                        other_in_flight,
+                        taken.is_empty(),
+                        backpressured,
+                    );
 
-                    if over_high_bytes || over_high_rows || fallback_backpressured {
+                    if pass_b.any() {
                         let mut ranked: Vec<(BucketKey, usize, usize)> = guard
                             .buckets
                             .iter()
                             .filter(|(_, b)| !b.records.is_empty())
                             .map(|(k, b)| (k.clone(), b.est_heap_bytes, b.records.len()))
                             .collect();
-                        if over_high_rows && !over_high_bytes {
+                        if pass_b.prioritize_rows() {
                             ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
                         } else {
                             ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
                         }
 
-                        let need_bytes_relief =
-                            over_high_bytes || (fallback_backpressured && high_bytes > 0);
-                        let need_rows_relief =
-                            over_high_rows || (fallback_backpressured && high_rows > 0);
+                        let need_high_bytes_relief = pass_b.over_high_bytes
+                            || (pass_b.fallback_backpressured && high_bytes > 0);
+                        let need_high_rows_relief = pass_b.over_high_rows
+                            || (pass_b.fallback_backpressured && high_rows > 0);
                         let mut took_any_for_pressure = false;
                         for (k, est_b, rows_n) in ranked {
-                            let bytes_ok = !need_bytes_relief || queued_bytes <= low_bytes;
-                            let rows_ok = !need_rows_relief || queued_rows <= low_rows;
-                            if bytes_ok
-                                && rows_ok
-                                && (took_any_for_pressure || !fallback_backpressured)
+                            let high_bytes_ok =
+                                !need_high_bytes_relief || queued_bytes <= low_bytes;
+                            let high_rows_ok =
+                                !need_high_rows_relief || queued_rows <= low_rows;
+                            let weighted_bytes_ok = !pass_b.over_weighted_bytes
+                                || queued_bytes <= min_queued_bytes
+                                || weighted_buffer_usage(queued_bytes, total_bytes)
+                                    < weighted_high_bytes;
+                            let weighted_rows_ok = !pass_b.over_weighted_rows
+                                || queued_rows <= min_queued_rows
+                                || weighted_buffer_usage(queued_rows, total_rows)
+                                    < weighted_high_rows;
+                            if high_bytes_ok
+                                && high_rows_ok
+                                && weighted_bytes_ok
+                                && weighted_rows_ok
+                                && (took_any_for_pressure || !pass_b.fallback_backpressured)
                             {
                                 break;
                             }
@@ -3321,6 +4192,7 @@ impl MultiVmIngestFlusher {
             // Rotate active WAL file before releasing `take_lock` so sealed WAL segments can be
             // pruned immediately after every bucket referencing them commits to ObjectStore + Catalog!
             if !taken.is_empty() {
+                self.buffer_budget.drain_started();
                 if let Some(ref wal) = self.wal {
                     let _ = wal.rotate();
                 }
@@ -3370,14 +4242,13 @@ impl MultiVmIngestFlusher {
             };
             // P1-1: If a prior attempt failed before persisting the `OCSFBHD1` behavior delta,
             // upload it BEFORE segment upload & WAL ack (updating `segment_id` if reminted!).
-            if let Some(bhd_ref) = item.behavior_delta.as_mut() {
-                bhd_ref.segment_id = item.record.segment_id.clone();
+            if item.behavior_delta.is_some() {
                 if let Err(err) = persist_behavior_delta_before_wal_ack(
                     self.catalog.as_ref(),
                     &self.store,
                     &self.cfg.key_prefix,
                     &item.record.segment_id,
-                    bhd_ref,
+                    &mut item.behavior_delta,
                 )
                 .await
                 {
@@ -3389,34 +4260,46 @@ impl MultiVmIngestFlusher {
                             &item.wal_seqs,
                             &item.wal_refs,
                             item.uploaded_awaiting_registration,
+                            &item.extra_flush_ids,
                         );
                     }
                     tracing::warn!(
                         node_id = %self.cfg.node_id,
                         segment_id = %item.record.segment_id,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "retrying OCSFBHD1 behavior delta upload failed before WAL ack; keeping in retry queue"
                     );
                     still_failed.push(item);
                     continue;
                 }
-                item.behavior_delta = None;
             }
             // P1-04: preserve original `wal_refs` + `bucket_key` through EVERY retry registration
             // so a crash after retry catalog commit and before local WAL receipt sync NEVER causes
             // boot recovery to remint and double-publish!
             match self
                 .upload_verify_and_register_with_wal_receipts(
-                    &bytes,
+                    bytes,
                     &mut item.record,
                     item.utc_day,
                     &mut item.uploaded_awaiting_registration,
                     &item.wal_refs,
                     &item.bucket_key,
+                    &item.extra_flush_ids,
                 )
                 .await
             {
                 Ok(()) => {
+                    // NAN-6224 (Fable P1-3): Both primary `flush_id` and coalesced
+                    // `extra_flush_ids` were committed atomically in the registration PG tx above;
+                    // mark all of them committed in the local hot-tail ring now.
+                    let mut committed_fids: Vec<String> = Vec::new();
+                    if let Some(ref fid) = item.record.flush_id {
+                        committed_fids.push(fid.clone());
+                    }
+                    committed_fids.extend(item.extra_flush_ids.iter().cloned());
+                    if let Some(ref ring) = self.hot_tail_ring {
+                        ring.mark_flushes_committed(&committed_fids, now_unix_ms());
+                    }
                     if let Err(err) = item.payload.remove_spill_file_checked() {
                         tracing::warn!(
                             node_id = %self.cfg.node_id,
@@ -3500,6 +4383,7 @@ impl MultiVmIngestFlusher {
                             &item.wal_seqs,
                             &item.wal_refs,
                             item.uploaded_awaiting_registration,
+                            &item.extra_flush_ids,
                         );
                     }
                     tracing::warn!(
@@ -3542,6 +4426,8 @@ impl MultiVmIngestFlusher {
             deterministic_tag: Option<&str>,
             fault_mode: &Arc<std::sync::atomic::AtomicU8>,
             bhl_defs: Option<Arc<crate::storage::behavior_definitions::CompiledBaselineDefinitions>>,
+            hot_tail_ring: Option<&Arc<HotTailRing>>,
+            pre_seal_gdpr_epoch: Option<u64>,
         ) -> Result<PendingUpload> {
             let injected = fault_mode.swap(0, Ordering::AcqRel);
             if injected == 1 {
@@ -3575,7 +4461,7 @@ impl MultiVmIngestFlusher {
                 cfg.format,
             );
 
-            // P1-13: Prepare metadata & cloned encode input while leaving the owned
+            // P1-13: Prepare metadata & a shared (not copied) encode input while leaving the owned
             // `(BufferedBucket, BucketAccountingGuard)` intact inside `preserved_slot` and
             // releasing the lock BEFORE invoking the native `.seg` / Parquet encoder! Thus BOTH
             // a native `.seg` encode error AND a worker panic/cancellation leave the owned bucket
@@ -3588,6 +4474,8 @@ impl MultiVmIngestFlusher {
                 raw_wire_bytes,
                 st_ids,
                 st_names,
+                st_counts,
+                hot_tail_tail_slice,
             ) = {
                 let mut slot_guard = preserved_slot
                     .lock()
@@ -3598,47 +4486,121 @@ impl MultiVmIngestFlusher {
                 if bucket.records.is_empty() {
                     bail!("cannot serialize empty segment");
                 }
-                for rec in &mut bucket.records {
+                // NAN-6224: BEFORE flattening/sorting `bucket.records`, capture any trailing
+                // un-emitted `Arc` batch handles so they are visible in `HotTailRing` during S3/PG
+                // upload and NEVER double-emitted if sealing fails and retries later!
+                let hot_tail_tail_batches = if hot_tail_ring.is_some()
+                    && bucket.records.batch_count() > bucket.hot_tail_emitted_batches
+                {
+                    let fid = bucket.flush_id.get_or_insert_with(|| {
+                        format!("{}:{}", cfg.node_id, generate_ulid(created_at_ms))
+                    });
+                    let tail = bucket
+                        .records
+                        .clone_batches_from(bucket.hot_tail_emitted_batches);
+                    bucket.hot_tail_emitted_batches = bucket.records.batch_count();
+                    bucket.hot_tail_emitted_rows = bucket.records.len();
+                    Some((fid.clone(), tail))
+                } else {
+                    None
+                };
+                // Both steps give the same result when a retry repeats them. Oversized rows are
+                // trimmed on private copies inside `write_shared_to_vec`, never here, so a retry
+                // always starts from the original payloads.
+                let was_fully_emitted =
+                    bucket.hot_tail_emitted_batches >= bucket.records.batch_count();
+                let records = bucket.records.flatten_mut();
+                for rec in records.iter_mut() {
                     rec.strip_internal_tenant_id();
                 }
-                bucket.records.sort_by(|a, b| {
+                records.sort_by(|a, b| {
                     a.event_time_ms
                         .cmp(&b.event_time_ms)
                         .then_with(|| a.id.cmp(&b.id))
                 });
-                let min_event_time_ms = bucket
-                    .records
+                let min_event_time_ms = records
                     .iter()
                     .map(|r| r.event_time_ms)
                     .min()
                     .unwrap_or(created_at_ms);
-                let max_event_time_ms = bucket
-                    .records
+                let max_event_time_ms = records
                     .iter()
                     .map(|r| r.event_time_ms)
                     .max()
                     .unwrap_or(created_at_ms);
-                let row_count = bucket.records.len() as u64;
-                let raw_wire_bytes: u64 =
-                    bucket.records.iter().map(|r| r.wire_bytes as u64).sum();
+                let row_count = records.len() as u64;
+                let raw_wire_bytes: u64 = records.iter().map(|r| r.wire_bytes as u64).sum();
                 let mut st_ids: BTreeSet<u16> = BTreeSet::new();
                 let mut st_names: BTreeMap<u16, String> = BTreeMap::new();
-                for rec in &bucket.records {
+                let mut st_counts: BTreeMap<u16, u64> = BTreeMap::new();
+                for rec in records.iter() {
                     st_ids.insert(rec.source_type_id);
                     st_names
                         .entry(rec.source_type_id)
                         .or_insert_with(|| rec.source_type.clone());
+                    *st_counts.entry(rec.source_type_id).or_insert(0) += 1;
+                }
+                if was_fully_emitted {
+                    bucket.hot_tail_emitted_batches = bucket.records.batch_count();
+                    bucket.hot_tail_emitted_rows = bucket.records.len();
                 }
                 (
-                    bucket.records.clone(),
+                    bucket.records.flattened_arc(),
                     min_event_time_ms,
                     max_event_time_ms,
                     row_count,
                     raw_wire_bytes,
                     st_ids,
                     st_names,
+                    st_counts,
+                    hot_tail_tail_batches,
                 )
             };
+
+            if let (Some(ring), Some((tail_fid, tail_batches))) =
+                (hot_tail_ring, hot_tail_tail_slice)
+            {
+                let max_rows = ring.config().chunk_max_rows.max(1);
+                let mut chunk_buf: Vec<OcsfRecord> = Vec::new();
+                let emit_sub = |buf: &mut Vec<OcsfRecord>| {
+                    if buf.is_empty() {
+                        return;
+                    }
+                    let sub = std::mem::take(buf);
+                    if let Err(err) = ring.append_records_chunk_fenced(
+                        &tail_fid,
+                        &bucket_tenant,
+                        class_uid,
+                        ocsf_version,
+                        sub,
+                        pre_seal_gdpr_epoch,
+                    ) {
+                        tracing::warn!(
+                            node_id = %cfg.node_id,
+                            flush_id = %tail_fid,
+                            class_uid,
+                            error = %format!("{err:#}"),
+                            "hot-tail pre-seal tail emit failed (non-fatal)"
+                        );
+                    }
+                };
+                for batch in tail_batches {
+                    for rec in batch.iter() {
+                        chunk_buf.push(rec.clone());
+                        if chunk_buf.len() >= max_rows {
+                            emit_sub(&mut chunk_buf);
+                        }
+                    }
+                }
+                emit_sub(&mut chunk_buf);
+            }
+
+            if injected == 3 {
+                bail!("injected segment encode error for test (NAN-6178)");
+            }
+            if injected == 4 {
+                panic!("injected segment encode panic for test (NAN-6178)");
+            }
 
             let dhcp_identity_sidecar = if class_uid == 4004 {
                 let sc = build_identity_sidecar_for_records(
@@ -3695,24 +4657,20 @@ impl MultiVmIngestFlusher {
                     }
                     .with_fast_l1(cfg.fast_l1_flush);
                     wcfg.zstd_level = cfg.l1_zstd_level.clamp(1, 19);
-                    if crate::storage::writer::is_prevalence_excluded_class(class_uid) {
-                        let (b, _meta) = SegmentWriter::write_to_vec(records_for_encode, wcfg)?;
-                        (b, None)
-                    } else {
-                        // Single-pass extraction: prevalence + behavior delta in ONE JSON walk!
-                        let (b, _meta, _prev, mut delta) =
-                            SegmentWriter::write_to_vec_with_sidecars_and_defs(
-                                records_for_encode,
-                                wcfg,
-                                crate::sizing::resolved_behavior_ledger_budget(),
-                                0,
-                                bhl_defs,
-                            )?;
-                        if all_explicit_replay {
-                            delta.learn_only = true;
-                        }
-                        (b, (!delta.is_empty()).then_some(delta))
+                    // Single-pass extraction: behavior delta in ONE JSON walk!
+                    let collect_behavior =
+                        (!crate::storage::writer::is_prevalence_excluded_class(class_uid)).then(|| {
+                            (crate::sizing::resolved_behavior_ledger_budget(), 0, bhl_defs)
+                        });
+                    let (b, _meta, mut delta) = SegmentWriter::write_shared_to_vec(
+                        &records_for_encode,
+                        wcfg,
+                        collect_behavior,
+                    )?;
+                    if let Some(d) = delta.as_mut().filter(|_| all_explicit_replay) {
+                        d.learn_only = true;
                     }
+                    (b, delta.filter(|d| !d.is_empty()))
                 }
             };
 
@@ -3727,6 +4685,16 @@ impl MultiVmIngestFlusher {
                     .take()
                     .ok_or_else(|| anyhow!("preserved bucket slot unexpectedly empty after seal"))?
             };
+            // Free the rows before their bytes stop counting against the buffer cap.
+            let BufferedBucket {
+                records,
+                wal_seqs,
+                wal_refs,
+                flush_id,
+                extra_flush_ids,
+                ..
+            } = bucket;
+            drop((records_for_encode, records));
             drop(accounting_guard);
 
             let sha256_hex = hex_encode(&sha256(&bytes));
@@ -3748,23 +4716,26 @@ impl MultiVmIngestFlusher {
                 raw_wire_bytes,
                 source_type_ids: st_ids.into_iter().collect(),
                 source_type_names: st_names,
+                source_type_counts: st_counts,
                 tenant_ids: vec![bucket_tenant],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms,
                 tombstoned_at_ms: None,
+                flush_id,
             };
 
             Ok(PendingUpload {
-                payload: PendingPayload::InMemory(bytes),
+                payload: PendingPayload::InMemory(Bytes::from(bytes)),
                 record,
-                wal_seqs: bucket.wal_seqs,
-                wal_refs: bucket.wal_refs,
+                wal_seqs,
+                wal_refs,
                 bucket_key,
                 utc_day,
                 uploaded_awaiting_registration: false,
                 dhcp_identity_sidecar,
                 behavior_delta,
+                extra_flush_ids,
             })
         }
 
@@ -3883,19 +4854,53 @@ impl MultiVmIngestFlusher {
             }
             let bkey_for_commit: BucketKey =
                 (tenant_id.clone(), class_uid, ocsf_version, utc_day);
+            // Fable P0-1 + R2-P1-1: Capture `pre_seal_gdpr_epoch` BEFORE checking GDPR rules, and
+            // apply GDPR per-batch WITHOUT collapsing `bucket.records.batches` when nothing
+            // matches (preserving the exact `[0..hot_tail_emitted_batches][..]` boundary!).
+            let pre_seal_gdpr_epoch = self.hot_tail_ring.as_ref().map(|r| r.gdpr_epoch());
             // Round 3 #7: rows named by an active GDPR rule never leave this node.
-            if self.gdpr_filter(&tenant_id, &mut bucket.records) && bucket.records.is_empty() {
-                drop(bucket.records);
-                drop(accounting_guard);
-                self.record_committed_wal_frames(&bucket.wal_refs, &bkey_for_commit);
-                match self.ack_wal_seqs(&bucket.wal_seqs) {
-                    Ok(pruned) => report.wal_files_pruned += pruned,
-                    Err(err) => {
-                        step3_err = Some(err);
-                        break;
+            let gdpr_changed = {
+                let rules = self.gdpr_rules.current();
+                if rules.has_tenant(&tenant_id) {
+                    let (dropped, redacted) =
+                        bucket.records.apply_gdpr_in_place(&tenant_id, &rules);
+                    dropped + redacted > 0
+                } else {
+                    false
+                }
+            };
+            if gdpr_changed {
+                // Fable R2-P0-1: Always bump `gdpr_epoch` via `purge_tenant_for_gdpr` on BOTH
+                // partial AND full bucket erasure so remote search mirrors immediately purge any
+                // pre-scrub chunk!
+                if let Some(ref ring) = self.hot_tail_ring {
+                    ring.purge_tenant_for_gdpr(&tenant_id);
+                    if bucket.records.is_empty() {
+                        if let Some(ref fid) = bucket.flush_id {
+                            ring.purge_flush_id(fid);
+                        }
+                        for fid in &bucket.extra_flush_ids {
+                            ring.purge_flush_id(fid);
+                        }
                     }
                 }
-                continue;
+                if bucket.records.is_empty() {
+                    drop(bucket.records);
+                    drop(accounting_guard);
+                    self.record_committed_wal_frames(&bucket.wal_refs, &bkey_for_commit);
+                    match self.ack_wal_seqs(&bucket.wal_seqs) {
+                        Ok(pruned) => report.wal_files_pruned += pruned,
+                        Err(err) => {
+                            step3_err = Some(err);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // Indices shifted after GDPR filtering; tenant hot-tail chunks were purged above,
+                // so skip pre-seal slice emit and let the scrubbed segment commit directly.
+                bucket.hot_tail_emitted_batches = bucket.records.batch_count();
+                bucket.hot_tail_emitted_rows = bucket.records.len();
             }
 
             // Acquire a bounded concurrency permit while simultaneously reaping completed tasks so
@@ -3960,7 +4965,11 @@ impl MultiVmIngestFlusher {
             let commit_gen_cl = Arc::clone(&self.commit_generation);
             let last_receipt_cl = Arc::clone(&self.last_committed_receipt);
             let fault_mode_cl = Arc::clone(&self.test_seal_fault_mode);
+            let hot_tail_ring_cl = self.hot_tail_ring.clone();
             let bhl_defs_cl = self.baseline_definitions_snapshot();
+            let seal_scratch_sem = Arc::clone(&self.seal_scratch_sem);
+            let seal_kib =
+                seal_scratch_kib(bucket.est_heap_bytes, self.cfg.format, self.seal_scratch_budget_kib);
             let preserved_slot: Arc<Mutex<Option<(BufferedBucket, BucketAccountingGuard)>>> =
                 Arc::new(Mutex::new(Some((bucket, accounting_guard))));
             active_seal_slots.push((bkey_for_commit.clone(), Arc::clone(&preserved_slot)));
@@ -3982,6 +4991,9 @@ impl MultiVmIngestFlusher {
                 let bkey_for_seal: BucketKey =
                     (tenant_id.clone(), class_uid, ocsf_version, utc_day);
                 let slot_for_blocking = Arc::clone(&preserved_slot);
+                // The semaphore is never closed, so this waits for earlier seals and always succeeds.
+                let seal_scratch = seal_scratch_sem.acquire_many_owned(seal_kib).await.ok();
+                let ring_for_seal = hot_tail_ring_cl.clone();
                 let sealed = tokio::task::spawn_blocking(move || {
                     seal_bucket_from_preserved_slot(
                         &cfg_seal,
@@ -3993,9 +5005,12 @@ impl MultiVmIngestFlusher {
                         None,
                         &fault_mode_cl,
                         bhl_defs_cl,
+                        ring_for_seal.as_ref(),
+                        pre_seal_gdpr_epoch,
                     )
                 })
                 .await;
+                drop(seal_scratch);
                 let mut pending = match sealed {
                     Ok(Ok(p)) => p,
                     Ok(Err(err)) => {
@@ -4045,44 +5060,50 @@ impl MultiVmIngestFlusher {
                 // Fail closed on ANY transient catalog, encode, or ObjectStore error so WAL is
                 // NEVER acked while dropping a behavioral delta (retaining `pending.behavior_delta`
                 // intact for automatic retry!).
-                if let Some(bhd_ref) = pending.behavior_delta.as_mut() {
-                    bhd_ref.segment_id = pending.record.segment_id.clone();
-                    match persist_behavior_delta_before_wal_ack(
+                if pending.behavior_delta.is_some() {
+                    if let Err(err) = persist_behavior_delta_before_wal_ack(
                         catalog_cl.as_ref(),
                         &store_cl,
                         &cfg_cl.key_prefix,
                         &pending.record.segment_id,
-                        bhd_ref,
+                        &mut pending.behavior_delta,
                     )
                     .await
                     {
-                        Ok(()) => {
-                            pending.behavior_delta = None;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                segment_id = %pending.record.segment_id,
-                                error = %err,
-                                "Failed to persist OCSFBHD1 behavior delta before WAL ack; failing flush for retry"
-                            );
-                            return BucketFlushOutcome::UploadFailed { pending, err };
-                        }
+                        tracing::warn!(
+                            segment_id = %pending.record.segment_id,
+                            error = %format!("{err:#}"),
+                            "Failed to persist OCSFBHD1 behavior delta before WAL ack; failing flush for retry"
+                        );
+                        return BucketFlushOutcome::UploadFailed { pending, err };
                     }
                 }
                 match upload_verify_and_register_with_wal_receipts_detached(
                     &cfg_cl,
                     &store_cl,
                     &catalog_cl,
-                    &bytes,
+                    bytes,
                     &mut pending.record,
                     pending.utc_day,
                     &mut pending.uploaded_awaiting_registration,
                     &pending.wal_refs,
                     &pending.bucket_key,
+                    &pending.extra_flush_ids,
                 )
                 .await
                 {
                     Ok(()) => {
+                        // NAN-6224 (Fable P1-3): Both primary `flush_id` and coalesced
+                        // `extra_flush_ids` committed atomically in the registration PG tx above;
+                        // mark all flush IDs committed in the local hot-tail ring now.
+                        let mut committed_fids: Vec<String> = Vec::new();
+                        if let Some(ref fid) = pending.record.flush_id {
+                            committed_fids.push(fid.clone());
+                        }
+                        committed_fids.extend(pending.extra_flush_ids.iter().cloned());
+                        if let Some(ref ring) = hot_tail_ring_cl {
+                            ring.mark_flushes_committed(&committed_fids, now_unix_ms());
+                        }
                         // Record committed Prometheus counters immediately upon catalog commit
                         // (BEFORE WAL ack clears backpressure) so metrics are strictly consistent
                         // with `catalog.active_segment_count()` and `is_ingest_backpressured()`.
@@ -4280,8 +5301,48 @@ impl MultiVmIngestFlusher {
                         }
                         std::collections::btree_map::Entry::Occupied(mut o) => {
                             let existing = o.get_mut();
-                            leftover.records.append(&mut existing.records);
+                            // NAN-6224 (Fable P2-3): Preserve exact emitted prefix invariant
+                            // `[emitted_batches...][unemitted_batches...]` by moving `Arc` handles
+                            // (zero record clones!) and coalescing `flush_id` + `extra_flush_ids`.
+                            let left_emitted_b = leftover
+                                .hot_tail_emitted_batches
+                                .min(leftover.records.batches.len());
+                            let exist_emitted_b = existing
+                                .hot_tail_emitted_batches
+                                .min(existing.records.batches.len());
+                            let mut left_unemitted =
+                                leftover.records.batches.split_off(left_emitted_b);
+                            let mut exist_unemitted =
+                                existing.records.batches.split_off(exist_emitted_b);
+                            leftover
+                                .records
+                                .batches
+                                .append(&mut existing.records.batches);
+                            let new_emitted_batches = leftover.records.batches.len();
+                            let new_emitted_rows: usize =
+                                leftover.records.batches.iter().map(|b| b.len()).sum();
+                            leftover.records.batches.append(&mut exist_unemitted);
+                            leftover.records.batches.append(&mut left_unemitted);
+                            leftover.records.sync_total_rows();
                             existing.records = leftover.records;
+                            existing.hot_tail_emitted_batches = new_emitted_batches;
+                            existing.hot_tail_emitted_rows = new_emitted_rows;
+                            let mut coalesced: Vec<String> = Vec::new();
+                            if existing.flush_id.is_none() {
+                                existing.flush_id = leftover.flush_id.take();
+                            } else if let Some(lfid) = leftover.flush_id.take() {
+                                if existing.flush_id.as_deref() != Some(lfid.as_str()) {
+                                    coalesced.push(lfid);
+                                }
+                            }
+                            coalesced.append(&mut leftover.extra_flush_ids);
+                            for fid in coalesced {
+                                if existing.flush_id.as_deref() != Some(fid.as_str())
+                                    && !existing.extra_flush_ids.contains(&fid)
+                                {
+                                    existing.extra_flush_ids.push(fid);
+                                }
+                            }
                             leftover.wal_seqs.append(&mut existing.wal_seqs);
                             existing.wal_seqs = leftover.wal_seqs;
                             leftover.wal_refs.append(&mut existing.wal_refs);
@@ -4333,6 +5394,7 @@ impl MultiVmIngestFlusher {
                             &item.wal_seqs,
                             &item.wal_refs,
                             item.uploaded_awaiting_registration,
+                            &item.extra_flush_ids,
                             bytes,
                         ) {
                             Ok(path) => {
@@ -4449,6 +5511,7 @@ impl MultiVmIngestFlusher {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: meta.source_type_ids.clone(),
                 source_type_names: meta.source_type_names.clone(),
+                source_type_counts: meta.source_type_counts.clone(),
                 tenant_ids: vec![if meta.tenant_id.is_empty() {
                     self.cfg.tenant_id.clone()
                 } else {
@@ -4458,6 +5521,7 @@ impl MultiVmIngestFlusher {
                 compaction_level: 1,
                 created_at_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             };
             return Ok((rec, utc_day));
         }
@@ -4478,6 +5542,7 @@ impl MultiVmIngestFlusher {
             }
             // P1-25: decode ALL rows of a sidecarless Parquet spill and confirm exact row count!
             let mut verified_rows = 0u64;
+            let mut st_counts: BTreeMap<u16, u64> = BTreeMap::new();
             crate::query::gear2_duckdb::stream_cold_parquet_records(
                 &tmp_path,
                 (None, None),
@@ -4485,7 +5550,8 @@ impl MultiVmIngestFlusher {
                 None,
                 None,
                 |row| {
-                    let _ = cold_parquet_row_to_ocsf_record(row)?;
+                    let rec = cold_parquet_row_to_ocsf_record(row)?;
+                    *st_counts.entry(rec.source_type_id).or_insert(0) += 1;
                     verified_rows = verified_rows.saturating_add(1);
                     Ok(true)
                 },
@@ -4533,11 +5599,13 @@ impl MultiVmIngestFlusher {
                 raw_wire_bytes: byte_len,
                 source_type_ids: summary.source_type_ids,
                 source_type_names: summary.source_type_names,
+                source_type_counts: st_counts,
                 tenant_ids: tenants,
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             };
             return Ok((rec, utc_day));
         }
@@ -4948,7 +6016,7 @@ impl MultiVmIngestFlusher {
     #[allow(clippy::too_many_arguments)]
     async fn upload_verify_and_register_recovery_segment(
         &self,
-        bytes: &[u8],
+        bytes: Bytes,
         record: &mut CatalogSegmentRecord,
         utc_day: i64,
         uploaded_awaiting_registration: &mut bool,
@@ -4956,6 +6024,7 @@ impl MultiVmIngestFlusher {
         bucket_key: &BucketKey,
         tenant: &str,
         preserve_deterministic_identity: bool,
+        extra_flush_ids: &[String],
         extra_rules: &mut Vec<GdprErasureRule>,
         compiled_extra_gdpr: &mut Option<CompiledGdprRules>,
         gdpr_generation: &mut BootGdprGeneration,
@@ -4980,7 +6049,6 @@ impl MultiVmIngestFlusher {
 
         let attempts = self.cfg.max_upload_retries.max(1);
         let mut last_err: Option<anyhow::Error> = None;
-        let shared_bytes = Arc::new(bytes.to_vec());
 
         for attempt in 0..attempts {
             if attempt > 0 {
@@ -5018,7 +6086,7 @@ impl MultiVmIngestFlusher {
             }
 
             let store_cl = Arc::clone(&self.store);
-            let bytes_cl = Arc::clone(&shared_bytes);
+            let bytes_cl = bytes.clone();
             let obj_key = record.object_key.clone();
             let expected_len = record.bytes;
             let expected_sha = record.sha256.clone();
@@ -5153,10 +6221,11 @@ impl MultiVmIngestFlusher {
             };
             match self
                 .catalog
-                .register_segment_with_wal_receipts_and_gdpr_fence(
+                .register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
                     record.clone(),
                     &receipts,
                     expected_catalog_gdpr_gen,
+                    extra_flush_ids,
                 )
                 .await
             {
@@ -5484,11 +6553,15 @@ impl MultiVmIngestFlusher {
                 ocsf_version,
                 utc_day,
                 BufferedBucket {
-                    records: records_for_seal,
+                    records: BucketRecords::from_vec(records_for_seal),
                     wal_seqs: Vec::new(),
                     wal_refs: chunk_wal_refs.clone(),
                     est_heap_bytes: 0,
                     first_buffered_at: Instant::now(),
+                    flush_id: None,
+                    extra_flush_ids: Vec::new(),
+                    hot_tail_emitted_batches: 0,
+                    hot_tail_emitted_rows: 0,
                 },
                 Some(&det_tag),
             )?;
@@ -5498,7 +6571,7 @@ impl MultiVmIngestFlusher {
             // AND atomically record exact `chunk_wal_refs` receipts inside the catalog registration TX!
             let published = self
                 .upload_verify_and_register_recovery_segment(
-                    &bytes,
+                    bytes,
                     &mut pending.record,
                     pending.utc_day,
                     &mut pending.uploaded_awaiting_registration,
@@ -5506,6 +6579,7 @@ impl MultiVmIngestFlusher {
                     &key,
                     &tenant,
                     true,
+                    &pending.extra_flush_ids,
                     extra_rules,
                     compiled_extra_gdpr,
                     gdpr_generation,
@@ -5804,6 +6878,7 @@ impl MultiVmIngestFlusher {
             wal_seqs: Vec<u64>,
             wal_refs: Vec<(u64, u64, u64)>,
             uploaded_awaiting_registration: bool,
+            extra_flush_ids: Vec<String>,
             is_legacy_without_refs: bool,
             spill_sha256: String,
             legacy_record_ids: Vec<[u8; 16]>,
@@ -5995,6 +7070,7 @@ impl MultiVmIngestFlusher {
                             wal_seqs: meta.wal_seqs,
                             wal_refs: meta.wal_refs,
                             uploaded_awaiting_registration: meta.uploaded_awaiting_registration,
+                            extra_flush_ids: meta.extra_flush_ids,
                             is_legacy_without_refs,
                             spill_sha256: actual_sha,
                             legacy_record_ids,
@@ -6041,6 +7117,7 @@ impl MultiVmIngestFlusher {
                                     wal_seqs: Vec::new(),
                                     wal_refs: Vec::new(),
                                     uploaded_awaiting_registration: false,
+                                    extra_flush_ids: Vec::new(),
                                     is_legacy_without_refs: true,
                                     spill_sha256: actual_sha,
                                     legacy_record_ids,
@@ -6409,6 +7486,7 @@ impl MultiVmIngestFlusher {
                 bucket_key,
                 wal_refs,
                 mut uploaded_awaiting_registration,
+                extra_flush_ids,
                 is_legacy_without_refs,
                 spill_sha256,
                 legacy_record_ids,
@@ -6517,6 +7595,7 @@ impl MultiVmIngestFlusher {
                 }
             }
 
+            let mut bytes = Bytes::from(bytes);
             let mut spill_published_or_dropped = false;
             for _rescrub_attempt in 0..MAX_GDPR_RESCRUB_RETRIES {
                 // P0-01: Re-check PostgreSQL GDPR generation before scrubbing/publishing this spill.
@@ -6556,7 +7635,7 @@ impl MultiVmIngestFlusher {
                         match record.format {
                             SegmentFormat::Seg => {
                                 let reader = SegmentReader::open_source(Arc::new(
-                                    crate::storage::object_store::MemorySource::new(bytes.clone()),
+                                    crate::storage::object_store::MemorySource::new(bytes.to_vec()),
                                 ))?;
                                 let shredded_unmapped: HashSet<String> =
                                     reader.shredded_unmapped_paths().iter().cloned().collect();
@@ -6630,7 +7709,7 @@ impl MultiVmIngestFlusher {
                                         let _ = writer_opt
                                             .expect("writer initialized on match")
                                             .finish()?;
-                                        bytes = fs::read(&out_tmp)?;
+                                        bytes = Bytes::from(fs::read(&out_tmp)?);
                                         record.row_count = kept_rows;
                                         record.min_event_time_ms =
                                             min_t.unwrap_or(record.min_event_time_ms);
@@ -6714,14 +7793,14 @@ impl MultiVmIngestFlusher {
                                                 .map(|r| r.event_time_ms)
                                                 .max()
                                                 .unwrap_or(record.max_event_time_ms);
-                                            bytes = serialize_segment_payload(
+                                            bytes = Bytes::from(serialize_segment_payload(
                                                 recs,
                                                 &record.segment_id,
                                                 tenant,
                                                 &record.object_key,
                                                 record.format,
                                                 &scratch,
-                                            )?;
+                                            )?);
                                             record.bytes = bytes.len() as u64;
                                             record.sha256 = hex_encode(&sha256(&bytes));
                                             uploaded_awaiting_registration = false;
@@ -6825,7 +7904,7 @@ impl MultiVmIngestFlusher {
 
                 let published = self
                     .upload_verify_and_register_recovery_segment(
-                        &bytes,
+                        bytes.clone(),
                         &mut record,
                         utc_day,
                         &mut uploaded_awaiting_registration,
@@ -6833,6 +7912,7 @@ impl MultiVmIngestFlusher {
                         &bucket_key,
                         &spill_tenant,
                         is_legacy_without_refs,
+                        &extra_flush_ids,
                         &mut active_extra_rules,
                         &mut compiled_extra_gdpr,
                         &mut gdpr_generation,
@@ -7477,7 +8557,7 @@ impl MultiVmIngestFlusher {
     #[allow(dead_code)]
     async fn upload_verify_and_register(
         &self,
-        bytes: &[u8],
+        bytes: Bytes,
         record: &mut CatalogSegmentRecord,
         utc_day: i64,
         uploaded_awaiting_registration: &mut bool,
@@ -7494,14 +8574,16 @@ impl MultiVmIngestFlusher {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_verify_and_register_with_wal_receipts(
         &self,
-        bytes: &[u8],
+        bytes: Bytes,
         record: &mut CatalogSegmentRecord,
         utc_day: i64,
         uploaded_awaiting_registration: &mut bool,
         wal_refs: &[WalBatchRef],
         bucket_key: &BucketKey,
+        extra_flush_ids: &[String],
     ) -> Result<()> {
         upload_verify_and_register_with_wal_receipts_detached(
             &self.cfg,
@@ -7513,6 +8595,7 @@ impl MultiVmIngestFlusher {
             uploaded_awaiting_registration,
             wal_refs,
             bucket_key,
+            extra_flush_ids,
         )
         .await
     }
@@ -7536,6 +8619,9 @@ impl MultiVmIngestFlusher {
     /// holds zero matching records, and cleans up the local rule once verified (leaving shared
     /// object-store catalog rewriting to the authoritative `gdpr_erase` coordinator pass).
     pub async fn flush_local_for_gdpr_rule(&self, mut rule: GdprErasureRule) -> Result<()> {
+        if let Some(ref ring) = self.hot_tail_ring {
+            ring.purge_tenant_for_gdpr(&rule.tenant_id);
+        }
         if rule.created_at_ms <= 0 {
             rule.created_at_ms = now_unix_ms();
         }
@@ -7764,7 +8850,7 @@ impl MultiVmIngestFlusher {
                         .filter(|d| !d.is_empty());
                     item.dhcp_identity_sidecar = None;
                     item.payload.remove_spill_file_checked()?;
-                    item.payload = PendingPayload::InMemory(new_bytes);
+                    item.payload = PendingPayload::InMemory(Bytes::from(new_bytes));
                 }
             }
             SegmentFormat::Parquet => {
@@ -7874,7 +8960,7 @@ impl MultiVmIngestFlusher {
                         item.behavior_delta = rebuilt_bhd;
                         item.dhcp_identity_sidecar = None;
                         item.payload.remove_spill_file_checked()?;
-                        item.payload = PendingPayload::InMemory(new_bytes);
+                        item.payload = PendingPayload::InMemory(Bytes::from(new_bytes));
                     }
                 }
             }
@@ -7967,6 +9053,11 @@ impl MultiVmIngestFlusher {
         if extra_gdpr_rules.is_empty() {
             return Ok(());
         }
+        if let Some(ref ring) = self.hot_tail_ring {
+            for rule in extra_gdpr_rules {
+                ring.purge_tenant_for_gdpr(&rule.tenant_id);
+            }
+        }
         let compiled = crate::storage::live_store::CompiledGdprRules::compile_for_dir(
             extra_gdpr_rules,
             &self.cfg.local_dir,
@@ -7986,11 +9077,15 @@ impl MultiVmIngestFlusher {
                 if !compiled.has_tenant(&key.0) {
                     continue;
                 }
-                let (dropped, redacted) = compiled.apply_to_records(&key.0, &mut bucket.records);
+                let (dropped, redacted) = bucket.records.apply_gdpr_in_place(&key.0, &compiled);
                 if dropped + redacted > 0 {
+                    bucket.hot_tail_emitted_batches = bucket.records.batch_count();
+                    bucket.hot_tail_emitted_rows = bucket.records.len();
                     bucket.est_heap_bytes = bucket
                         .records
+                        .batches
                         .iter()
+                        .flat_map(|b| b.iter())
                         .map(|r| r.wire_bytes.max(128))
                         .sum();
                     if bucket.records.is_empty() {
@@ -8000,6 +9095,14 @@ impl MultiVmIngestFlusher {
             }
             for k in empty_keys {
                 guard.buckets.remove(&k);
+            }
+        }
+        // Fable R2-P0-1: Purge hot-tail ring AFTER memtable buckets are scrubbed & empty buckets
+        // removed so any `emit_hot_tail_chunks()` interleaved between pre-purge and lock scrub
+        // cannot leave pre-scrub PII in the ring or remote mirrors!
+        if let Some(ref ring) = self.hot_tail_ring {
+            for rule in extra_gdpr_rules {
+                ring.purge_tenant_for_gdpr(&rule.tenant_id);
             }
         }
 
@@ -8013,17 +9116,30 @@ impl MultiVmIngestFlusher {
     /// shared object store, and verify. `complete` only when nothing is left and no failed
     /// upload is queued; a clean run deletes the rule and keeps a receipt.
     pub async fn gdpr_erase(&self, mut rule: GdprErasureRule) -> Result<Value> {
+        if let Some(ref ring) = self.hot_tail_ring {
+            ring.purge_tenant_for_gdpr(&rule.tenant_id);
+        }
         if rule.created_at_ms <= 0 {
             rule.created_at_ms = now_unix_ms();
         }
         rule.rule_id = rule.to_persisted().rule_id;
         append_gdpr_erasure_rule(&self.cfg.local_dir, rule.clone())?;
+        // Fable R2-P0-1: Purge AGAIN immediately after persisting the erasure rule so any
+        // `emit_hot_tail_chunks()` that raced before the rule became visible on disk is purged!
+        if let Some(ref ring) = self.hot_tail_ring {
+            ring.purge_tenant_for_gdpr(&rule.tenant_id);
+        }
         let mut report = GdprPurgeReport::default();
         if let Err(err) = self
             .flush_ready_with_gdpr_retry_scrub(true, std::slice::from_ref(&rule))
             .await
         {
             report.errors.push(format!("flush through the erasure rule failed: {err:#}"));
+        }
+        // Fable R2-P0-1: Final post-flush purge closing any remaining window with concurrent
+        // hot-tail encode threads before reporting GDPR completion!
+        if let Some(ref ring) = self.hot_tail_ring {
+            ring.purge_tenant_for_gdpr(&rule.tenant_id);
         }
         let queued = self.pending_retry_count();
         if queued > 0 {
@@ -9081,6 +10197,14 @@ impl MultiVmIngestFlusher {
             }
         }
 
+        // NAN-6223 (Fable P1-3): Emit best-effort `:gdpr` wakeup AFTER scrubbed prevalence
+        // (`.snap` / `.prev.manifest`), entity directory (`entity_dir.gen` / `entity_dir.snap`),
+        // Continuous Behavior Ledger (`.bhl`), and remote OTel artifacts are ALL durably published
+        // to ObjectStore, including 0-segment erasures.
+        self.catalog
+            .notify_segments_changed_best_effort(0, 0, "gdpr")
+            .await;
+
         // P0-04: NEVER declare physical erasure `complete` while any predecessor deletion
         // obligation remains persisted for this tenant!
         match self.catalog.list_pending_gdpr_deletes(eff_tenant).await {
@@ -9468,6 +10592,7 @@ impl MultiVmIngestFlusher {
                             let raw_wire_bytes = gw.raw_wire_bytes;
                             let st_ids: Vec<u16> = gw.source_type_ids.iter().copied().collect();
                             let st_names = gw.source_type_names.clone();
+                            let st_counts = gw.source_type_counts.clone();
                             let out_file = match gw.finish_to_file(
                                 &new_seg_id,
                                 seg_tenant,
@@ -9524,11 +10649,13 @@ impl MultiVmIngestFlusher {
                                 raw_wire_bytes,
                                 source_type_ids: st_ids,
                                 source_type_names: st_names,
+                                source_type_counts: st_counts,
                                 tenant_ids: vec![seg_tenant.to_string()],
                                 tier: seg.tier,
                                 compaction_level: seg.compaction_level,
                                 created_at_ms: now,
                                 tombstoned_at_ms: None,
+                                flush_id: None,
                             };
                             uploaded.push((object_key, new_rec));
                         }
@@ -9660,6 +10787,7 @@ impl MultiVmIngestFlusher {
                             .unwrap_or(seg.max_event_time_ms);
                         let mut st_ids_set = BTreeSet::new();
                         let mut st_names = BTreeMap::new();
+                        let mut st_counts = BTreeMap::new();
                         for r in &recs {
                             st_ids_set.insert(r.source_type_id);
                             if !r.source_type.is_empty() {
@@ -9667,6 +10795,7 @@ impl MultiVmIngestFlusher {
                                     .entry(r.source_type_id)
                                     .or_insert_with(|| r.source_type.clone());
                             }
+                            *st_counts.entry(r.source_type_id).or_insert(0u64) += 1;
                         }
                         let payload_res = serialize_segment_payload(
                             recs,
@@ -9718,11 +10847,13 @@ impl MultiVmIngestFlusher {
                             raw_wire_bytes,
                             source_type_ids: st_ids_set.into_iter().collect(),
                             source_type_names: st_names,
+                            source_type_counts: st_counts,
                             tenant_ids: vec![seg_tenant.to_string()],
                             tier: seg.tier,
                             compaction_level: seg.compaction_level,
                             created_at_ms: now,
                             tombstoned_at_ms: None,
+                            flush_id: None,
                         };
                         uploaded.push((object_key, new_rec));
                     }
@@ -9851,20 +10982,68 @@ impl MultiVmIngestHandle {
     /// Spawn the background periodic flush + disk-pressure refresh loop for `flusher`.
     ///
     /// Pipelines up to `flusher.flush_concurrency()` concurrent `flush_ready(false)` tasks via a
-    /// bounded [`tokio::task::JoinSet`] so staggered buckets hitting `flush_rows` or the 60%
-    /// high-water mark immediately seal, upload, and register in parallel across multiple cores
-    /// instead of waiting behind a single in-flight flush!
+    /// bounded [`tokio::task::JoinSet`] so staggered buckets hitting `flush_rows`, their staggered
+    /// `flush_secs`, or the 55% queued / 60% weighted high-water marks immediately seal, upload,
+    /// and register in parallel across multiple cores instead of waiting behind a single in-flight flush!
     fn spawn_worker(
         flusher: Arc<MultiVmIngestFlusher>,
         flush_interval: Duration,
     ) -> (watch::Sender<bool>, JoinHandle<Result<()>>) {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let worker_flusher = Arc::clone(&flusher);
-        let cadence = flush_interval.max(Duration::from_millis(200));
+        let cadence = flush_interval
+            .min(Duration::from_secs(1))
+            .max(Duration::from_millis(200));
+
+        let hot_tail_worker = if worker_flusher.hot_tail_ring.is_some() {
+            let ht_flusher = Arc::clone(&worker_flusher);
+            let mut ht_shutdown = shutdown_rx.clone();
+            let chunk_cadence = Duration::from_millis(
+                ht_flusher
+                    .cfg
+                    .hot_tail
+                    .chunk_interval_ms
+                    .clamp(
+                        crate::storage::hot_tail::MIN_HOT_TAIL_CHUNK_MS,
+                        crate::storage::hot_tail::MAX_HOT_TAIL_CHUNK_MS,
+                    ),
+            );
+            Some(tokio::spawn(async move {
+                let mut ht_ticker = tokio::time::interval(chunk_cadence);
+                ht_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let notify_fut = async {
+                        match ht_flusher.hot_tail_notify.as_ref() {
+                            Some(n) => n.notified().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = ht_ticker.tick() => {
+                            let f = Arc::clone(&ht_flusher);
+                            let _ = tokio::task::spawn_blocking(move || f.emit_hot_tail_chunks()).await;
+                        }
+                        _ = notify_fut => {
+                            let f = Arc::clone(&ht_flusher);
+                            let _ = tokio::task::spawn_blocking(move || f.emit_hot_tail_chunks()).await;
+                        }
+                        _ = ht_shutdown.changed() => {
+                            if *ht_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let worker = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(cadence);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            const ADAPTIVE_TICK_MIN_GAP: Duration = Duration::from_millis(900);
+            let mut last_tuner_tick = Instant::now();
             let max_in_flight = worker_flusher.flush_concurrency();
             let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
@@ -9875,7 +11054,7 @@ impl MultiVmIngestHandle {
                     if let Err(err) = f.flush_ready(false).await {
                         tracing::warn!(
                             node_id = %f.node_id(),
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "multi-vm {label} flush error"
                         );
                     }
@@ -9892,9 +11071,20 @@ impl MultiVmIngestHandle {
                         }
                     }
                     _ = ticker.tick() => {
-                        worker_flusher.refresh_disk_pressure();
+                        let disk_bp = worker_flusher.refresh_disk_pressure();
+                        let now = Instant::now();
+                        let elapsed = now.saturating_duration_since(last_tuner_tick);
+                        if elapsed >= ADAPTIVE_TICK_MIN_GAP {
+                            worker_flusher.sample_adaptive_flush_tick(now);
+                            last_tuner_tick = now;
+                        } else if disk_bp {
+                            let snap = worker_flusher.sample_adaptive_flush_tick(now);
+                            if snap.ewma_sampled {
+                                last_tuner_tick = now;
+                            }
+                        }
                         if in_flight.len() < max_in_flight
-                            && worker_flusher.has_pending_flush_work()
+                            && worker_flusher.has_due_or_retry_work()
                         {
                             spawn_flush(&mut in_flight, Arc::clone(&worker_flusher), "periodic");
                         }
@@ -9910,6 +11100,9 @@ impl MultiVmIngestHandle {
                         }
                     }
                 }
+            }
+            if let Some(ht_handle) = hot_tail_worker {
+                let _ = ht_handle.await;
             }
             while in_flight.join_next().await.is_some() {}
             Ok(())
@@ -10430,6 +11623,41 @@ impl IncrementalCatalogCache {
         Ok(out)
     }
 
+    /// Refresh catalog mirror when older than `min_refresh_interval` (so idle owner pods still
+    /// observe GDPR tombstones via `drop_cached_copies_of_removed_segments`) and look up active
+    /// `.seg` `(sha256, bytes)` metadata for `effective_object_key == object_key` (P0-1, P0-2).
+    async fn refresh_and_lookup_active_seg(
+        &self,
+        catalog: &Arc<dyn SegmentCatalog>,
+        object_key: &str,
+        min_refresh_interval: Duration,
+    ) -> Result<Option<(String, u64)>> {
+        let mut st = self.inner.lock().await;
+        let effective_ttl = if self.ttl.is_zero() {
+            Duration::ZERO
+        } else {
+            self.ttl.max(min_refresh_interval)
+        };
+        let fresh = st.initialized
+            && !effective_ttl.is_zero()
+            && st.last_refresh.is_some_and(|t| t.elapsed() < effective_ttl);
+        if !fresh {
+            drop(st);
+            let _ = self
+                .get_active_segments(catalog, &CatalogFilter::default(), false)
+                .await?;
+            st = self.inner.lock().await;
+        }
+        let found = st
+            .active_segments
+            .values()
+            .find(|rec| {
+                rec.format == SegmentFormat::Seg && rec.effective_object_key() == object_key
+            })
+            .map(|rec| (rec.sha256.clone(), rec.bytes));
+        Ok(found)
+    }
+
     async fn invalidate(&self) {
         let mut st = self.inner.lock().await;
         st.last_refresh = None;
@@ -10675,6 +11903,7 @@ pub struct StatelessSearchNode {
     store: Arc<dyn ObjectStore>,
     cache: Arc<NvmeLruCache>,
     range_cache: Arc<NvmeRangeCache>,
+    peer_mesh: Option<Arc<PeerRangeCacheClient>>,
     reader_cache: Arc<StatelessReaderLruCache>,
     engine: Arc<QueryEngine>,
     catalog_cache: Arc<IncrementalCatalogCache>,
@@ -10703,17 +11932,39 @@ impl StatelessSearchNode {
             })
             .expect("initialize NvmeRangeCache for StatelessSearchNode");
 
+        // R2 P2-1: Align standalone `StatelessSearchNode` peer mesh token with
+        // `serve_stateless_search_with_tls`'s `InternalTokenScope::Admin` check (honoring
+        // `NANO_INTERNAL_ADMIN_TOKEN` when set, falling back to `NANO_INTERNAL_CONTROL_TOKEN`).
+        let peer_admin_token = ScopedInternalTokens::from_env()
+            .expected_token(InternalTokenScope::Admin)
+            .map(str::to_string);
+
         Self {
             node_id: sanitized_id,
             catalog,
             store,
             cache,
             range_cache: Arc::new(range_cache),
+            peer_mesh: PeerRangeCacheClient::from_env_with_token_override(peer_admin_token),
             reader_cache: Arc::new(StatelessReaderLruCache::auto_sized()),
             engine: Arc::new(QueryEngine::new(DuckDbConfig::default())),
             catalog_cache: Arc::new(IncrementalCatalogCache::new(DEFAULT_CATALOG_CACHE_TTL)),
             queries_executed: AtomicU64::new(0),
         }
+    }
+
+    /// Attach or replace the consistent-hash peer NVMe cache mesh client (NAN-6210).
+    pub fn with_peer_mesh(mut self, peer_mesh: Option<Arc<PeerRangeCacheClient>>) -> Self {
+        self.peer_mesh = peer_mesh;
+        self
+    }
+
+    pub fn peer_mesh(&self) -> Option<&Arc<PeerRangeCacheClient>> {
+        self.peer_mesh.as_ref()
+    }
+
+    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
     }
 
     /// Override the bounded `SegmentReader` LRU cache limits (for tuning or deterministic tests).
@@ -10781,6 +12032,11 @@ impl StatelessSearchNode {
         let _ = writeln!(out, "# TYPE nanostore_search_range_cache_misses_total counter");
         let _ = writeln!(out, "nanostore_search_range_cache_misses_total {}", rc.misses);
 
+        out.push_str(&self.range_cache.render_prometheus_pressure_metrics());
+        out.push_str(&PeerRangeCacheClient::render_prometheus_metrics_or_zero(
+            self.peer_mesh.as_deref(),
+        ));
+
         let _ = writeln!(out, "# HELP nanostore_search_catalog_cached_segments Active segments tracked in incremental catalog mirror.");
         let _ = writeln!(out, "# TYPE nanostore_search_catalog_cached_segments gauge");
         let _ = writeln!(out, "nanostore_search_catalog_cached_segments {}", cat.cached_active_segments);
@@ -10827,6 +12083,21 @@ impl StatelessSearchNode {
 
     pub fn catalog(&self) -> &Arc<dyn SegmentCatalog> {
         &self.catalog
+    }
+
+    /// Refresh catalog mirror (throttled to `>= 5s` unless TTL is 0), evict any newly removed /
+    /// GDPR-tombstoned segments from local caches, and return active `.seg` `(sha256, bytes)`
+    /// metadata for `object_key` (P0-1, P0-2).
+    pub async fn lookup_active_seg_for_peer_cache(
+        &self,
+        object_key: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let res = self
+            .catalog_cache
+            .refresh_and_lookup_active_seg(&self.catalog, object_key, Duration::from_secs(5))
+            .await?;
+        self.drop_cached_copies_of_removed_segments().await;
+        Ok(res)
     }
 
     /// Return active segments matching `filter` via the short-TTL incremental catalog cache.
@@ -10947,6 +12218,7 @@ impl StatelessSearchNode {
             let rbac_owned = rbac.clone();
             let cache = Arc::clone(&self.cache);
             let range_cache = Arc::clone(&self.range_cache);
+            let peer_mesh = self.peer_mesh.clone();
             let reader_cache = Arc::clone(&self.reader_cache);
             let store = Arc::clone(&self.store);
             let engine = Arc::clone(&self.engine);
@@ -10970,7 +12242,8 @@ impl StatelessSearchNode {
                             }
                             // Wire HTTP Range-cached `CachedObjectSource` so `.seg` footer,
                             // `BinaryFuse8` filters, and projected columns are fetched via exact
-                            // byte ranges rather than blindly downloading 100% of every `.seg` blob!
+                            // byte ranges (and HRW peer NVMe cache mesh when configured) rather
+                            // than blindly downloading 100% of every `.seg` blob!
                             let before = range_cache.metrics();
                             let src = CachedObjectSource::from_meta(
                                 Arc::clone(&store),
@@ -10981,7 +12254,8 @@ impl StatelessSearchNode {
                                     etag: seg.sha256.clone(),
                                     last_modified_ms: Some(seg.created_at_ms),
                                 },
-                            );
+                            )
+                            .with_peer_mesh(peer_mesh.clone());
                             let reader = Arc::new(SegmentReader::open_source(Arc::new(src))?);
                             let after = range_cache.metrics();
                             if after.misses > before.misses {
@@ -11031,7 +12305,7 @@ impl StatelessSearchNode {
                                 bytes: seg.bytes,
                                 source_type_ids: seg.source_type_ids.clone(),
                                 source_type_names: seg.source_type_names.clone(),
-                                source_type_counts: BTreeMap::new(),
+                                source_type_counts: seg.effective_source_type_counts(),
                                 tenant_ids: seg.tenant_ids.clone(),
                                 sha256: seg.sha256.clone(),
                                 tiered_at_ms: seg.created_at_ms,
@@ -11316,11 +12590,12 @@ fn verify_internal_rpc_auth(
             })),
         ));
     };
-    let presented = headers
-        .get(NANO_INTERNAL_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    // P1-3: Reject duplicate `X-Nano-Internal-Token` headers strictly via `get_all`.
+    let mut values = headers.get_all(NANO_INTERNAL_TOKEN_HEADER).iter();
+    let presented = match (values.next(), values.next()) {
+        (Some(v), None) => v.to_str().ok().map(str::trim).filter(|s| !s.is_empty()),
+        _ => None,
+    };
     match presented {
         Some(tok) if constant_time_token_eq(tok, expected) => Ok(()),
         _ => Err((
@@ -11533,12 +12808,252 @@ pub async fn serve_stateless_search_with_tls(
         ))
     }
 
+    #[derive(Deserialize)]
+    struct InternalCacheRangeParams {
+        key: String,
+        etag: String,
+        offset: u64,
+        len: usize,
+        size: u64,
+    }
+
+    async fn internal_cache_range(
+        State(st): State<SearchServerState>,
+        headers: HeaderMap,
+        query: std::result::Result<
+            axum::extract::Query<InternalCacheRangeParams>,
+            axum::extract::rejection::QueryRejection,
+        >,
+    ) -> std::result::Result<
+        (
+            StatusCode,
+            [(axum::http::header::HeaderName, &'static str); 2],
+            Vec<u8>,
+        ),
+        (StatusCode, Json<Value>),
+    > {
+        // P0-2 / P1-3: Require Admin scope (matches `/catalog/segments` and
+        // `NANO_INTERNAL_CONTROL_TOKEN`) with duplicate-header rejection.
+        st.tokens
+            .verify_headers(InternalTokenScope::Admin, &headers)?;
+
+        // P1-3: Reject duplicate or >1 `X-Nano-Peer-Hop` headers.
+        let mut hop_vals = headers.get_all(NANO_PEER_HOP_HEADER).iter();
+        match (hop_vals.next(), hop_vals.next()) {
+            (None, None) => {}
+            (Some(hop_val), None) => {
+                let valid = hop_val
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .is_some_and(|h| h <= 1);
+                if !valid {
+                    return Err((
+                        StatusCode::LOOP_DETECTED,
+                        Json(json!({ "error": "peer cache hop limit exceeded" })),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "duplicate X-Nano-Peer-Hop header" })),
+                ));
+            }
+        }
+
+        // P0-3: Fail-fast accidental self-calls before entering `spawn_blocking` / singleflight.
+        let local_node_id = st
+            .node
+            .peer_mesh()
+            .map(|m| m.node_id().to_string())
+            .unwrap_or_else(|| process_peer_node_id().to_string());
+        let mut node_vals = headers.get_all(NANO_PEER_NODE_ID_HEADER).iter();
+        match (node_vals.next(), node_vals.next()) {
+            (None, None) => {}
+            (Some(v), None) => {
+                if v.to_str().ok().map(str::trim) == Some(local_node_id.as_str()) {
+                    return Err((
+                        StatusCode::LOOP_DETECTED,
+                        Json(json!({ "error": "peer cache self-call loop detected" })),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "duplicate X-Nano-Peer-Node-Id header" })),
+                ));
+            }
+        }
+
+        let axum::extract::Query(q) = query.map_err(|rej| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": rej.body_text() })),
+            )
+        })?;
+        let key = validate_object_key(&q.key).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?;
+        let etag = normalize_etag(&q.etag);
+        if etag.is_empty() || etag.len() > 512 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid etag" })),
+            ));
+        }
+        if q.len == 0
+            || q.len > MAX_PEER_CACHE_RANGE_BYTES
+            || q.size == 0
+            || q.offset.checked_add(q.len as u64).is_none_or(|end| end > q.size)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid byte range" })),
+            ));
+        }
+
+        // P0-2: Restrict strictly to `.seg` objects registered in the active catalog mirror.
+        if !key.ends_with(".seg") {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "object is not an active segment" })),
+            ));
+        }
+
+        let range_cache = Arc::clone(st.node.range_cache());
+        if range_cache.is_key_retired_since(&key, 0) {
+            return Err((
+                StatusCode::GONE,
+                Json(json!({ "error": "object retired" })),
+            ));
+        }
+
+        // P0-1 + P0-2: Throttled catalog refresh drops tombstoned segments on idle owners and
+        // verifies `(key, etag == sha256, size == bytes)` against the active segment catalog.
+        let active_meta = st
+            .node
+            .lookup_active_seg_for_peer_cache(&key)
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    key = %key,
+                    error = %format!("{err:#}"),
+                    "Stateless search /internal/cache/range catalog lookup failed"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "catalog lookup unavailable" })),
+                )
+            })?;
+        if range_cache.is_key_retired_since(&key, 0) {
+            return Err((
+                StatusCode::GONE,
+                Json(json!({ "error": "object retired" })),
+            ));
+        }
+        let Some((expected_sha256, expected_bytes)) = active_meta else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "segment not found in active catalog" })),
+            ));
+        };
+        if normalize_etag(&expected_sha256) != etag || expected_bytes != q.size {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "segment metadata mismatch" })),
+            ));
+        }
+        let store = Arc::clone(st.node.store());
+        let offset = q.offset;
+        let len = q.len;
+        let size = q.size;
+        let res = tokio::task::spawn_blocking(move || -> std::result::Result<(Vec<u8>, &'static str), StatusCode> {
+            let source_epoch = range_cache.invalidation_epoch();
+            if range_cache.is_key_retired_since(&key, 0) {
+                return Err(StatusCode::GONE);
+            }
+            // Zero hop loops: construct `CachedObjectSource` WITHOUT `peer_mesh`.
+            let src = CachedObjectSource::from_meta_with_epoch(
+                store,
+                Some(Arc::clone(&range_cache)),
+                ObjectMeta {
+                    key: key.clone(),
+                    size,
+                    etag,
+                    last_modified_ms: None,
+                },
+                source_epoch,
+            );
+            if let Ok(Some(bytes)) = src.try_read_range_cached(offset, len) {
+                if range_cache.is_key_retired_since(&key, 0) {
+                    return Err(StatusCode::GONE);
+                }
+                return Ok((bytes, "HIT"));
+            }
+            let read_res = if offset == 0 && (len as u64) == size && size <= 512 * 1024 {
+                src.read_full_segment_cached()
+            } else {
+                src.read_range(offset, len)
+            };
+            match read_res {
+                Ok(bytes) => {
+                    if range_cache.is_key_retired_since(&key, 0) {
+                        return Err(StatusCode::GONE);
+                    }
+                    Ok((bytes, "MISS"))
+                }
+                Err(StorageError::NotFound { .. }) => Err(StatusCode::NOT_FOUND),
+                Err(StorageError::InvalidKey { .. }) => Err(StatusCode::BAD_REQUEST),
+                Err(err) => {
+                    tracing::warn!(
+                        key = %key,
+                        offset,
+                        len,
+                        error = %format!("{err:#}"),
+                        "Stateless search /internal/cache/range fetch failed"
+                    );
+                    Err(StatusCode::BAD_GATEWAY)
+                }
+            }
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("blocking task failed: {e}") })),
+            )
+        })?;
+        let (bytes, cache_status) = res.map_err(|status| {
+            (
+                status,
+                Json(json!({ "error": status.canonical_reason().unwrap_or("error") })),
+            )
+        })?;
+        Ok((
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                (
+                    axum::http::header::HeaderName::from_static(NANO_CACHE_STATUS_HEADER),
+                    cache_status,
+                ),
+            ],
+            bytes,
+        ))
+    }
+
     let state = SearchServerState { node, tokens };
     let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/catalog/segments", get(list_segments))
         .route("/query", post(run_query))
+        .route("/internal/cache/range", get(internal_cache_range))
         .with_state(state);
 
     let listener = TcpListener::bind(addr)
@@ -11962,6 +13477,65 @@ pub async fn serve_compactor_metrics_with_tls_and_catalog(
     })
 }
 
+/// Minimum/maximum short jittered re-trigger delay when L1/small-L2 compaction backlog remains
+/// after a productive cycle (`250..=750 ms`, `NAN-6247`).
+const COMPACTOR_BACKLOG_RETRIGGER_MIN_MS: u64 = 250;
+const COMPACTOR_BACKLOG_RETRIGGER_SPAN_MS: u64 = 501; // 250..=750 inclusive
+
+/// Resolved inter-cycle sleep decision for [`run_compactor_daemon`] (`NAN-6247`, Fable P3-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactorCycleDelay {
+    pub delay: Duration,
+    /// `true` iff this cycle selected a short jittered backlog re-trigger rather than normal cadence.
+    pub fast_retrigger: bool,
+}
+
+/// Resolve the inter-cycle sleep delay for [`run_compactor_daemon`] (`NAN-6247`, Fable P2-2 / P3-3):
+/// - When this replica is actively compacting (`!report.aborted_for_shutdown && !report.skipped_not_leader`)
+///   AND made strict forward compaction progress (`report.compaction_groups_merged > 0`) AND EITHER
+///   eligible L1/L2 backlog remains (`report.compaction_backlog_remaining || report.compaction_budget_reached`)
+///   OR the productive cycle ran for `>= normal_cadence` (so fresh L1s accumulated since the initial
+///   catalog query), return a short deterministic jittered delay (`250..=750 ms`, capped `<= normal_cadence`)
+///   with `fast_retrigger: true`.
+/// - Zero-progress cycles (`compaction_groups_merged == 0`, including timeout/budget-exhausted cycles
+///   with 0 merged groups — Fable P2-2) ALWAYS back off to `normal_cadence` so transient S3/GCS/PG
+///   stalls or peer contention can NEVER busy-spin!
+/// - Idle/fast cycles (`cycle_elapsed < normal_cadence`) sleep `normal_cadence - cycle_elapsed`
+///   to preserve exact `normal_cadence` spacing without drift.
+pub fn resolve_next_compactor_cycle_delay(
+    report: &CompactorCycleReport,
+    normal_cadence: Duration,
+    cycle_elapsed: Duration,
+    holder_id: &str,
+    cycle_ordinal: u64,
+) -> CompactorCycleDelay {
+    let active_replica = !report.aborted_for_shutdown && !report.skipped_not_leader;
+    let has_backlog = report.compaction_backlog_remaining || report.compaction_budget_reached;
+    let active_progress = report.compaction_groups_merged > 0;
+    let long_productive_cycle = active_progress && cycle_elapsed >= normal_cadence;
+    if active_replica && ((has_backlog && active_progress) || long_productive_cycle) {
+        let mut seed = Vec::with_capacity(holder_id.len() + 8);
+        seed.extend_from_slice(holder_id.as_bytes());
+        seed.extend_from_slice(&cycle_ordinal.to_le_bytes());
+        let jitter_ms = COMPACTOR_BACKLOG_RETRIGGER_MIN_MS
+            + (xxhash_rust::xxh3::xxh3_64(&seed) % COMPACTOR_BACKLOG_RETRIGGER_SPAN_MS);
+        CompactorCycleDelay {
+            delay: Duration::from_millis(jitter_ms).min(normal_cadence),
+            fast_retrigger: true,
+        }
+    } else if cycle_elapsed < normal_cadence {
+        CompactorCycleDelay {
+            delay: normal_cadence.saturating_sub(cycle_elapsed),
+            fast_retrigger: false,
+        }
+    } else {
+        CompactorCycleDelay {
+            delay: normal_cadence,
+            fast_retrigger: false,
+        }
+    }
+}
+
 /// Run the `--role compactor` leader-elected loop until `shutdown_rx` signals `true` or optional
 /// `max_cycles` completes, releasing leadership cleanly on exit.
 pub async fn run_compactor_daemon(
@@ -11971,8 +13545,12 @@ pub async fn run_compactor_daemon(
 ) -> Result<CompactorCycleReport> {
     let mut aggregate = CompactorCycleReport::default();
     let cadence = interval.max(Duration::from_millis(200));
-    let mut ticker = tokio::time::interval(cadence);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Run the first cycle immediately (matching `tokio::time::interval` first tick), then sleep
+    // either a short jittered delay (`250..=750 ms`) when eligible L1/L2 backlog remains or the
+    // full `cadence` when idle/errored (`NAN-6247`).
+    let next_cycle_sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(next_cycle_sleep);
+    let mut cycle_ordinal: u64 = 0;
     // WS3 P0-1: Fast 1s control-plane poll ticker so UI retention updates and manual
     // `POST /api/settings/storage/clickhouse/retention/run` trigger rows in PostgreSQL are
     // picked up by the leader compactor promptly without waiting for a full compaction interval.
@@ -12009,18 +13587,19 @@ pub async fn run_compactor_daemon(
                 if let Err(err) = compactor.poll_control_requests().await {
                     tracing::warn!(
                         holder_id = %compactor.holder_id(),
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "compactor control-plane retention poll failed"
                     );
                 }
             }
-            _ = ticker.tick() => {
+            _ = &mut next_cycle_sleep => {
                 if compactor.is_shutdown_requested() {
                     break;
                 }
                 // A2.8: Use the catalog server's authoritative clock (`PgSegmentCatalog::catalog_now_ms`
                 // = PostgreSQL `NOW()`) instead of trusting the compactor VM's local wall clock!
-                match compactor.run_cycle_now().await {
+                let cycle_started = tokio::time::Instant::now();
+                let next_delay = match compactor.run_cycle_now().await {
                     Ok(rep) => {
                         if rep.acquired_leadership {
                             aggregate.acquired_leadership = true;
@@ -12031,6 +13610,10 @@ pub async fn run_compactor_daemon(
                         if rep.aborted_for_shutdown {
                             aggregate.aborted_for_shutdown = true;
                         }
+                        if rep.compaction_budget_reached {
+                            aggregate.compaction_budget_reached = true;
+                        }
+                        aggregate.compaction_backlog_remaining = rep.compaction_backlog_remaining;
                         aggregate.compaction_groups_merged += rep.compaction_groups_merged;
                         aggregate.l1_segments_compacted += rep.l1_segments_compacted;
                         aggregate.l2_segments_compacted += rep.l2_segments_compacted;
@@ -12053,11 +13636,37 @@ pub async fn run_compactor_daemon(
                         if rep.aborted_for_shutdown {
                             break;
                         }
+                        let cycle_elapsed = cycle_started.elapsed();
+                        let next = resolve_next_compactor_cycle_delay(
+                            &rep,
+                            cadence,
+                            cycle_elapsed,
+                            compactor.holder_id(),
+                            cycle_ordinal,
+                        );
+                        if next.fast_retrigger {
+                            tracing::debug!(
+                                holder_id = %compactor.holder_id(),
+                                next_delay_ms = next.delay.as_millis() as u64,
+                                cycle_elapsed_ms = cycle_elapsed.as_millis() as u64,
+                                compaction_groups_merged = rep.compaction_groups_merged,
+                                l1_segments_compacted = rep.l1_segments_compacted,
+                                compaction_budget_reached = rep.compaction_budget_reached,
+                                compaction_backlog_remaining = rep.compaction_backlog_remaining,
+                                "compactor re-triggering cycle immediately to drain remaining L1/L2 backlog"
+                            );
+                        }
+                        next.delay
                     }
                     Err(err) => {
-                        tracing::error!(holder_id = %compactor.holder_id(), error = %err, "compactor cycle failed");
+                        tracing::error!(holder_id = %compactor.holder_id(), error = %format!("{err:#}"), "compactor cycle failed");
+                        cadence
                     }
-                }
+                };
+                cycle_ordinal = cycle_ordinal.saturating_add(1);
+                next_cycle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + next_delay);
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -13444,6 +15053,7 @@ struct StreamingReparseGroupWriter {
     max_event_time_ms: Option<i64>,
     source_type_ids: BTreeSet<u16>,
     source_type_names: BTreeMap<u16, String>,
+    source_type_counts: BTreeMap<u16, u64>,
 }
 
 impl StreamingReparseGroupWriter {
@@ -13459,6 +15069,7 @@ impl StreamingReparseGroupWriter {
             max_event_time_ms: None,
             source_type_ids: BTreeSet::new(),
             source_type_names: BTreeMap::new(),
+            source_type_counts: BTreeMap::new(),
         }
     }
 
@@ -13528,6 +15139,7 @@ impl StreamingReparseGroupWriter {
                     .entry(r.source_type_id)
                     .or_insert_with(|| r.source_type.clone());
             }
+            *self.source_type_counts.entry(r.source_type_id).or_insert(0) += 1;
             let key = (r.source_type_id, r.event_time_ms, r.id);
             w.push(r)?;
             self.last_key = Some(key);
@@ -13753,6 +15365,9 @@ async fn gdpr_process_one_catalog_segment(
             let mut raw_wire_bytes = 0u64;
             let mut min_t: Option<i64> = None;
             let mut max_t: Option<i64> = None;
+            let mut kept_st_ids: BTreeSet<u16> = BTreeSet::new();
+            let mut kept_st_names: BTreeMap<u16, String> = BTreeMap::new();
+            let mut kept_st_counts: BTreeMap<u16, u64> = BTreeMap::new();
 
             for s_idx in 0..reader.stripe_count() {
                 let mut stripe_recs = read_stripe_records(&reader, s_idx)
@@ -13786,6 +15401,13 @@ async fn gdpr_process_one_catalog_segment(
                                 Some(min_t.map_or(rec.event_time_ms, |m| m.min(rec.event_time_ms)));
                             max_t =
                                 Some(max_t.map_or(rec.event_time_ms, |m| m.max(rec.event_time_ms)));
+                            kept_st_ids.insert(rec.source_type_id);
+                            if !rec.source_type.is_empty() {
+                                kept_st_names
+                                    .entry(rec.source_type_id)
+                                    .or_insert_with(|| rec.source_type.clone());
+                            }
+                            *kept_st_counts.entry(rec.source_type_id).or_insert(0) += 1;
                             w.push(rec)?;
                         }
                     }
@@ -13798,6 +15420,13 @@ async fn gdpr_process_one_catalog_segment(
                         raw_wire_bytes = raw_wire_bytes.saturating_add(rec.wire_bytes as u64);
                         min_t = Some(min_t.map_or(rec.event_time_ms, |m| m.min(rec.event_time_ms)));
                         max_t = Some(max_t.map_or(rec.event_time_ms, |m| m.max(rec.event_time_ms)));
+                        kept_st_ids.insert(rec.source_type_id);
+                        if !rec.source_type.is_empty() {
+                            kept_st_names
+                                .entry(rec.source_type_id)
+                                .or_insert_with(|| rec.source_type.clone());
+                        }
+                        *kept_st_counts.entry(rec.source_type_id).or_insert(0) += 1;
                         w.push(rec)?;
                     }
                 }
@@ -13846,6 +15475,9 @@ async fn gdpr_process_one_catalog_segment(
                     raw_wire_bytes,
                     min_t.unwrap_or(seg.min_event_time_ms),
                     max_t.unwrap_or(seg.max_event_time_ms),
+                    kept_st_ids.into_iter().collect(),
+                    kept_st_names,
+                    kept_st_counts,
                     now,
                 )
                 .await
@@ -14677,6 +16309,9 @@ async fn upload_and_swap_gdpr_segment(
     raw_wire_bytes: u64,
     min_t: i64,
     max_t: i64,
+    source_type_ids: Vec<u16>,
+    source_type_names: BTreeMap<u16, String>,
+    source_type_counts: BTreeMap<u16, u64>,
     now: i64,
 ) -> Result<String> {
     verify_rewrite_key_preserves_source_context_with_prefix(old, target.key_prefix, &object_key)?;
@@ -14688,6 +16323,19 @@ async fn upload_and_swap_gdpr_segment(
     } else {
         old.tenant_ids.clone()
     };
+    let final_st_ids = if source_type_ids.is_empty() {
+        old.source_type_ids.clone()
+    } else {
+        source_type_ids
+    };
+    let mut final_st_names = source_type_names;
+    for &id in &final_st_ids {
+        if !final_st_names.contains_key(&id) {
+            if let Some(name) = old.source_type_names.get(&id) {
+                final_st_names.insert(id, name.clone());
+            }
+        }
+    }
     let new_rec = CatalogSegmentRecord {
         segment_id: segment_id.clone(),
         node_id: target.node_id.to_string(),
@@ -14699,6 +16347,9 @@ async fn upload_and_swap_gdpr_segment(
         row_count,
         bytes: bytes.len() as u64,
         raw_wire_bytes,
+        source_type_ids: final_st_ids,
+        source_type_names: final_st_names,
+        source_type_counts,
         tenant_ids: normalized_tenants,
         created_at_ms: now,
         tombstoned_at_ms: None,
@@ -14767,6 +16418,18 @@ async fn rewrite_catalog_segment(
         .map(|r| r.event_time_ms)
         .max()
         .unwrap_or(old.max_event_time_ms);
+    let mut st_ids_set = BTreeSet::new();
+    let mut st_names = BTreeMap::new();
+    let mut st_counts = BTreeMap::new();
+    for r in &recs {
+        st_ids_set.insert(r.source_type_id);
+        if !r.source_type.is_empty() {
+            st_names
+                .entry(r.source_type_id)
+                .or_insert_with(|| r.source_type.clone());
+        }
+        *st_counts.entry(r.source_type_id).or_insert(0u64) += 1;
+    }
     let bytes = serialize_segment_payload(
         recs,
         &segment_id,
@@ -14788,6 +16451,9 @@ async fn rewrite_catalog_segment(
         raw_wire_bytes,
         min_t,
         max_t,
+        st_ids_set.into_iter().collect(),
+        st_names,
+        st_counts,
         now,
     )
     .await
@@ -16520,6 +18186,7 @@ mod tests {
                 Ok(CatalogChanges {
                     records: out.into_iter().map(|(_, r)| r).collect(),
                     max_seq,
+                    committed_flush_ids: Vec::new(),
                 })
             }
             async fn commit_compaction(&self, _old_ids: &[String], _new_seg: CatalogSegmentRecord, _tombstoned_at_ms: i64) -> Result<usize> { Ok(0) }
@@ -16554,11 +18221,13 @@ mod tests {
             raw_wire_bytes: 0,
             source_type_ids: vec![11],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: now,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
 
         let ooo_cat = Arc::new(OutOfOrderDeltaCatalog {
@@ -16631,11 +18300,13 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![11],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: server_now - 500,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -17072,6 +18743,302 @@ mod tests {
         srv.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn nan_6210_stateless_search_internal_cache_range_auth_catalog_and_gdpr() {
+        let store = Arc::new(
+            crate::storage::SimulatedS3Store::new(
+                Arc::new(InMemoryObjectStore::new()),
+                Duration::ZERO,
+            )
+            .with_real_sleep(false),
+        );
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(NvmeLruCache::open(cache_dir.path(), 4 * 1024 * 1024).unwrap());
+        let node = Arc::new(StatelessSearchNode::new(
+            "search-nan6210",
+            Arc::clone(&catalog) as Arc<dyn SegmentCatalog>,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            cache,
+        ));
+
+        let payload = vec![0x5Au8; 4096];
+        let seg_key = "segments/day=2026-12-26/stateless_peer.seg";
+        let seg_sha: String = crate::storage::sha256(&payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        store.put(seg_key, &payload).unwrap();
+        store.put("entity_directory/secret.bin", b"secret").unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "stateless-peer-seg".into(),
+                node_id: "ingest-1".into(),
+                object_key: seg_key.into(),
+                object_uri: format!("memory://bucket/{seg_key}"),
+                format: SegmentFormat::Seg,
+                sha256: seg_sha.clone(),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_9,
+                min_event_time_ms: now_ms - 5_000,
+                max_event_time_ms: now_ms,
+                row_count: 1,
+                bytes: payload.len() as u64,
+                raw_wire_bytes: payload.len() as u64,
+                source_type_ids: vec![],
+                source_type_names: BTreeMap::new(),
+                source_type_counts: BTreeMap::new(),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .await
+            .unwrap();
+
+        let scoped = ScopedInternalTokens::new(
+            Some("ctrl-fallback".into()),
+            Some("query-only-secret".into()),
+            Some("admin-only-secret".into()),
+            None,
+        );
+        let srv = serve_stateless_search_with_tokens(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&node),
+            scoped,
+        )
+        .await
+        .unwrap();
+        let http = reqwest::Client::new();
+        let valid_url = format!(
+            "{}/internal/cache/range?key={seg_key}&etag={seg_sha}&offset=0&len=64&size={}",
+            srv.base_url(),
+            payload.len()
+        );
+
+        // P1-3: Requires Admin scope (rejects Query scope and duplicate tokens with 401).
+        assert_eq!(
+            http.get(&valid_url)
+                .header(NANO_INTERNAL_TOKEN_HEADER, "query-only-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            http.get(&valid_url)
+                .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+                .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            http.get(&valid_url)
+                .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+                .header(NANO_PEER_HOP_HEADER, "1")
+                .header(NANO_PEER_HOP_HEADER, "1")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        // P0-3: Self-call X-Nano-Peer-Node-Id returns 508 Loop Detected immediately.
+        assert_eq!(
+            http.get(&valid_url)
+                .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+                .header(NANO_PEER_NODE_ID_HEADER, process_peer_node_id())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::LOOP_DETECTED
+        );
+
+        // P0-2: Non-.seg, forged etag, and forged size return 404 with 0 ObjectStore GETs.
+        for bad_url in [
+            format!(
+                "{}/internal/cache/range?key=entity_directory/secret.bin&etag=abc&offset=0&len=4&size=6",
+                srv.base_url()
+            ),
+            format!(
+                "{}/internal/cache/range?key={seg_key}&etag=forged&offset=0&len=64&size={}",
+                srv.base_url(),
+                payload.len()
+            ),
+            format!(
+                "{}/internal/cache/range?key={seg_key}&etag={seg_sha}&offset=0&len=64&size={}",
+                srv.base_url(),
+                payload.len() - 1
+            ),
+        ] {
+            assert_eq!(
+                http.get(&bad_url)
+                    .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "expected 404 for {bad_url}"
+            );
+        }
+        assert_eq!(store.snapshot().range_gets + store.snapshot().full_gets, 0);
+
+        // Valid Admin request: MISS then HIT with 1× ObjectStore GET.
+        let r1 = http
+            .get(&valid_url)
+            .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+            .header(NANO_PEER_HOP_HEADER, "1")
+            .header(NANO_PEER_NODE_ID_HEADER, "remote-peer-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(NANO_CACHE_STATUS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), &payload[..64]);
+
+        let r2 = http
+            .get(&valid_url)
+            .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+            .header(NANO_PEER_HOP_HEADER, "1")
+            .header(NANO_PEER_NODE_ID_HEADER, "remote-peer-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            r2.headers()
+                .get(NANO_CACHE_STATUS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        assert_eq!(store.snapshot().range_gets + store.snapshot().full_gets, 1);
+
+        // P0-1: GDPR tombstone on catalog -> idle StatelessSearchNode refreshes, drops NVMe range,
+        // and immediately serves 410 Gone (never stale NVMe!).
+        catalog
+            .tombstone_segments(
+                &["stateless-peer-seg".to_string()],
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        // Ensure TTL gate allows immediate refresh in test (default catalog cache TTL is 2s,
+        // and we force a refresh on idle owners after 5s, OR we can invalidate/set ttl=0).
+        // Test with a fresh node configured with catalog TTL=0 (deterministic synchronous refresh)
+        // AND verify direct invalidation on the existing server too!
+        node.range_cache().invalidate_object(seg_key);
+        let r_gone = http
+            .get(&valid_url)
+            .header(NANO_INTERNAL_TOKEN_HEADER, "admin-only-secret")
+            .header(NANO_PEER_HOP_HEADER, "1")
+            .header(NANO_PEER_NODE_ID_HEADER, "remote-peer-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_gone.status(), reqwest::StatusCode::GONE);
+
+        // Also prove idle owner with ttl=0 observes the catalog tombstone automatically without
+        // manual `invalidate_object`!
+        let cache_dir2 = tempfile::tempdir().unwrap();
+        let cache2 = Arc::new(NvmeLruCache::open(cache_dir2.path(), 4 * 1024 * 1024).unwrap());
+        let node2 = Arc::new(
+            StatelessSearchNode::new(
+                "search-nan6210-idle",
+                Arc::clone(&catalog) as Arc<dyn SegmentCatalog>,
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                cache2,
+            )
+            .with_catalog_cache_ttl(Duration::ZERO),
+        );
+        let seg2_key = "segments/day=2026-12-26/stateless_peer_idle.seg";
+        store.put(seg2_key, &payload).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "stateless-peer-seg-idle".into(),
+                node_id: "ingest-1".into(),
+                object_key: seg2_key.into(),
+                object_uri: format!("memory://bucket/{seg2_key}"),
+                format: SegmentFormat::Seg,
+                sha256: seg_sha.clone(),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_9,
+                min_event_time_ms: now_ms - 5_000,
+                max_event_time_ms: now_ms,
+                row_count: 1,
+                bytes: payload.len() as u64,
+                raw_wire_bytes: payload.len() as u64,
+                source_type_ids: vec![],
+                source_type_names: BTreeMap::new(),
+                source_type_counts: BTreeMap::new(),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .await
+            .unwrap();
+        let srv2 = serve_stateless_search_with_tokens(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&node2),
+            ScopedInternalTokens::from_control_token(Some("ctrl-secret".into())),
+        )
+        .await
+        .unwrap();
+        let url2 = format!(
+            "{}/internal/cache/range?key={seg2_key}&etag={seg_sha}&offset=0&len=64&size={}",
+            srv2.base_url(),
+            payload.len()
+        );
+        assert_eq!(
+            http.get(&url2)
+                .header(NANO_INTERNAL_TOKEN_HEADER, "ctrl-secret")
+                .header(NANO_PEER_NODE_ID_HEADER, "remote-peer-2")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        // Tombstone WITHOUT touching node2 directly -> idle owner auto-refreshes and returns 410!
+        catalog
+            .tombstone_segments(
+                &["stateless-peer-seg-idle".to_string()],
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            http.get(&url2)
+                .header(NANO_INTERNAL_TOKEN_HEADER, "ctrl-secret")
+                .header(NANO_PEER_NODE_ID_HEADER, "remote-peer-2")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::GONE
+        );
+
+        srv2.shutdown().await;
+        srv.shutdown().await;
+    }
+
     #[test]
     fn test_gke_fix_compactor_wire_byte_cap_splits_large_l1_groups() {
         let day_ms = 1_796_000_000_000i64;
@@ -17092,11 +19059,13 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![1],
                 source_type_names: BTreeMap::from([(1u16, "windows_sysmon".into())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: day_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .collect();
 
@@ -17355,11 +19324,13 @@ mod tests {
             raw_wire_bytes: 2048,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: now - 10_000,
             tombstoned_at_ms: Some(now - 1_000),
+            flush_id: None,
         };
         let cat = Arc::new(InMemorySegmentCatalog::new());
         cat.register_segment(CatalogSegmentRecord {
@@ -17457,11 +19428,13 @@ mod tests {
                 raw_wire_bytes: 128,
                 source_type_ids: vec![1],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: old_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -17759,11 +19732,13 @@ mod tests {
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: vec![77],
             source_type_names: [(77, "multi_stripe_src".to_string())].into_iter().collect(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: now,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         catalog.register_segment(seg_rec).await.unwrap();
 
@@ -18205,17 +20180,47 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 
-        // `NANO_OCSF_MAX_BUFFER_BYTES`: 25% of container RAM clamped `[512 MiB, 6 GiB]`.
-        assert_eq!(resolve_max_buffered_bytes(None, 1 * GIB), (512 * MIB) as usize);
-        assert_eq!(resolve_max_buffered_bytes(None, 2 * GIB), (512 * MIB) as usize);
-        assert_eq!(resolve_max_buffered_bytes(None, 4 * GIB), (1 * GIB) as usize);
-        assert_eq!(resolve_max_buffered_bytes(None, 8 * GIB), (2 * GIB) as usize);
-        assert_eq!(resolve_max_buffered_bytes(None, 16 * GIB), (4 * GIB) as usize);
-        assert_eq!(resolve_max_buffered_bytes(None, 24 * GIB), (6 * GIB) as usize);
-        assert_eq!(resolve_max_buffered_bytes(None, 64 * GIB), (6 * GIB) as usize);
+        // `NANO_OCSF_MAX_BUFFER_BYTES`: continuous 3/8 of container RAM clamped `[128 MiB, 16 GiB]`
+        // (NAN-6178 / NAN-6266).
+        assert_eq!(resolve_max_buffered_bytes(None, 256 * MIB), (128 * MIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 512 * MIB), (192 * MIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 1 * GIB), (384 * MIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 2 * GIB), (768 * MIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 4 * GIB), (1536 * MIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 8 * GIB), (3 * GIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 16 * GIB), (6 * GIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 24 * GIB), (9 * GIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 28 * GIB), (10_752 * MIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 32 * GIB), (12 * GIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 64 * GIB), (16 * GIB) as usize);
+        assert_eq!(resolve_max_buffered_bytes(None, 128 * GIB), (16 * GIB) as usize);
+
+        // Tiny synthetic caps must always satisfy
+        // `total_pressure_min_queued(cap) <= low_water_target(cap) < high_water_threshold(cap) <= weighted_high_water_threshold(cap) <= cap`.
+        for tiny in 1usize..=16 {
+            assert!(
+                low_water_target(tiny) < high_water_threshold(tiny),
+                "cap={tiny}: low={} must be strictly < high={}",
+                low_water_target(tiny),
+                high_water_threshold(tiny)
+            );
+            assert!(
+                total_pressure_min_queued(tiny) <= low_water_target(tiny)
+                    && high_water_threshold(tiny) <= weighted_high_water_threshold(tiny)
+                    && weighted_high_water_threshold(tiny) <= tiny,
+                "cap={tiny}: invalid ordering min_q={} low={} high={} weighted_high={}",
+                total_pressure_min_queued(tiny),
+                low_water_target(tiny),
+                high_water_threshold(tiny),
+                weighted_high_water_threshold(tiny)
+            );
+        }
+        assert_eq!(weighted_high_water_threshold(0), 0);
+        assert_eq!(total_pressure_min_queued(0), 0);
+        assert!(weighted_high_water_threshold(usize::MAX) <= usize::MAX);
         assert_eq!(
             resolve_max_buffered_bytes(Some("auto"), 4 * GIB),
-            (1 * GIB) as usize
+            (1536 * MIB) as usize
         );
         // Explicit overrides preserved verbatim (including `0` = disabled!).
         assert_eq!(resolve_max_buffered_bytes(Some("0"), 16 * GIB), 0);
@@ -18230,16 +20235,42 @@ mod tests {
 
         // `NANO_OCSF_MAX_BUFFER_ROWS`: proportionally scaled up to `2_500_000`.
         assert_eq!(resolve_max_buffered_rows(None, (512 * MIB) as usize), 250_000);
-        assert_eq!(resolve_max_buffered_rows(None, (1 * GIB) as usize), 500_000);
-        assert_eq!(resolve_max_buffered_rows(None, (2 * GIB) as usize), 1_000_000);
-        assert_eq!(resolve_max_buffered_rows(None, (4 * GIB) as usize), 2_000_000);
-        assert_eq!(resolve_max_buffered_rows(None, (6 * GIB) as usize), 2_500_000);
+        assert_eq!(resolve_max_buffered_rows(None, (1536 * MIB) as usize), 500_000);
+        assert_eq!(resolve_max_buffered_rows(None, (3 * GIB) as usize), 1_000_000);
+        assert_eq!(resolve_max_buffered_rows(None, (6 * GIB) as usize), 2_000_000);
+        assert_eq!(resolve_max_buffered_rows(None, (9 * GIB) as usize), 2_500_000);
         assert_eq!(resolve_max_buffered_rows(None, 0), 250_000);
         assert_eq!(resolve_max_buffered_rows(Some("0"), (2 * GIB) as usize), 0);
         assert_eq!(
             resolve_max_buffered_rows(Some("42000"), (2 * GIB) as usize),
             42_000
         );
+
+        // Seal scratch: 1/8 of RAM clamped `[128 MiB, 8 GiB]` (`NAN-6274`); a seal takes at least
+        // 1 KiB and never more than the whole budget, so any bucket can run.
+        for (raw, memory, expected) in [
+            (None, 512 * MIB, 128 * MIB),
+            (None, 4 * GIB, 512 * MIB),
+            (None, 28 * GIB, 3_584 * MIB),
+            (None, 32 * GIB, 4 * GIB),
+            (None, 64 * GIB, 8 * GIB),
+            (None, 256 * GIB, 8 * GIB),
+            (Some("auto"), 4 * GIB, 512 * MIB),
+            (Some("lots"), 4 * GIB, 512 * MIB),
+            (Some("0"), 4 * GIB, 0),
+            (Some(" 1GiB "), 4 * GIB, GIB),
+            (Some("209715200"), 4 * GIB, 200 * MIB),
+            (Some("1"), 4 * GIB, 32 * MIB),
+            (Some("64GiB"), 4 * GIB, 4 * GIB),
+        ] {
+            assert_eq!(resolve_max_seal_scratch_bytes(raw, memory), expected as usize, "{raw:?} of {memory}");
+        }
+        assert_eq!(seal_scratch_kib(0, SegmentFormat::Seg, 4_096), 1);
+        assert_eq!(seal_scratch_kib((8 * MIB) as usize, SegmentFormat::Seg, 1 << 20), 10 * 1_024);
+        assert_eq!(seal_scratch_kib((720 * MIB) as usize, SegmentFormat::Seg, 1 << 20), 196 * 1_024);
+        assert_eq!(seal_scratch_kib((2 * MIB) as usize, SegmentFormat::Parquet, 4_096), 2_048);
+        assert_eq!(seal_scratch_kib(usize::MAX, SegmentFormat::Seg, 4_096), 4_096);
+        assert_eq!(seal_scratch_kib(usize::MAX, SegmentFormat::Seg, 0), 1);
 
         // `NANO_OCSF_FLUSH_CONCURRENCY`: `clamp(cpus * 2, 4, 32)` (matching `nano_budget`),
         // explicit clamped `1..=32`.
@@ -18362,7 +20393,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let catalog = Arc::new(InMemorySegmentCatalog::new());
 
-        // Cap = 100 rows -> 60% high-water = 60 rows, 40% low-water = 40 rows.
+        // Cap = 100 rows -> 55% high-water = 55 rows, 40% low-water = 40 rows (`NAN-6274`).
         // `flush_rows = 1_000` and `flush_secs = 3600` so NO bucket is naturally ready!
         let mut cfg = MultiVmFlusherConfig::new("ingest-highwater", dir.path())
             .with_max_buffered_rows(100)
@@ -18390,7 +20421,7 @@ mod tests {
         flusher.ingest_batch(med_batch).unwrap();
 
         // 9 tiny buckets (classes 4001..=4009: 2 rows each = 18 rows)
-        // Total = 35 + 20 + 18 = 73 rows (>= 60% high-water, < 100% 429 backpressure!)
+        // Total = 35 + 20 + 18 = 73 rows (>= 55% high-water, < 100% 429 backpressure!)
         for class_uid in 4001u32..=4009 {
             flusher
                 .ingest_batch(vec![
@@ -18409,7 +20440,7 @@ mod tests {
         let rep = flusher.flush_ready(false).await.unwrap();
         assert_eq!(
             rep.segments_flushed, 1,
-            "proactive 60% drain must flush only the largest bucket(s), not emergency-flush all 11"
+            "proactive 55% drain must flush only the largest bucket(s), not emergency-flush all 11"
         );
         assert_eq!(rep.rows_flushed, 35);
         assert_eq!(flusher.buffered_row_count(), 38);
@@ -18421,6 +20452,55 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].class_uid, 1007);
         assert_eq!(active[0].row_count, 35);
+    }
+
+    /// NAN-6178: a refused reservation drains the largest bucket at once, although the buffer is
+    /// under its high-water mark and no bucket is due.
+    #[tokio::test]
+    async fn a_refused_reservation_flushes_below_the_high_water_mark() {
+        const CAP: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let mut cfg = MultiVmFlusherConfig::new("ingest-refused", dir.path())
+            .with_max_buffered_bytes(CAP)
+            .with_max_buffered_rows(0);
+        cfg.flush_secs = 3600;
+        let store = Arc::new(InMemoryObjectStore::new());
+        let flusher = Arc::new(MultiVmIngestFlusher::open(cfg, store, catalog.clone()).unwrap());
+        let (sink, handle) =
+            MultiVmIngestHandle::start_fallible(Arc::clone(&flusher), Duration::from_secs(3600));
+
+        let now = now_unix_ms();
+        let large = (0..40u64).map(|i| {
+            let mut rec = make_test_record(now + i as i64, 1007, "large", i + 1);
+            rec.payload["message"] = json!("x".repeat(4_096));
+            rec.wire_bytes = 4_200;
+            rec
+        });
+        sink(large.collect()).unwrap();
+        sink(vec![make_test_record(now, 3002, "small", 100)]).unwrap();
+        assert!(flusher.buffered_bytes_est() < high_water_threshold(CAP) / 2);
+
+        let budget = flusher.buffer_budget();
+        let held = budget.try_reserve(CAP / 17, false).unwrap();
+        flusher.notify_flush();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(flusher.buffered_row_count(), 41, "a plain wake finds nothing due");
+
+        assert!(budget.try_reserve(CAP / 17, false).is_none());
+        let mut active = Vec::new();
+        for _ in 0..500 {
+            active = catalog.list_active_segments(&CatalogFilter::default()).await.unwrap();
+            if !active.is_empty() && flusher.buffered_bytes_est() < 10_000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(flusher.buffered_row_count(), 1, "only the largest bucket is drained");
+        assert!(budget.try_reserve(CAP / 17, false).is_some(), "the retry fits");
+        assert_eq!(active.iter().map(|s| (s.class_uid, s.row_count)).collect::<Vec<_>>(), [(1007, 40)]);
+        drop(held);
+        handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -18507,6 +20587,11 @@ mod tests {
             0,
             "P1 #9: no in_flight_sealing_buckets leak"
         );
+        assert_eq!(
+            flusher.in_flight_sealing_bytes_est(),
+            0,
+            "NAN-6266: no in_flight_sealing_bytes leak"
+        );
 
         // 2. P1 #7 + P3 #15: Row-only high-water mark drains the bucket with the MOST rows first
         //    (even if a smaller-row bucket has more bytes!), AND while an in-flight bucket is
@@ -18522,7 +20607,7 @@ mod tests {
         cfg2.wal_enabled = false;
         let flusher2 = MultiVmIngestFlusher::open(cfg2, store2, catalog2.clone()).unwrap();
 
-        // Class 4001: 50 small rows; Class 3002: 20 huge-payload rows (total=70 >= high=60).
+        // Class 4001: 50 small rows; Class 3002: 20 huge-payload rows (total=70 >= high=55).
         let small_rows: Vec<OcsfRecord> = (0..50u64)
             .map(|i| make_test_record(now + i as i64, 4001, "s", i + 1))
             .collect();
@@ -18547,7 +20632,7 @@ mod tests {
             active2[0].class_uid, 4001,
             "P3 #15: row-triggered Pass B must drain highest-row bucket (class 4001, 50 rows) first, not higher-byte class 3002 (20 rows)"
         );
-        // Simulate an in-flight sealing bucket holding 100% of row cap while 20 rows remain queued (< 60%):
+        // Simulate an in-flight sealing bucket holding 100% of row cap while 20 rows remain queued (<= 20% min-queued floor):
         flusher2
             .buffered_rows
             .fetch_add(100, Ordering::Relaxed);
@@ -19050,6 +21135,7 @@ mod tests {
                     uploaded_awaiting_registration: false,
                     dhcp_identity_sidecar: None,
                     behavior_delta: None,
+                    extra_flush_ids: Vec::new(),
                 };
                 guard.retry_queue.insert(0, broken);
                 guard.retry_queue_spilled_count += 1;
@@ -19520,11 +21606,13 @@ mod tests {
             raw_wire_bytes: 3,
             source_type_ids: vec![1],
             source_type_names: std::collections::BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec![tenant.to_string()],
             tier,
             compaction_level: 1,
             created_at_ms: day_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
 
         let cases = [
@@ -19643,11 +21731,13 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: meta.source_type_ids,
                 source_type_names: meta.source_type_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["Acme.Co".to_string()],
                 tier: CatalogTier::Cold,
                 compaction_level: 2,
                 created_at_ms: ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -19727,11 +21817,13 @@ mod tests {
                     raw_wire_bytes: 4,
                     source_type_ids: vec![1],
                     source_type_names: std::collections::BTreeMap::new(),
+                    source_type_counts: std::collections::BTreeMap::new(),
                     tenant_ids: vec!["default".to_string()],
                     tier,
                     compaction_level: 0,
                     created_at_ms: thirty_days_ago,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 })
                 .await
                 .unwrap();
@@ -19882,11 +21974,13 @@ mod tests {
             raw_wire_bytes: old_a_meta.raw_wire_bytes,
             source_type_ids: old_a_meta.source_type_ids,
             source_type_names: old_a_meta.source_type_names,
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: base_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let receipt_a = WalFrameReceipt {
             node_id: "ingest-r201".into(),
@@ -19940,11 +22034,13 @@ mod tests {
             raw_wire_bytes: spill_meta.raw_wire_bytes,
             source_type_ids: spill_meta.source_type_ids,
             source_type_names: spill_meta.source_type_names,
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: base_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let meta_json = json!({
             "record": spill_record,
@@ -20001,7 +22097,7 @@ mod tests {
         let mut gdpr_gen = BootGdprGeneration::default();
         let partial_err = flusher_part1
             .upload_verify_and_register_recovery_segment(
-                &spill_bytes,
+                Bytes::copy_from_slice(&spill_bytes),
                 &mut partial_rec,
                 day_bucket,
                 &mut uploaded_flag,
@@ -20009,6 +22105,7 @@ mod tests {
                 &bkey,
                 "default",
                 true,
+                &[],
                 &mut extra_rules,
                 &mut compiled_extra,
                 &mut gdpr_gen,
@@ -20133,11 +22230,13 @@ mod tests {
             raw_wire_bytes: spill_meta.raw_wire_bytes,
             source_type_ids: spill_meta.source_type_ids,
             source_type_names: spill_meta.source_type_names,
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: base_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let meta_json = json!({
             "record": spill_record,
@@ -20538,11 +22637,13 @@ mod tests {
                 raw_wire_bytes: l1_meta.raw_wire_bytes,
                 source_type_ids: l1_meta.source_type_ids.clone(),
                 source_type_names: l1_meta.source_type_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: now,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -20568,11 +22669,13 @@ mod tests {
                 raw_wire_bytes: l1_meta.raw_wire_bytes,
                 source_type_ids: l1_meta.source_type_ids.clone(),
                 source_type_names: l1_meta.source_type_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Cold,
                 compaction_level: 2,
                 created_at_ms: now,
                 tombstoned_at_ms: Some(now - 5_000),
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -20632,11 +22735,13 @@ mod tests {
             raw_wire_bytes: 256,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["Acme.Co".into()],
             tier,
             compaction_level: 1,
             created_at_ms: now,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
 
         // 1. Nested cold prefix `prod/cold/segments/cold/tenant=Acme.Co/...` preserves FULL
@@ -20856,11 +22961,13 @@ mod tests {
             raw_wire_bytes: spill_meta.raw_wire_bytes,
             source_type_ids: spill_meta.source_type_ids,
             source_type_names: spill_meta.source_type_names,
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: base_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let meta_json = json!({
             "record": spill_record,
@@ -21315,11 +23422,13 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![1],
                 source_type_names: std::collections::BTreeMap::from([(1, "sysmon".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["Acme".to_string()],
                 tier: CatalogTier::Hot,
                 compaction_level: 0,
                 created_at_ms: base_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -21425,7 +23534,7 @@ mod tests {
             false,
         );
         let mut item = PendingUpload {
-            payload: PendingPayload::InMemory(seg_bytes.clone()),
+            payload: PendingPayload::InMemory(Bytes::from(seg_bytes.clone())),
             record: CatalogSegmentRecord {
                 segment_id: "seg-retry-bhd".into(),
                 node_id: "ing-retry-bhd".into(),
@@ -21442,11 +23551,13 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![1],
                 source_type_names: BTreeMap::from([(1, "okta".into())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["acme".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 0,
                 created_at_ms: base_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             },
             wal_seqs: Vec::new(),
             wal_refs: Vec::new(),
@@ -21460,6 +23571,7 @@ mod tests {
             uploaded_awaiting_registration: false,
             dhcp_identity_sidecar: None,
             behavior_delta: Some(orig_bhd),
+            extra_flush_ids: Vec::new(),
         };
 
         let rule = GdprErasureRule {
@@ -21694,5 +23806,1318 @@ mod tests {
             0,
             "erased victim MUST be completely scrubbed"
         );
+    }
+
+    #[tokio::test]
+    async fn nan_6211_multivm_flusher_wires_adaptive_flush_tuner_and_prometheus_metrics() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut cfg = MultiVmFlusherConfig::new("ingest-adaptive", dir.path())
+            .with_adaptive_flush(true, true, 262_144)
+            .with_max_buffered_bytes(64 * 1024 * 1024)
+            .with_max_buffered_rows(1_000_000);
+        cfg.uri_base = "rustfs://nanostore".into();
+        cfg.wal_enabled = false;
+        cfg.disk_pressure.high_water_pct = 80;
+        cfg.disk_pressure.low_water_pct = 70;
+        cfg.disk_pressure.emergency_pause_pct = 95;
+        cfg.fs_stats_override = Some(FsDiskStats {
+            total_bytes: 1_000_000,
+            available_bytes: 800_000, // 20% used
+        });
+
+        let flusher = MultiVmIngestFlusher::open(cfg, store, catalog).unwrap();
+        assert_eq!(flusher.effective_flush_secs(), 5);
+        assert_eq!(flusher.effective_flush_rows(), 65_536);
+
+        // Simulate high ingest rate via lock-free hot path -> scales to High (15s, 262_144).
+        let now_ms = now_unix_ms();
+        let mut tick_now = Instant::now();
+        for tick in 0..12u64 {
+            let batch: Vec<OcsfRecord> = (0..5_000u64)
+                .map(|i| make_test_record(now_ms + (tick * 10_000 + i) as i64, 3002, "adapt", tick * 10_000 + i))
+                .collect();
+            // Record 25k extra rows per simulated second alongside real batch ingest to drive High tier quickly.
+            flusher.ingest_batch(batch).unwrap();
+            flusher.adaptive_flush.record_ingested_rows(25_000);
+            tick_now += Duration::from_secs(1);
+            flusher.sample_adaptive_flush_tick(tick_now);
+            // Drain bucket so buffer stays below 80% buf_pressure cap.
+            let _ = flusher.flush_ready(true).await.unwrap();
+        }
+        assert_eq!(flusher.effective_flush_secs(), 15);
+        assert_eq!(flusher.effective_flush_rows(), 262_144);
+        assert!(flusher.ewma_eps() >= 18_000.0);
+
+        let prom = flusher.render_prometheus_metrics();
+        assert!(prom.contains("nanostore_ingest_ewma_eps "), "prom=\n{prom}");
+        assert!(
+            prom.contains("nanostore_ingest_effective_flush_secs 15\n"),
+            "prom=\n{prom}"
+        );
+        assert!(
+            prom.contains("nanostore_ingest_effective_flush_rows 262144\n"),
+            "prom=\n{prom}"
+        );
+
+        // Engage disk high-water pressure (85% >= 80%) -> immediate snap-back to (5s, 65_536)!
+        flusher.refresh_disk_pressure_with_fs_stats(Some(FsDiskStats {
+            total_bytes: 1_000_000,
+            available_bytes: 150_000, // 85% used >= 80% high_water_pct
+        }));
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(snap.pressure_clamped);
+        assert_eq!(flusher.effective_flush_secs(), 5);
+        assert_eq!(flusher.effective_flush_rows(), 65_536);
+
+        // Disk watermark hysteresis: dropping to 75% (between low=70% and high=80%) MUST stay clamped!
+        flusher.refresh_disk_pressure_with_fs_stats(Some(FsDiskStats {
+            total_bytes: 1_000_000,
+            available_bytes: 250_000, // 75% used > 70% low_water_pct
+        }));
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_mid = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(snap_mid.pressure_clamped, "75% disk usage must stay latched until <= 70%");
+        assert_eq!(flusher.effective_flush_secs(), 5);
+        assert_eq!(flusher.effective_flush_rows(), 65_536);
+
+        // Dropping to 70% (<= low_water_pct) releases disk pressure -> resumes High!
+        flusher.refresh_disk_pressure_with_fs_stats(Some(FsDiskStats {
+            total_bytes: 1_000_000,
+            available_bytes: 300_000, // 70% used <= 70% low_water_pct
+        }));
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_rel = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(!snap_rel.pressure_clamped, "70% disk usage must release disk latch");
+        assert_eq!(flusher.effective_flush_secs(), 15);
+        assert_eq!(flusher.effective_flush_rows(), 262_144);
+
+        // Programmatic default constructor keeps both axes pinned for full backward compatibility.
+        let dir2 = tempfile::tempdir().unwrap();
+        let pinned_cfg = MultiVmFlusherConfig::new("ingest-pinned-compat", dir2.path());
+        assert!(pinned_cfg.flush_secs_pinned);
+        assert!(pinned_cfg.flush_rows_pinned);
+    }
+
+    #[tokio::test]
+    async fn nan_6247_multivm_flusher_hot_tail_aware_adaptive_flush_and_ring_pressure() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut ht_cfg = HotTailConfig::enabled_for_test();
+        ht_cfg.grace_secs = 60;
+        ht_cfg.max_ring_bytes = 64 * 1024; // tight 64 KiB cap to exercise real ring pressure!
+
+        let mut cfg = MultiVmFlusherConfig::new("ingest-ht-adapt", dir.path())
+            .with_adaptive_flush(true, true, 262_144)
+            .with_hot_tail(ht_cfg)
+            .with_hot_tail_max_adaptive_flush_secs(60)
+            .with_max_buffered_bytes(64 * 1024 * 1024)
+            .with_max_buffered_rows(1_000_000);
+        cfg.uri_base = "rustfs://nanostore".into();
+        cfg.wal_enabled = false;
+
+        let flusher = MultiVmIngestFlusher::open(cfg, store, catalog).unwrap();
+        // Starts at Hot-Tail Low tier (20s) instead of 5s!
+        assert_eq!(flusher.effective_flush_secs(), 20);
+        let ring = flusher.hot_tail_ring().expect("hot_tail_ring active");
+        assert_eq!(ring.uncommitted_bytes(), 0);
+
+        // Ramp EWMA into High tier -> widens to 60s when Hot Tail ring has ample headroom.
+        let mut tick_now = Instant::now();
+        for _ in 0..15 {
+            flusher.adaptive_flush.record_ingested_rows(30_000);
+            tick_now += Duration::from_secs(1);
+            flusher.sample_adaptive_flush_tick(tick_now);
+        }
+        assert_eq!(flusher.effective_flush_secs(), 60);
+
+        // Emit uncommitted hot-tail chunks until uncommitted_bytes >= 75% of 64 KiB (48 KiB) ->
+        // adaptive flush MUST immediately snap back down to 5s!
+        let now_ms = now_unix_ms();
+        let mut emitted = 0u64;
+        while ring.uncommitted_bytes() * 100 < ring.max_ring_bytes() * 75 && emitted < 40 {
+            let batch: Vec<OcsfRecord> = (0..120u64)
+                .map(|i| {
+                    let mut r = make_test_record(now_ms + (emitted * 1000 + i) as i64, 3002, "htp", emitted * 1000 + i);
+                    if let Some(m) = r.payload.as_object_mut() {
+                        m.insert(
+                            "message".into(),
+                            serde_json::Value::String(format!("unique-hot-tail-payload-{emitted}-{i}-{}", "x".repeat(80))),
+                        );
+                    }
+                    r
+                })
+                .collect();
+            let _ = ring
+                .append_records_chunk(
+                    &format!("flush-uncomm-{emitted}"),
+                    "default",
+                    3002,
+                    OcsfVersion::V1_10,
+                    batch,
+                )
+                .unwrap();
+            emitted += 1;
+        }
+        assert!(
+            ring.uncommitted_bytes() * 100 >= ring.max_ring_bytes() * 75,
+            "uncommitted={} max={}",
+            ring.uncommitted_bytes(),
+            ring.max_ring_bytes()
+        );
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_pressure = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(snap_pressure.pressure_clamped);
+        assert_eq!(flusher.effective_flush_secs(), 5);
+
+        // Mark all those flushes committed -> committed grace chunks stay in ring, yet
+        // `uncommitted_bytes()` drops to 0 -> adaptive flush releases back to 60s!
+        for k in 0..emitted {
+            ring.mark_flush_committed(&format!("flush-uncomm-{k}"), now_ms + 1_000);
+        }
+        assert_eq!(ring.uncommitted_bytes(), 0);
+        assert!(ring.current_bytes() > 0, "committed grace chunks still resident");
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_recovered = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(!snap_recovered.pressure_clamped);
+        assert_eq!(flusher.effective_flush_secs(), 60);
+        assert_eq!(snap_recovered.hot_tail_uncommitted_chunks, 0);
+
+        // Fable P2-1: Tight `max_chunks` cap with tiny byte occupancy (< 5%) MUST ALSO snap back to 5s!
+        let dir_chunks = tempfile::tempdir().unwrap();
+        let mut ht_chunks_cfg = HotTailConfig::enabled_for_test();
+        ht_chunks_cfg.grace_secs = 60;
+        ht_chunks_cfg.max_ring_bytes = 64 * 1024 * 1024;
+        ht_chunks_cfg.max_chunks = 12; // 75% = 9 chunks, < 60% = <= 7 chunks
+        let mut cfg_c = MultiVmFlusherConfig::new("ingest-ht-chunks", dir_chunks.path())
+            .with_adaptive_flush(true, true, 262_144)
+            .with_hot_tail(ht_chunks_cfg)
+            .with_hot_tail_max_adaptive_flush_secs(30);
+        cfg_c.uri_base = "rustfs://nanostore".into();
+        cfg_c.wal_enabled = false;
+        let flusher_c = MultiVmIngestFlusher::open(
+            cfg_c,
+            Arc::new(InMemoryObjectStore::new()),
+            Arc::new(InMemorySegmentCatalog::new()),
+        )
+        .unwrap();
+        let mut tc = Instant::now();
+        for _ in 0..15 {
+            flusher_c.adaptive_flush.record_ingested_rows(30_000);
+            tc += Duration::from_secs(1);
+            flusher_c.sample_adaptive_flush_tick(tc);
+        }
+        assert_eq!(flusher_c.effective_flush_secs(), 30);
+        let ring_c = flusher_c.hot_tail_ring().unwrap();
+        for k in 0..9u64 {
+            let rec = make_test_record(now_ms + k as i64, 3002, "tiny", k);
+            let _ = ring_c
+                .append_records_chunk(&format!("tiny-f-{k}"), "default", 3002, OcsfVersion::V1_10, vec![rec])
+                .unwrap();
+        }
+        assert_eq!(ring_c.uncommitted_chunks(), 9);
+        assert!(ring_c.uncommitted_bytes() * 100 < ring_c.max_ring_bytes());
+        flusher_c.adaptive_flush.record_ingested_rows(30_000);
+        tc += Duration::from_secs(1);
+        let snap_c = flusher_c.sample_adaptive_flush_tick(tc);
+        assert!(snap_c.pressure_clamped, "75% max_chunks must engage pressure even when bytes < 1%");
+        assert_eq!(snap_c.hot_tail_uncommitted_chunks, 9);
+        assert_eq!(snap_c.hot_tail_max_chunks, 12);
+        assert_eq!(flusher_c.effective_flush_secs(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nan_6266_queued_only_buf_pressure_ignores_in_flight_sealing_and_selectively_drains_largest_at_70_pct() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+
+        let mut ht_cfg = HotTailConfig::enabled_for_test();
+        ht_cfg.grace_secs = 60;
+        ht_cfg.max_ring_bytes = 64 * 1024 * 1024;
+
+        // Measure the exact `est_heap_bytes` of one synthetic batch so we can place queued vs
+        // in-flight bytes at exact percentage boundaries of `max_buffered_bytes`.
+        let now_ms = now_unix_ms();
+        let sample_rec = {
+            let mut r = make_test_record(now_ms, 1007, "p", 1);
+            r.payload["message"] = json!("x".repeat(2_048));
+            r.wire_bytes = 2_100;
+            r
+        };
+        let unit_est = estimate_record_heap_bytes(&sample_rec);
+        assert!(unit_est >= 2_000);
+
+        // Cap = 100 * unit_est:
+        // - 55% high-water = 55 * unit_est (`NAN-6274`)
+        // - 40% low-water  = 40 * unit_est (`NAN-6274`)
+        // - 80% buf_pressure engage = 80 * unit_est
+        // - 65% buf_pressure release (< 65%)
+        let cap_bytes = unit_est * 100;
+
+        let mut cfg = MultiVmFlusherConfig::new("ingest-nan-6266", dir.path())
+            .with_adaptive_flush(true, true, 262_144)
+            .with_hot_tail(ht_cfg)
+            .with_hot_tail_max_adaptive_flush_secs(30)
+            .with_max_buffered_bytes(cap_bytes)
+            .with_max_buffered_rows(1_000_000);
+        cfg.uri_base = "rustfs://nanostore".into();
+        cfg.wal_enabled = false;
+        let flusher = Arc::new(MultiVmIngestFlusher::open(cfg, store, catalog.clone()).unwrap());
+
+        // 1. Ramp adaptive tuner into High tier (30s / 262_144 rows).
+        let mut tick_now = Instant::now();
+        for _ in 0..15 {
+            flusher.adaptive_flush.record_ingested_rows(30_000);
+            tick_now += Duration::from_secs(1);
+            flusher.sample_adaptive_flush_tick(tick_now);
+        }
+        assert_eq!(flusher.effective_flush_secs(), 30);
+        assert_eq!(flusher.effective_flush_rows(), 262_144);
+
+        let make_batch = |class_uid: u32, count: usize, base_seq: u64| -> Vec<OcsfRecord> {
+            (0..count)
+                .map(|i| {
+                    let mut r = make_test_record(
+                        now_ms + (base_seq + i as u64) as i64,
+                        class_uid,
+                        "p",
+                        base_seq + i as u64,
+                    );
+                    r.payload["message"] = json!("x".repeat(2_048));
+                    r.wire_bytes = 2_100;
+                    r
+                })
+                .collect()
+        };
+
+        // 2. Stage 54% queued bytes across 14 classes: 1 hot class (28 rows) + 13 tiny classes
+        //    (2 rows each = 26 rows). Total = 54 rows (< 55% high-water, < 80% buf_pressure).
+        flusher.ingest_batch(make_batch(1007, 28, 1)).unwrap();
+        for (idx, cls) in (4001u32..=4013).enumerate() {
+            flusher
+                .ingest_batch(make_batch(cls, 2, 1_000 + (idx as u64) * 10))
+                .unwrap();
+        }
+        assert!(
+            flusher.queued_buffered_bytes_est() < high_water_threshold(cap_bytes),
+            "54% queued bytes must stay below 55% high-water"
+        );
+        assert!(
+            !flusher.has_ready_or_high_water_work(),
+            "54% queued bytes must NOT wake selective high-water drain"
+        );
+
+        // 3. Add 3 more rows to hot class 1007 -> queued = 57% (>= 55% high-water, STILL < 80%
+        //    buf_pressure!). Hold `seal_scratch_sem` to pause a REAL `flush_ready(false)` mid-seal
+        //    while class 1007 (31 rows) is genuinely owned by `BucketAccountingGuard`, then ingest
+        //    45 more rows into class 3002 (total = 102% >= 100% 429 cap, queued-only = 71% < 80%):
+        //    - `in_flight_sealing_bytes_est()` reflects the real taken bucket
+        //    - `is_memory_backpressured()` and `buffer_budget().is_full()` are TRUE (429 OOM guard!)
+        //    - `sample_adaptive_flush_tick()` stays at 30s / 262k (`pressure_clamped == false`!)
+        //    - Releasing `seal_scratch_sem` completes the real seal and drains ONLY class 1007!
+        flusher.ingest_batch(make_batch(1007, 3, 2_000)).unwrap();
+        assert!(flusher.has_ready_or_high_water_work());
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_57 = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(!snap_57.pressure_clamped, "57% queued bytes must not trip 80% buf_pressure");
+        assert_eq!(flusher.effective_flush_secs(), 30);
+
+        let hold_scratch = Arc::clone(&flusher.seal_scratch_sem)
+            .acquire_many_owned(flusher.seal_scratch_budget_kib)
+            .await
+            .unwrap();
+        let flush_task = tokio::spawn({
+            let f = Arc::clone(&flusher);
+            async move { f.flush_ready(false).await }
+        });
+        // Wait until `flush_ready(false)` has taken class 1007 into `BucketAccountingGuard`.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while flusher.in_flight_sealing_bytes_est() == 0 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            flusher.in_flight_sealing_bytes_est() >= unit_est * 30,
+            "real taken bucket must populate in_flight_sealing_bytes_est (got {})",
+            flusher.in_flight_sealing_bytes_est()
+        );
+        // Add 45 more queued rows into class 3002 -> queued = 71% (< 80%), total = 102% (>= 100%)!
+        flusher.ingest_batch(make_batch(3002, 45, 2_500)).unwrap();
+        assert!(
+            flusher.is_memory_backpressured(),
+            "total buffered_bytes_est (queued + real in-flight) must still enforce 429 OOM protection"
+        );
+        assert!(
+            flusher.buffer_budget().is_full(),
+            "IngestBufferBudget must still count real in-flight sealing bytes"
+        );
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_inflight = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(
+            !snap_inflight.pressure_clamped,
+            "real in-flight sealing bytes must NOT trip buf_pressure when queued-only bytes are < 80%"
+        );
+        assert_eq!(flusher.effective_flush_secs(), 30);
+        assert_eq!(flusher.effective_flush_rows(), 262_144);
+
+        drop(hold_scratch);
+        let rep = flush_task.await.unwrap().unwrap();
+        assert_eq!(
+            rep.segments_flushed, 1,
+            "selective 55%->40% drain must flush ONLY the largest hot bucket, not all 14 classes"
+        );
+        assert_eq!(rep.rows_flushed, 31);
+        assert_eq!(flusher.buffered_row_count(), 71);
+        assert_eq!(flusher.in_flight_sealing_bytes_est(), 0);
+        assert_eq!(flusher.queued_buffered_bytes_est(), flusher.buffered_bytes_est());
+
+        // 4. Push queued-only bytes to >= 80% (71 existing + 10 new = 81%): NOW `buf_pressure`
+        //    engages -> snaps immediately to (5s, 65_536). First inject a seal failure to verify
+        //    `BucketAccountingGuard::disarm()` restores `in_flight_sealing_bytes_est() == 0` and
+        //    preserves exact `queued_buffered_bytes_est() == buffered_bytes_est()` with zero leak,
+        //    then verify draining ONLY the largest hot bucket (class 3002, 45 rows -> 36% <= 40%)
+        //    releases `buf_pressure` cleanly back to (30s, 262_144)!
+        flusher.ingest_batch(make_batch(1007, 10, 3_000)).unwrap();
+        assert!(flusher.queued_buffered_bytes_est() * 100 >= cap_bytes * 80);
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_81 = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(snap_81.pressure_clamped, "81% queued bytes must engage 80% buf_pressure");
+        assert_eq!(flusher.effective_flush_secs(), 5);
+        assert_eq!(flusher.effective_flush_rows(), 65_536);
+
+        let queued_before_fail = flusher.queued_buffered_bytes_est();
+        flusher.inject_next_encode_failure_for_test(false);
+        assert!(flusher.flush_ready(false).await.is_err());
+        assert_eq!(
+            flusher.in_flight_sealing_bytes_est(),
+            0,
+            "failed seal disarm() must release in_flight_sealing_bytes cleanly"
+        );
+        assert_eq!(
+            flusher.queued_buffered_bytes_est(),
+            queued_before_fail,
+            "re-inserted bucket after seal failure must restore exact queued_buffered_bytes_est"
+        );
+        assert_eq!(flusher.queued_buffered_bytes_est(), flusher.buffered_bytes_est());
+
+        let rep_relief = flusher.flush_ready(false).await.unwrap();
+        assert_eq!(rep_relief.segments_flushed, 1);
+        assert!(flusher.queued_buffered_bytes_est() * 100 < cap_bytes * 65);
+        flusher.adaptive_flush.record_ingested_rows(30_000);
+        tick_now += Duration::from_secs(1);
+        let snap_rel = flusher.sample_adaptive_flush_tick(tick_now);
+        assert!(!snap_rel.pressure_clamped, "draining queued bytes < 65% must release buf_pressure");
+        assert_eq!(flusher.effective_flush_secs(), 30);
+        assert_eq!(flusher.effective_flush_rows(), 262_144);
+        assert_eq!(flusher.in_flight_sealing_bytes_est(), 0);
+
+        let prom = flusher.render_prometheus_metrics();
+        assert!(
+            prom.contains("nanostore_ingest_queued_buffered_bytes_est "),
+            "prom=\n{prom}"
+        );
+        assert!(
+            prom.contains("nanostore_ingest_in_flight_sealing_bytes_est 0\n"),
+            "prom=\n{prom}"
+        );
+    }
+
+    #[test]
+    fn nan_6247_compactor_daemon_retriggers_immediately_with_jitter_when_backlog_remains() {
+        let cadence = Duration::from_secs(30);
+
+        // 1. Idle fast cycle (took 5s, no backlog) -> sleeps remaining 25s (exact 30s period, no drift).
+        let idle = CompactorCycleReport::default();
+        let d_idle_fast =
+            resolve_next_compactor_cycle_delay(&idle, cadence, Duration::from_secs(5), "comp-0", 0);
+        assert_eq!(d_idle_fast.delay, Duration::from_secs(25));
+        assert!(!d_idle_fast.fast_retrigger);
+        // Idle slow cycle (took 35s with zero compaction work) -> sleeps full 30s (no idle spin).
+        let d_idle_slow =
+            resolve_next_compactor_cycle_delay(&idle, cadence, Duration::from_secs(35), "comp-0", 0);
+        assert_eq!(d_idle_slow.delay, cadence);
+        assert!(!d_idle_slow.fast_retrigger);
+
+        // 2. Productive cycle with remaining L1 backlog -> short jittered delay in 250..=750 ms!
+        let backlog = CompactorCycleReport {
+            compaction_groups_merged: 12,
+            compaction_backlog_remaining: true,
+            ..CompactorCycleReport::default()
+        };
+        let mut delays = std::collections::HashSet::new();
+        for (idx, holder) in ["comp-0", "comp-1", "comp-2", "comp-3"].iter().enumerate() {
+            let next = resolve_next_compactor_cycle_delay(
+                &backlog,
+                cadence,
+                Duration::from_secs(4),
+                holder,
+                idx as u64,
+            );
+            assert!(next.fast_retrigger);
+            assert!(
+                next.delay >= Duration::from_millis(250) && next.delay <= Duration::from_millis(750),
+                "holder={holder} delay={:?} must be in 250..=750ms",
+                next.delay
+            );
+            delays.insert(next.delay);
+        }
+        assert!(delays.len() >= 2, "jitter must spread replicas across distinct delays");
+
+        // 3. Productive cycle that ran >= cadence (32s) -> fresh L1 segments accumulated during the
+        //    cycle, so re-triggers with short jitter even when `compaction_backlog_remaining == false`!
+        let long_productive = CompactorCycleReport {
+            compaction_groups_merged: 6,
+            compaction_backlog_remaining: false,
+            ..CompactorCycleReport::default()
+        };
+        let d_long = resolve_next_compactor_cycle_delay(
+            &long_productive,
+            cadence,
+            Duration::from_secs(32),
+            "comp-0",
+            9,
+        );
+        assert!(d_long.fast_retrigger);
+        assert!(d_long.delay >= Duration::from_millis(250) && d_long.delay <= Duration::from_millis(750));
+
+        // 4. Cycle budget reached WITH forward progress (`compaction_groups_merged >= 1`) -> re-triggers immediately!
+        let budget_hit_productive = CompactorCycleReport {
+            compaction_groups_merged: 1,
+            compaction_budget_reached: true,
+            compaction_backlog_remaining: true,
+            ..CompactorCycleReport::default()
+        };
+        let d_budget = resolve_next_compactor_cycle_delay(
+            &budget_hit_productive,
+            cadence,
+            Duration::from_secs(45),
+            "comp-0",
+            1,
+        );
+        assert!(d_budget.fast_retrigger);
+        assert!(d_budget.delay >= Duration::from_millis(250) && d_budget.delay <= Duration::from_millis(750));
+
+        // 5. Fable P2-2 regression: cycle budget exhausted with ZERO forward progress (e.g. repeated
+        //    S3/GCS timeouts or error loop) MUST back off to full `cadence` (never busy-spin!).
+        let budget_hit_zero_progress = CompactorCycleReport {
+            compaction_groups_merged: 0,
+            compaction_budget_reached: true,
+            compaction_backlog_remaining: true,
+            ..CompactorCycleReport::default()
+        };
+        let d_budget_zero = resolve_next_compactor_cycle_delay(
+            &budget_hit_zero_progress,
+            cadence,
+            Duration::from_secs(120),
+            "comp-0",
+            1,
+        );
+        assert!(!d_budget_zero.fast_retrigger);
+        assert_eq!(d_budget_zero.delay, cadence);
+
+        // 6. Backlog reported with ZERO forward progress (e.g. 100% peer-locked) or passive standby ->
+        //    must NOT busy-spin; preserves normal cadence!
+        let contended = CompactorCycleReport {
+            compaction_groups_merged: 0,
+            compaction_backlog_remaining: true,
+            ..CompactorCycleReport::default()
+        };
+        let d_cont = resolve_next_compactor_cycle_delay(
+            &contended,
+            cadence,
+            Duration::from_secs(0),
+            "comp-0",
+            2,
+        );
+        assert_eq!(d_cont.delay, cadence);
+        assert!(!d_cont.fast_retrigger);
+        let passive = CompactorCycleReport {
+            skipped_not_leader: true,
+            compaction_backlog_remaining: true,
+            compaction_groups_merged: 1,
+            ..CompactorCycleReport::default()
+        };
+        let d_pass = resolve_next_compactor_cycle_delay(
+            &passive,
+            cadence,
+            Duration::from_secs(0),
+            "comp-0",
+            3,
+        );
+        assert_eq!(d_pass.delay, cadence);
+        assert!(!d_pass.fast_retrigger);
+        let shutting_down = CompactorCycleReport {
+            aborted_for_shutdown: true,
+            compaction_backlog_remaining: true,
+            compaction_groups_merged: 5,
+            ..CompactorCycleReport::default()
+        };
+        let d_shut = resolve_next_compactor_cycle_delay(
+            &shutting_down,
+            cadence,
+            Duration::from_secs(0),
+            "comp-0",
+            4,
+        );
+        assert_eq!(d_shut.delay, cadence);
+        assert!(!d_shut.fast_retrigger);
+
+        // 7. Fast test cadence (200ms) is never lengthened above `normal_cadence`.
+        let d_fast_cad = resolve_next_compactor_cycle_delay(
+            &backlog,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            "comp-0",
+            5,
+        );
+        assert_eq!(d_fast_cad.delay, Duration::from_millis(200));
+        assert!(d_fast_cad.fast_retrigger);
+    }
+
+    #[tokio::test]
+    async fn nan_6223_fable_r1_gdpr_zero_segment_erasure_notifies_after_aux_scrub_publish() {
+        use crate::storage::catalog::{
+            CatalogChanges, CatalogFilter, CatalogSegmentRecord, PendingGdprDelete, SegmentCatalog,
+        };
+        use crate::storage::entity_directory::{entity_dir_gen_marker_key, entity_dir_object_key};
+        use async_trait::async_trait;
+
+        struct NotifySpyCatalog {
+            inner: Arc<InMemorySegmentCatalog>,
+            store: Arc<InMemoryObjectStore>,
+            key_prefix: String,
+            notified: Mutex<Vec<(String, bool, bool, bool)>>,
+        }
+
+        #[async_trait]
+        impl SegmentCatalog for NotifySpyCatalog {
+            async fn ensure_schema(&self) -> Result<()> {
+                self.inner.ensure_schema().await
+            }
+            async fn register_segment(&self, record: CatalogSegmentRecord) -> Result<()> {
+                self.inner.register_segment(record).await
+            }
+            async fn list_active_segments(
+                &self,
+                filter: &CatalogFilter,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner.list_active_segments(filter).await
+            }
+            async fn list_changes_since(&self, since_seq: u64) -> Result<CatalogChanges> {
+                self.inner.list_changes_since(since_seq).await
+            }
+            async fn commit_compaction(
+                &self,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction(old_ids, new_seg, tombstoned_at_ms)
+                    .await
+            }
+            async fn mark_expired_tombstones_at(
+                &self,
+                cutoff_ms: i64,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .mark_expired_tombstones_at(cutoff_ms, tombstoned_at_ms)
+                    .await
+            }
+            async fn list_reclaimable_tombstones(
+                &self,
+                gc_grace_cutoff_ms: i64,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner
+                    .list_reclaimable_tombstones(gc_grace_cutoff_ms)
+                    .await
+            }
+            async fn delete_tombstones(&self, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones(ids).await
+            }
+            async fn all_known_object_uris(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_uris().await
+            }
+            async fn all_known_object_keys(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_keys().await
+            }
+            async fn key_exists(&self, key_or_uri: &str) -> Result<bool> {
+                self.inner.key_exists(key_or_uri).await
+            }
+            async fn try_advisory_lock_fenced(&self, holder_id: &str) -> Result<Option<u64>> {
+                self.inner.try_advisory_lock_fenced(holder_id).await
+            }
+            async fn verify_fencing_epoch(
+                &self,
+                holder_id: &str,
+                expected_epoch: u64,
+            ) -> Result<bool> {
+                self.inner
+                    .verify_fencing_epoch(holder_id, expected_epoch)
+                    .await
+            }
+            async fn commit_compaction_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction_fenced(
+                        holder_id,
+                        fencing_epoch,
+                        old_ids,
+                        new_seg,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn mark_expired_tombstones_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                cutoff_ms: i64,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .mark_expired_tombstones_fenced(
+                        holder_id,
+                        fencing_epoch,
+                        cutoff_ms,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn delete_tombstones_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                ids: &[String],
+            ) -> Result<usize> {
+                self.inner
+                    .delete_tombstones_fenced(holder_id, fencing_epoch, ids)
+                    .await
+            }
+            async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
+                self.inner.release_advisory_lock(holder_id).await
+            }
+            fn on_holder_dropped(&self, holder_id: &str) {
+                self.inner.on_holder_dropped(holder_id);
+            }
+            async fn prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
+                self.inner.prevalence_erasure_generation(namespace).await
+            }
+            async fn bump_prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
+                self.inner.bump_prevalence_erasure_generation(namespace).await
+            }
+            async fn list_pending_gdpr_deletes(
+                &self,
+                tenant_id: &str,
+            ) -> Result<Vec<PendingGdprDelete>> {
+                self.inner.list_pending_gdpr_deletes(tenant_id).await
+            }
+            async fn try_advisory_lock_for_key_fenced(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+            ) -> Result<Option<u64>> {
+                self.inner
+                    .try_advisory_lock_for_key_fenced(lock_key, holder_id)
+                    .await
+            }
+            async fn release_advisory_lock_for_key(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+            ) -> Result<bool> {
+                self.inner
+                    .release_advisory_lock_for_key(lock_key, holder_id)
+                    .await
+            }
+            async fn notify_segments_changed_best_effort(
+                &self,
+                _max_seq: i64,
+                _class_uid: u32,
+                op: &str,
+            ) {
+                let prev_ok = self
+                    .store
+                    .head(&resolve_prevalence_snapshot_object_key(&self.key_prefix))
+                    .is_ok();
+                let ed_gen_ok = self
+                    .store
+                    .head(&entity_dir_gen_marker_key(&self.key_prefix))
+                    .is_ok();
+                let ed_snap_ok = self
+                    .store
+                    .head(&entity_dir_object_key(&self.key_prefix))
+                    .is_ok();
+                self.notified
+                    .lock()
+                    .unwrap()
+                    .push((op.to_string(), prev_ok, ed_gen_ok, ed_snap_ok));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let inner_cat = Arc::new(InMemorySegmentCatalog::new());
+        let mut cfg = MultiVmFlusherConfig::new("gdpr-zero-seg", dir.path());
+        cfg.uri_base = "mem://bucket".into();
+        cfg.wal_enabled = false;
+        let spy = Arc::new(NotifySpyCatalog {
+            inner: inner_cat,
+            store: store.clone(),
+            key_prefix: cfg.key_prefix.clone(),
+            notified: Mutex::new(Vec::new()),
+        });
+        let flusher = MultiVmIngestFlusher::open(cfg, store, spy.clone()).unwrap();
+
+        let rule = crate::storage::GdprErasureRule {
+            rule_id: "gdpr-zero-seg-1".into(),
+            tenant_id: "default".into(),
+            subject_values: vec!["nobody@acme.test".into()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: now_unix_ms(),
+            mode: crate::storage::GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+        let rep = flusher.gdpr_erase(rule).await.unwrap();
+        assert!(
+            rep["errors"].as_array().is_none_or(|a| a.is_empty()),
+            "0-segment GDPR erase must succeed cleanly: {rep:?}"
+        );
+        let calls = spy.notified.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .any(|(op, prev_ok, ed_gen_ok, ed_snap_ok)| {
+                    op == "gdpr" && *prev_ok && *ed_gen_ok && *ed_snap_ok
+                }),
+            "0-segment GDPR erase MUST emit `:gdpr` notify AFTER prevalence + entity_dir.gen + entity_dir.snap are published: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fable_r2_p1_1_bucket_records_gdpr_no_match_preserves_emitted_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+
+        // Persist TWO active GDPR erasure rules on disk: one for another tenant AND one for a
+        // non-matching subject on tenant `acme`.
+        let now_ms = now_unix_ms();
+        append_gdpr_erasure_rule(
+            dir.path(),
+            GdprErasureRule {
+                rule_id: "r2-p1-1-other-tenant".into(),
+                tenant_id: "other-tenant".into(),
+                subject_values: vec!["other@example.test".into()],
+                subject_hashes: Vec::new(),
+                subject_lengths: Vec::new(),
+                created_at_ms: now_ms + 60_000,
+                mode: crate::storage::GdprErasureMode::DropMatchingRows,
+                subject_hash_alg: None,
+            },
+        )
+        .unwrap();
+        append_gdpr_erasure_rule(
+            dir.path(),
+            GdprErasureRule {
+                rule_id: "r2-p1-1-same-tenant-nomatch".into(),
+                tenant_id: "acme".into(),
+                subject_values: vec!["nobody-matched@acme.test".into()],
+                subject_hashes: Vec::new(),
+                subject_lengths: Vec::new(),
+                created_at_ms: now_ms + 60_000,
+                mode: crate::storage::GdprErasureMode::DropMatchingRows,
+                subject_hash_alg: None,
+            },
+        )
+        .unwrap();
+
+        let mut cfg = MultiVmFlusherConfig::new("r2-p1-1-node", dir.path())
+            .with_hot_tail(HotTailConfig::enabled_for_test());
+        cfg.uri_base = "mem://bucket".into();
+        cfg.wal_enabled = false;
+        cfg.flush_secs = 3_600;
+        cfg.flush_rows = 100_000;
+
+        let flusher = MultiVmIngestFlusher::open(cfg, store, catalog).unwrap();
+        let ring = flusher.hot_tail_ring().expect("hot_tail_ring enabled");
+
+        let mk_acme = |seq_start: u64, count: usize| -> Vec<OcsfRecord> {
+            (0..count)
+                .map(|i| {
+                    let seq = seq_start + i as u64;
+                    let ts = now_ms + seq as i64;
+                    let mut payload = serde_json::json!({
+                        "class_uid": 3002,
+                        "category_uid": 3,
+                        "activity_id": 1,
+                        "metadata": { "log_source": "okta_auth" },
+                        "actor": { "user": { "email_addr": "alice@acme.test" } }
+                    });
+                    let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+                    let mut rec = OcsfRecord {
+                        id: crate::types::mint_uuidv8(ts, 3002, 1, seq),
+                        class_uid: 3002,
+                        ocsf_version: OcsfVersion::V1_10,
+                        event_time_ms: ts,
+                        ingest_time_ms: ts,
+                        source_type_id: 1,
+                        source_type: "okta_auth".into(),
+                        payload: std::mem::take(&mut payload),
+                        wire_bytes,
+                        matched_rule_ids: Vec::new(),
+                    };
+                    rec.stamp_authoritative_tenant_id("acme");
+                    rec
+                })
+                .collect()
+        };
+
+        // Batch 0 (5 rows): emit into hot-tail -> `hot_tail_emitted_batches == 1`.
+        flusher.ingest_batch(mk_acme(1, 5)).unwrap();
+        assert_eq!(flusher.emit_hot_tail_chunks(), 1);
+        assert_eq!(ring.current_chunks(), 1);
+
+        // Batches 1 (4 rows) and 2 (3 rows): buffered but NOT yet emitted into hot-tail!
+        flusher.ingest_batch(mk_acme(10, 4)).unwrap();
+        flusher.ingest_batch(mk_acme(20, 3)).unwrap();
+        {
+            let guard = flusher.state.lock().unwrap();
+            let bucket = guard.buckets.values().next().unwrap();
+            assert_eq!(bucket.records.batch_count(), 3);
+            assert_eq!(bucket.hot_tail_emitted_batches, 1);
+        }
+
+        // Flush bucket: active non-matching GDPR rules MUST NOT collapse `records.batches`, so
+        // pre-seal hot-tail emit MUST emit batches 1 & 2 (7 rows) -> total ring rows == 12!
+        let report = flusher.flush_ready(true).await.unwrap();
+        assert_eq!(report.segments_flushed, 1);
+        assert_eq!(report.rows_flushed, 12);
+
+        let batch = ring.poll_since(0, crate::storage::hot_tail::MAX_HOT_TAIL_RESPONSE_BYTES, 64);
+        assert_eq!(
+            batch.chunks.len(),
+            2,
+            "expected batch 0 chunk + pre-seal batches 1&2 chunk (boundary preserved!)"
+        );
+        let ring_rows: u64 = batch.chunks.iter().map(|c| c.meta.row_count).sum();
+        assert_eq!(
+            ring_rows, 12,
+            "Fable R2-P1-1: pre-seal hot-tail emit MUST emit batches 1 & 2 (5 + 7 = 12 rows)"
+        );
+    }
+
+    #[test]
+    fn nan6233_pending_payload_in_memory_load_is_zero_copy_and_spill_verifies_integrity() {
+        // 1. InMemory payload: `Bytes::from(Vec<u8>)` + `load_bytes_verified` must share the
+        //    exact backing allocation pointer (O(1) refcount bump, zero multi-MB memcpy!).
+        let raw = vec![0x5Au8; 64 * 1024];
+        let orig_ptr = raw.as_ptr();
+        let sha = hex_encode(&sha256(&raw));
+        let payload = PendingPayload::InMemory(Bytes::from(raw));
+        assert_eq!(payload.in_memory_bytes(), 64 * 1024);
+        assert!(!payload.is_spilled());
+
+        let loaded = payload.load_bytes_verified(&sha).expect("in-memory load");
+        assert_eq!(loaded.len(), 64 * 1024);
+        assert_eq!(
+            loaded.as_ptr(),
+            orig_ptr,
+            "PendingPayload::InMemory::load_bytes_verified must be zero-copy (same buffer ptr)"
+        );
+
+        // 2. SpilledToDisk payload: valid spill verifies cleanly; length mismatch & same-length
+        //    bit-flip SHA-256 mismatch are both rejected before upload!
+        let dir = tempfile::tempdir().unwrap();
+        let spill_path = dir.path().join("seg_test.retry");
+        fs::write(&spill_path, &loaded).unwrap();
+        let spilled = PendingPayload::SpilledToDisk {
+            path: spill_path.clone(),
+            len: loaded.len(),
+        };
+        assert_eq!(spilled.in_memory_bytes(), 0);
+        assert!(spilled.is_spilled());
+        let verified = spilled
+            .load_bytes_verified(&sha)
+            .expect("valid spilled payload must pass verification");
+        assert_eq!(verified.as_ref(), loaded.as_ref());
+
+        // Same-length bit flip must fail SHA-256 verification.
+        let mut flipped = loaded.to_vec();
+        flipped[1234] ^= 0xFF;
+        fs::write(&spill_path, &flipped).unwrap();
+        let sha_err = spilled
+            .load_bytes_verified(&sha)
+            .expect_err("same-length bit flip must be caught by SHA-256 check");
+        assert!(
+            sha_err.to_string().contains("SHA-256 checksum mismatch"),
+            "unexpected error: {sha_err:#}"
+        );
+
+        // Truncated spill must fail length verification.
+        fs::write(&spill_path, &flipped[..100]).unwrap();
+        let len_err = spilled
+            .load_bytes_verified(&sha)
+            .expect_err("truncated spill must be caught by length check");
+        assert!(
+            len_err.to_string().contains("length mismatch"),
+            "unexpected error: {len_err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6274_effective_bucket_flush_age_preserves_short_intervals_and_staggers_14_classes() {
+        let classes: [u32; 14] = [
+            1001, 1005, 1007, 2004, 3001, 3002, 3003, 4001, 4002, 4003, 4004, 6003, 201001, 201002,
+        ];
+        let day = 20_500i64;
+
+        // 1. Fast flush intervals (< 10s) must return `Duration::from_secs(base.max(1))` verbatim.
+        for base_secs in 0u64..10 {
+            let expected = Duration::from_secs(base_secs.max(1));
+            for &cls in &classes {
+                let key: BucketKey = ("default".to_string(), cls, OcsfVersion::V1_10, day);
+                assert_eq!(
+                    effective_bucket_flush_age(base_secs, &key),
+                    expected,
+                    "base_secs={base_secs} class={cls} must stay verbatim"
+                );
+            }
+        }
+
+        // 2. For 30s, 14 distinct OCSF classes must deterministically spread across [19_500ms, 30_000ms].
+        let mut ages_30s: Vec<Duration> = Vec::with_capacity(classes.len());
+        let mut distinct_ms: BTreeSet<u128> = BTreeSet::new();
+        for &cls in &classes {
+            let key: BucketKey = ("default".to_string(), cls, OcsfVersion::V1_10, day);
+            let d1 = effective_bucket_flush_age(30, &key);
+            let d2 = effective_bucket_flush_age(30, &key);
+            assert_eq!(d1, d2, "staggered flush age must be deterministic for class={cls}");
+            assert!(
+                d1 >= Duration::from_millis(19_500) && d1 <= Duration::from_millis(30_000),
+                "30s staggered age {d1:?} for class={cls} outside [19.5s, 30s]"
+            );
+            ages_30s.push(d1);
+            distinct_ms.insert(d1.as_millis());
+        }
+        let min_age = *ages_30s.iter().min().unwrap();
+        let max_age = *ages_30s.iter().max().unwrap();
+        assert!(
+            distinct_ms.len() >= 10,
+            "expected >= 10 distinct staggered deadlines across 14 classes, got {}",
+            distinct_ms.len()
+        );
+        assert!(
+            max_age.saturating_sub(min_age) >= Duration::from_millis(4_000),
+            "expected meaningful stagger spread across 10.5s window, got min={min_age:?} max={max_age:?}"
+        );
+
+        // Tenant, OCSF version, and UTC day all participate in the hash, and long tenant names (>128B) work.
+        let long_tenant = "t".repeat(160);
+        let key_long: BucketKey = (long_tenant, 1007, OcsfVersion::V2_0, day + 1);
+        let d_long = effective_bucket_flush_age(60, &key_long);
+        assert!(
+            d_long >= Duration::from_millis(39_000) && d_long <= Duration::from_millis(60_000),
+            "60s staggered age {d_long:?} outside [39s, 60s]"
+        );
+
+        // 3. End-to-end Pass A + `has_due_or_retry_work()` staggering: stage all 14 classes and
+        //    backdate every bucket's `first_buffered_at` by the exact median staggered age so
+        //    Pass A flushes ONLY the earlier half instead of a synchronized 14-bucket wave!
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let mut cfg = MultiVmFlusherConfig::new("ingest-stagger", dir.path())
+            .with_max_buffered_bytes(0)
+            .with_max_buffered_rows(0);
+        cfg.flush_secs = 30;
+        cfg.flush_rows = 10_000;
+        cfg.wal_enabled = false;
+        let flusher = MultiVmIngestFlusher::open(cfg, store, catalog.clone()).unwrap();
+
+        let now_ms = now_unix_ms();
+        for (idx, &cls) in classes.iter().enumerate() {
+            flusher
+                .ingest_batch(vec![make_test_record(now_ms + idx as i64, cls, "stagger", idx as u64 + 1)])
+                .unwrap();
+        }
+        assert!(
+            !flusher.has_due_or_retry_work(),
+            "freshly staged buckets must not be due yet"
+        );
+
+        // Compute the exact midpoint staggered deadline across the actually inserted keys.
+        let mut key_ages: Vec<(BucketKey, Duration)> = {
+            let guard = flusher.state.lock().unwrap();
+            guard
+                .buckets
+                .keys()
+                .map(|k| (k.clone(), effective_bucket_flush_age(30, k)))
+                .collect()
+        };
+        key_ages.sort_by_key(|(_, d)| *d);
+        let probe_age = key_ages[6].1 + Duration::from_millis(1);
+        let expected_due: usize = key_ages.iter().filter(|(_, d)| *d <= probe_age).count();
+        assert!(
+            expected_due >= 1 && expected_due < classes.len(),
+            "probe_age={probe_age:?} should split 14 classes (expected_due={expected_due})"
+        );
+        {
+            let mut guard = flusher.state.lock().unwrap();
+            let backdated = Instant::now() - probe_age;
+            for b in guard.buckets.values_mut() {
+                b.first_buffered_at = backdated;
+            }
+        }
+        assert!(
+            flusher.has_due_or_retry_work(),
+            "staggered due buckets must wake periodic flush check before 30s"
+        );
+        assert!(
+            flusher.has_ready_or_high_water_work(),
+            "staggered due buckets must wake ready-work check before 30s"
+        );
+        let rep = flusher.flush_ready(false).await.unwrap();
+        assert_eq!(
+            rep.segments_flushed, expected_due,
+            "Pass A must flush ONLY buckets whose staggered age elapsed, not all 14 simultaneously"
+        );
+        assert_eq!(flusher.buffered_row_count(), classes.len() - expected_due);
+        assert!(
+            !flusher.has_due_or_retry_work(),
+            "remaining buckets with later staggered deadlines must wait cleanly without spinning"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nan_6274_total_buffer_pass_b_closes_stall_window_without_micro_flushing_or_spinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+
+        let now_ms = now_unix_ms();
+        let make_batch = |class_uid: u32, count: usize, base_seq: u64| -> Vec<OcsfRecord> {
+            (0..count)
+                .map(|i| {
+                    let mut r = make_test_record(
+                        now_ms + (base_seq + i as u64) as i64,
+                        class_uid,
+                        "stall",
+                        base_seq + i as u64,
+                    );
+                    r.payload["message"] = json!("x".repeat(2_048));
+                    r.wire_bytes = 2_100;
+                    r
+                })
+                .collect()
+        };
+        let unit_est = estimate_record_heap_bytes(&make_batch(1007, 1, 1)[0]);
+        // Cap = 100 * unit_est:
+        // - 55% queued high-water   = 55 * unit_est
+        // - 40% queued low-water    = 40 * unit_est
+        // - 60% weighted high-water = 60 * unit_est (`queued + in_flight / 2`)
+        // - 20% min-queued floor    = 20 * unit_est
+        let cap_bytes = unit_est * 100;
+
+        let mut cfg = MultiVmFlusherConfig::new("ingest-nan-6274", dir.path())
+            .with_flush_concurrency(4)
+            .with_max_buffered_bytes(cap_bytes)
+            .with_max_buffered_rows(1_000_000);
+        cfg.flush_rows = 10_000;
+        cfg.flush_secs = 3_600;
+        cfg.wal_enabled = false;
+        let flusher = Arc::new(MultiVmIngestFlusher::open(cfg, store, catalog.clone()).unwrap());
+
+        // 1. Reproduce the GKE RC5 stall window with REAL mid-seal concurrency (holding
+        //    `seal_scratch_sem` so taken buckets genuinely sit inside `BucketAccountingGuard`):
+        //    First stage class 1001 (40%) + class 1007 (20%) = 60% (>= 55%) and pause `flush_task_1`
+        //    mid-seal after it takes class 1001 (40%) -> `in_flight = 40%`, `queued = 20%`.
+        flusher.ingest_batch(make_batch(1001, 40, 1)).unwrap();
+        flusher.ingest_batch(make_batch(1007, 20, 100)).unwrap();
+        let hold_scratch = Arc::clone(&flusher.seal_scratch_sem)
+            .acquire_many_owned(flusher.seal_scratch_budget_kib)
+            .await
+            .unwrap();
+        let flush_task_1 = tokio::spawn({
+            let f = Arc::clone(&flusher);
+            async move { f.flush_ready(false).await }
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while flusher.in_flight_sealing_bytes_est() < unit_est * 40
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(flusher.in_flight_sealing_bytes_est(), unit_est * 40);
+        assert_eq!(flusher.queued_buffered_bytes_est(), unit_est * 20);
+        assert!(
+            !flusher.has_ready_or_high_water_work(),
+            "20% queued + 40% in-flight -> weighted=40% (<60%) must NOT cascade"
+        );
+
+        // Now add class 3002 (15%) + 5 tiny classes 4001..=4005 (2 each = 10%):
+        // - `in_flight = 40%` (class 1001, real `BucketAccountingGuard` paused mid-seal)
+        // - `queued = 45%` (`1007=20%`, `3002=15%`, tiny=`10%`; `< 55%` queued high-water!)
+        // - `total = 85%`, `weighted = 45% + 40%/2 = 65% >= 60%`!
+        flusher.ingest_batch(make_batch(3002, 15, 200)).unwrap();
+        for (idx, cls) in (4001u32..=4005).enumerate() {
+            flusher
+                .ingest_batch(make_batch(cls, 2, 300 + idx as u64 * 10))
+                .unwrap();
+        }
+        assert!(
+            flusher.has_ready_or_high_water_work(),
+            "45% queued + 40% in-flight (weighted=65% >= 60%) MUST wake Pass B to close stall window"
+        );
+        assert!(flusher.has_due_or_retry_work());
+
+        // Spawn `flush_task_2` while `hold_scratch` is STILL held: Pass B takes ONLY class 1007
+        // (20%) into `BucketAccountingGuard`, dropping `queued` 45% -> 25% and raising `in_flight`
+        // 40% -> 60% (`total` stays 85%), so `weighted` drops IMMEDIATELY from 65% -> 55% (< 60%)!
+        let flush_task_2 = tokio::spawn({
+            let f = Arc::clone(&flusher);
+            async move { f.flush_ready(false).await }
+        });
+        let wait_deadline_2 = Instant::now() + Duration::from_secs(5);
+        while flusher.in_flight_sealing_bytes_est() < unit_est * 60
+            && Instant::now() < wait_deadline_2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(flusher.in_flight_sealing_bytes_est(), unit_est * 60);
+        assert_eq!(flusher.queued_buffered_bytes_est(), unit_est * 25);
+
+        // Fable R1 P1/P2 proof: WHILE class 1001 (40%) AND class 1007 (20%) are STILL mid-seal,
+        // live `weighted = 25% + 60%/2 = 55% < 60%`:
+        // 1) `has_ready_or_high_water_work()` & `has_due_or_retry_work()` MUST be false, AND
+        // 2) a concurrent `flush_ready(false)` MUST flush 0 segments (zero Pass B cascade onto
+        //    class 3002 or the 5 tiny buckets)!
+        assert!(
+            !flusher.has_ready_or_high_water_work(),
+            "while 1007 is mid-seal, weighted=55% (<60%) must NOT re-trigger"
+        );
+        assert!(!flusher.has_due_or_retry_work());
+        let rep_concurrent = flusher.flush_ready(false).await.unwrap();
+        assert_eq!(
+            rep_concurrent.segments_flushed, 0,
+            "concurrent flush_ready(false) while 1007 is mid-seal must NOT cascade onto remaining buckets"
+        );
+        assert_eq!(flusher.queued_buffered_bytes_est(), unit_est * 25);
+
+        // Release `seal_scratch_sem` and verify BOTH paused flushes committed cleanly (only 1001 + 1007).
+        drop(hold_scratch);
+        let rep1 = flush_task_1.await.unwrap().unwrap();
+        let rep2 = flush_task_2.await.unwrap().unwrap();
+        assert_eq!(rep1.segments_flushed, 1);
+        assert_eq!(rep1.rows_flushed, 40);
+        assert_eq!(rep2.segments_flushed, 1);
+        assert_eq!(rep2.rows_flushed, 20);
+        let active = catalog
+            .list_active_segments(&CatalogFilter::default())
+            .await
+            .unwrap();
+        let flushed_classes: BTreeSet<u32> = active.iter().map(|s| s.class_uid).collect();
+        assert_eq!(flushed_classes, BTreeSet::from([1001u32, 1007u32]));
+        assert_eq!(flusher.in_flight_sealing_bytes_est(), 0);
+        assert_eq!(flusher.queued_buffered_bytes_est(), unit_est * 25);
+
+        // 2. Exact weighted boundary equality (`weighted == 60%`: `queued = 25%`, `in_flight = 70%`,
+        //    `weighted = 25 + 70/2 = 60% == weighted_high`): MUST wake and take class 3002 (15%),
+        //    proving zero-spin progress at the exact boundary!
+        flusher.buffered_bytes_est.fetch_add(unit_est * 70, Ordering::Release);
+        flusher.in_flight_sealing_bytes.fetch_add(unit_est * 70, Ordering::Release);
+        flusher.in_flight_sealing_buckets.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            weighted_buffer_usage(
+                flusher.queued_buffered_bytes_est(),
+                flusher.buffered_bytes_est()
+            ),
+            weighted_high_water_threshold(cap_bytes)
+        );
+        assert!(
+            flusher.has_ready_or_high_water_work(),
+            "exact 60% weighted boundary with 25% queued (>20%) must wake Pass B"
+        );
+        let rep_boundary = flusher.flush_ready(false).await.unwrap();
+        assert_eq!(
+            rep_boundary.segments_flushed, 1,
+            "exact 60% weighted boundary must take at least one bucket (zero-spin guarantee)"
+        );
+        assert_eq!(rep_boundary.rows_flushed, 15, "class 3002 (15 rows) is now largest");
+
+        // 3. Tiny-bucket guard & zero-spin invariant: 5 tiny buckets remain (`queued = 10% <= 20%`),
+        //    push synthetic in-flight to 105% (`total = 115% >= 100%` backpressured,
+        //    `weighted = 10 + 105/2 = 62.5% >= 60%`, yet `queued <= 20%`!).
+        //    Must NOT wake, must NOT spin, and `flush_ready(false)` must flush 0 tiny buckets!
+        flusher.buffered_bytes_est.fetch_add(unit_est * 35, Ordering::Release);
+        flusher.in_flight_sealing_bytes.fetch_add(unit_est * 35, Ordering::Release);
+        assert!(flusher.is_memory_backpressured(), "total=115% must stay 429-backpressured");
+        assert_eq!(flusher.queued_buffered_bytes_est(), unit_est * 10);
+        assert!(
+            !flusher.has_ready_or_high_water_work(),
+            "<= 20% queued tiny buckets must NOT wake or spin while in-flight sealing is large"
+        );
+        assert!(!flusher.has_due_or_retry_work());
+        let rep_noop = flusher.flush_ready(false).await.unwrap();
+        assert_eq!(
+            rep_noop.segments_flushed, 0,
+            "Pass B must NOT micro-flush tiny buckets when queued <= 20% and another bucket is sealing"
+        );
+        assert_eq!(flusher.queued_buffered_bytes_est(), unit_est * 10);
+
+        // Clean up synthetic in-flight counters before drop.
+        flusher.buffered_bytes_est.fetch_sub(unit_est * 105, Ordering::Release);
+        flusher.in_flight_sealing_bytes.fetch_sub(unit_est * 105, Ordering::Release);
+        flusher.in_flight_sealing_buckets.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn nan_6274_resolve_max_seal_scratch_bytes_scales_across_pod_sizes() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 1..32 GiB pods keep exact `max(128 MiB, memory / 8)` scaling; 48..128 GiB pods now
+        // scale smoothly up to the 8 GiB upper clamp instead of capping early at 4 GiB.
+        for (pod_ram, expected) in [
+            (512 * MIB, 128 * MIB),
+            (1 * GIB, 128 * MIB),
+            (2 * GIB, 256 * MIB),
+            (4 * GIB, 512 * MIB),
+            (8 * GIB, 1 * GIB),
+            (16 * GIB, 2 * GIB),
+            (28 * GIB, 3_584 * MIB),
+            (32 * GIB, 4 * GIB),
+            (48 * GIB, 6 * GIB),
+            (64 * GIB, 8 * GIB),
+            (96 * GIB, 8 * GIB),
+            (128 * GIB, 8 * GIB),
+        ] {
+            assert_eq!(
+                resolve_max_seal_scratch_bytes(None, pod_ram),
+                expected as usize,
+                "pod_ram={pod_ram}"
+            );
+        }
     }
 }

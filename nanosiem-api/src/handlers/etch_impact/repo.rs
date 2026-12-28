@@ -1176,6 +1176,25 @@ pub async fn supersede_older_pending_for_parser(
     Ok(res.rows_affected())
 }
 
+/// Build the deep-link target for an Etch proposal notification (`NAN-6185`).
+///
+/// Clean/beneficial auto-promotions have no breaking review items, so link directly
+/// to the promoted parser's immutable Revisions drawer; all review/impact/rollback
+/// proposals link directly to the proposal drawer on Settings → nano/etch.
+pub fn proposal_notification_link(proposal: &EtchChangeProposal, kind: &str) -> String {
+    if matches!(
+        kind,
+        "proposal_auto_promoted_clean" | "proposal_auto_promoted_beneficial"
+    ) {
+        crate::handlers::parsers_forge::forge_revisions_link(
+            &proposal.parser_name,
+            proposal.promoted_revision.map(i64::from),
+        )
+    } else {
+        format!("/settings/etch?proposal={}", proposal.id)
+    }
+}
+
 /// Fan out in-app notifications for a parser change proposal event:
 /// 1. All active `Admin` users via [`HealthRepository::notify_admins`].
 /// 2. Distinct active non-admin content owners referenced in `items` via
@@ -1190,7 +1209,7 @@ pub async fn notify_proposal_event(
     title: String,
     message: String,
 ) {
-    let metadata = json!({
+    let mut metadata = json!({
         "kind": kind,
         "proposal_id": proposal.id,
         "parser_name": proposal.parser_name,
@@ -1199,7 +1218,10 @@ pub async fn notify_proposal_event(
         "beneficial_count": proposal.beneficial_count,
         "status": proposal.status,
     });
-    let link = Some("/settings/etch".to_string());
+    if let (Some(rev), Some(obj)) = (proposal.promoted_revision, metadata.as_object_mut()) {
+        obj.insert("revision".to_string(), json!(rev));
+    }
+    let link = Some(proposal_notification_link(proposal, kind));
 
     let health_repo = HealthRepository::new(pool.clone());
     if let Err(err) = health_repo

@@ -162,7 +162,7 @@ def _run_preview_and_verify(
     if expect_dropped is not None:
         assert s["dropped_events"] == expect_dropped, (s, api)
 
-    assert f"{s['input_events']} IN → {s['output_events']} OUT" in summary_text, (summary_text, s)
+    assert f"{s['input_events']} in → {s['output_events']} out" in summary_text, (summary_text, s)
     if expect_errors == 0:
         assert "errors" not in summary_text, (summary_text, s)
     if s["dropped_events"] > 0:
@@ -340,21 +340,21 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
 
         # 1. Parse (JSON on `message`)
         _add_step(page, "Parse")
-        page.select_native(_combobox("Format"), "json")
+        page.choose(_combobox("Format"), "JSON", exact=True)
         page.fill(field(_textbox("Input field"), "message"))
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3, expect_dropped=0)
         outs = _all_outputs(res)
         assert outs[0]["old_field"] == "moved-val" and outs[0]["user"]["email"] == "alice@example.com", outs[0]
         # Switch inspector to OUT JSON and confirm parsed field renders in the browser
-        page.click({"role": "button", "name": "OUT", "exact": True})
+        page.click({"role": "button", "name": "Out", "exact": True})
         page.wait_text("moved-val", exact=False, timeout_ms=10_000)
         timeline.step("parse_json_ok")
 
         # 2. Field operations: rename -> remove -> set -> batch (all 4 sub-modes!)
         _add_step(page, "Field operations")
         page.fill(field(_textbox("Step name"), "Fields Rename"))
-        page.select_native(_combobox("Operation"), "rename")
+        page.choose(_combobox("Operation"), "Rename", exact=True)
         page.fill(field(_textbox("Field path"), "old_field"), field(_textbox("Target field"), "renamed_field"))
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
@@ -363,7 +363,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
 
         _add_step(page, "Field operations")
         page.fill(field(_textbox("Step name"), "Fields Remove"))
-        page.select_native(_combobox("Operation"), "remove")
+        page.choose(_combobox("Operation"), "Remove", exact=True)
         page.fill(field(_textbox("Field path"), "drop_me"))
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
@@ -371,7 +371,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
 
         _add_step(page, "Field operations")
         page.fill(field(_textbox("Step name"), "Fields Set"))
-        page.select_native(_combobox("Operation"), "set")
+        page.choose(_combobox("Operation"), "Static value", exact=True)
         page.fill(field(_textbox("Field path"), "env_tag"), field(_textbox("JSON value"), '"prod"'))
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
@@ -379,7 +379,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
 
         _add_step(page, "Field operations")
         page.fill(field(_textbox("Step name"), "Fields Batch"))
-        page.select_native(_combobox("Operation"), "batch")
+        page.choose(_combobox("Operation"), "Multiple operations", exact=True)
         batch_ops = json.dumps([
             {"operation": "set", "field": "tier", "value": "gold"},
             {"operation": "remove", "field": "batch_tmp"},
@@ -395,7 +395,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
         _add_step(page, "Mask or hash")
         page.fill(field(_textbox("Step name"), "Mask Replace"))
         page.fill(field(_textbox("Fields"), "secret_token"))
-        page.select_native(_combobox("Operation"), "replace")
+        page.choose(_combobox("Operation"), "Redact", exact=True)
         page.fill(field(_textbox("Replacement"), "[REDACTED]"))
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
@@ -404,14 +404,14 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
         _add_step(page, "Mask or hash")
         page.fill(field(_textbox("Step name"), "Mask Hash"))
         page.fill(field(_textbox("Fields"), "user.email"))
-        page.select_native(_combobox("Operation"), "hash")
-        page.select_native(_combobox("Hash algorithm"), "md5")
+        page.choose(_combobox("Operation"), "Hash", exact=True)
+        page.choose(_combobox("Hash algorithm"), "MD5", exact=True)
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
         md5_val = _all_outputs(res)[0]["user"]["email"]
         assert len(md5_val) == 32 and md5_val != "alice@example.com", md5_val
 
-        page.select_native(_combobox("Hash algorithm"), "sha256")
+        page.choose(_combobox("Hash algorithm"), "SHA-256", exact=True)
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
         sha_val = _all_outputs(res)[0]["user"]["email"]
@@ -420,7 +420,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
         _add_step(page, "Mask or hash")
         page.fill(field(_textbox("Step name"), "Mask Partial"))
         page.fill(field(_textbox("Fields"), "api_key"))
-        page.select_native(_combobox("Operation"), "partial")
+        page.choose(_combobox("Operation"), "Partial mask", exact=True)
         page.fill(
             field(_spinbutton("Visible leading characters"), "3"),
             field(_spinbutton("Visible trailing characters"), "2"),
@@ -441,7 +441,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
             field(_textbox("Match fields"), json.dumps({"key": "src_ip"})),
             field(_textbox("Output mappings"), json.dumps({"value": "unmapped.asset_role"})),
         )
-        page.select_native(_combobox("Missing match"), "leave")
+        page.choose(_combobox("Missing match"), "Leave unchanged", exact=True)
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(nano, page, sid, draft, raw_events, expect_in=3, expect_out=3)
         outs = _all_outputs(res)
@@ -491,7 +491,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
         _add_step(page, "Filter")
         page.fill(field(_textbox("Step name"), "Noise Filter"))
         page.fill(field(_predicate(page), '.kind != "noise"'))
-        page.select_native(_combobox("Matching events"), "keep")
+        page.choose(_combobox("Matching events"), "Keep only", exact=True)
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(
             nano, page, sid, draft, raw_events, expect_in=3, expect_out=2, expect_dropped=1
@@ -499,7 +499,7 @@ def test_pipeline_all_publishable_steps_ui(nano: Nano, page: uilib.UiPage, reque
         assert all(o.get("kind") != "noise" for o in _all_outputs(res))
 
         page.fill(field(_predicate(page), '.kind == "noise"'))
-        page.select_native(_combobox("Matching events"), "drop")
+        page.choose(_combobox("Matching events"), "Drop", exact=True)
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         _run_preview_and_verify(
             nano, page, sid, draft, raw_events, expect_in=3, expect_out=2, expect_dropped=1
@@ -591,7 +591,7 @@ def test_pipeline_preview_only_steps_ui(nano: Nano, page: uilib.UiPage, request,
 
         # Base Parse step so each of the 4 steps runs on clean structured JSON fields
         _add_step(page, "Parse")
-        page.select_native(_combobox("Format"), "json")
+        page.choose(_combobox("Format"), "JSON", exact=True)
         page.fill(field(_textbox("Input field"), "message"))
         _, updated_at = _save_and_get_draft(nano, page, sid)
 
@@ -682,13 +682,13 @@ def test_pipeline_preview_only_steps_ui(nano: Nano, page: uilib.UiPage, request,
             {"level": "info", "msg": "health ok"},
         ])
         _add_step(page, "Route")
-        page.select_native(_combobox("Matching behavior"), "first")
+        page.choose(_combobox("Matching behavior"), "First match", exact=True)
         page.fill(
             field({"role": "textbox", "name": "Branch 1 label"}, "alerts"),
             field({"role": "textbox", "name": "Branch 1 predicate"}, '.level == "error"'),
             field(_textbox("Branch label field"), "unmapped.pipe_route"),
         )
-        page.select_native(_combobox("Unmatched events"), "drop")
+        page.choose(_combobox("Unmatched events"), "Drop", exact=True)
         draft, updated_at = _save_and_get_draft(nano, page, sid, updated_at)
         res = _run_preview_and_verify(
             nano, page, sid, draft, route_events, expect_in=2, expect_out=1, expect_dropped=1

@@ -74,6 +74,7 @@ function fromGridLayout(layout: Layout): LayoutItem[] {
 /**
  * Check if two layout items overlap
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure layout geometry helper shared by DashboardEditor & tests
 export function checkOverlap(a: LayoutItem, b: LayoutItem): boolean {
   // Two rectangles don't overlap if one is to the left, right, above, or below the other
   const noOverlap = 
@@ -88,6 +89,7 @@ export function checkOverlap(a: LayoutItem, b: LayoutItem): boolean {
 /**
  * Validate that no panels overlap in the layout
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure layout validator exported alongside GridLayout
 export function validateNoOverlap(items: LayoutItem[]): boolean {
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
@@ -102,6 +104,7 @@ export function validateNoOverlap(items: LayoutItem[]): boolean {
 /**
  * Validate that all panels meet minimum size requirements
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure layout validator exported alongside GridLayout
 export function validateMinimumSize(items: LayoutItem[]): boolean {
   return items.every(item =>
     item.w >= MIN_PANEL_WIDTH && item.h >= MIN_PANEL_HEIGHT
@@ -139,6 +142,7 @@ function getIdealSize(vizType: string): { w: number; h: number } {
  * Reflow layout with smart resizing based on visualization type
  * Resizes panels to ideal sizes and packs them tightly
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure layout compactor shared by DashboardEditor
 export function compactLayout(
   items: LayoutItem[],
   columns: number = GRID_COLUMNS,
@@ -339,15 +343,15 @@ export function GridLayout({
         }
 
         .grid-panel.editing:hover {
-          box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.5); /* blue-500 with opacity */
-          border-radius: 1rem; /* rounded-2xl */
+          outline: 1px solid color-mix(in srgb, var(--primary) 60%, transparent);
+          border-radius: var(--radius-md);
         }
 
-        /* Drag placeholder styling - uses blue-500 accent color */
+        /* Drag placeholder styling - theme-aware primary accent */
         .react-grid-placeholder {
-          background: rgba(59, 130, 246, 0.2) !important;
-          border: 2px dashed rgba(59, 130, 246, 0.5) !important;
-          border-radius: 1rem !important; /* rounded-2xl */
+          background: color-mix(in srgb, var(--primary) 12%, transparent) !important;
+          border: 1px dashed color-mix(in srgb, var(--primary) 50%, transparent) !important;
+          border-radius: var(--radius-md) !important;
           opacity: 1 !important;
         }
 
@@ -370,11 +374,11 @@ export function GridLayout({
           border-color: color-mix(in srgb, var(--primary) 80%, transparent) !important;
         }
 
-        /* Drop zone indicator during drag - elevated with shadow */
+        /* Drop zone indicator during drag - restrained 1px outline, no heavy drop shadow */
         .react-grid-item.react-draggable-dragging {
           z-index: 100;
-          box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5); /* shadow-lg equivalent */
-          border-radius: 1rem; /* rounded-2xl */
+          outline: 1px solid var(--primary);
+          border-radius: var(--radius-md);
           transition: none !important; /* Prevent bouncing during drag */
         }
 
@@ -388,7 +392,7 @@ export function GridLayout({
           background-image: 
             linear-gradient(to right, color-mix(in srgb, var(--foreground) 5%, transparent) 1px, transparent 1px),
             linear-gradient(to bottom, color-mix(in srgb, var(--foreground) 5%, transparent) 1px, transparent 1px);
-          background-size: calc(100% / 12) ${rowHeight}px;
+          background-size: calc(100% / ${columns}) ${rowHeight}px;
         }
       `}</style>
     </div>

@@ -47,7 +47,7 @@ def _open_editor(page: uilib.UiPage, rule_id: str, name: str) -> None:
     page.wait_text(name, exact=False)
     if page.count(PROMPT) == 0:
         page.click({"testid": "pivt-summon"})
-    page.wait_text(f"Rule · {name}", exact=False, timeout_ms=30_000)
+    page.wait_text(f"Rule: {name}", exact=False, timeout_ms=30_000)
 
 
 def _rule(nano: Nano, rule_id: str) -> dict[str, Any]:

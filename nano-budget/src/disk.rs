@@ -26,7 +26,7 @@ const MAX_DIR_USAGE_ENTRIES: usize = 1_000_000;
 pub enum DiskConsumer {
     /// Write-ahead log (`25%` solo share, capped at `64 GiB`).
     Wal,
-    /// Hot NVMe segment/range cache (`75%` solo share, capped at `2 TiB`).
+    /// Hot NVMe segment/range cache (`75%` solo share, capped at `16 TiB`).
     NvmeCache,
     /// Prevalence on-disk store (`20%` solo share, capped at `256 GiB`).
     Prevalence,
@@ -138,10 +138,10 @@ impl DiskBudget {
         self.with_existing_usage(existing_usage_bytes).wal_cap_bytes()
     }
 
-    /// Hot NVMe segment cache cap: `min(75% of total filesystem capacity, available_bytes, 2 TiB)`.
+    /// Hot NVMe segment cache cap: `min(75% of total filesystem capacity, available_bytes, 16 TiB)`.
     #[inline]
     pub fn nvme_cache_cap_bytes(&self) -> u64 {
-        pct_bounded_u64(self.total_bytes, self.available_bytes, 75, 2 * TIB)
+        pct_bounded_u64(self.total_bytes, self.available_bytes, 75, 16 * TIB)
     }
 
     /// Hot NVMe segment cache cap crediting back `existing_usage_bytes` already cached on disk.

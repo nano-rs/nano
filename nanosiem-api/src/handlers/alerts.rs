@@ -10,6 +10,7 @@
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -182,31 +183,6 @@ async fn demo_excluded_rule_ids(state: &AppState, auth: &AuthContext) -> Vec<Uui
 /// cleanly without OOMing 4 GiB API replicas on large `matched_events` pages.
 const MAX_ALERTS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Zero-allocation `std::io::Write` sink that counts serialized JSON bytes.
-struct CountingWriter {
-    bytes: usize,
-}
-
-impl std::io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self.bytes.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn serialized_json_bytes<T: Serialize>(value: &T) -> usize {
-    let mut writer = CountingWriter { bytes: 0 };
-    if serde_json::to_writer(&mut writer, value).is_ok() {
-        writer.bytes
-    } else {
-        0
-    }
-}
-
 /// Response header set to `"true"` when `GET /api/alerts` caps a page at
 /// `MAX_ALERTS_RESPONSE_BYTES` before reaching the caller's requested `limit`.
 /// Keeping the signal in a response header preserves the `Vec<Alert>` JSON
@@ -224,28 +200,62 @@ fn list_alerts_response_headers(truncated_by_budget: bool) -> HeaderMap {
     headers
 }
 
-/// Cap a page of alerts to `max_bytes` of serialized JSON, always retaining at
-/// least one alert so cursor/offset pagination makes forward progress. Returns
-/// `(kept_alerts, truncated_by_budget)`.
-fn enforce_alert_response_byte_budget(
-    alerts: Vec<Alert>,
-    max_bytes: usize,
-) -> (Vec<Alert>, bool) {
-    let mut kept = Vec::with_capacity(alerts.len().min(64));
-    let mut total_bytes: usize = 2; // "[]" framing
-    let mut truncated = false;
+/// A page of alerts serialized once: `body` holds the caller's prefix followed
+/// by the JSON array of the first `kept` alerts.
+struct AlertPageJson {
+    body: Vec<u8>,
+    kept: usize,
+    truncated: bool,
+}
 
+/// Append `alerts` as a JSON array to `body`, stopping before the alert that
+/// would take the array past `max_bytes`. At least one alert is always kept so
+/// cursor/offset pagination makes forward progress. The bytes written here are
+/// the bytes sent: measuring a page and then serializing it again doubled the
+/// JSON work of every list call (NAN-6182).
+fn serialize_alert_page(
+    mut body: Vec<u8>,
+    alerts: &[Alert],
+    max_bytes: usize,
+) -> Result<AlertPageJson, ApiError> {
+    body.push(b'[');
+    let start = body.len();
+    let mut kept = 0;
     for alert in alerts {
-        let entry_bytes = serialized_json_bytes(&alert).saturating_add(1); // comma separator
-        if !kept.is_empty() && total_bytes.saturating_add(entry_bytes) > max_bytes {
-            truncated = true;
+        let mark = body.len();
+        if kept > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, alert)
+            .map_err(|e| ApiError::InternalError(format!("failed to serialize an alert: {e}")))?;
+        // "[]" framing plus one separator per alert.
+        if kept > 0 && body.len() - start + 3 > max_bytes {
+            body.truncate(mark);
             break;
         }
-        total_bytes = total_bytes.saturating_add(entry_bytes);
-        kept.push(alert);
+        kept += 1;
     }
+    body.push(b']');
+    Ok(AlertPageJson { body, kept, truncated: kept < alerts.len() })
+}
 
-    (kept, truncated)
+/// `AlertStreamResponse` around the alerts already serialized in `page`.
+fn alert_stream_body(
+    mut page: AlertPageJson,
+    next_cursor: &Option<String>,
+    has_more: bool,
+) -> Vec<u8> {
+    let tail = serde_json::json!({ "next_cursor": next_cursor });
+    page.body
+        .extend_from_slice(format!(",\"next_cursor\":{},\"has_more\":{has_more}}}", tail["next_cursor"]).as_bytes());
+    page.body
+}
+
+const ALERT_STREAM_BODY_PREFIX: &[u8] = b"{\"alerts\":";
+
+fn json_response(headers: HeaderMap, body: Vec<u8>) -> Response {
+    let content_type = [(axum::http::header::CONTENT_TYPE, "application/json")];
+    (headers, content_type, body).into_response()
 }
 
 /// Recursively remove null, empty strings, and empty arrays/objects from JSON
@@ -488,7 +498,7 @@ pub async fn list_alerts(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<ListAlertsQuery>,
-) -> Result<(HeaderMap, Json<Vec<Alert>>), ApiError> {
+) -> Result<Response, ApiError> {
     ensure_permission(&auth, permissions::ALERTS_VIEW)?;
 
     let kinds = parse_kinds(&query.kinds);
@@ -518,21 +528,17 @@ pub async fn list_alerts(
         .await?;
     normalize_alert_page(&mut alerts);
     withhold_rule_query_without_detections_view(&auth, &mut alerts);
-    let (mut alerts, truncated_by_budget) =
-        enforce_alert_response_byte_budget(alerts, MAX_ALERTS_RESPONSE_BYTES);
-    if truncated_by_budget {
+    resolve_assignee_names(&state, &mut alerts).await;
+    let page = serialize_alert_page(Vec::new(), &alerts, MAX_ALERTS_RESPONSE_BYTES)?;
+    if page.truncated {
         tracing::warn!(
-            kept = alerts.len(),
+            kept = page.kept,
             budget_bytes = MAX_ALERTS_RESPONSE_BYTES,
             "list_alerts response capped at JSON byte budget"
         );
     }
-    resolve_assignee_names(&state, &mut alerts).await;
 
-    Ok((
-        list_alerts_response_headers(truncated_by_budget),
-        Json(alerts),
-    ))
+    Ok(json_response(list_alerts_response_headers(page.truncated), page.body))
 }
 
 /// Stream alerts using cursor-based pagination for external systems (SOAR)
@@ -552,7 +558,7 @@ pub async fn stream_alerts(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<StreamAlertsQuery>,
-) -> Result<Json<AlertStreamResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     ensure_permission(&auth, permissions::ALERTS_VIEW)?;
 
     let (after_timestamp, after_id) = if let Some(cursor_str) = query.cursor {
@@ -617,30 +623,25 @@ pub async fn stream_alerts(
     normalize_alert_page(&mut alerts);
     withhold_rule_query_without_detections_view(&auth, &mut alerts);
 
-    let (mut alerts, truncated_by_budget) =
-        enforce_alert_response_byte_budget(alerts, MAX_ALERTS_RESPONSE_BYTES);
-    if truncated_by_budget {
+    // NAN-5774: the same assignee display as list / get ("deleted user").
+    resolve_assignee_names(&state, &mut alerts).await;
+
+    let page = serialize_alert_page(ALERT_STREAM_BODY_PREFIX.to_vec(), &alerts, MAX_ALERTS_RESPONSE_BYTES)?;
+    if page.truncated {
         tracing::warn!(
-            kept = alerts.len(),
+            kept = page.kept,
             budget_bytes = MAX_ALERTS_RESPONSE_BYTES,
             "stream_alerts page capped at JSON byte budget; client will continue via next_cursor"
         );
     }
 
-    // NAN-5774: the same assignee display as list / get ("deleted user").
-    resolve_assignee_names(&state, &mut alerts).await;
-
-    let has_more = fetched_full_page || truncated_by_budget;
-    let next_cursor = alerts.last().map(|last| {
+    let has_more = fetched_full_page || page.truncated;
+    let next_cursor = alerts[..page.kept].last().map(|last| {
         let s = format!("{}|{}", last.created_at.to_rfc3339(), last.id);
         BASE64.encode(s)
     });
 
-    Ok(Json(AlertStreamResponse {
-        alerts,
-        next_cursor,
-        has_more,
-    }))
+    Ok(json_response(HeaderMap::new(), alert_stream_body(page, &next_cursor, has_more)))
 }
 
 /// Get an alert by ID
@@ -1243,23 +1244,12 @@ pub async fn alert_counts(
     // aggregate itself (A12, NAN-1747: no 10k-row list counted in Rust). NULL
     // rule_id rows (observability alerts) are kept.
     let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
-    let counts = if exclude_rule_ids.is_empty() {
-        state
-            .detection_service
-            .get_alert_counts(kinds.as_deref(), scope.deny_set())
-            .await?
-    } else {
-        nanosiem_core::db::repository::AlertRepository::new(state.pool.clone())
-            .count_by_status_excluding_rules(kinds.as_deref(), &exclude_rule_ids, scope.deny_set())
-            .await
-            .map_err(|e| ApiError::DatabaseError(e.to_string()))?
-    };
-    let severity_counts = state
+    let totals = state
         .detection_service
-        .get_alert_severity_counts(kinds.as_deref(), &exclude_rule_ids, scope.deny_set())
+        .get_alert_totals(kinds.as_deref(), &exclude_rule_ids, scope.deny_set())
         .await?;
 
-    Ok(Json(build_alert_counts(counts, severity_counts)))
+    Ok(Json(build_alert_counts(totals.by_status, totals.by_severity)))
 }
 
 /// Fold the status and severity aggregates into the response. Every
@@ -1535,26 +1525,39 @@ mod nano_alerts_tests {
         let a1 = make_alert(1024);
         let a2 = make_alert(1024);
         let a3 = make_alert(1024);
-        let one_size = serialized_json_bytes(&a1);
+        let one_size = serde_json::to_vec(&a1).unwrap().len();
+        let page = |alerts: &[Alert], max| serialize_alert_page(Vec::new(), alerts, max).unwrap();
 
-        // Budget allows 2 alerts, truncates 3rd.
-        let (kept, truncated) =
-            enforce_alert_response_byte_budget(vec![a1, a2, a3], one_size * 2 + 16);
-        assert_eq!(kept.len(), 2);
-        assert!(truncated);
+        // Budget allows 2 alerts, truncates 3rd. Two alerts cost their JSON
+        // plus the "[]" framing and one separator each.
+        let three = [a1, a2, a3];
+        let two = page(&three, one_size * 2 + 4);
+        assert_eq!((two.kept, two.truncated), (2, true));
+        assert_eq!(two.body, serde_json::to_vec(&three[..2]).unwrap(), "the same bytes as before");
+        assert_eq!(page(&three, one_size * 2 + 3).kept, 1);
+        let all = page(&three, MAX_ALERTS_RESPONSE_BYTES);
+        assert_eq!((all.kept, all.truncated), (3, false));
+        assert_eq!(all.body, serde_json::to_vec(&three).unwrap());
+        assert_eq!(page(&[], 64).body, b"[]");
 
         // Even if the first alert alone exceeds the budget, it is still kept for forward progress.
         let big1 = make_alert(2048);
         let big2 = make_alert(2048);
-        let (kept_big, truncated_big) = enforce_alert_response_byte_budget(vec![big1, big2], 64);
-        assert_eq!(kept_big.len(), 1);
-        assert!(truncated_big);
+        let big = page(&[big1, big2], 64);
+        assert_eq!((big.kept, big.truncated), (1, true));
+
+        // The stream envelope is byte for byte the documented response.
+        for (next_cursor, has_more) in [(None, false), (Some("a+/=\"".to_string()), true)] {
+            let streamed =
+                serialize_alert_page(ALERT_STREAM_BODY_PREFIX.to_vec(), &three, MAX_ALERTS_RESPONSE_BYTES).unwrap();
+            let body = alert_stream_body(streamed, &next_cursor, has_more);
+            let documented = AlertStreamResponse { alerts: three.to_vec(), next_cursor, has_more };
+            assert_eq!(body, serde_json::to_vec(&documented).unwrap());
+        }
     }
 
     #[test]
     fn list_alerts_truncated_header_set_only_when_budget_truncates() {
-        use axum::response::IntoResponse;
-
         let make_alert = |payload_len: usize| -> Alert {
             serde_json::from_value(json!({
                 "id": nanosiem_core::typeid::encode(nanosiem_core::typeid::alert::PREFIX, &Uuid::now_v7()),
@@ -1571,15 +1574,16 @@ mod nano_alerts_tests {
 
         let a1 = make_alert(1024);
         let a2 = make_alert(1024);
-        let one_size = serialized_json_bytes(&a1);
+        let one_size = serde_json::to_vec(&a1).unwrap().len();
 
         // Truncated page sets `X-Nano-Truncated: true` while keeping the JSON array body.
-        let (kept_trunc, is_trunc) =
-            enforce_alert_response_byte_budget(vec![a1.clone(), a2.clone()], one_size + 16);
-        assert!(is_trunc);
-        assert_eq!(kept_trunc.len(), 1);
-        let resp_trunc = (list_alerts_response_headers(is_trunc), Json(kept_trunc)).into_response();
+        let both = [a1, a2];
+        let page = serialize_alert_page(Vec::new(), &both, one_size + 16).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.kept, 1);
+        let resp_trunc = json_response(list_alerts_response_headers(page.truncated), page.body);
         assert_eq!(resp_trunc.status(), axum::http::StatusCode::OK);
+        assert_eq!(resp_trunc.headers().get("content-type").unwrap(), "application/json");
         assert_eq!(
             resp_trunc
                 .headers()
@@ -1589,12 +1593,10 @@ mod nano_alerts_tests {
         );
 
         // Full non-truncated page omits `X-Nano-Truncated`.
-        let (kept_full, is_full_trunc) =
-            enforce_alert_response_byte_budget(vec![a1, a2], one_size * 4 + 64);
-        assert!(!is_full_trunc);
-        assert_eq!(kept_full.len(), 2);
-        let resp_full =
-            (list_alerts_response_headers(is_full_trunc), Json(kept_full)).into_response();
+        let page = serialize_alert_page(Vec::new(), &both, one_size * 4 + 64).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.kept, 2);
+        let resp_full = json_response(list_alerts_response_headers(page.truncated), page.body);
         assert_eq!(resp_full.status(), axum::http::StatusCode::OK);
         assert!(resp_full.headers().get(ALERTS_TRUNCATED_HEADER).is_none());
     }

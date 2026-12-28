@@ -36,7 +36,7 @@ function DropdownMenuSubTrigger({
     <DropdownMenuPrimitive.SubTrigger
       ref={ref}
       className={cn(
-        'flex cursor-default select-none items-center rounded-[4px] px-2 py-1.5 text-sm outline-none focus:bg-accent data-[state=open]:bg-accent',
+        'flex min-h-8 cursor-default select-none items-center rounded-md px-2.5 py-1.5 text-[13px] leading-[1.35] outline-none focus:bg-accent data-[state=open]:bg-accent',
         inset && 'pl-8',
         className
       )}
@@ -59,7 +59,7 @@ function DropdownMenuSubContent({
     <DropdownMenuPrimitive.SubContent
       ref={ref}
       className={cn(
-        'z-50 min-w-[8rem] overflow-hidden rounded-[8px] border bg-popover p-1.5 text-popover-foreground shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2',
+        'z-50 min-w-[8rem] overflow-hidden rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2',
         className
       )}
       {...props}
@@ -81,7 +81,7 @@ function DropdownMenuContent({
         ref={ref}
         sideOffset={sideOffset}
         className={cn(
-          'z-50 min-w-[8rem] overflow-hidden rounded-[8px] border bg-popover p-1.5 text-popover-foreground shadow-lg',
+          'z-50 min-w-[8rem] overflow-hidden rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg',
           'data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2',
           className
         )}
@@ -92,16 +92,16 @@ function DropdownMenuContent({
 }
 
 /**
- * Menu density (NAN-5842). `default` keeps the original shadcn sizing every
- * existing caller was tuned against (callers space their own icons). `compact`
- * is the dense app-standard row: 12px Geist, 28px tall, a fixed 8px icon gap
- * and 16px icons, so callers pass a bare icon + label and nothing else.
+ * Menu density (NAN-6160). Both `default` and `compact` share the unified
+ * platform menu scale: 13px text, min 32px (`min-h-8`) row height, and
+ * `rounded-md` hover targets. `compact` additionally applies the fixed 8px
+ * icon gap and 16px SVG sizing for callers that pass bare icon + label.
  */
 type DropdownMenuDensity = 'default' | 'compact';
 
 const ITEM_DENSITY: Record<DropdownMenuDensity, string> = {
-  default: 'px-2 py-1.5 text-sm',
-  compact: 'h-7 gap-2 px-2 text-[12px] [&>svg]:size-4 [&>svg]:shrink-0',
+  default: 'min-h-8 px-2.5 py-1.5 text-[13px] leading-[1.35]',
+  compact: 'min-h-8 gap-2 px-2.5 py-1.5 text-[13px] leading-[1.35] [&>svg]:size-4 [&>svg]:shrink-0',
 };
 
 /** `destructive`: the standard red treatment for delete / archive items. */
@@ -129,7 +129,7 @@ function DropdownMenuItem({
     <DropdownMenuPrimitive.Item
       ref={ref}
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-[4px] outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
+        'relative flex cursor-default select-none items-center rounded-md outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
         ITEM_DENSITY[density],
         ITEM_VARIANT[variant],
         inset && 'pl-8',
@@ -153,7 +153,7 @@ function DropdownMenuCheckboxItem({
     <DropdownMenuPrimitive.CheckboxItem
       ref={ref}
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
+        'relative flex min-h-8 cursor-default select-none items-center rounded-md py-1.5 pl-8 pr-2.5 text-[13px] leading-[1.35] outline-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
         className
       )}
       checked={checked}
@@ -181,7 +181,7 @@ function DropdownMenuRadioItem({
     <DropdownMenuPrimitive.RadioItem
       ref={ref}
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
+        'relative flex min-h-8 cursor-default select-none items-center rounded-md py-1.5 pl-8 pr-2.5 text-[13px] leading-[1.35] outline-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
         className
       )}
       {...props}
@@ -197,9 +197,8 @@ function DropdownMenuRadioItem({
 }
 
 const LABEL_DENSITY: Record<DropdownMenuDensity, string> = {
-  default: 'px-2 py-1.5 text-sm font-semibold',
-  // Section header in the mono meta style (10px uppercase, muted).
-  compact: 'px-2 pb-1 pt-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-muted-foreground',
+  default: 'px-2.5 py-1.5 text-[12px] font-medium text-muted-foreground',
+  compact: 'px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-muted-foreground',
 };
 
 function DropdownMenuLabel({
@@ -236,7 +235,7 @@ function DropdownMenuSeparator({
   return (
     <DropdownMenuPrimitive.Separator
       ref={ref}
-      className={cn('-mx-1 my-1 h-px bg-muted', className)}
+      className={cn('-mx-1 my-1 h-px bg-border', className)}
       {...props}
     />
   );

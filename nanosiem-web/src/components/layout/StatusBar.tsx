@@ -110,10 +110,13 @@ export function StatusBar() {
 
   return (
     <footer
-      className="hidden md:flex items-center px-3.5 h-[22px] border-t border-border font-mono text-[10.5px] text-muted-foreground gap-[18px] tracking-wide shrink-0"
+      className="hidden md:flex items-center px-3.5 h-[22px] border-t border-border text-[11px] text-muted-foreground gap-[18px] shrink-0"
       style={{ background: 'var(--panel)' }}
     >
-      <span style={{ color: statusColor }}>● platform {status}</span>
+      <span className="inline-flex items-center gap-1.5" style={{ color: statusColor }}>
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current" />
+        Platform {status}
+      </span>
       {pageStatus ? (
         <span className="flex items-center gap-[18px] min-w-0">{pageStatus}</span>
       ) : (
@@ -141,7 +144,7 @@ export function StatusBar() {
         </>
       )}
       <span className="flex-1" />
-      <span>nano · {currentTitle.toLowerCase()}</span>
+      <span>nano {currentTitle.toLowerCase()}</span>
     </footer>
   );
 }

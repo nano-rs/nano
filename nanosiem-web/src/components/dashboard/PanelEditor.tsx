@@ -14,7 +14,8 @@
  */
 
 import { useState, useCallback, useMemo } from 'react';
-import { Sheet, SheetContent } from '@/components/ui/sheet';
+import { DetailSheet } from '@/components/ui/detail-sheet';
+import { FilterTabs } from '@/components/ui/filter-tabs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/number-input';
@@ -39,8 +40,6 @@ import {
   Activity,
   Hash,
   Clock,
-  Save,
-  X,
   CircleAlert,
   CircleCheck,
   FlaskConical,
@@ -96,6 +95,35 @@ const VISUALIZATION_TYPES: { value: VisualizationType; label: string; icon: Reac
   { value: 'ranked_bar', label: 'Ranked Bar', icon: <ChartColumn className="w-4 h-4" />, description: 'Top/rare value analysis' },
   { value: 'transaction', label: 'Transaction', icon: <Layers className="w-4 h-4" />, description: 'Grouped event sequences' },
 ];
+
+const VIZ_CONFIG_KEYS: Record<VisualizationType, ReadonlyArray<keyof VisualizationConfig>> = {
+  bar: ['orientation', 'stacked'],
+  line: ['showPoints', 'smooth'],
+  area: ['smooth', 'fillOpacity', 'stacked'],
+  pie: ['showLabels', 'donut'],
+  table: ['columns', 'pageSize'],
+  single_value: ['unit', 'thresholds', 'showTrend', 'trendColorMode'],
+  timeline: ['bucketSize', 'smooth', 'fillOpacity', 'stacked'],
+  tree: ['parentField', 'childField', 'labelField'],
+  ranked_bar: ['orientation', 'showPercent'],
+  transaction: ['maxEventsShown'],
+  flow: ['flowType'],
+  obs_metric: [],
+};
+
+function pruneConfigForVizType(
+  config: VisualizationConfig,
+  nextType: VisualizationType,
+): VisualizationConfig {
+  const allowed = new Set<keyof VisualizationConfig>(VIZ_CONFIG_KEYS[nextType] ?? []);
+  const next: VisualizationConfig = {};
+  for (const key of Object.keys(config) as Array<keyof VisualizationConfig>) {
+    if (allowed.has(key) && config[key] !== undefined) {
+      (next as Record<string, unknown>)[key] = config[key];
+    }
+  }
+  return next;
+}
 
 function generateTempId(): string {
   return `temp-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
@@ -173,7 +201,21 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
   const { hasPermission } = useAuth();
   const canAskAi = capabilities.melod && hasPermission('melod:query');
 
-  const isValid = useMemo(() => title.trim().length > 0 && query.trim().length > 0, [title, query]);
+  const isObsMetric = visualizationType === 'obs_metric';
+  const isValid = useMemo(
+    () =>
+      title.trim().length > 0 &&
+      (isObsMetric ? Boolean(panel?.metricConfig) : query.trim().length > 0),
+    [title, query, isObsMetric, panel?.metricConfig],
+  );
+
+  // Keep full `visualizationConfig` in local state while the user compares viz
+  // types so switching `single_value -> table -> single_value` never wipes
+  // `thresholds` or `table.columns`; prune only at save / preview / dirty boundaries.
+  const effectiveVisualizationConfig = useMemo(
+    () => pruneConfigForVizType(visualizationConfig, visualizationType),
+    [visualizationConfig, visualizationType],
+  );
 
   // DSH47: track whether the form differs from what it opened with, so an
   // Escape / overlay-click / Cancel doesn't silently discard a whole panel of
@@ -186,7 +228,10 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
         query: (panel?.query || '').trim(),
         queryMode: panel?.queryMode || 'piped',
         visualizationType: panel?.visualizationType || 'bar',
-        visualizationConfig: panel?.visualizationConfig || {},
+        visualizationConfig: pruneConfigForVizType(
+          panel?.visualizationConfig || {},
+          panel?.visualizationType || 'bar',
+        ),
         timeRangeMode: panel?.timeRangeMode || 'dashboard',
         drilldownEnabled: panel?.drilldownEnabled ?? true,
         drilldownTemplate: (panel?.drilldownTemplate || '').trim(),
@@ -200,12 +245,12 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
         query: query.trim(),
         queryMode,
         visualizationType,
-        visualizationConfig,
+        visualizationConfig: effectiveVisualizationConfig,
         timeRangeMode,
         drilldownEnabled,
         drilldownTemplate: drilldownTemplate.trim(),
       }) !== initialSnapshot,
-    [title, query, queryMode, visualizationType, visualizationConfig, timeRangeMode, drilldownEnabled, drilldownTemplate, initialSnapshot],
+    [title, query, queryMode, visualizationType, effectiveVisualizationConfig, timeRangeMode, drilldownEnabled, drilldownTemplate, initialSnapshot],
   );
 
   // DSH47: close the sheet only after a dirty-confirm.
@@ -246,7 +291,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
       query: query.trim(),
       queryMode,
       visualizationType,
-      visualizationConfig,
+      visualizationConfig: effectiveVisualizationConfig,
       timeRangeMode,
       // DSH25: persist the RELATIVE range (preset stays rolling); resolved to
       // absolute at query time in the view/editor. Runtime shape is a
@@ -255,15 +300,28 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
         timeRangeMode === 'custom'
           ? (serializeDashboardTimeRange(customTimeRange) as unknown as TimeRange)
           : undefined,
-      drilldownEnabled,
-      drilldownTemplate: drilldownTemplate.trim() || undefined,
+      drilldownEnabled: queryMode === 'sql' || isObsMetric ? false : drilldownEnabled,
+      drilldownTemplate:
+        queryMode === 'sql' || isObsMetric ? undefined : (drilldownTemplate.trim() || undefined),
+      ...(isObsMetric && panel?.metricConfig ? { metricConfig: panel.metricConfig } : {}),
     };
     onSave(panelConfig);
-  }, [panel?.id, title, query, queryMode, visualizationType, visualizationConfig, 
-      timeRangeMode, customTimeRange, drilldownEnabled, drilldownTemplate, isValid, onSave]);
+  }, [panel?.id, panel?.metricConfig, title, query, queryMode, visualizationType, effectiveVisualizationConfig,
+      timeRangeMode, customTimeRange, drilldownEnabled, drilldownTemplate, isObsMetric, isValid, onSave]);
+
+  const handleVisualizationTypeChange = useCallback((nextType: VisualizationType) => {
+    setVisualizationType(nextType);
+  }, []);
 
   const updateVisualizationConfig = useCallback((key: string, value: unknown) => {
-    setVisualizationConfig(prev => ({ ...prev, [key]: value }));
+    setVisualizationConfig(prev => {
+      if (value === undefined) {
+        const next = { ...prev };
+        delete (next as Record<string, unknown>)[key];
+        return next;
+      }
+      return { ...prev, [key]: value };
+    });
   }, []);
 
   // Handle AI query generation
@@ -301,38 +359,38 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
 
   return (
     <>
-    <Sheet open onOpenChange={open => { if (!open) handleRequestClose(); }}>
-      <SheetContent
-        side="right"
-        className="w-[680px] max-w-[min(680px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
-      >
-        <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-          <ChartColumn className="w-[13px] h-[13px] text-primary" />
-          <div className="flex-1 min-w-0">
-            <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-              {panel ? 'Edit Panel' : 'Add Panel'}
-            </div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              Configure the query, visualization, and settings.
-            </div>
-          </div>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4">
+    <DetailSheet
+      open
+      onOpenChange={open => { if (!open) handleRequestClose(); }}
+      size="lg"
+      title={panel ? 'Edit Panel' : 'Add Panel'}
+      description="Configure the query, visualization, and settings."
+      footer={
+        <>
+          <Button variant="outline" size="sm" className="h-8" onClick={handleRequestClose}>
+            Cancel
+          </Button>
+          <Button size="sm" className="h-8" onClick={handleSave} disabled={!isValid}>
+            {panel ? 'Update panel' : 'Add panel'}
+          </Button>
+        </>
+      }
+    >
+        <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-1.5">
-            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+            <Label className="text-[11px] text-muted-foreground font-medium">
               Panel title
             </Label>
             <Input
               value={title}
               onChange={e => setTitle(e.target.value)}
               placeholder="Enter panel title"
-              className="h-[30px] text-[12.5px]"
+              className="h-8 text-[12.5px]"
             />
           </div>
 
           <Tabs value={activeTab} onValueChange={setActiveTab}>
-            <TabsList className="h-[28px] p-0.5">
+            <TabsList className="h-8 p-0.5">
               <TabsTrigger value="query" className="h-[24px] px-3 text-[12px]">Query</TabsTrigger>
               <TabsTrigger value="visualization" className="h-[24px] px-3 text-[12px]">Visualization</TabsTrigger>
               <TabsTrigger value="settings" className="h-[24px] px-3 text-[12px]">Settings</TabsTrigger>
@@ -341,33 +399,18 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
             <TabsContent value="query" className="flex flex-col gap-3 mt-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                  <Label className="text-[11px] text-muted-foreground font-medium">
                     Query mode
                   </Label>
-                  <div className="inline-flex items-center p-0.5 rounded-md border border-border bg-foreground/[0.03]">
-                    <button
-                      type="button"
-                      onClick={() => setQueryMode('piped')}
-                      className={`h-[22px] px-2.5 rounded-[3px] text-[11.5px] font-medium transition-colors ${
-                        queryMode === 'piped'
-                          ? 'bg-card text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.1)]'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      Piped
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQueryMode('sql')}
-                      className={`h-[22px] px-2.5 rounded-[3px] text-[11.5px] font-medium transition-colors ${
-                        queryMode === 'sql'
-                          ? 'bg-card text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.1)]'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      SQL
-                    </button>
-                  </div>
+                  <FilterTabs
+                    aria-label="Query mode"
+                    value={queryMode}
+                    onValueChange={setQueryMode}
+                    options={[
+                      { value: 'piped', label: 'Piped' },
+                      { value: 'sql', label: 'SQL' },
+                    ]}
+                  />
                   {/* NAN-5612: the dataset a piped panel runs on, stored as the
                       query's leading `dataset=<name>` token. */}
                   {queryMode === 'piped' && (
@@ -382,19 +425,19 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                     variant="outline"
                     size="sm"
                     onClick={() => setShowAiInput(!showAiInput)}
-                    className="h-[26px] gap-1.5 border-primary/40 text-primary hover:bg-primary/5 hover:text-primary"
+                    className="h-8 gap-1.5"
                   >
-                    <PivtIcon className="w-[12px] h-[12px]" />
-                    Ask AI
+                    <PivtIcon className="w-3.5 h-3.5" />
+                    Ask pivt
                   </Button>
                 )}
               </div>
 
               {showAiInput && canAskAi && (
-                <div className="rounded-md border border-primary/30 bg-primary/[0.06] p-3 flex flex-col gap-2">
+                <div className="rounded-md border border-border p-3 flex flex-col gap-2">
                   <div className="flex items-center gap-1.5">
                     <PivtIcon className="w-[12px] h-[12px] text-primary" />
-                    <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-primary font-semibold">
+                    <Label className="text-[11px] text-foreground font-medium">
                       Describe what you want to query
                     </Label>
                   </div>
@@ -405,7 +448,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                     className="text-[12px] min-h-[72px] resize-none"
                   />
                   {aiError && (
-                    <p className="text-[11.5px] text-rose-400 flex items-center gap-1.5">
+                    <p className="text-[11.5px] text-destructive flex items-center gap-1.5">
                       <CircleAlert className="w-[11px] h-[11px]" />
                       {aiError}
                     </p>
@@ -414,7 +457,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="h-[26px]"
+                      className="h-8"
                       onClick={() => {
                         setShowAiInput(false);
                         setAiPrompt('');
@@ -425,13 +468,13 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                     </Button>
                     <Button
                       size="sm"
-                      className="h-[26px] gap-1.5"
+                      className="h-8 gap-1.5"
                       onClick={handleAskAi}
                       disabled={!aiPrompt.trim() || aiLoading}
                     >
                       {aiLoading ? (
                         <>
-                          <LoadingIcon className="w-[12px] h-[12px]" />
+                          <LoadingIcon variant="stripes" className="w-[12px] h-[12px]" />
                           Generating…
                         </>
                       ) : (
@@ -446,13 +489,14 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
               )}
 
               <div className="flex flex-col gap-1.5">
-                <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                <Label className="text-[11px] text-muted-foreground font-medium">
                   Query
                 </Label>
                 <div data-testid="panel-editor-query">
                 <QueryEditor
                   value={query}
                   onChange={setQuery}
+                  language={queryMode === 'sql' ? 'sql' : 'npl'}
                   placeholder={queryMode === 'piped'
                     ? 'metadata.log_source="apache_access" | stats count by http_response.code'
                     : placeholders.sql
@@ -463,22 +507,20 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                 />
                 </div>
                 {queryMode === 'sql' && (
-                  <p className="text-[10.5px] leading-relaxed text-muted-foreground">
-                    Raw SQL ignores the time picker. Add{' '}
-                    <code className="font-mono text-[10.5px] text-foreground">
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Raw SQL runs on ClickHouse or via DuckDB on nano/spool. Add{' '}
+                    <code className="font-mono text-[11px] text-foreground">
                       $__timeFilter(timestamp)
                     </code>{' '}
                     to <span className="font-mono">WHERE</span> (or{' '}
-                    <code className="font-mono text-[10.5px] text-foreground">
+                    <code className="font-mono text-[11px] text-foreground">
                       $__timeFrom
                     </code>
                     {' / '}
-                    <code className="font-mono text-[10.5px] text-foreground">
+                    <code className="font-mono text-[11px] text-foreground">
                       $__timeTo
                     </code>
-                    ).{' '}
-                    Raw SQL panels run on ClickHouse only: on a nano/spool
-                    deployment they return an error, so use piped <Term id="npl">nPL</Term> there.
+                    ) so the query respects the dashboard time picker.
                   </p>
                 )}
               </div>
@@ -486,7 +528,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-[26px] gap-1.5"
+                  className="h-8 gap-1.5"
                   onClick={() => setShowTestModal(true)}
                   disabled={!query.trim()}
                 >
@@ -495,11 +537,11 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                 </Button>
                 {queryTestResult.status !== 'idle' && (
                   <div className={`flex items-center gap-1.5 text-[11.5px] ${
-                    queryTestResult.status === 'success' ? 'text-emerald-400' : 'text-rose-400'
+                    queryTestResult.status === 'success' ? 'text-success' : 'text-destructive'
                   }`}>
                     {queryTestResult.status === 'success' && <CircleCheck className="w-[12px] h-[12px]" />}
                     {queryTestResult.status === 'error' && <CircleAlert className="w-[12px] h-[12px]" />}
-                    <span className="font-mono">
+                    <span>
                       {queryTestResult.message}
                       {queryTestResult.rowCount !== undefined && ` (${queryTestResult.rowCount.toLocaleString()} rows)`}
                       {queryTestResult.executionTime !== undefined && ` in ${queryTestResult.executionTime}ms`}
@@ -511,7 +553,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
 
             <TabsContent value="visualization" className="flex flex-col gap-4 mt-3">
               <div className="flex flex-col gap-1.5">
-                <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                <Label className="text-[11px] text-muted-foreground font-medium">
                   Visualization type
                 </Label>
                 <div className="grid grid-cols-4 gap-1.5">
@@ -523,7 +565,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                         type="button"
                         data-testid={`viz-type-${type.value}`}
                         aria-pressed={selected}
-                        onClick={() => setVisualizationType(type.value)}
+                        onClick={() => handleVisualizationTypeChange(type.value)}
                         className={`px-2 py-2 rounded-md border transition-colors text-left ${
                           selected
                             ? 'border-primary bg-primary/10'
@@ -540,7 +582,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                             {type.label}
                           </span>
                         </div>
-                        <p className="text-[10.5px] text-muted-foreground leading-[1.35]">{type.description}</p>
+                        <p className="text-[11px] text-muted-foreground leading-[1.35]">{type.description}</p>
                       </button>
                     );
                   })}
@@ -556,44 +598,53 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
 
             <TabsContent value="settings" className="flex flex-col gap-4 mt-3">
               <div className="flex flex-col gap-1.5">
-                <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                <Label className="text-[11px] text-muted-foreground font-medium">
                   Time range
                 </Label>
                 <div className="flex items-center gap-2 flex-wrap">
                   <Select value={timeRangeMode} onValueChange={v => setTimeRangeMode(v as 'dashboard' | 'custom')}>
-                    <SelectTrigger className="h-[28px] w-[200px] text-[12px] gap-1.5">
+                    <SelectTrigger className="h-8 w-[200px] text-[12px] gap-1.5">
                       <Clock className="w-[12px] h-[12px] text-muted-foreground" />
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="dashboard" className="text-[12px]">Use dashboard time</SelectItem>
-                      <SelectItem value="custom" className="text-[12px]">Custom time range</SelectItem>
+                      <SelectItem value="dashboard">Use dashboard time</SelectItem>
+                      <SelectItem value="custom">Custom time range</SelectItem>
                     </SelectContent>
                   </Select>
                   {timeRangeMode === 'custom' && (
-                    <div className="[&_button]:h-[28px] [&_button]:text-[12px]">
+                    <div className="[&_button]:h-8 [&_button]:text-[12px]">
                       <DateTimeRangePicker value={customTimeRange} onChange={setCustomTimeRange} />
                     </div>
                   )}
                 </div>
               </div>
               <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                <div className="flex items-center gap-3">
+                  <Label className="text-[11px] text-muted-foreground font-medium">
                     Enable <Term id="drilldown">drilldown</Term>
                   </Label>
-                  <Switch checked={drilldownEnabled} onCheckedChange={setDrilldownEnabled} />
+                  <Switch
+                    checked={queryMode === 'sql' || isObsMetric ? false : drilldownEnabled}
+                    disabled={queryMode === 'sql' || isObsMetric}
+                    onCheckedChange={setDrilldownEnabled}
+                  />
                 </div>
-                {drilldownEnabled && (
+                {queryMode === 'sql' && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Click-to-drilldown is available for piped nPL panels.
+                  </p>
+                )}
+                {drilldownEnabled && queryMode !== 'sql' && !isObsMetric && (
                   <div className="flex flex-col gap-1.5 mt-1">
-                    <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                    <Label className="text-[11px] text-muted-foreground font-medium">
                       Custom drilldown query (optional)
                     </Label>
                     <Input
                       value={drilldownTemplate}
                       onChange={e => setDrilldownTemplate(e.target.value)}
                       placeholder="e.g., metadata.log_source=$log_source http_response.code=$value"
-                      className="h-[30px] text-[12px] font-mono"
+                      className="h-8 text-[12px] font-mono"
                     />
                   </div>
                 )}
@@ -602,17 +653,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
           </Tabs>
         </div>
 
-        <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2 shrink-0">
-          <Button variant="ghost" size="sm" className="h-[28px] gap-1.5" onClick={handleRequestClose}>
-            <X className="w-[12px] h-[12px]" />
-            Cancel
-          </Button>
-          <Button size="sm" className="h-[28px] gap-1.5" onClick={handleSave} disabled={!isValid}>
-            <Save className="w-[12px] h-[12px]" />
-            {panel ? 'Update panel' : 'Add panel'}
-          </Button>
-        </div>
-      </SheetContent>
+    </DetailSheet>
 
       <QueryTestModal
         open={showTestModal}
@@ -620,11 +661,10 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
         query={query}
         queryMode={queryMode}
         visualizationType={visualizationType}
-        visualizationConfig={visualizationConfig}
+        visualizationConfig={effectiveVisualizationConfig}
         variables={variables}
         onTestResult={handleTestResult}
       />
-    </Sheet>
 
     {/* DSH47: confirm before discarding an edited panel (Escape / overlay / Cancel). */}
     <ConfirmDialog
@@ -655,8 +695,8 @@ interface VisualizationConfigEditorProps {
 // Shared row chrome for the per-viz config: label + control on one line
 function ConfigRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-3 min-h-[28px]">
-      <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+    <div className="flex items-center gap-3 min-h-8">
+      <Label className="w-[140px] shrink-0 text-[11px] text-muted-foreground font-medium">
         {label}
       </Label>
       {children}
@@ -667,11 +707,11 @@ function ConfigRow({ label, children }: { label: string; children: React.ReactNo
 function ConfigField({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+      <Label className="text-[11px] text-muted-foreground font-medium">
         {label}
       </Label>
       {children}
-      {hint && <p className="text-[10.5px] text-muted-foreground">{hint}</p>}
+      {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
     </div>
   );
 }
@@ -683,10 +723,10 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
         <div className="flex flex-col gap-3">
           <ConfigRow label="Orientation">
             <Select value={config.orientation || 'vertical'} onValueChange={v => onChange('orientation', v)}>
-              <SelectTrigger className="h-[28px] w-[140px] text-[12px]"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-8 w-[140px] text-[12px]"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="vertical" className="text-[12px]">Vertical</SelectItem>
-                <SelectItem value="horizontal" className="text-[12px]">Horizontal</SelectItem>
+                <SelectItem value="vertical">Vertical</SelectItem>
+                <SelectItem value="horizontal">Horizontal</SelectItem>
               </SelectContent>
             </Select>
           </ConfigRow>
@@ -712,12 +752,26 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
           <ConfigRow label="Smooth lines">
             <Switch checked={config.smooth || false} onCheckedChange={v => onChange('smooth', v)} />
           </ConfigRow>
+          <ConfigRow label="Stacked">
+            <Switch checked={config.stacked || false} onCheckedChange={v => onChange('stacked', v)} />
+          </ConfigRow>
           <ConfigField label="Fill opacity">
             <Input
               type="number" min="0" max="1" step="0.1"
-              value={config.fillOpacity ?? 0.3}
-              onChange={e => onChange('fillOpacity', parseFloat(e.target.value))}
-              className="h-[28px] w-[100px] text-[12px]"
+              value={typeof config.fillOpacity === 'number' && Number.isFinite(config.fillOpacity) ? config.fillOpacity : ''}
+              placeholder="0.3"
+              onChange={e => {
+                const raw = e.target.value.trim();
+                if (raw === '') {
+                  onChange('fillOpacity', undefined);
+                  return;
+                }
+                const parsed = parseFloat(raw);
+                if (Number.isFinite(parsed)) {
+                  onChange('fillOpacity', Math.min(1, Math.max(0, parsed)));
+                }
+              }}
+              className="h-8 w-[100px] text-[12px]"
             />
           </ConfigField>
         </div>
@@ -726,10 +780,10 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
       return (
         <div className="flex flex-col gap-3">
           <ConfigRow label="Show labels">
-            <Switch checked={config.showLabels !== false} onCheckedChange={v => onChange('showLabels', v)} />
+            <Switch checked={config.showLabels === true} onCheckedChange={v => onChange('showLabels', v)} />
           </ConfigRow>
           <ConfigRow label="Donut style">
-            <Switch checked={config.donut || false} onCheckedChange={v => onChange('donut', v)} />
+            <Switch checked={config.donut !== false} onCheckedChange={v => onChange('donut', v)} />
           </ConfigRow>
         </div>
       );
@@ -742,7 +796,7 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
               max={100}
               value={config.pageSize ?? 10}
               onChange={v => onChange('pageSize', v)}
-              className="h-[28px] w-[100px] text-[12px]"
+              className="h-8 w-[100px] text-[12px]"
             />
           </ConfigField>
         </div>
@@ -755,12 +809,27 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
               value={config.unit || ''}
               onChange={e => onChange('unit', e.target.value)}
               placeholder="e.g., ms, %, events"
-              className="h-[28px] w-[140px] text-[12px]"
+              className="h-8 w-[140px] text-[12px]"
             />
           </ConfigField>
           <ConfigRow label="Show trend">
             <Switch checked={config.showTrend || false} onCheckedChange={v => onChange('showTrend', v)} />
           </ConfigRow>
+          {config.showTrend && (
+            <ConfigRow label="Trend colors">
+              <Select
+                value={config.trendColorMode || 'neutral'}
+                onValueChange={v => onChange('trendColorMode', v)}
+              >
+                <SelectTrigger className="h-8 w-[160px] text-[12px]"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="neutral">Neutral</SelectItem>
+                  <SelectItem value="negative_up">Up is bad (alerts/errors)</SelectItem>
+                  <SelectItem value="positive_up">Up is good (health/throughput)</SelectItem>
+                </SelectContent>
+              </Select>
+            </ConfigRow>
+          )}
         </div>
       );
     case 'timeline':
@@ -768,14 +837,14 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
         <div className="flex flex-col gap-3">
           <ConfigField label="Bucket size">
             <Select value={config.bucketSize || 'auto'} onValueChange={v => onChange('bucketSize', v)}>
-              <SelectTrigger className="h-[28px] w-[140px] text-[12px]"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-8 w-[140px] text-[12px]"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto" className="text-[12px]">Auto</SelectItem>
-                <SelectItem value="1m" className="text-[12px]">1 minute</SelectItem>
-                <SelectItem value="5m" className="text-[12px]">5 minutes</SelectItem>
-                <SelectItem value="15m" className="text-[12px]">15 minutes</SelectItem>
-                <SelectItem value="1h" className="text-[12px]">1 hour</SelectItem>
-                <SelectItem value="1d" className="text-[12px]">1 day</SelectItem>
+                <SelectItem value="auto">Auto</SelectItem>
+                <SelectItem value="1m">1 minute</SelectItem>
+                <SelectItem value="5m">5 minutes</SelectItem>
+                <SelectItem value="15m">15 minutes</SelectItem>
+                <SelectItem value="1h">1 hour</SelectItem>
+                <SelectItem value="1d">1 day</SelectItem>
               </SelectContent>
             </Select>
           </ConfigField>
@@ -792,7 +861,7 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
               value={config.parentField || ''}
               onChange={e => onChange('parentField', e.target.value)}
               placeholder={`e.g., ${treePlaceholders.parent}`}
-              className="h-[28px] text-[12px] font-mono"
+              className="h-8 text-[12px] font-mono"
             />
           </ConfigField>
           <ConfigField label="Child field">
@@ -800,7 +869,7 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
               value={config.childField || ''}
               onChange={e => onChange('childField', e.target.value)}
               placeholder={`e.g., ${treePlaceholders.child}`}
-              className="h-[28px] text-[12px] font-mono"
+              className="h-8 text-[12px] font-mono"
             />
           </ConfigField>
           <ConfigField label="Label field">
@@ -808,7 +877,7 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
               value={config.labelField || ''}
               onChange={e => onChange('labelField', e.target.value)}
               placeholder="e.g., process.name"
-              className="h-[28px] text-[12px] font-mono"
+              className="h-8 text-[12px] font-mono"
             />
           </ConfigField>
         </div>
@@ -818,10 +887,10 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
         <div className="flex flex-col gap-3">
           <ConfigRow label="Orientation">
             <Select value={config.orientation || 'horizontal'} onValueChange={v => onChange('orientation', v)}>
-              <SelectTrigger className="h-[28px] w-[140px] text-[12px]"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-8 w-[140px] text-[12px]"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="horizontal" className="text-[12px]">Horizontal</SelectItem>
-                <SelectItem value="vertical" className="text-[12px]">Vertical</SelectItem>
+                <SelectItem value="horizontal">Horizontal</SelectItem>
+                <SelectItem value="vertical">Vertical</SelectItem>
               </SelectContent>
             </Select>
           </ConfigRow>
@@ -842,7 +911,7 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
               max={100}
               value={config.maxEventsShown ?? 20}
               onChange={v => onChange('maxEventsShown', v)}
-              className="h-[28px] w-[100px] text-[12px]"
+              className="h-8 w-[100px] text-[12px]"
             />
           </ConfigField>
         </div>
@@ -855,11 +924,11 @@ function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }:
             hint="Auto-detect infers from query results."
           >
             <Select value={config.flowType || 'auto'} onValueChange={v => onChange('flowType', v)}>
-              <SelectTrigger className="h-[28px] w-[160px] text-[12px]"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-8 w-[160px] text-[12px]"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto" className="text-[12px]">Auto-detect</SelectItem>
-                <SelectItem value="funnel" className="text-[12px]">Funnel</SelectItem>
-                <SelectItem value="sequence" className="text-[12px]">Sequence</SelectItem>
+                <SelectItem value="auto">Auto-detect</SelectItem>
+                <SelectItem value="funnel">Funnel</SelectItem>
+                <SelectItem value="sequence">Sequence</SelectItem>
               </SelectContent>
             </Select>
           </ConfigField>

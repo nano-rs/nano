@@ -137,6 +137,10 @@ on:
       - scripts/tests/nginx-internal-404.sh
       - scripts/tests/nginx-edge-health.test.sh
       - scripts/tests/nginx-no-http2.test.sh
+      - scripts/tests/nginx-no-http2.selftest.sh
+      - scripts/tests/nginx-http2-upgrade.test.sh
+      - scripts/tests/nginx-mssp-asset-cache.test.sh
+      - deploy/nginx/**
       - scripts/tests/compose-config-refresh.test.sh
       - scripts/tests/compose-legacy-overlay-nginx.test.sh
       - scripts/tests/test_compose_stale_mounts.py
@@ -278,6 +282,10 @@ on:
       - scripts/tests/nginx-internal-404.sh
       - scripts/tests/nginx-edge-health.test.sh
       - scripts/tests/nginx-no-http2.test.sh
+      - scripts/tests/nginx-no-http2.selftest.sh
+      - scripts/tests/nginx-http2-upgrade.test.sh
+      - scripts/tests/nginx-mssp-asset-cache.test.sh
+      - deploy/nginx/**
       - scripts/tests/compose-config-refresh.test.sh
       - scripts/tests/compose-legacy-overlay-nginx.test.sh
       - scripts/tests/test_compose_stale_mounts.py
@@ -650,14 +658,27 @@ jobs:
             echo "nginx /api/internal test not in this tree (public mirror); skipping"
           fi
 
-      # NAN-5645: no shipped nginx edge turns on HTTP/2 or HTTP/3 while the
-      # pinned nginx is older than 1.31.9 (CVE-2026-123007 and friends).
-      - name: nginx edges keep HTTP/2 and HTTP/3 off
+      # NAN-5645: HTTP/2 is allowed only while every nginx image we ship is
+      # 1.31.9 or later (CVE-2026-123007 and friends). HTTP/3 stays off. An
+      # upgrade never turns it on in the previous release's nginx (NAN-6183).
+      - name: nginx HTTP/2 needs patched nginx pins
         run: |
           if [ -f scripts/tests/nginx-no-http2.test.sh ]; then
+            bash scripts/tests/nginx-no-http2.selftest.sh
             bash scripts/tests/nginx-no-http2.test.sh
+            bash scripts/tests/nginx-http2-upgrade.test.sh
           else
             echo "nginx HTTP/2 guard not in this tree (public mirror); skipping"
+          fi
+
+      # NAN-6183: the MSSP edges let browsers keep content-hashed JS/CSS and
+      # keep no-store on pages, API answers and missing files.
+      - name: MSSP edge caching
+        run: |
+          if [ -f deploy/nginx/nginx.mssp.conf ] && [ -f scripts/tests/nginx-mssp-asset-cache.test.sh ]; then
+            bash scripts/tests/nginx-mssp-asset-cache.test.sh
+          else
+            echo "MSSP edge configs not in this tree (public mirror); skipping"
           fi
 
       # NAN-5397: the edge routes /health, /health/detailed, /ready and /livez

@@ -90,7 +90,7 @@ export function SearchStatsBar({
       const elapsed = asyncJobProgress ? formatTime(asyncJobProgress.elapsed_ms) : null;
       return (
         <>
-          <LoadingIcon className="w-3 h-3 text-primary flex-shrink-0" />
+          <LoadingIcon variant="tail" className="w-3 h-3 text-primary flex-shrink-0" />
           {asyncJobProgress ? (
             <>
               <div className="w-20 h-1 bg-muted rounded-full overflow-hidden flex-shrink-0">
@@ -136,9 +136,10 @@ export function SearchStatsBar({
           <Stat icon={<CircleCheck className="w-3 h-3" style={{ color: 'var(--success)' }} />}>
             <span data-testid="search-complete" data-run-seq={runSeq} style={{ color: 'var(--success)' }}>Query complete</span>
           </Stat>
-          <Stat icon={<Crosshair className="w-3 h-3" />}>
-            <span data-testid="search-hit-count" data-total={totalCount}>{formatCompactNumber(totalCount)} hits</span>
-          </Stat>
+          {/* Visually hidden: Results header displays the count once; keep testid + data-total for aggregate fallback and screen readers. */}
+          <span className="sr-only" data-testid="search-hit-count" data-total={totalCount}>
+            {formatCompactNumber(totalCount)} hits
+          </span>
           {timing?.serverWallMs != null ? (
             <>
               <Stat icon={<Timer className="w-3 h-3" />}>

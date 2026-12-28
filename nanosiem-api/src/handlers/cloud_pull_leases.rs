@@ -13,7 +13,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::source_configs::RoutingRule;
+use nanosiem_parsers::source_configs::RoutingRule;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use utoipa::{IntoParams, ToSchema};

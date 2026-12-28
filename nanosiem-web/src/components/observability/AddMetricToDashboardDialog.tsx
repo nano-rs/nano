@@ -12,16 +12,9 @@
 
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -33,9 +26,11 @@ import {
 } from '@/components/ui/select';
 import { useDashboards } from '@/hooks/use-api';
 import { addMetricToDashboard } from '@/components/dashboard';
+import { isDashboardConflictError } from '@/lib/api/dashboards';
 import type { MetricWidgetConfig } from '@/lib/api/types';
+import { FilterTabs } from '@/components/ui/filter-tabs';
 
-const FIELD_LABEL = 'text-[10px] uppercase tracking-[0.1em] text-fg-3 font-medium';
+const FIELD_LABEL = 'text-[11.5px] font-medium text-muted-foreground';
 
 export interface AddMetricToDashboardDialogProps {
   open: boolean;
@@ -89,23 +84,32 @@ export function AddMetricToDashboardDialog({
       onOpenChange(false);
       navigate(`/dashboards/${id}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(
+        isDashboardConflictError(e)
+          ? 'This dashboard changed while you had it open. Try adding again.'
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      );
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-[460px] flex flex-col overflow-y-auto gap-0 p-0 bg-card border-border text-foreground">
-        <SheetHeader className="space-y-1.5 border-b border-border px-5 py-4 text-left">
-          <SheetTitle>Add to dashboard</SheetTitle>
-          <SheetDescription>
-            Save this metric query as a panel on a dashboard.
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="flex flex-col gap-3.5 px-5 py-4">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title="Add to dashboard"
+      description="Save this metric query as a panel on a dashboard."
+      onSubmit={() => void handleSave()}
+      submitLabel="Add panel"
+      pending={saving}
+      submitDisabled={!valid}
+      submitOnEnter={false}
+    >
+      <div className="flex flex-col gap-3.5">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="metric-panel-title" className={FIELD_LABEL}>
               Panel title
@@ -120,24 +124,15 @@ export function AddMetricToDashboardDialog({
           </div>
 
           {/* destination toggle */}
-          <div className="flex items-center gap-px rounded-md bg-foreground/5 border border-border p-0.5 self-start">
-            {(['existing', 'new'] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setMode(m)}
-                disabled={m === 'existing' && (dashboards?.length ?? 0) === 0}
-                className={
-                  'px-2.5 py-1 rounded-[3px] text-[11px] transition-colors disabled:opacity-40 ' +
-                  (mode === m
-                    ? 'bg-primary/15 text-primary font-semibold'
-                    : 'text-fg-3 hover:text-foreground')
-                }
-              >
-                {m === 'existing' ? 'Existing' : 'New'}
-              </button>
-            ))}
-          </div>
+          <FilterTabs
+            aria-label="Save to"
+            value={mode}
+            onValueChange={setMode}
+            options={[
+              { value: 'existing', label: 'Existing', disabled: (dashboards?.length ?? 0) === 0 },
+              { value: 'new', label: 'New' },
+            ]}
+          />
 
           {mode === 'existing' ? (
             <div className="flex flex-col gap-1.5">
@@ -170,32 +165,10 @@ export function AddMetricToDashboardDialog({
           )}
 
           {error != null && (
-            <div className="rounded-md border border-danger/30 bg-danger/[0.06] px-3 py-2 text-[11px] text-danger">
-              {error}
-            </div>
+            <Notice tone="danger" role="alert">{error}</Notice>
           )}
         </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
-          <Button
-            variant="outline"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={saving}
-          >
-            Cancel
-          </Button>
-          <Button
-            className="h-8 gap-1.5 text-[11.5px]"
-            onClick={handleSave}
-            disabled={!valid || saving}
-          >
-            {saving && <LoadingIcon className="h-[11px] w-[11px]" />}
-            Add panel
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 

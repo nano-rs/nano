@@ -12,6 +12,12 @@
 //     tree/reply indent comments (`/* deslop-allow: indent */`) are allowed.
 //     Accepts an optional `{ maxPerFile }` ratchet map for untouched legacy
 //     files so counts can only fall.
+//   - `nano/no-raw-button`: use <Button> from @/components/ui/button. Existing
+//     raw `<button>`s are capped per file (NAN-6262). Whole-row click targets,
+//     menu rows and tree toggles may opt out with a comment:
+//     `{/* deslop-allow: raw-button - <why> */}`.
+//   - `nano/no-fixed-palette-color`: fixed Tailwind colors (`violet-500`) skip
+//     the theme engine; use theme tokens. Existing uses are capped per file.
 //   - `nano/no-mid-dot-separator`: warns on bare JSX middle-dot (`>·<` / `{'·'}`)
 //     separators — use layout gaps or <MetaRow> instead.
 //   - `nano/no-uppercase-eyebrow`: warns on `uppercase` paired with `tracking-*`
@@ -50,6 +56,13 @@ const DYNAMIC_ACCENT_EXPR_RE = /(?:accent|tone|sev|severity|color|status|border)
 const UPPERCASE_RE = /\buppercase\b/;
 const TRACKING_RE = /\btracking-(?:\[[^\]]+\]|[\w-]+)(?![\w-])/;
 
+// Any color utility that names a fixed Tailwind palette step, with optional
+// variants and opacity: `text-red-500`, `dark:hover:bg-violet-500/10`.
+const PALETTE_COLOR_RE =
+  /(?<![\w-])(?:bg|text|border(?:-[xytrblse])?|ring(?:-offset)?|outline|divide|fill|stroke|from|via|to|decoration|accent|caret|shadow|placeholder)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|[1-9]00|950)(?![\w-])/g;
+
+const ALLOW_RAW_BUTTON_RE = /deslop-allow:\s*raw-button\b/;
+const ALLOW_PALETTE_RE = /deslop-allow:\s*palette\b/;
 const ALLOW_INDENT_RE = /deslop-allow:\s*indent\b/;
 const ALLOW_MID_DOT_RE = /deslop-allow:\s*mid-dot\b/;
 const ALLOW_UPPERCASE_RE = /deslop-allow:\s*uppercase\b/;
@@ -198,6 +211,100 @@ function normalizeRelativeSrcPath(filename) {
   if (posix.startsWith('src/')) return posix;
   return posix;
 }
+
+const RATCHET_SCHEMA = [
+  {
+    type: 'object',
+    properties: {
+      maxPerFile: {
+        type: 'object',
+        additionalProperties: { type: 'integer', minimum: 0 },
+      },
+    },
+    additionalProperties: false,
+  },
+];
+
+/** Allowed legacy count for this file; files not in the map get zero. */
+function ratchetLimit(context) {
+  const maxPerFile = context.options[0]?.maxPerFile ?? {};
+  const relPath = normalizeRelativeSrcPath(context.filename);
+  return Object.hasOwn(maxPerFile, relPath) ? maxPerFile[relPath] : 0;
+}
+
+/**
+ * Report everything past the cap. The message carries the total, so one report
+ * is enough to work out the file's current count (scripts/ui-ratchet.mjs).
+ */
+function reportOverLimit(context, violations, messageId) {
+  const max = ratchetLimit(context);
+  for (const { node, name } of violations.slice(max)) {
+    context.report({
+      node,
+      messageId,
+      data: { count: String(violations.length), max: String(max), name: name ?? '' },
+    });
+  }
+}
+
+const noRawButton = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Use the shared <Button> instead of a raw <button>.' },
+    schema: RATCHET_SCHEMA,
+    messages: {
+      noRawButton:
+        'Use <Button> from @/components/ui/button (sizes xs, icon-xs, compact, icon-compact and inline cover dense toolbars and links). This file has {{count}} raw <button>, the cap is {{max}}. For a row, menu item or tree toggle add `deslop-allow: raw-button`.',
+    },
+  },
+  create(context) {
+    const sourceCode = context.sourceCode;
+    const violations = [];
+    return {
+      JSXOpeningElement(node) {
+        if (node.name.type !== 'JSXIdentifier' || node.name.name !== 'button') return;
+        if (hasAllowComment(sourceCode, node, ALLOW_RAW_BUTTON_RE)) return;
+        violations.push({ node });
+      },
+      'Program:exit'() {
+        reportOverLimit(context, violations, 'noRawButton');
+      },
+    };
+  },
+};
+
+const noFixedPaletteColor = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Use theme tokens instead of fixed Tailwind palette colors.' },
+    schema: RATCHET_SCHEMA,
+    messages: {
+      noFixedPaletteColor:
+        '`{{name}}` ignores the active theme. Use a theme token (text-success, bg-warning/10, text-ai, ...). This file has {{count}} fixed palette colors, the cap is {{max}}.',
+    },
+  },
+  create(context) {
+    const sourceCode = context.sourceCode;
+    const violations = [];
+    // Count each class, not each string, so one long string cannot hide more.
+    function check(node, text) {
+      const matches = text.match(PALETTE_COLOR_RE);
+      if (!matches || hasAllowComment(sourceCode, node, ALLOW_PALETTE_RE)) return;
+      for (const name of matches) violations.push({ node, name });
+    }
+    return {
+      Literal(node) {
+        if (typeof node.value === 'string' && !isModuleSpecifier(node)) check(node, node.value);
+      },
+      TemplateElement(node) {
+        check(node, node.value.cooked ?? node.value.raw);
+      },
+      'Program:exit'() {
+        reportOverLimit(context, violations, 'noFixedPaletteColor');
+      },
+    };
+  },
+};
 
 const noAnimatePing = {
   meta: {
@@ -437,6 +544,8 @@ export default {
     'no-animate-ping': noAnimatePing,
     'no-sparkle-icons': noSparkleIcons,
     'no-colored-left-accent': noColoredLeftAccent,
+    'no-raw-button': noRawButton,
+    'no-fixed-palette-color': noFixedPaletteColor,
     'no-mid-dot-separator': noMidDotSeparator,
     'no-uppercase-eyebrow': noUppercaseEyebrow,
   },

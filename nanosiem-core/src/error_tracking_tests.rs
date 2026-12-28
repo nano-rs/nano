@@ -75,15 +75,46 @@ fn generic_sentry_env_vars_are_never_read() {
     with_nano.push(("NANO_SENTRY_DSN", "https://nano@example.invalid/2"));
     let s = Settings::from_lookup("svc", lookup(&with_nano)).unwrap();
     assert_eq!(s.dsn, "https://nano@example.invalid/2");
-    assert_eq!(s.environment, "local");
+    // NAN-6208: `SENTRY_ENVIRONMENT` acts as fallback once `NANO_SENTRY_DSN` is explicitly
+    // set so hosted enclaves & compose stacks keep their production environment tag, while
+    // `NANO_SENTRY_ENVIRONMENT` always wins when present. `SENTRY_DSN` and `SENTRY_RELEASE`
+    // remain strictly ignored.
+    assert_eq!(s.environment, "customer-prod");
     assert!(s.release.starts_with("nano@"));
-    // The options handed to the SDK carry all three explicitly, so its own
-    // env defaults never fill them in.
     let opts = client_options(&s, Arc::new(Arc::new(CaptureTransport::default()))).unwrap();
     let dsn = opts.dsn.as_ref().unwrap();
     assert_eq!((dsn.public_key(), dsn.host()), ("nano", "example.invalid"));
-    assert_eq!(opts.environment.as_deref(), Some("local"));
+    assert_eq!(opts.environment.as_deref(), Some("customer-prod"));
     assert!(opts.release.as_deref().unwrap().starts_with("nano@"));
+
+    // Explicit `NANO_SENTRY_ENVIRONMENT` takes precedence over `SENTRY_ENVIRONMENT`.
+    with_nano.push(("NANO_SENTRY_ENVIRONMENT", "e2e"));
+    let s_override = Settings::from_lookup("svc", lookup(&with_nano)).unwrap();
+    assert_eq!(s_override.environment, "e2e");
+}
+
+#[test]
+fn production_and_hosted_tags_are_attached() {
+    let s = settings(&[
+        ("HOSTNAME", "prod-api-01"),
+        ("NANO_ENCLAVE_SLUG", "foozbah"),
+        ("NANO_PLAN_TIER", "startup"),
+        ("NANO_CELL_ID", "prod-us-east-01"),
+    ]);
+    let gate = EventGate::new(&s);
+    let event = gate
+        .process(message_event("pipeline failure"))
+        .expect("event admitted");
+    assert_eq!(event.tags.get("service").map(String::as_str), Some("nanosiem-test"));
+    assert_eq!(event.tags.get("hostname").map(String::as_str), Some("prod-api-01"));
+    assert_eq!(
+        event.tags.get("storage_engine").map(String::as_str),
+        Some("nanostore")
+    );
+    assert_eq!(event.tags.get("deployment_model").map(String::as_str), Some("hosted"));
+    assert_eq!(event.tags.get("enclave_slug").map(String::as_str), Some("foozbah"));
+    assert_eq!(event.tags.get("plan_tier").map(String::as_str), Some("startup"));
+    assert_eq!(event.tags.get("cell_id").map(String::as_str), Some("prod-us-east-01"));
 }
 
 #[test]

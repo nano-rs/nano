@@ -11,21 +11,15 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { User as UserIcon, Check, Copy, AlertCircle, Users as UsersIcon } from 'lucide-react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { Check, Copy, AlertCircle, Users as UsersIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import { api, type GroupDetail } from '@/lib/api';
 import { generateSecurePassword } from '@/lib/password';
 import { Button } from '@/components/ui/button';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-  SheetFooter,
-} from '@/components/ui/sheet';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
+import { copyText } from '@/lib/clipboard';
 
 interface InviteUserDialogProps {
   open: boolean;
@@ -124,29 +118,36 @@ export function InviteUserDialog({ open, groups, onClose, onCreated }: InviteUse
   };
 
   return (
-    <Sheet open={open} onOpenChange={(v) => !v && !saving && handleClose()}>
-      <SheetContent side="right" className="w-[540px] sm:max-w-[540px] p-0 gap-0 flex flex-col">
-        <SheetHeader className="px-5 py-3.5 border-b border-border flex flex-row items-center gap-3 space-y-0 pr-12">
-          <div className="w-8 h-8 rounded-md bg-primary/12 text-primary flex items-center justify-center shrink-0">
-            <UserIcon className="w-[14px] h-[14px]" />
-          </div>
-          <div className="flex-1 min-w-0">
-            <SheetTitle className="text-[14px] font-semibold leading-none">
-              {success ? 'User created' : 'Invite user'}
-            </SheetTitle>
-            <SheetDescription className="text-[11px] text-muted-foreground mt-1">
-              {success
-                ? `${success.email} is ready. Share the temporary password — they'll set their own on first sign-in.`
-                : 'Add a new user. They can sign in with the temporary password, then change it.'}
-            </SheetDescription>
-          </div>
-        </SheetHeader>
-
+    <FormSheet
+      open={open}
+      onOpenChange={(v) => { if (!v && !saving) void handleClose(); }}
+      size="md"
+      title={success ? 'User created' : 'Invite user'}
+      description={success
+        ? `${success.email} is ready. Share the temporary password. They'll set their own on first sign-in.`
+        : 'Add a new user. They can sign in with the temporary password, then change it.'}
+      onSubmit={() => { if (!success) void handleSend(); }}
+      submitOnEnter={false}
+      submitLabel="Create user"
+      submitDisabled={!canSend}
+      pending={saving}
+      footerStart={<span className="text-[11.5px] text-muted-foreground">User will be created in Active state.</span>}
+      footer={success ? (
+        // The password is shown once: no submit button while it is on screen.
+        <>
+          <Button type="button" variant="outline" size="sm" onClick={handleClose} className="h-8 text-[12px]">
+            Close
+          </Button>
+          <Button type="button" size="sm" onClick={() => { setSuccess(null); }} className="h-8 text-[12px]">
+            Invite another
+          </Button>
+        </>
+      ) : undefined}
+    >
         {!success ? (
-          <>
-            <div className="overflow-y-auto scrollbar-thin px-5 py-4 flex flex-col gap-4 flex-1 min-h-0">
+            <div className="flex flex-col gap-4">
               <div>
-                <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Email</label>
+                <label className="block text-[12px] font-medium text-foreground mb-1.5">Email</label>
                 <input
                   autoFocus
                   type="email"
@@ -156,12 +157,12 @@ export function InviteUserDialog({ open, groups, onClose, onCreated }: InviteUse
                   className="w-full h-8 px-2.5 rounded-md border border-border bg-card text-[12px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-primary/60"
                 />
                 {email && !emailValid && (
-                  <div className="text-[10.5px] text-yellow-500 mt-1">Enter a valid email address.</div>
+                  <div className="text-[11px] text-warning mt-1">Enter a valid email address.</div>
                 )}
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Name</label>
+                <label className="block text-[12px] font-medium text-foreground mb-1.5">Name</label>
                 <input
                   value={name}
                   onChange={e => { setName(e.target.value); setUserTypedName(true); }}
@@ -172,11 +173,11 @@ export function InviteUserDialog({ open, groups, onClose, onCreated }: InviteUse
 
               <div>
                 <div className="flex items-center gap-2 mb-1.5">
-                  <label className="text-[11px] font-medium text-foreground/80">Groups</label>
-                  <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{groupIds.size}</span>
+                  <label className="text-[12px] font-medium text-foreground">Groups</label>
+                  <span className="text-[11px] text-muted-foreground tabular-nums">{groupIds.size}</span>
                 </div>
                 {groups.length === 0 ? (
-                  <div className="rounded-md border border-dashed border-border px-3 py-3 text-[11px] text-muted-foreground">
+                  <div className="text-[12px] text-muted-foreground">
                     No groups yet. Create one in the Groups tab.
                   </div>
                 ) : (
@@ -192,16 +193,16 @@ export function InviteUserDialog({ open, groups, onClose, onCreated }: InviteUse
                           aria-label={g.name}
                           onClick={() => toggleGroup(g.id)}
                           className={cn(
-                            'inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[11.5px] transition-colors',
+                            'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-[12px] transition-colors',
                             on
-                              ? 'border-primary/40 bg-primary/10 text-primary'
+                              ? 'border-foreground/25 bg-muted text-foreground'
                               : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
                           )}
                         >
                           {on && <Check className="w-[11px] h-[11px]" />}
                           {!on && <UsersIcon className="w-[11px] h-[11px]" />}
                           {g.name}
-                          <span className="font-mono text-[9.5px] text-muted-foreground/70 tabular-nums">{g.member_count}</span>
+                          <span className="text-[11px] text-muted-foreground tabular-nums">{g.member_count}</span>
                         </button>
                       );
                     })}
@@ -210,7 +211,7 @@ export function InviteUserDialog({ open, groups, onClose, onCreated }: InviteUse
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+                <label className="block text-[12px] font-medium text-foreground mb-1.5">
                   Personal message
                   <span className="text-muted-foreground/70 font-normal ml-1">(optional, you'll share this manually)</span>
                 </label>
@@ -221,78 +222,43 @@ export function InviteUserDialog({ open, groups, onClose, onCreated }: InviteUse
                   placeholder="Added you to the SOC team. See you in #triage."
                   className="w-full px-2.5 py-2 rounded-md border border-border bg-card text-[12px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-primary/60 resize-none"
                 />
-                <div className="text-[10.5px] text-muted-foreground/70 mt-1">
+                <div className="text-[11px] text-muted-foreground/70 mt-1">
                   Invite emails aren't available yet; share the temp password yourself.
                 </div>
               </div>
             </div>
-
-            <SheetFooter className="border-t border-border px-5 py-3 flex flex-row items-center gap-2 sm:justify-end space-x-0">
-              <div className="text-[10.5px] text-muted-foreground mr-auto">User will be created in Active state.</div>
-              <Button variant="ghost" size="sm" onClick={onClose} className="h-7 text-[11.5px]" disabled={saving}>
-                Cancel
-              </Button>
-              <Button size="sm" onClick={handleSend} disabled={!canSend} className="h-7 text-[11.5px]">
-                {saving && <LoadingIcon className="w-3 h-3" />}
-                Create user
-              </Button>
-            </SheetFooter>
-          </>
         ) : (
-          <>
-            <div className="px-5 py-6 flex flex-col gap-4 flex-1 min-h-0 overflow-y-auto scrollbar-thin">
-              <div className="flex items-start gap-3">
-                <div className="w-9 h-9 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
-                  <Check className="w-[18px] h-[18px]" />
-                </div>
-                <div className="flex-1">
-                  <div className="text-[13px] text-foreground font-medium">User created</div>
-                  <div className="text-[11.5px] text-muted-foreground mt-1">
-                    Sign-in details for <span className="font-mono text-foreground/80">{success.email}</span>:
-                  </div>
-                </div>
+            <div className="flex flex-col gap-4">
+              <div className="text-[12px] text-muted-foreground">
+                Sign-in details for <span className="font-mono text-foreground">{success.email}</span>:
               </div>
-
-              <div className="rounded-md border border-yellow-500/40 bg-yellow-500/5 p-3">
-                <div className="flex items-start gap-2">
-                  <AlertCircle className="w-[12px] h-[12px] text-yellow-500 shrink-0 mt-0.5" />
-                  <div className="flex-1">
-                    <div className="text-[11.5px] text-foreground/80">
+              <Notice tone="warning" icon={<AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} />}>
+                    <div>
                       Copy this temporary password now; it won't be shown again. Share it over a secure channel; the user replaces it on first sign-in.
                     </div>
                     <div className="mt-2 rounded-md border border-border bg-card p-2 flex items-center gap-2 font-mono text-[11.5px] text-foreground break-all">
                       <span className="flex-1" data-testid="invite-temp-password">{success.password}</span>
                       <button
+                        type="button"
                         onClick={() => {
-                          navigator.clipboard?.writeText(success.password);
-                          setPwCopied(true);
-                          setTimeout(() => setPwCopied(false), 1800);
+                          void copyText(success.password).then((ok) => {
+                            if (!ok) {
+                              toast({ title: 'Copy failed', description: 'Select the text and copy it by hand before you close this.', variant: 'destructive' });
+                              return;
+                            }
+                            setPwCopied(true);
+                            setTimeout(() => setPwCopied(false), 1800);
+                          });
                         }}
-                        className="shrink-0 inline-flex items-center gap-1 text-[10.5px] text-primary hover:text-primary/90"
+                        className="shrink-0 inline-flex items-center gap-1 text-[11px] text-primary hover:text-primary/90"
                       >
                         {pwCopied ? <Check className="w-[11px] h-[11px]" /> : <Copy className="w-[11px] h-[11px]" />}
                         {pwCopied ? 'Copied' : 'Copy'}
                       </button>
                     </div>
-                  </div>
-                </div>
-              </div>
+              </Notice>
             </div>
-            <SheetFooter className="border-t border-border px-5 py-3 flex flex-row items-center gap-2 sm:justify-end space-x-0">
-              <Button variant="ghost" size="sm" onClick={handleClose} className="h-7 text-[11.5px]">
-                Close
-              </Button>
-              <Button
-                size="sm"
-                onClick={() => { setSuccess(null); }}
-                className="h-7 text-[11.5px]"
-              >
-                Invite another
-              </Button>
-            </SheetFooter>
-          </>
         )}
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }

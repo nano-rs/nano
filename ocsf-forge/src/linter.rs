@@ -97,6 +97,12 @@ const SAAS_HIGH_SIGNAL_COLUMNS: &[&str] = &[
     "osint.value",
     "load_balancer.name",
     "proxy_endpoint.ip",
+    // Application Lifecycle (6002) high-signal entities
+    "application.name",
+    "application.uid",
+    "application.type",
+    "app.name",
+    "app.uid",
 ];
 
 /// Envelope / structural boilerplate fields excluded when computing entity coverage.
@@ -275,6 +281,7 @@ pub fn lint_batch_with_contract(
         outputs,
         &mut errors,
     );
+    check_sem010_non_positive_risk_score(ir, outputs, &mut errors);
     check_fab001_fabricated_required_defaults(ir, raw_samples, outputs, contract, &mut warnings);
 
     let (entity_coverage_score, unmapped_ratio) = compute_coverage_and_unmapped(
@@ -748,6 +755,9 @@ fn check_sem004_dynamic_activity_enum(
     errors: &mut Vec<Diagnostic>,
     warnings: &mut Vec<Diagnostic>,
 ) {
+    if matches!(ir.framing.format, crate::types::DetectedFormat::NativeOcsf) {
+        return;
+    }
     for branch in &ir.router.branches {
         if !matches!(branch.class_uid, 4002 | 6003 | 3002) {
             continue;
@@ -772,7 +782,7 @@ fn check_sem004_dynamic_activity_enum(
 
         match branch.class_uid {
             4002 => {
-                let methods = collect_http_methods(profile, branch, &indices, raw_samples, parsed_raws, outputs);
+                let methods = collect_http_methods(profile, ir, branch, &indices, raw_samples, parsed_raws, outputs);
                 if methods.len() >= 2 {
                     let preview: Vec<&str> = methods.iter().take(6).map(String::as_str).collect();
                     errors.push(lint_diag(
@@ -950,7 +960,7 @@ fn check_sem006_silent_nulls(
         if branch_outputs.is_empty() {
             continue;
         }
-        let clusters = matching_sub_clusters(profile, branch);
+        let clusters = matching_sub_clusters(profile, ir, branch);
 
         // Precompute target null rate for every binding so IpGuard/HostnameGuard sibling pairs
         // sharing the same source path don't false-positive when one guard captures values.
@@ -1019,6 +1029,35 @@ fn check_sem006_silent_nulls(
             if let Some(parent) = binding.target_path.strip_suffix(".email_addr") {
                 let fallback_name = format!("{parent}.name");
                 if target_null_rate(&branch_outputs, &fallback_name) < 1.0 - f64::EPSILON {
+                    continue;
+                }
+            }
+
+            // NAN-6256: `vrl_compiler` intentionally omits `risk_score <= 0`; don't flag a false
+            // silent null when every populated source path carries only non-positive numeric values
+            // (including `Coalesce` where one path is populated all-zero and fallback paths are absent).
+            if !binding.target_path.starts_with("unmapped.")
+                && (binding.target_path == "risk_score"
+                    || binding.target_path.ends_with(".risk_score"))
+            {
+                let mut saw_non_positive = false;
+                let mut saw_other = false;
+                for segs in &src_paths {
+                    match source_values_all_non_positive_numeric(
+                        &clusters,
+                        parsed_raws,
+                        &indices,
+                        segs,
+                    ) {
+                        Some(true) => saw_non_positive = true,
+                        Some(false) => {
+                            saw_other = true;
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                if saw_non_positive && !saw_other {
                     continue;
                 }
             }
@@ -1629,6 +1668,226 @@ fn parse_plausible_epoch_seconds(token: &str, named_field: bool) -> Option<i64> 
     }
 }
 
+/// `SEM-010`: Prevent forged parsers from emitting `risk_score <= 0` goose-eggs (either via a
+/// literal non-positive `Constant` IR binding or in compiled VRL sample outputs).
+fn check_sem010_non_positive_risk_score(
+    ir: &OcsfParserIr,
+    outputs: &[Value],
+    errors: &mut Vec<Diagnostic>,
+) {
+    fn json_num_is_non_positive(v: &Value) -> bool {
+        match v {
+            Value::Number(n) => n
+                .as_f64()
+                .is_some_and(|f| !f.is_finite() || f <= 0.0 || (f as i64) <= 0),
+            Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|f| !f.is_finite() || f <= 0.0 || (f as i64) <= 0),
+            _ => false,
+        }
+    }
+
+    fn transform_has_non_positive_risk_score_const(
+        target_path: &str,
+        op: &TransformOp,
+    ) -> Option<String> {
+        if target_path == "unmapped" || target_path.starts_with("unmapped.") {
+            return None;
+        }
+        let is_rs = target_path == "risk_score" || target_path.ends_with(".risk_score");
+        match op {
+            TransformOp::Constant { value } if is_rs && json_num_is_non_positive(value) => {
+                Some(target_path.to_string())
+            }
+            TransformOp::ToInt { input } | TransformOp::ToFloat { input } if is_rs => {
+                transform_has_non_positive_risk_score_const(target_path, input)
+            }
+            TransformOp::EnumMap {
+                input,
+                table,
+                default,
+            } if is_rs => {
+                if json_num_is_non_positive(default)
+                    || table.values().any(json_num_is_non_positive)
+                {
+                    return Some(target_path.to_string());
+                }
+                transform_has_non_positive_risk_score_const(target_path, input)
+            }
+            TransformOp::Concat { parts, .. } if is_rs => parts
+                .iter()
+                .find_map(|p| transform_has_non_positive_risk_score_const(target_path, p)),
+            TransformOp::Object { fields } | TransformOp::ObjectArray { fields } => {
+                for (k, sub) in fields {
+                    let child = if target_path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{target_path}.{k}")
+                    };
+                    if let Some(hit) = transform_has_non_positive_risk_score_const(&child, sub) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn output_has_non_positive_risk_score(val: &Value, prefix: &str) -> Option<(String, String)> {
+        match val {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    // Never inspect raw source payloads preserved under top-level `unmapped` or `raw_data`.
+                    if prefix.is_empty() && (k == "unmapped" || k == "raw_data") {
+                        continue;
+                    }
+                    let path = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    if k == "risk_score" && !v.is_null() {
+                        if json_num_is_non_positive(v) {
+                            return Some((path, v.to_string()));
+                        }
+                    } else if let Some(hit) = output_has_non_positive_risk_score(v, &path) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(hit) = output_has_non_positive_risk_score(item, prefix) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    let mut bad_ir_paths: BTreeSet<String> = BTreeSet::new();
+    for branch in &ir.router.branches {
+        for binding in &branch.bindings {
+            if let Some(hit) =
+                transform_has_non_positive_risk_score_const(&binding.target_path, &binding.transform)
+            {
+                bad_ir_paths.insert(hit);
+            }
+        }
+    }
+    if !bad_ir_paths.is_empty() {
+        let paths: Vec<&str> = bad_ir_paths.iter().map(String::as_str).collect();
+        errors.push(lint_diag(
+            "SEM-010",
+            paths[0],
+            format!(
+                "IR binds a non-positive constant (<= 0) to {}",
+                paths.join(", ")
+            ),
+            Some(
+                "Never bind a constant `0` or non-positive value to `risk_score`; omit `risk_score` unless the event carries an explicit positive numeric risk/threat score (> 0)."
+                    .to_string(),
+            ),
+        ));
+    }
+
+    let mut bad_output_count = 0usize;
+    let mut first_bad: Option<(String, String)> = None;
+    for out in outputs {
+        if out.get("_runtime_error").is_some() {
+            continue;
+        }
+        if let Some(hit) = output_has_non_positive_risk_score(out, "") {
+            bad_output_count += 1;
+            if first_bad.is_none() {
+                first_bad = Some(hit);
+            }
+        }
+    }
+    if bad_output_count > 0 {
+        let (path, sample_val) = first_bad.unwrap_or_else(|| ("risk_score".to_string(), "0".to_string()));
+        errors.push(lint_diag(
+            "SEM-010",
+            &path,
+            format!(
+                "{bad_output_count}/{} parsed events emitted non-positive `{path} = {sample_val}`",
+                outputs.len()
+            ),
+            Some(
+                "Never emit `risk_score = 0` or negative values; guard assignments so `risk_score` is only set when > 0 and delete/omit it otherwise."
+                    .to_string(),
+            ),
+        ));
+    }
+}
+
+/// Inspects observed meaningful values of `segments` on a branch:
+/// - `None`: no meaningful values were observed (path absent/null/empty/`"-"`).
+/// - `Some(true)`: at least one meaningful value was observed and every one is finite numeric `<= 0`.
+/// - `Some(false)`: at least one observed meaningful value is positive numeric or non-numeric.
+fn source_values_all_non_positive_numeric(
+    clusters: &[&SubClusterProfile],
+    parsed_raws: &[Option<Value>],
+    indices: &[usize],
+    segments: &[String],
+) -> Option<bool> {
+    let mut saw_any = false;
+    for &idx in indices {
+        if let Some(Some(raw_val)) = parsed_raws.get(idx) {
+            if let Some(v) = get_json_segments(raw_val, segments) {
+                if !value_is_meaningful(v) {
+                    continue;
+                }
+                saw_any = true;
+                let non_pos = match v {
+                    Value::Number(n) => n
+                        .as_f64()
+                        .is_some_and(|f| f.is_finite() && (f as i64) <= 0),
+                    Value::String(s) => s
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .is_some_and(|f| f.is_finite() && (f as i64) <= 0),
+                    _ => false,
+                };
+                if !non_pos {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    if saw_any {
+        return Some(true);
+    }
+    let dotted = segments.join(".");
+    let mut saw_cluster = false;
+    for sc in clusters {
+        if let Some(fp) = sc.fields.get(&dotted) {
+            for sv in &fp.sample_values {
+                let t = sv.trim();
+                if t.is_empty() || t == "-" {
+                    continue;
+                }
+                saw_cluster = true;
+                let non_pos = t
+                    .parse::<f64>()
+                    .ok()
+                    .is_some_and(|f| f.is_finite() && (f as i64) <= 0);
+                if !non_pos {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    saw_cluster.then_some(true)
+}
+
 /// `FAB-001`: Emit a Gate-4 warning whenever a required OCSF attribute (or required `at_least_one`
 /// identifier) was populated solely with a compiler-synthesized placeholder default (`"unknown"`,
 /// `"Unknown"`, `"0.0.0.0"`, `"n/a"`, `"none"`, `"unknown@unknown.invalid"`, or pure zero-enum
@@ -2027,8 +2286,17 @@ fn compute_coverage_and_unmapped(
             for ((raw_path, raw_str), rep) in raw_leaves.iter().zip(leaf_flags.into_iter()) {
                 total_raw_leaves += 1;
                 let norm_missed = normalize_source_path_for_coverage(raw_path);
-                let represented =
-                    rep || is_duplicate_echo_of_mapped(&norm_missed, &represented_norm_paths);
+                let native_ocsf_preserved = matches!(
+                    ir.framing.format,
+                    crate::types::DetectedFormat::NativeOcsf
+                ) && out_class_uid > 0
+                    && (ENVELOPE_FIELDS.contains(&raw_path.split('.').next().unwrap_or(""))
+                        || raw_path == "time"
+                        || raw_path.starts_with("unmapped.")
+                        || get_json_path(out, raw_path).is_some_and(value_is_meaningful));
+                let represented = rep
+                    || native_ocsf_preserved
+                    || is_duplicate_echo_of_mapped(&norm_missed, &represented_norm_paths);
                 if !represented {
                     unmapped_raw_leaves += 1;
                     if penalized_paths.insert(norm_missed) {
@@ -3284,14 +3552,21 @@ fn collect_non_empty_json_leaves_depth(
     }
 }
 
-fn branch_matches_discriminator(branch: &BranchSpec, disc_val: &str) -> bool {
-    if branch.match_values.iter().any(|mv| mv == disc_val) {
+fn branch_matches_discriminator(
+    branch: &BranchSpec,
+    disc_val: &str,
+    norm: Option<&crate::ir::DiscriminatorNormalize>,
+) -> bool {
+    if branch.match_values.iter().any(|mv| match norm {
+        Some(n) => n.apply_to_match_literal(mv) == disc_val,
+        None => mv == disc_val,
+    }) {
         return true;
     }
     branch
         .match_conditions
         .iter()
-        .any(|c| c.field_path().is_none() && c.matches_value(disc_val))
+        .any(|c| c.field_path().is_none() && c.matches_value_normalized(disc_val, norm))
 }
 
 fn branch_matches_sample(
@@ -3300,10 +3575,17 @@ fn branch_matches_sample(
     raw_line: Option<&str>,
     raw_json: Option<&Value>,
 ) -> bool {
+    let norm = ir.router.discriminator_normalize.as_ref();
+    let apply_norm = |raw_s: String| -> String {
+        match norm {
+            Some(n) => n.apply(&raw_s),
+            None => raw_s,
+        }
+    };
     if let Some(disc_path) = &ir.router.discriminator_path {
         if let Some(val) = raw_json.and_then(|v| get_json_segments(v, disc_path)) {
-            let s = scalar_to_string(val);
-            if branch_matches_discriminator(branch, &s) {
+            let s = apply_norm(scalar_to_string(val));
+            if branch_matches_discriminator(branch, &s, norm) {
                 return true;
             }
         }
@@ -3320,11 +3602,11 @@ fn branch_matches_sample(
                 .discriminator_path
                 .as_ref()
                 .and_then(|dp| raw_json.and_then(|v| get_json_segments(v, dp)))
-                .map(scalar_to_string)
+                .map(|v| apply_norm(scalar_to_string(v)))
                 .or_else(|| raw_line.map(str::to_string)),
         };
         if let Some(cand) = candidate {
-            if cond.matches_value(&cand) {
+            if cond.matches_value_normalized(&cand, norm) {
                 return true;
             }
         }
@@ -3348,13 +3630,26 @@ fn branch_sample_indices(
         // Explicit default/fallback branch alongside conditional branches: only inspect samples
         // NOT routed to any conditional branch so drift-repair fallback branches don't false-positive.
         let mut matched_elsewhere: HashSet<usize> = HashSet::new();
+        let norm = ir
+            .router
+            .discriminator_normalize
+            .as_ref()
+            .or(profile.discriminator_normalize.as_ref());
+        let renorm_cluster_dv = ir.router.discriminator_normalize.is_some()
+            && profile.discriminator_normalize != ir.router.discriminator_normalize;
         for other in &ir.router.branches {
             if !other.has_match_criteria() {
                 continue;
             }
             for sc in &profile.sub_clusters {
                 if let Some(dv) = sc.discriminator_value.as_deref() {
-                    if branch_matches_discriminator(other, dv) {
+                    let eff = if renorm_cluster_dv {
+                        ir.router.discriminator_normalize.as_ref().map(|n| n.apply(dv))
+                    } else {
+                        None
+                    };
+                    let cand = eff.as_deref().unwrap_or(dv);
+                    if branch_matches_discriminator(other, cand, norm) {
                         for &idx in &sc.sample_indices {
                             if idx < total {
                                 matched_elsewhere.insert(idx);
@@ -3382,10 +3677,23 @@ fn branch_sample_indices(
     }
 
     // 1. Try matching profiled sub-clusters by discriminator_value (supporting match_values + BranchMatch).
+    let norm = ir
+        .router
+        .discriminator_normalize
+        .as_ref()
+        .or(profile.discriminator_normalize.as_ref());
+    let renorm_cluster_dv = ir.router.discriminator_normalize.is_some()
+        && profile.discriminator_normalize != ir.router.discriminator_normalize;
     let mut from_profile = Vec::new();
     for sc in &profile.sub_clusters {
         if let Some(dv) = sc.discriminator_value.as_deref() {
-            if branch_matches_discriminator(branch, dv) {
+            let eff = if renorm_cluster_dv {
+                ir.router.discriminator_normalize.as_ref().map(|n| n.apply(dv))
+            } else {
+                None
+            };
+            let cand = eff.as_deref().unwrap_or(dv);
+            if branch_matches_discriminator(branch, cand, norm) {
                 for &idx in &sc.sample_indices {
                     if idx < total {
                         from_profile.push(idx);
@@ -3426,6 +3734,7 @@ fn branch_sample_indices(
 
 fn matching_sub_clusters<'a>(
     profile: &'a FeedProfile,
+    ir: &OcsfParserIr,
     branch: &BranchSpec,
 ) -> Vec<&'a SubClusterProfile> {
     if profile.sub_clusters.is_empty() {
@@ -3434,13 +3743,26 @@ fn matching_sub_clusters<'a>(
     if profile.sub_clusters.len() == 1 || !branch.has_match_criteria() {
         return profile.sub_clusters.iter().collect();
     }
+    let norm = ir
+        .router
+        .discriminator_normalize
+        .as_ref()
+        .or(profile.discriminator_normalize.as_ref());
+    let renorm_cluster_dv = ir.router.discriminator_normalize.is_some()
+        && profile.discriminator_normalize != ir.router.discriminator_normalize;
     let matched: Vec<&SubClusterProfile> = profile
         .sub_clusters
         .iter()
         .filter(|sc| {
-            sc.discriminator_value
-                .as_deref()
-                .is_some_and(|dv| branch_matches_discriminator(branch, dv))
+            sc.discriminator_value.as_deref().is_some_and(|dv| {
+                let eff = if renorm_cluster_dv {
+                    ir.router.discriminator_normalize.as_ref().map(|n| n.apply(dv))
+                } else {
+                    None
+                };
+                let cand = eff.as_deref().unwrap_or(dv);
+                branch_matches_discriminator(branch, cand, norm)
+            })
         })
         .collect();
     if matched.is_empty() {
@@ -3452,16 +3774,30 @@ fn matching_sub_clusters<'a>(
 
 fn matching_sub_cluster<'a>(
     profile: &'a FeedProfile,
+    ir: &OcsfParserIr,
     branch: &BranchSpec,
 ) -> Option<&'a SubClusterProfile> {
     if profile.sub_clusters.len() == 1 {
         return profile.sub_clusters.first();
     }
     if branch.has_match_criteria() {
+        let norm = ir
+            .router
+            .discriminator_normalize
+            .as_ref()
+            .or(profile.discriminator_normalize.as_ref());
+        let renorm_cluster_dv = ir.router.discriminator_normalize.is_some()
+            && profile.discriminator_normalize != ir.router.discriminator_normalize;
         if let Some(found) = profile.sub_clusters.iter().find(|sc| {
-            sc.discriminator_value
-                .as_deref()
-                .is_some_and(|dv| branch_matches_discriminator(branch, dv))
+            sc.discriminator_value.as_deref().is_some_and(|dv| {
+                let eff = if renorm_cluster_dv {
+                    ir.router.discriminator_normalize.as_ref().map(|n| n.apply(dv))
+                } else {
+                    None
+                };
+                let cand = eff.as_deref().unwrap_or(dv);
+                branch_matches_discriminator(branch, cand, norm)
+            })
         }) {
             return Some(found);
         }
@@ -3766,6 +4102,7 @@ fn primary_source_paths(op: &TransformOp) -> Vec<Vec<String>> {
 
 fn collect_http_methods(
     profile: &FeedProfile,
+    ir: &OcsfParserIr,
     branch: &BranchSpec,
     indices: &[usize],
     raw_samples: &[String],
@@ -3808,7 +4145,7 @@ fn collect_http_methods(
     }
 
     if methods.len() < 2 {
-        if let Some(sc) = matching_sub_cluster(profile, branch) {
+        if let Some(sc) = matching_sub_cluster(profile, ir, branch) {
             for fp in sc.fields.values() {
                 if fp.http_method_ratio >= 0.5 {
                     for sv in &fp.sample_values {
@@ -4007,6 +4344,34 @@ fn find_json_leaves_ci_rec(
 fn get_json_path<'a>(val: &'a Value, dotted_path: &str) -> Option<&'a Value> {
     let mut cur = val;
     for seg in dotted_path.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        if let Some(open) = seg.find('[') {
+            let key = &seg[..open];
+            if key.contains(']') {
+                return None;
+            }
+            if !key.is_empty() {
+                cur = match cur {
+                    Value::Object(map) => map.get(key)?,
+                    Value::Array(items) => items.iter().find_map(|item| item.get(key))?,
+                    _ => return None,
+                };
+            }
+            let mut rest = &seg[open..];
+            while !rest.is_empty() {
+                let after_open = rest.strip_prefix('[')?;
+                let close = after_open.find(']')?;
+                let idx: usize = after_open[..close].parse().ok()?;
+                cur = cur.as_array()?.get(idx)?;
+                rest = &after_open[close + 1..];
+            }
+            continue;
+        }
+        if seg.contains(']') {
+            return None;
+        }
         cur = match cur {
             Value::Object(map) => map.get(seg)?,
             Value::Array(items) => items.iter().find_map(|item| item.get(seg))?,
@@ -4201,6 +4566,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path,
+                discriminator_normalize: None,
                 branches,
             },
             golden_samples: Vec::new(),
@@ -5736,6 +6102,256 @@ mod tests {
             !rep_lit.warnings.iter().any(|w| w.code == "FAB-001"),
             "literal raw tokens must not emit FAB-001 warnings, got {:?}",
             rep_lit.warnings
+        );
+    }
+
+    #[test]
+    fn nan6226_fable_r1_get_json_path_chained_brackets_and_malformed_rejection() {
+        let doc = json!({
+            "resources": [{"type": "cell", "uid": "id-1"}],
+            "matrix": [[10, 20], [30, 40]]
+        });
+        assert_eq!(get_json_path(&doc, "resources[0].type"), Some(&json!("cell")));
+        assert_eq!(get_json_path(&doc, "matrix[1][0]"), Some(&json!(30)));
+        assert_eq!(get_json_path(&doc, "resources[0]foo"), None);
+        assert_eq!(get_json_path(&doc, "resources[0"), None);
+        assert_eq!(get_json_path(&doc, "resources[]"), None);
+        assert_eq!(get_json_path(&doc, "resources[abc]"), None);
+        assert_eq!(get_json_path(&doc, "resources]0["), None);
+        assert_eq!(get_json_path(&doc, "matrix[0][1]bar"), None);
+    }
+
+    #[test]
+    fn nan_6256_sem010_catches_hardcoded_and_emitted_zero_risk_score() {
+        let raw = vec![
+            r#"{"ts":"2026-12-27T19:00:00Z","alert_id":"a1","title":"Test","risk_score":0}"#
+                .to_string(),
+        ];
+
+        // 1) Hardcoded IR Constant `risk_score = 0` triggers SEM-010 even if output omits it.
+        let ir_const_zero = make_ir(
+            vec![BranchSpec {
+                name: "finding".into(),
+                match_values: Vec::new(),
+                match_conditions: Vec::new(),
+                class_uid: 2004,
+                class_name: "Detection Finding".into(),
+                category_uid: 2,
+                category_name: "Findings".into(),
+                activity: ActivityRule::Constant {
+                    activity_id: 1,
+                    activity_name: "Create".into(),
+                },
+                time: None,
+                status: None,
+                severity_source: None,
+                bindings: vec![FieldBinding {
+                    target_path: "risk_score".into(),
+                    transform: TransformOp::Constant { value: json!(0) },
+                    omit_if_empty: true,
+                }],
+                explicit_profiles: Vec::new(),
+            }],
+            None,
+        );
+        let clean_out = vec![json!({
+            "class_uid": 2004,
+            "time": 1_798_398_000_000_i64,
+            "finding_info": {"uid": "a1", "title": "Test"}
+        })];
+        let rep_const = lint_batch(&FeedProfile::default(), &ir_const_zero, &raw, &clean_out, None);
+        assert!(
+            rep_const
+                .errors
+                .iter()
+                .any(|e| e.code == "SEM-010" && e.attribute_path == "risk_score"),
+            "expected SEM-010 on hardcoded Constant(0) risk_score binding: {:?}",
+            rep_const.errors
+        );
+
+        // 2) Runtime emitted `risk_score = 0` or negative triggers SEM-010.
+        let ir_clean = make_ir(
+            vec![BranchSpec {
+                name: "finding".into(),
+                match_values: Vec::new(),
+                match_conditions: Vec::new(),
+                class_uid: 2004,
+                class_name: "Detection Finding".into(),
+                category_uid: 2,
+                category_name: "Findings".into(),
+                activity: ActivityRule::Constant {
+                    activity_id: 1,
+                    activity_name: "Create".into(),
+                },
+                time: None,
+                status: None,
+                severity_source: None,
+                bindings: Vec::new(),
+                explicit_profiles: Vec::new(),
+            }],
+            None,
+        );
+        let zero_out = vec![json!({
+            "class_uid": 2004,
+            "time": 1_798_398_000_000_i64,
+            "finding_info": {"uid": "a1", "title": "Test"},
+            "risk_score": 0
+        })];
+        let rep_zero = lint_batch(&FeedProfile::default(), &ir_clean, &raw, &zero_out, None);
+        assert!(
+            rep_zero
+                .errors
+                .iter()
+                .any(|e| e.code == "SEM-010" && e.attribute_path == "risk_score"),
+            "expected SEM-010 on emitted risk_score=0: {:?}",
+            rep_zero.errors
+        );
+
+        // 3) Positive `risk_score = 85` and omitted `risk_score` produce ZERO SEM-010 errors.
+        let pos_out = vec![json!({
+            "class_uid": 2004,
+            "time": 1_798_398_000_000_i64,
+            "finding_info": {"uid": "a1", "title": "Test"},
+            "risk_score": 85
+        })];
+        let rep_pos = lint_batch(&FeedProfile::default(), &ir_clean, &raw, &pos_out, None);
+        assert!(
+            !rep_pos.errors.iter().any(|e| e.code == "SEM-010"),
+            "positive risk_score=85 must not trigger SEM-010: {:?}",
+            rep_pos.errors
+        );
+        let rep_omitted = lint_batch(&FeedProfile::default(), &ir_clean, &raw, &clean_out, None);
+        assert!(
+            !rep_omitted.errors.iter().any(|e| e.code == "SEM-010"),
+            "omitted risk_score must not trigger SEM-010: {:?}",
+            rep_omitted.errors
+        );
+
+        // 4) Full verifier (Gate 4) rejects VRL that emits `.risk_score = 0`.
+        let bad_vrl = r#"
+            _raw = string!(.message)
+            . = {
+                "class_uid": 2004,
+                "category_uid": 2,
+                "activity_id": 1,
+                "type_uid": 200401,
+                "severity_id": 1,
+                "time": 1798398000000,
+                "metadata": {"version": "1.10.0", "product": {"name": "Test", "vendor_name": "Test"}},
+                "finding_info": {"uid": "a1", "title": "Test"},
+                "risk_score": 0,
+                "raw_data": _raw
+            }
+        "#;
+        let profile = crate::profiler::profile_samples(&raw);
+        let verify_rep = crate::verifier::verify_parser(&profile, &ir_clean, bad_vrl, &raw);
+        assert!(
+            !verify_rep.passed && !verify_rep.gate4_linter_ok,
+            "verify_parser Gate 4 must reject VRL emitting risk_score=0: {:?}",
+            verify_rep.errors
+        );
+        assert!(
+            verify_rep.errors.iter().any(|e| e.code == "SEM-010"),
+            "verify_parser must report SEM-010 for risk_score=0: {:?}",
+            verify_rep.errors
+        );
+
+        // 5) P0-1: `unmapped.risk_score = 0` and `raw_data` MUST NOT trigger SEM-010!
+        let unmapped_zero_out = vec![json!({
+            "class_uid": 2004,
+            "time": 1_798_398_000_000_i64,
+            "finding_info": {"uid": "a1", "title": "Test"},
+            "unmapped": {"risk_score": 0, "nested": {"risk_score": 0}},
+            "raw_data": "{\"risk_score\":0}"
+        })];
+        let rep_unmapped = lint_batch(&FeedProfile::default(), &ir_clean, &raw, &unmapped_zero_out, None);
+        assert!(
+            !rep_unmapped.errors.iter().any(|e| e.code == "SEM-010"),
+            "unmapped.risk_score=0 must NEVER trigger SEM-010: {:?}",
+            rep_unmapped.errors
+        );
+
+        // 6) P3-9: `EnumMap` mapping to 0 (in `table` or `default`) triggers SEM-010.
+        let mut enum_table = BTreeMap::new();
+        enum_table.insert("low".into(), json!(0));
+        let ir_enum_zero = make_ir(
+            vec![BranchSpec {
+                name: "finding".into(),
+                match_values: Vec::new(),
+                match_conditions: Vec::new(),
+                class_uid: 2004,
+                class_name: "Detection Finding".into(),
+                category_uid: 2,
+                category_name: "Findings".into(),
+                activity: ActivityRule::Constant {
+                    activity_id: 1,
+                    activity_name: "Create".into(),
+                },
+                time: None,
+                status: None,
+                severity_source: None,
+                bindings: vec![FieldBinding {
+                    target_path: "risk_score".into(),
+                    transform: TransformOp::EnumMap {
+                        input: Box::new(TransformOp::Path {
+                            segments: vec!["sev".into()],
+                        }),
+                        table: enum_table,
+                        default: json!(10),
+                    },
+                    omit_if_empty: true,
+                }],
+                explicit_profiles: Vec::new(),
+            }],
+            None,
+        );
+        let rep_enum = lint_batch(&FeedProfile::default(), &ir_enum_zero, &raw, &clean_out, None);
+        assert!(
+            rep_enum.errors.iter().any(|e| e.code == "SEM-010"),
+            "EnumMap mapping to 0 must trigger SEM-010: {:?}",
+            rep_enum.errors
+        );
+
+        // 7) P2-6: `Coalesce` binding where primary path is populated all-zero and fallback path is
+        //    absent MUST be exempted from `SEM006_SILENT_NULL`.
+        let ir_coalesce_zero = make_ir(
+            vec![BranchSpec {
+                name: "finding".into(),
+                match_values: Vec::new(),
+                match_conditions: Vec::new(),
+                class_uid: 2004,
+                class_name: "Detection Finding".into(),
+                category_uid: 2,
+                category_name: "Findings".into(),
+                activity: ActivityRule::Constant {
+                    activity_id: 1,
+                    activity_name: "Create".into(),
+                },
+                time: None,
+                status: None,
+                severity_source: None,
+                bindings: vec![FieldBinding {
+                    target_path: "risk_score".into(),
+                    transform: TransformOp::ToInt {
+                        input: Box::new(TransformOp::Coalesce {
+                            paths: vec![vec!["risk_score".into()], vec!["fallback_score".into()]],
+                        }),
+                    },
+                    omit_if_empty: true,
+                }],
+                explicit_profiles: Vec::new(),
+            }],
+            None,
+        );
+        let rep_coalesce =
+            lint_batch(&profile, &ir_coalesce_zero, &raw, &unmapped_zero_out, None);
+        assert!(
+            !rep_coalesce
+                .errors
+                .iter()
+                .any(|e| e.code == "SEM006_SILENT_NULL" && e.attribute_path == "risk_score"),
+            "Coalesce with populated all-zero primary + absent fallback must be exempted from SEM006_SILENT_NULL: {:?}",
+            rep_coalesce.errors
         );
     }
 }

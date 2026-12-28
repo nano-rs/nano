@@ -10,13 +10,13 @@ export interface CatalogCardProps {
   /** Stable id, exposed as `data-mp-slug`. */
   id: string;
   name: string;
-  /** Mono meta line under the name, e.g. `baseline · healthy`. */
+  /** Meta facts under the name, one element each; the row spaces them. */
   meta: ReactNode;
   /** Two-line body text. */
   body: ReactNode;
-  /** Mono footer label on the left (execution stage / delivery path). */
+  /** Footer label on the left (execution stage / delivery path). */
   footerLabel: ReactNode;
-  /** Mono footer action/state on the right. */
+  /** Footer action/state on the right. */
   footerAction: ReactNode;
   footerActionDisabled?: boolean;
   /** Top-right slot (e.g. the air-gap badge). */
@@ -28,26 +28,26 @@ export interface CatalogCardProps {
 /** The one Marketplace integration card. Every catalog entry renders through it. */
 export function CatalogCard({ id, name, meta, body, footerLabel, footerAction, footerActionDisabled, trailing, disabled, onOpen }: CatalogCardProps) {
   return <button type="button" onClick={onOpen} data-mp-card data-mp-slug={id} disabled={disabled}
-    className="bg-card border border-border/60 rounded-lg p-3.5 text-left hover:border-border hover:bg-muted/20 transition-colors group relative shadow-none disabled:cursor-not-allowed disabled:hover:border-border/60 disabled:hover:bg-card">
+    className="flex flex-col rounded-md border border-border p-3.5 text-left hover:bg-card/50 transition-colors group relative disabled:cursor-not-allowed disabled:hover:bg-transparent">
     <div className="flex items-start gap-3">
-      <MonoSwatch ch={(name.trim()[0] || '?').toUpperCase()} tone="var(--primary)" size={38} />
+      <MonoSwatch ch={(name.trim()[0] || '?').toUpperCase()} tone="var(--primary)" size={30} />
       <div className="flex-1 min-w-0">
-        <div className="text-[13.5px] font-semibold text-foreground leading-tight truncate">{name}</div>
-        <p className="mt-1 font-mono text-[10.5px] text-muted-foreground">{meta}</p>
+        <div className="text-[12.5px] font-semibold text-foreground leading-tight truncate">{name}</div>
+        <p className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground">{meta}</p>
       </div>
       {trailing}
     </div>
     <p className="text-[11.5px] text-muted-foreground mt-3 line-clamp-2 leading-[1.5]">{body}</p>
-    <div className="mt-3.5 pt-3 border-t border-border/60 flex items-center justify-between min-h-[24px]">
-      <span className="font-mono text-[10.5px]">{footerLabel}</span>
-      <span className="font-mono text-[11px]" aria-disabled={footerActionDisabled ? true : undefined}>{footerAction}</span>
+    <div className="mt-auto flex w-full items-center justify-between gap-3 pt-3 text-[11.5px]">
+      <span className="text-muted-foreground">{footerLabel}</span>
+      <span className="shrink-0" aria-disabled={footerActionDisabled ? true : undefined}>{footerAction}</span>
     </div>
   </button>;
 }
 
-/** Small mono chip for the card meta line (`pull`). 1px border, no fill. */
+/** One plain fact in the card meta line (`pull`). */
 export function MetaBadge({ children }: { children: ReactNode }) {
-  return <span className="inline-flex items-center h-[15px] px-1 border border-border rounded-sm font-mono text-[10.5px] leading-none text-muted-foreground align-[1px]">{children}</span>;
+  return <span className="text-[11px] text-muted-foreground">{children}</span>;
 }
 
 export function InventoryCard({ item, onOpen, airGap = false }: { item: InventoryItem; onOpen: () => void; airGap?: boolean }) {
@@ -56,7 +56,15 @@ export function InventoryCard({ item, onOpen, airGap = false }: { item: Inventor
   const body = item.reason && item.reason !== 'not_installed' ? inventoryReason(item) : item.description || inventoryReason(item);
   const isBulkFeed = item.entry?.execution_backend === 'bulk_feed';
   return <CatalogCard id={item.id} name={item.name} onOpen={onOpen}
-    meta={<>{item.provided_by_bundle ? <><MetaBadge>nano <Term nested id="feed-bundle">feed bundle</Term></MetaBadge> · {item.provided_by_bundle.revision !== null && <span data-testid="inventory-card-bundle-rev">rev {item.provided_by_bundle.revision} · </span>}</> : null}{isBulkFeed && <><MetaBadge><span data-testid="bulk-feed-badge">Declarative Bulk Feed</span></MetaBadge> · </>}{item.kind} · {humanizeEnum(item.category)} · {inventoryHealthLabel(item.effective_health)}{item.sandbox && <> · <SandboxBadge item={item} /></>}</>}
+    meta={<>
+      {item.provided_by_bundle && <MetaBadge>nano <Term nested id="feed-bundle">feed bundle</Term></MetaBadge>}
+      {item.provided_by_bundle && item.provided_by_bundle.revision !== null && <span data-testid="inventory-card-bundle-rev">rev {item.provided_by_bundle.revision}</span>}
+      {isBulkFeed && <MetaBadge><span data-testid="bulk-feed-badge">Declarative Bulk Feed</span></MetaBadge>}
+      <span>{humanizeEnum(item.kind)}</span>
+      <span>{humanizeEnum(item.category)}</span>
+      <span>{inventoryHealthLabel(item.effective_health)}</span>
+      <SandboxBadge item={item} />
+    </>}
     body={body}
     footerLabel={executionStageLabel(item.execution_stage)}
     footerAction={<span className={item.requirement || item.provided_by_bundle ? 'text-muted-foreground' : 'text-primary'}>{inventoryAction(item)}</span>}
@@ -70,5 +78,5 @@ export function SandboxBadge({ item }: { item: InventoryItem }) {
   const attention = item.sandbox?.compile_status === 'needs_attention';
   return <span data-testid="inventory-sandbox-badge"
     title={attention ? item.sandbox?.reason ?? 'Open the enrichment to see why it cannot run on the wasm sandbox.' : 'Compiles for the wasm sandbox and runs there.'}
-    className={`inline-flex items-center h-[15px] px-1 border rounded-sm font-mono text-[10.5px] leading-none align-[1px] ${attention ? 'border-amber-500/60 text-amber-600 dark:text-amber-400' : 'border-border text-muted-foreground'}`}>{label}</span>;
+    className={`text-[11px] ${attention ? 'text-warning' : 'text-muted-foreground'}`}>{label}</span>;
 }

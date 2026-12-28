@@ -21,14 +21,44 @@ const TIME_COLUMN_NAMES = new Set([
   'latest',
   '_time',
   'time',
+  'timestamp',
   'event_time_ms',
+  'created_at',
+  'updated_at',
+]);
+
+/** Duration/latency metrics that end in `_time` and must stay numeric. */
+const DURATION_TIME_RE =
+  /(?:^|[._])(response|elapsed|execution|query|cpu|wait|dwell|processing|round_trip|rtt|connect|dns|tls|idle|run|hold|session|total|avg|min|max|median|p\d+)_time$/;
+
+/** Raw log/message/query fields whose string payloads must never be JSON-unboxed. */
+const RAW_TEXT_COLUMNS = new Set([
+  '_raw',
+  'raw_data',
+  'raw',
+  'message',
+  'msg',
+  'log',
+  'body',
+  'payload',
+  'query',
 ]);
 
 /** Engine-internal columns that must never be shown as a table column. */
 const HIDDEN_COLUMN_NAMES = new Set(['_time_bucket_ms']);
 
 export function isTimeColumn(name: string): boolean {
-  return TIME_COLUMN_NAMES.has(name.trim().toLowerCase());
+  const n = name.trim().toLowerCase();
+  if (TIME_COLUMN_NAMES.has(n)) return true;
+  if (n.endsWith('_first_seen') || n.endsWith('_last_seen')) return true;
+  if (n.endsWith('_at')) return true;
+  if (n.endsWith('_time') && !DURATION_TIME_RE.test(n)) return true;
+  return false;
+}
+
+function isRawTextColumn(name?: string): boolean {
+  if (!name) return false;
+  return RAW_TEXT_COLUMNS.has(name.trim().toLowerCase());
 }
 
 export function isHiddenResultColumn(name: string): boolean {
@@ -53,8 +83,9 @@ export function formatUtcDateTime(d: Date): string | null {
  * milliseconds; a value small enough to be epoch SECONDS (< 1e11, i.e. before
  * 1973 in ms) is scaled up. Other strings are parsed as RFC3339 / naive UTC.
  */
-/** 2000-01-01T00:00:00Z: numeric epochs before this are not treated as times. */
+/** 2000-01-01T00:00:00Z .. 2100-01-01T00:00:00Z: numeric epochs outside this range are not treated as times. */
 const MIN_PLAUSIBLE_EPOCH_MS = 946_684_800_000;
+const MAX_PLAUSIBLE_EPOCH_MS = 4_102_444_800_000;
 
 export function parseTimeValue(value: unknown): Date | null {
   if (value === null || value === undefined || value === '') return null;
@@ -69,9 +100,9 @@ export function parseTimeValue(value: unknown): Date | null {
     if (!Number.isFinite(asNum)) return null;
     d = new Date(Math.abs(asNum) < 1e11 ? asNum * 1000 : asNum);
     // A small number in a time-named column (`stats latest(dst_endpoint.port)
-    // as latest` -> 443) is not a time: only treat numbers that land in
-    // 2000-01-01 or later as epochs, so the raw value shows otherwise.
-    if (d.getTime() < MIN_PLAUSIBLE_EPOCH_MS) return null;
+    // as latest` -> 443) or huge numeric ID is not a time: only treat numbers
+    // that land in [2000-01-01, 2100-01-01] as epochs.
+    if (d.getTime() < MIN_PLAUSIBLE_EPOCH_MS || d.getTime() > MAX_PLAUSIBLE_EPOCH_MS) return null;
   } else if (typeof value === 'string') {
     d = parseTimestampAsUTC(value.trim());
   } else if (value instanceof Date) {
@@ -88,13 +119,22 @@ export function formatTimeValue(value: unknown): string | null {
   return d ? formatUtcDateTime(d) : null;
 }
 
-function isScalar(v: unknown): v is string | number | boolean | null {
-  return v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+function isScalar(v: unknown): v is string | number | boolean | null | undefined {
+  return v === null || v === undefined || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+}
+
+function formatScalarArray(arr: unknown[]): string | null {
+  if (!arr.every(isScalar)) return null;
+  return arr
+    .filter((v) => v !== null && v !== undefined && v !== '')
+    .map(String)
+    .join(', ');
 }
 
 /**
- * Display string for a table cell. Scalar arrays are comma-joined; objects and
- * mixed arrays stay JSON; time columns render as UTC date-times.
+ * Display string for a table cell. Scalar arrays (including JSON-encoded scalar
+ * array strings emitted by NanoStore Gear-1/Gear-2) are comma-joined; objects
+ * and mixed arrays stay JSON; time columns render as UTC date-times.
  */
 export function formatResultCell(value: unknown, columnName?: string): string {
   if (value === null || value === undefined) return '';
@@ -103,10 +143,22 @@ export function formatResultCell(value: unknown, columnName?: string): string {
     if (t) return t;
   }
   if (Array.isArray(value)) {
-    if (value.every(isScalar)) {
-      return value.filter((v) => v !== null && v !== '').map(String).join(', ');
+    const joined = formatScalarArray(value);
+    return joined !== null ? joined : JSON.stringify(value);
+  }
+  if (typeof value === 'string' && !isRawTextColumn(columnName)) {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          const joined = formatScalarArray(parsed);
+          if (joined !== null) return joined;
+        }
+      } catch {
+        // Invalid JSON (e.g. "[foo]") — preserve the raw string.
+      }
     }
-    return JSON.stringify(value);
   }
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);

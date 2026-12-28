@@ -25,7 +25,7 @@
 //! not a user; THIS module's bearer check is the only gate, so it must stay
 //! mandatory. Every nginx edge also 404s `/api/internal/`.
 //!
-//! Path handling is delegated to `nanosiem_core::parsers::vector_config_delivery`,
+//! Path handling is delegated to `nanosiem_parsers::parsers::vector_config_delivery`,
 //! which validates every relative path with the publisher's own write-time
 //! rules and canonicalize-confines reads to the publications root.
 
@@ -34,8 +34,8 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use nanosiem_core::parsers::vector_config_delivery::{self, VectorConfigDeliveryError};
-use nanosiem_core::parsers::vector_config_remote_delivery::install_lease;
+use nanosiem_parsers::parsers::vector_config_delivery::{self, VectorConfigDeliveryError};
+use nanosiem_parsers::parsers::vector_config_remote_delivery::install_lease;
 
 use crate::state::AppState;
 use axum::{extract::ConnectInfo, Extension};

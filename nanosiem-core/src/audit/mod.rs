@@ -44,6 +44,7 @@ pub use outbox::{AuditOutboxStats, SecurityAuditOutbox};
 pub use outbox_drain::{AuditOutboxDrainer, DrainOutcome};
 pub use query::{
     AuditActionCount, AuditQueryError, AuditQueryService, ClickHouseAuditEntry, ClickHouseAuditQuery,
+    ROUTINE_AUDIT_ACTIONS,
 };
 
 use chrono::Utc;
@@ -444,7 +445,7 @@ impl AuditEvent {
                 "product": { "name": "nano", "vendor_name": "nano" },
                 "log_name": "audit",
                 // NAN-5079: required by OCSF; the contract this row is written for.
-                "version": crate::parsers::ocsf_validation_version(),
+                "version": crate::schema::ocsf_validation::ocsf_validation_version(),
             },
             "actor": {
                 "user": {

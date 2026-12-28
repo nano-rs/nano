@@ -188,7 +188,7 @@ impl PostureInputs {
             base_url: var("BASE_URL"),
             db_passwords: db_passwords_from_env(),
             egress: crate::egress_proxy::EgressSettings::from_env(),
-            allow_custom_vector: crate::parsers::vector_config_custom_vector_allowed(),
+            allow_custom_vector: crate::vector_env::custom_vector_allowed(),
         }
     }
 }

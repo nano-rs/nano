@@ -164,10 +164,10 @@ describe('Access Control RBAC & Pagination (P1/P2)', () => {
   it('classifies Edge user agents before Chrome', () => {
     expect(
       deviceFromUA('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0'),
-    ).toBe('Windows · Edge');
+    ).toBe('Windows, Edge');
     expect(
       deviceFromUA('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36'),
-    ).toBe('macOS · Chrome');
+    ).toBe('macOS, Chrome');
   });
 
   it('MfaEnforcementPanel displays an error state with Retry instead of an infinite spinner', async () => {

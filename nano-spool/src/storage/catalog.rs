@@ -25,8 +25,7 @@ use crate::query::gear2_duckdb::{
     summarize_cold_parquet_metadata,
 };
 use crate::storage::live_store::{
-    configured_compaction_workers, decode_prevalence_snapshot_bytes,
-    encode_prevalence_snapshot_bytes, event_utc_day_bucket,
+    decode_prevalence_snapshot_bytes, encode_prevalence_snapshot_bytes, event_utc_day_bucket,
     read_effective_compaction_memory_limit_bytes, read_stripe_records,
     resolve_compaction_worker_budget, CompactDedupFilter, COMPACTION_MAX_BATCH_WIRE_BYTES_ENV,
     DEFAULT_L2_TARGET_ROWS, MAX_COMPACTION_WORKERS,
@@ -65,12 +64,48 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// PostgreSQL 64-bit advisory lock key (`"NANOCOMP"` in ASCII hex) used to elect a single active
 /// distributed compactor & object-store GC leader with zero external coordination dependencies.
 pub const NANO_COMPACTOR_LOCK_KEY: i64 = 0x4E41_4E4F_434F_4D50;
+
+/// PostgreSQL `LISTEN/NOTIFY` channel emitted transactionally whenever `nanostore_segments`
+/// commits new live segments, L1->L2 compactions, `class_uid=2099` deviation publishes, GDPR
+/// rewrites, or TTL tombstones (`NAN-6223`).
+pub const NANOSTORE_SEGMENTS_CHANGED_CHANNEL: &str = "nanostore_segments_changed";
+
+/// Maximum byte length allowed for `pg_notify` payloads on [`NANOSTORE_SEGMENTS_CHANGED_CHANNEL`]
+/// (strictly bounded well below PostgreSQL's 8,000-byte NOTIFY payload limit).
+pub const MAX_SEGMENTS_CHANGED_NOTIFY_PAYLOAD_BYTES: usize = 128;
+
+/// Best-effort timeout for post-commit `pg_notify` so a full PG notify SLRU queue or proxy
+/// stall can NEVER block or fail segment commits (`NAN-6223`, Fable P0-1).
+const SEGMENTS_CHANGED_NOTIFY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Rate-limiting counter for non-fatal post-commit `pg_notify` errors (`NAN-6223`).
+static PG_NOTIFY_BEST_EFFORT_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Format a compact, bounded `pg_notify` payload (`"<seq>:<class_uid>:<op>"`) for
+/// [`NANOSTORE_SEGMENTS_CHANGED_CHANNEL`].
+pub fn format_segments_changed_notify_payload(max_seq: i64, class_uid: u32, op: &str) -> String {
+    let op_clean: String = op
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let op_tag = if op_clean.is_empty() {
+        "chg"
+    } else {
+        op_clean.as_str()
+    };
+    let payload = format!("{max_seq}:{class_uid}:{op_tag}");
+    debug_assert!(payload.len() <= MAX_SEGMENTS_CHANGED_NOTIFY_PAYLOAD_BYTES);
+    payload
+}
 
 /// Secondary PostgreSQL 64-bit advisory lock key (`"NANOSHAR"` in ASCII hex) held exclusively by
 /// an `rc.13+` sharded-compaction-aware leader alongside [`NANO_COMPACTOR_LOCK_KEY`].
@@ -135,22 +170,212 @@ pub fn compactor_chunk_shard_lock_key(
     masked as i64
 }
 
+/// Compute a deterministic 64-bit PostgreSQL advisory lock key for one compaction input segment
+/// (`NAN-6275`).
+///
+/// The top byte is pinned to `0x54` (`'T'`) so per-segment claim keys are mathematically disjoint
+/// from [`NANO_COMPACTOR_LOCK_KEY`] (`0x4E...`), [`NANO_COMPACTOR_SHARD_COORD_KEY`] (`0x4E...`),
+/// [`NANO_COMPACTOR_PREVALENCE_DELTA_KEY`] (`0x4E...`), [`prevalence_namespace_lock_key`]
+/// (`0x50...`), [`compactor_chunk_shard_lock_key`] (`0x53...`), behavior ledger (`0x42...`), and
+/// `PG_CATALOG_SCHEMA_LOCK_KEY` (`0x6E...`).
+///
+/// Uses a full 56-bit XXH3 hash (zero `nanostore_compactor_leases` rows are written because
+/// fencing epochs already live on the per-chunk shard lock key `0x53...`).
+pub fn compactor_segment_lock_key(segment_id: &str) -> i64 {
+    let mut buf = Vec::with_capacity(32 + segment_id.len());
+    buf.extend_from_slice(b"nano_compactor_segment_claim_v1\0");
+    buf.extend_from_slice(segment_id.as_bytes());
+    let hash = xxhash_rust::xxh3::xxh3_64(&buf);
+    let masked = (0x54u64 << 56) | (hash & 0x00FF_FFFF_FFFF_FFFF);
+    masked as i64
+}
+
 /// Extract a chronological sort key `(trailing_ulid_or_stem, full_key)` from a `.bhd` delta
 /// object key (e.g. `.../g0_seg_nano-nanostore-ingest-3_01mahqf7ewq41mm0ha7gtc3rr2.bhd`) so
 /// multi-pod ingest fleets interleave fairly by flush time instead of starving higher-numbered
 /// `node_id` prefixes behind `ingest-0`!
+///
+/// Strips trailing `-partNNNN` / `_partNNNN` / `#partNNNN` chunk suffixes (plus any `-{8hex}`
+/// truncation hash tag inserted by `sanitize_behavior_delta_segment_filename_stem`) so multi-part
+/// `.bhd` deltas still interleave chronologically by their segment's trailing ULID while
+/// preserving part order via the `full_key` tiebreaker (`P2-2`).
 pub(crate) fn behavior_delta_chrono_sort_key(key: &str) -> (&str, &str) {
     let fname = key.rsplit('/').next().unwrap_or(key);
     let stem = fname.strip_suffix(".bhd").unwrap_or(fname);
-    // Strip optional sequential chunk suffix (`_part0000`) so chunked `.bhd` deltas still
-    // interleave chronologically by their segment's trailing ULID while preserving part order.
-    let base_stem = stem
-        .rsplit_once("_part")
-        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(head, _)| head)
-        .unwrap_or(stem);
+    let mut stripped_part = false;
+    let mut base_stem = stem;
+    for marker in ["-part", "_part", "#part"] {
+        if let Some((head, suffix)) = stem.rsplit_once(marker) {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                base_stem = head;
+                stripped_part = true;
+                break;
+            }
+        }
+    }
+    if stripped_part {
+        if let Some((prefix, hex_tag)) = base_stem.rsplit_once('-') {
+            if hex_tag.len() == 8 && hex_tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+                base_stem = prefix;
+            }
+        }
+    }
     let ulid_part = base_stem.rsplit('_').next().unwrap_or(base_stem);
     (ulid_part, key)
+}
+
+/// Environment variable overriding the Phase 1e `.bhd` backlog drain wall-clock budget per cycle
+/// in seconds (default `30s`, `0` = unlimited; `NAN-6246`).
+pub const BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS_ENV: &str =
+    "NANO_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS";
+/// Default Phase 1e `.bhd` backlog drain wall-clock budget per compactor cycle (`30s`; `NAN-6246`).
+pub const DEFAULT_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS: u64 = 30;
+/// Default number of byte-capped `.bhd` micro-batches folded between intermediate checkpoint
+/// publishes + `.bhd` deletions during multi-batch backlog drains (`NAN-6246`).
+pub const DEFAULT_BEHAVIOR_DELTA_INTERMEDIATE_CHECKPOINT_BATCHES: usize = 8;
+
+/// Resolve Phase 1e `.bhd` fold cycle wall-clock budget in seconds (`0` = unlimited) and report
+/// whether an explicit override was supplied (`NAN-6275`).
+pub fn resolve_behavior_delta_fold_cycle_budget_secs_with_override(
+    raw: Option<&str>,
+) -> (u64, bool) {
+    if let Some(s) = raw
+        .map(str::trim)
+        .filter(|s| !crate::sizing::is_auto_or_empty(s))
+    {
+        if let Ok(secs) = s.parse::<u64>() {
+            return (secs, true);
+        }
+    }
+    (DEFAULT_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS, false)
+}
+
+/// Resolve Phase 1e `.bhd` fold cycle wall-clock budget in seconds (`0` = unlimited).
+pub fn resolve_behavior_delta_fold_cycle_budget_secs(raw: Option<&str>) -> u64 {
+    resolve_behavior_delta_fold_cycle_budget_secs_with_override(raw).0
+}
+
+fn configured_behavior_delta_fold_cycle_budget_secs_with_override() -> (u64, bool) {
+    resolve_behavior_delta_fold_cycle_budget_secs_with_override(
+        std::env::var(BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Minimum effective container memory (`8 GiB`) required to overlap leader Phase 1e (`.bhd`
+/// behavior ledger drain) concurrently with Phase 1a (L1/L2 compaction) (`NAN-6275`).
+pub const CONCURRENT_PHASE1E_MIN_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Minimum effective container vCPUs (`4`) required to overlap leader Phase 1e concurrently with
+/// Phase 1a compaction (`NAN-6275`).
+pub const CONCURRENT_PHASE1E_MIN_CPUS: usize = 4;
+
+/// Pure resource gate determining whether leader Phase 1e (`.bhd` behavior ledger drain) should
+/// run concurrently alongside Phase 1a (L1/L2 compaction) via `tokio::join!` (`NAN-6275`).
+///
+/// Small pods (`< 8 GiB` RAM or `< 4 vCPU`) remain strictly sequential so Phase 1e and Phase 1a
+/// peak memory footprints never overlap on constrained Single-VM or small containers.
+pub fn should_run_phase1e_concurrent_with_compaction(
+    behavior_ledger_enabled: bool,
+    effective_memory_bytes: u64,
+    effective_cpus: usize,
+) -> bool {
+    behavior_ledger_enabled
+        && effective_memory_bytes >= CONCURRENT_PHASE1E_MIN_MEMORY_BYTES
+        && effective_cpus >= CONCURRENT_PHASE1E_MIN_CPUS
+}
+
+/// Compute the `(base_budget, extended_budget)` wall-clock budgets for Phase 1e `.bhd` backlog
+/// draining (`NAN-6275`).
+///
+/// - When `cfg_bhl_budget_secs == 0`, returns `(None, None)` (unlimited).
+/// - When running concurrently with Phase 1a (`concurrent_with_phase1a == true`), no explicit
+///   `NANO_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS` override was set, `cfg_bhl_budget_secs` is still
+///   at its default `30s`, and `compaction_cycle_budget_secs > 30`, returns an `extended_budget`
+///   clamped to `30..=300s` so Phase 1e keeps draining `.bhd` deltas while Phase 1a is still active
+///   (`!phase1a_done`), then reverts to `base_budget` (`30s`) as soon as Phase 1a completes!
+pub fn resolve_phase1e_concurrent_cycle_budgets(
+    cfg_bhl_budget_secs: u64,
+    bhl_budget_explicit: bool,
+    compaction_cycle_budget_secs: u64,
+    concurrent_with_phase1a: bool,
+) -> (Option<Duration>, Option<Duration>) {
+    if cfg_bhl_budget_secs == 0 {
+        return (None, None);
+    }
+    let base = Duration::from_secs(cfg_bhl_budget_secs);
+    let extended = if concurrent_with_phase1a
+        && !bhl_budget_explicit
+        && cfg_bhl_budget_secs == DEFAULT_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS
+        && compaction_cycle_budget_secs > DEFAULT_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS
+    {
+        Some(Duration::from_secs(compaction_cycle_budget_secs.clamp(
+            DEFAULT_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS,
+            300,
+        )))
+    } else {
+        None
+    };
+    (Some(base), extended)
+}
+
+#[inline]
+fn phase1e_budget_exceeded(
+    elapsed: Duration,
+    base_budget: Option<Duration>,
+    extended_budget: Option<Duration>,
+    phase1a_done: Option<&AtomicBool>,
+) -> bool {
+    let Some(base) = base_budget else {
+        return false;
+    };
+    let active_budget = match (extended_budget, phase1a_done) {
+        (Some(ext), Some(done)) if !done.load(Ordering::Acquire) => ext,
+        _ => base,
+    };
+    elapsed >= active_budget
+}
+
+/// Pack chronologically sorted `(object_key, compressed_size_bytes)` `.bhd` candidates into the
+/// next byte-capped micro-batch (`NAN-6246`).
+///
+/// Guarantees:
+/// - Always takes at least 1 candidate when `remaining` is non-empty so a single oversized `.bhd`
+///   larger than `max_compressed_bytes` is folded individually and NEVER deadlocks or starves!
+/// - Preserves exact chronological ULID order across multi-pod ingest fleets.
+/// - Caps BOTH total compressed bytes (`<= max_compressed_bytes` whenever `batch.len() > 1`) AND
+///   file count (`<= max_files.max(1)`).
+pub(crate) fn take_next_behavior_delta_micro_batch(
+    remaining: &mut VecDeque<(String, u64)>,
+    max_compressed_bytes: usize,
+    max_files: usize,
+) -> Vec<(String, u64)> {
+    let cap_bytes = max_compressed_bytes.max(1) as u64;
+    let cap_files = max_files.max(1);
+    let mut batch = Vec::new();
+    let mut batch_bytes: u64 = 0;
+    while batch.len() < cap_files {
+        let Some((_, next_size)) = remaining.front() else {
+            break;
+        };
+        let eff_size = (*next_size).max(1);
+        if !batch.is_empty() && batch_bytes.saturating_add(eff_size) > cap_bytes {
+            break;
+        }
+        if let Some(item) = remaining.pop_front() {
+            batch_bytes = batch_bytes.saturating_add(eff_size);
+            batch.push(item);
+        }
+    }
+    batch
+}
+
+/// Outcome of a single Phase 1e behavior-ledger checkpoint + `.bhl` publish attempt (`NAN-6246`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BehaviorCheckpointPublishStatus {
+    Published,
+    LockBusy,
+    CasConflictOrGenChanged,
 }
 
 /// Best-effort bounded-concurrency ObjectStore deletion for `.bhd` delta cleanup after
@@ -168,11 +393,23 @@ fn delete_object_keys_parallel(
     std::thread::scope(|scope| {
         for chunk in keys.chunks(chunk_size) {
             let store_ref = Arc::clone(&store);
-            scope.spawn(move || {
+            if let Err(err) = std::thread::Builder::new()
+                .name("bhl-bhd-del".into())
+                .spawn_scoped(scope, move || {
+                    for k in chunk {
+                        let _ = store_ref.delete(k);
+                    }
+                })
+            {
+                tracing::warn!(
+                    error = %err,
+                    chunk_len = chunk.len(),
+                    "failed spawning bhl-bhd-del worker thread; deleting chunk inline"
+                );
                 for k in chunk {
-                    let _ = store_ref.delete(k);
+                    let _ = store.delete(k);
                 }
-            });
+            }
         }
     });
 }
@@ -744,6 +981,19 @@ pub const DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT: usize = 5_000;
 /// Number of deleted tombstone blobs committed per `delete_tombstones_fenced` checkpoint (`D30-2`).
 const TOMBSTONE_GC_DELETE_CHECKPOINT: usize = 100;
 
+/// Maximum elapsed wall-clock time between leadership fencing refreshes inside a tombstone or
+/// orphan delete checkpoint chunk so slow remote object-store throttling never weakens fencing.
+const TOMBSTONE_GC_FENCING_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Bounded async page buffer bridging streaming `ObjectStore::list_prefix_pages` into `sweep_orphans`.
+const ORPHAN_LIST_PAGE_CHANNEL_CAPACITY: usize = 4;
+
+/// Default lower/upper bounds on in-memory aged orphan candidate buffers accumulated per
+/// `sweep_orphans` cycle (exact `total_aged_orphan_count` is still tracked across every streamed
+/// page so safety circuit-breakers remain 100% exact).
+const DEFAULT_ORPHAN_CANDIDATE_BUFFER_MIN: usize = 10_000;
+const DEFAULT_ORPHAN_CANDIDATE_BUFFER_MAX: usize = 50_000;
+
 /// Default floor for concurrent remote object DELETEs per tombstone GC wave (`D30-2`).
 const TOMBSTONE_GC_DELETE_CONCURRENCY: usize = 16;
 
@@ -764,7 +1014,7 @@ pub fn configured_tombstone_gc_delete_concurrency() -> usize {
 }
 
 /// Resolve configured per-cycle compaction chunk cap (`NANO_COMPACTOR_MAX_CHUNKS_PER_CYCLE`;
-/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_max_chunks_per_cycle`]).
+/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::distributed_compactor_max_chunks_per_cycle`]).
 pub fn configured_compactor_max_chunks_per_cycle() -> usize {
     if let Ok(raw) = std::env::var("NANO_COMPACTOR_MAX_CHUNKS_PER_CYCLE") {
         if !nano_budget::is_auto_or_empty(&raw) {
@@ -773,7 +1023,7 @@ pub fn configured_compactor_max_chunks_per_cycle() -> usize {
             }
         }
     }
-    nano_budget::RuntimeResourceBudget::detect().compactor_max_chunks_per_cycle()
+    nano_budget::RuntimeResourceBudget::detect().distributed_compactor_max_chunks_per_cycle()
 }
 
 /// Resolve configured per-cycle cold-tier export cap (`NANO_COMPACTOR_MAX_COLD_PER_CYCLE`;
@@ -859,58 +1109,195 @@ pub const COMPACTION_MAX_BATCH_RAW_BYTES_ENV: &str = "NANO_OCSF_COMPACTION_MAX_B
 /// Default uncompressed raw OCSF wire-byte cap per Multi-VM compaction merge batch (`64 MiB`, `FP-1`).
 pub const DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_RAW_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Resolve Multi-VM compactor batch wire-byte budget from `NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES`
-/// (defaults to [`DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_WIRE_BYTES`] = `16 MiB`; set `0` for row cap only).
-pub fn configured_distributed_compaction_max_batch_wire_bytes() -> u64 {
-    if let Ok(raw) = std::env::var(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV) {
+/// Pure fail-closed resolver for Multi-VM compactor batch wire-byte budget
+/// (`NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES`):
+/// - Unset, empty, or `"auto"` delegates to
+///   [`nano_budget::RuntimeResourceBudget::compactor_max_batch_wire_bytes`] (`16 MiB..=192 MiB`).
+/// - `"0"` disables wire-byte gating verbatim.
+/// - Explicit byte integers or human memory strings (e.g. `"64MB"`, `"96MiB"`, `"64Mi"`) are
+///   preserved verbatim.
+/// - Any non-empty, non-`"auto"` unparseable value returns `Err`.
+pub fn resolve_distributed_compaction_max_batch_wire_bytes(
+    raw: Option<&str>,
+    budget: &nano_budget::RuntimeResourceBudget,
+) -> Result<u64> {
+    if let Some(raw) = raw {
         let trimmed = raw.trim();
         if !nano_budget::is_auto_or_empty(trimmed) {
             if trimmed == "0" {
-                return 0;
+                return Ok(0);
             }
-            if let Some(bytes) = nano_budget::parse_human_memory_bytes_u64(trimmed) {
-                return bytes;
-            }
+            return nano_budget::parse_human_memory_bytes_u64(trimmed).ok_or_else(|| {
+                anyhow!(
+                    "invalid {COMPACTION_MAX_BATCH_WIRE_BYTES_ENV}={raw:?} (expected `auto`, `0`, byte count, or memory size like `64MiB`/`64Mi`)"
+                )
+            });
         }
     }
-    DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_WIRE_BYTES
+    Ok(budget.compactor_max_batch_wire_bytes())
+}
+
+/// Resolve Multi-VM compactor batch wire-byte budget from `NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES`
+/// (unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_max_batch_wire_bytes`],
+/// `16 MiB..=192 MiB`; `"0"` disables wire-byte gating). Logs a warning and falls back to the cgroup
+/// budget on malformed env values (use [`resolve_compactor_batch_caps_from_env`] for fail-closed CLI startup).
+pub fn configured_distributed_compaction_max_batch_wire_bytes() -> u64 {
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    match resolve_distributed_compaction_max_batch_wire_bytes(
+        std::env::var(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV)
+            .ok()
+            .as_deref(),
+        budget,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            let fallback = budget.compactor_max_batch_wire_bytes();
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                fallback,
+                "invalid compactor batch wire-bytes env override; falling back to cgroup budget"
+            );
+            fallback
+        }
+    }
+}
+
+/// Pure fail-closed resolver for Multi-VM compactor batch row cap (`NANO_OCSF_COMPACTION_MAX_BATCH_ROWS`):
+/// - Unset, empty, or `"auto"` delegates to
+///   [`nano_budget::RuntimeResourceBudget::compactor_max_batch_rows`]
+///   (`131_072` on `<= 5 GiB`, `262_144` on `<= 16 GiB`, `524_288` above).
+/// - `"0"` (use `max_rows_per_l2`) and explicit unsigned integers are preserved verbatim.
+/// - Any non-empty, non-`"auto"` unparseable value returns `Err`.
+pub fn resolve_distributed_compaction_max_batch_rows(
+    raw: Option<&str>,
+    budget: &nano_budget::RuntimeResourceBudget,
+) -> Result<usize> {
+    if let Some(raw) = raw {
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            return trimmed.parse::<usize>().with_context(|| {
+                format!(
+                    "invalid {COMPACTION_MAX_BATCH_ROWS_ENV}={raw:?} (expected `auto`, `0`, or non-negative integer)"
+                )
+            });
+        }
+    }
+    Ok(budget.compactor_max_batch_rows())
 }
 
 /// Resolve Multi-VM compactor batch row cap from `NANO_OCSF_COMPACTION_MAX_BATCH_ROWS`
-/// (defaults to `131_072` on `<= 5 GiB` containers and [`DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_ROWS`]
-/// = `262_144` above; `0` uses `max_rows_per_l2`).
+/// (unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_max_batch_rows`];
+/// `"0"` uses `max_rows_per_l2`). Logs a warning and falls back to the cgroup budget on malformed
+/// env values (use [`resolve_compactor_batch_caps_from_env`] for fail-closed CLI startup).
 pub fn configured_distributed_compaction_max_batch_rows() -> usize {
-    if let Ok(raw) = std::env::var(COMPACTION_MAX_BATCH_ROWS_ENV) {
-        if !nano_budget::is_auto_or_empty(&raw) {
-            if let Ok(n) = raw.trim().parse::<usize>() {
-                return n;
-            }
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    match resolve_distributed_compaction_max_batch_rows(
+        std::env::var(COMPACTION_MAX_BATCH_ROWS_ENV).ok().as_deref(),
+        budget,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            let fallback = budget.compactor_max_batch_rows();
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                fallback,
+                "invalid compactor batch rows env override; falling back to cgroup budget"
+            );
+            fallback
         }
     }
-    if crate::sizing::effective_container_memory_mib() <= 5_120 {
-        131_072
-    } else {
-        DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_ROWS
+}
+
+/// Pure fail-closed resolver for Multi-VM compactor uncompressed raw-wire byte budget
+/// (`NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES`).
+pub fn resolve_distributed_compaction_max_batch_raw_bytes(
+    raw: Option<&str>,
+    budget: &nano_budget::RuntimeResourceBudget,
+) -> Result<u64> {
+    if let Some(raw) = raw {
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            if trimmed == "0" {
+                return Ok(0);
+            }
+            return nano_budget::parse_human_memory_bytes_u64(trimmed).ok_or_else(|| {
+                anyhow!(
+                    "invalid {COMPACTION_MAX_BATCH_RAW_BYTES_ENV}={raw:?} (expected `auto`, `0`, byte count, or memory size like `256MiB`/`256Mi`)"
+                )
+            });
+        }
     }
+    Ok(budget.compactor_max_batch_raw_bytes())
 }
 
 /// Resolve Multi-VM compactor uncompressed raw-wire byte budget from
 /// `NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES` (unset/`"auto"` scales via
-/// [`nano_budget::RuntimeResourceBudget::compactor_max_batch_raw_bytes`], `32 MiB..=512 MiB`;
-/// `"0"` disables raw-wire gating).
+/// [`nano_budget::RuntimeResourceBudget::compactor_max_batch_raw_bytes`], `32 MiB..=768 MiB`;
+/// `"0"` disables raw-wire gating). Logs a warning and falls back to the cgroup budget on malformed
+/// env values (use [`resolve_compactor_batch_caps_from_env`] for fail-closed CLI startup).
 pub fn configured_distributed_compaction_max_batch_raw_bytes() -> u64 {
-    if let Ok(raw) = std::env::var(COMPACTION_MAX_BATCH_RAW_BYTES_ENV) {
-        let trimmed = raw.trim();
-        if !nano_budget::is_auto_or_empty(trimmed) {
-            if trimmed == "0" {
-                return 0;
-            }
-            if let Some(bytes) = nano_budget::parse_human_memory_bytes_u64(trimmed) {
-                return bytes;
-            }
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    match resolve_distributed_compaction_max_batch_raw_bytes(
+        std::env::var(COMPACTION_MAX_BATCH_RAW_BYTES_ENV)
+            .ok()
+            .as_deref(),
+        budget,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            let fallback = budget.compactor_max_batch_raw_bytes();
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                fallback,
+                "invalid compactor batch raw-bytes env override; falling back to cgroup budget"
+            );
+            fallback
         }
     }
-    nano_budget::RuntimeResourceBudget::detect().compactor_max_batch_raw_bytes()
+}
+
+/// Resolved Multi-VM compactor batch caps (`rows`, `wire_bytes`, `raw_wire_bytes`) validated
+/// fail-closed at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedCompactorBatchCaps {
+    pub max_batch_rows: usize,
+    pub max_batch_wire_bytes: u64,
+    pub max_batch_raw_wire_bytes: u64,
+}
+
+/// Fail-closed resolver for all three Multi-VM compactor batch caps using a caller-provided env
+/// lookup (testable without mutating process-global env).
+pub fn resolve_compactor_batch_caps_from_lookup<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup: F,
+) -> Result<ResolvedCompactorBatchCaps>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let max_batch_rows = resolve_distributed_compaction_max_batch_rows(
+        lookup(COMPACTION_MAX_BATCH_ROWS_ENV).as_deref(),
+        budget,
+    )?;
+    let max_batch_wire_bytes = resolve_distributed_compaction_max_batch_wire_bytes(
+        lookup(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV).as_deref(),
+        budget,
+    )?;
+    let max_batch_raw_wire_bytes = resolve_distributed_compaction_max_batch_raw_bytes(
+        lookup(COMPACTION_MAX_BATCH_RAW_BYTES_ENV).as_deref(),
+        budget,
+    )?;
+    Ok(ResolvedCompactorBatchCaps {
+        max_batch_rows,
+        max_batch_wire_bytes,
+        max_batch_raw_wire_bytes,
+    })
+}
+
+/// Fail-closed startup resolver for all three Multi-VM compactor batch caps from live process env.
+pub fn resolve_compactor_batch_caps_from_env() -> Result<ResolvedCompactorBatchCaps> {
+    resolve_compactor_batch_caps_from_lookup(nano_budget::RuntimeResourceBudget::detect(), |k| {
+        std::env::var(k).ok()
+    })
 }
 
 /// Resolve configured orphan-sweep interval seconds from `NANO_ORPHAN_SWEEP_INTERVAL_SECS`
@@ -922,8 +1309,48 @@ pub fn configured_orphan_sweep_interval_secs() -> u64 {
         .unwrap_or(DEFAULT_MULTI_VM_ORPHAN_SWEEP_INTERVAL_SECS)
 }
 
-/// Default maximum unreferenced orphan objects deleted in a single `sweep_orphans` cycle (`500`).
+/// Default maximum unreferenced orphan objects deleted in a single `sweep_orphans` cycle on small pods (`500`).
 pub const DEFAULT_ORPHAN_MAX_DELETES_PER_CYCLE: usize = 500;
+/// Auto-scaled orphan delete cap per cycle on medium (`8..16 GiB`) compactor pods (`2_000`).
+pub const MEDIUM_POD_ORPHAN_MAX_DELETES_PER_CYCLE: usize = 2_000;
+/// Auto-scaled orphan delete cap per cycle on large (`>= 16 GiB`) compactor pods (`5_000`).
+pub const LARGE_POD_ORPHAN_MAX_DELETES_PER_CYCLE: usize = 5_000;
+/// Environment variable overriding `sweep_orphans` per-cycle delete cap (`"auto"` scales by pod RAM).
+pub const ORPHAN_MAX_DELETES_PER_CYCLE_ENV: &str = "NANO_ORPHAN_MAX_DELETES_PER_CYCLE";
+
+/// Resolve per-cycle orphan delete cap from `NANO_ORPHAN_MAX_DELETES_PER_CYCLE` (explicit numeric
+/// env always wins, including `"0"` = unlimited; unset/`"auto"` scales from `500` on `< 8 GiB`
+/// pods to `2_000` on `8..16 GiB` pods and `5_000` on `>= 16 GiB` pods).
+pub fn resolve_orphan_max_deletes_per_cycle(
+    raw: Option<&str>,
+    effective_memory_mib: u64,
+) -> usize {
+    if let Some(s) = raw
+        .map(str::trim)
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
+    {
+        if let Ok(n) = s.parse::<usize>() {
+            return n;
+        }
+    }
+    if effective_memory_mib >= 16_384 {
+        LARGE_POD_ORPHAN_MAX_DELETES_PER_CYCLE
+    } else if effective_memory_mib >= 8_192 {
+        MEDIUM_POD_ORPHAN_MAX_DELETES_PER_CYCLE
+    } else {
+        DEFAULT_ORPHAN_MAX_DELETES_PER_CYCLE
+    }
+}
+
+/// Resolve configured `NANO_ORPHAN_MAX_DELETES_PER_CYCLE` for this process/container.
+pub fn configured_orphan_max_deletes_per_cycle() -> usize {
+    resolve_orphan_max_deletes_per_cycle(
+        std::env::var(ORPHAN_MAX_DELETES_PER_CYCLE_ENV)
+            .ok()
+            .as_deref(),
+        crate::sizing::effective_container_memory_mib(),
+    )
+}
 /// Default safety ratio cap (percent) of aged orphan candidates vs cataloged segments before
 /// `sweep_orphans` aborts to protect against Postgres point-in-time restore regressions (`20%`).
 pub const DEFAULT_ORPHAN_MAX_DELETE_RATIO_PCT: u8 = 20;
@@ -1036,6 +1463,7 @@ pub const PG_SCHEMA_STATEMENTS: &[&str] = &[
         raw_wire_bytes    BIGINT NOT NULL DEFAULT 0,
         source_type_ids   INTEGER[] NOT NULL DEFAULT '{}',
         source_type_names JSONB NOT NULL DEFAULT '{}'::jsonb,
+        source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
         tenant_ids        TEXT[] NOT NULL DEFAULT '{}',
         tier              TEXT NOT NULL CHECK (tier IN ('hot', 'cold')),
         compaction_level  SMALLINT NOT NULL DEFAULT 1,
@@ -1047,6 +1475,8 @@ pub const PG_SCHEMA_STATEMENTS: &[&str] = &[
         ADD COLUMN IF NOT EXISTS updated_seq BIGSERIAL NOT NULL"#,
     r#"ALTER TABLE nanostore_segments
         ADD COLUMN IF NOT EXISTS raw_wire_bytes BIGINT NOT NULL DEFAULT 0"#,
+    r#"ALTER TABLE nanostore_segments
+        ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb"#,
     r#"CREATE INDEX IF NOT EXISTS idx_nanostore_segments_active_class_time
         ON nanostore_segments (class_uid, max_event_time_ms DESC, min_event_time_ms ASC)
         WHERE tombstoned_at_ms IS NULL"#,
@@ -1393,6 +1823,28 @@ pub const PG_DURABILITY_GDPR_SCHEMA_STATEMENTS: &[&str] = &[
         EXECUTE FUNCTION nanostore_retention_policy_n1_compat()"#,
 ];
 
+/// Idempotent PostgreSQL DDL for NanoStore Mirrored In-Memory Hot Tail (`NAN-6224`; mirrors
+/// `migrations/postgres/450_nanostore_hot_tail_flush_id.sql`). Kept separate from
+/// [`PG_SCHEMA_STATEMENTS`] so backup-script parity tests remain exact.
+pub const PG_HOT_TAIL_SCHEMA_STATEMENTS: &[&str] = &[
+    r#"ALTER TABLE nanostore_segments
+        ADD COLUMN IF NOT EXISTS flush_id TEXT"#,
+    r#"CREATE TABLE IF NOT EXISTS nanostore_committed_flushes (
+        flush_id TEXT PRIMARY KEY,
+        committed_at_ms BIGINT NOT NULL,
+        updated_seq BIGINT NOT NULL DEFAULT 0
+    )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_nanostore_committed_flushes_updated_seq
+        ON nanostore_committed_flushes (updated_seq ASC)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_nanostore_committed_flushes_committed_at
+        ON nanostore_committed_flushes (committed_at_ms ASC)"#,
+];
+
+/// Retention window (15 minutes) for `nanostore_committed_flushes` so rapid L1->L2 compaction
+/// and tombstone GC inside the hot-tail grace window (default 60s) never lose committed `flush_id`
+/// deduplication knowledge on search pods.
+pub const COMMITTED_FLUSH_RETENTION_MS: i64 = 15 * 60 * 1_000;
+
 #[inline]
 pub(crate) fn now_unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -1587,6 +2039,10 @@ pub struct CatalogSegmentRecord {
     pub source_type_ids: Vec<u16>,
     #[serde(default)]
     pub source_type_names: BTreeMap<u16, String>,
+    /// Exact per-`source_type_id` row counts (`{}` on N-1 legacy catalog rows; use
+    /// [`Self::effective_source_type_counts`] to infer single-source legacy rows with 0 opens).
+    #[serde(default)]
+    pub source_type_counts: BTreeMap<u16, u64>,
     #[serde(default)]
     pub tenant_ids: Vec<String>,
     #[serde(default)]
@@ -1597,6 +2053,12 @@ pub struct CatalogSegmentRecord {
     pub created_at_ms: i64,
     #[serde(default)]
     pub tombstoned_at_ms: Option<i64>,
+    /// Stable ingest flush generation identifier (`"{node_id}:{ulid}"`) persisted atomically with
+    /// L1 segment registration when `NANO_HOT_TAIL_ENABLED=true` (`NAN-6224`). Preserved verbatim
+    /// across upload retries that remint `segment_id`; `None` when hot-tail is disabled or on
+    /// compacted L2 / legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_id: Option<String>,
 }
 
 impl CatalogSegmentRecord {
@@ -1619,6 +2081,20 @@ impl CatalogSegmentRecord {
             self.raw_wire_bytes
         } else {
             self.bytes.saturating_mul(20)
+        }
+    }
+
+    /// Effective per-`source_type_id` row counts for O(1) header-only telemetry, health series,
+    /// and Tier-A stats (`NAN-6193`): uses recorded `source_type_counts` when non-empty, and
+    /// infers `[(source_type_ids[0], row_count)]` with ZERO segment opens for N-1 legacy
+    /// single-source catalog rows where `source_type_counts` is empty.
+    pub fn effective_source_type_counts(&self) -> BTreeMap<u16, u64> {
+        if !self.source_type_counts.is_empty() {
+            self.source_type_counts.clone()
+        } else if self.source_type_ids.len() == 1 && self.row_count > 0 {
+            BTreeMap::from([(self.source_type_ids[0], self.row_count)])
+        } else {
+            BTreeMap::new()
         }
     }
 
@@ -1766,6 +2242,20 @@ pub struct CatalogChanges {
     pub records: Vec<CatalogSegmentRecord>,
     /// Highest observed monotonic sequence watermark (pass back as `since_seq` on the next poll).
     pub max_seq: u64,
+    /// Recently committed `flush_id` values observed in the same MVCC snapshot (survives L1->L2
+    /// compaction and tombstone deletion so search hot-tail mirrors never double-count; `NAN-6224`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_flush_ids: Vec<String>,
+}
+
+/// Active ingest replica discovered from `nanostore_ingest_nodes` for dynamic Multi-VM hot-tail
+/// mirroring (`NAN-6224`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveIngestNode {
+    pub node_id: String,
+    pub base_url: String,
+    pub boot_id: String,
+    pub state: String,
 }
 
 /// Explicit 3-state retention policy for `tier = 'cold'` segments (`P0-10` / `P1-15`).
@@ -2107,12 +2597,15 @@ async fn pg_catalog_schema_already_current(conn: &mut sqlx::PgConnection) -> Res
                 ('nanostore_gdpr_pending_deletes'),
                 ('nanostore_prevalence_erasure_state'),
                 ('nanostore_wal_frame_receipts'),
-                ('nanostore_catalog_revision')
+                ('nanostore_catalog_revision'),
+                ('nanostore_committed_flushes')
         ),
         req_cols(tbl, col) AS (
             VALUES
                 ('nanostore_segments', 'updated_seq'),
                 ('nanostore_segments', 'raw_wire_bytes'),
+                ('nanostore_segments', 'source_type_counts'),
+                ('nanostore_segments', 'flush_id'),
                 ('nanostore_retention_policy', 'hot_tier_source'),
                 ('nanostore_retention_policy', 'cold_tier_source'),
                 ('nanostore_retention_policy', 'hot_tier_forever'),
@@ -2133,7 +2626,9 @@ async fn pg_catalog_schema_already_current(conn: &mut sqlx::PgConnection) -> Res
                 ('idx_nanostore_retention_run_requests_pending'),
                 ('idx_nanostore_gdpr_pending_deletes_tenant'),
                 ('idx_nanostore_wal_frame_receipts_node_seq'),
-                ('idx_nanostore_segments_updated_seq_id')
+                ('idx_nanostore_segments_updated_seq_id'),
+                ('idx_nanostore_committed_flushes_updated_seq'),
+                ('idx_nanostore_committed_flushes_committed_at')
         ),
         req_triggers(tbl, trg, fn_name, marker) AS (
             VALUES
@@ -2170,7 +2665,10 @@ async fn pg_catalog_schema_already_current(conn: &mut sqlx::PgConnection) -> Res
                 ('nanostore_retention_policy', 'UPDATE'),
                 ('nanostore_retention_run_requests', 'SELECT'),
                 ('nanostore_retention_run_requests', 'INSERT'),
-                ('nanostore_retention_run_requests', 'UPDATE')
+                ('nanostore_retention_run_requests', 'UPDATE'),
+                ('nanostore_committed_flushes', 'SELECT'),
+                ('nanostore_committed_flushes', 'INSERT'),
+                ('nanostore_committed_flushes', 'DELETE')
         )
         SELECT
             COALESCE((
@@ -2287,6 +2785,24 @@ pub(crate) const PG_REQUIRED_RUNTIME_CATALOG_TABLES: &[(&str, &str)] = &[
     ("nanostore_prevalence_erasure_state", "SELECT, INSERT, UPDATE"),
     ("nanostore_wal_frame_receipts", "SELECT, INSERT, UPDATE, DELETE"),
     ("nanostore_catalog_revision", "SELECT, INSERT, UPDATE"),
+    ("nanostore_committed_flushes", "SELECT, INSERT, DELETE"),
+];
+
+/// Required migrated columns verified alongside table privileges when
+/// [`PgSegmentCatalog::ensure_schema`] skips owner-only DDL under SQLSTATE `42501` (`R2-05` /
+/// `NAN-6193`). Entries whose table is in [`PG_REQUIRED_RUNTIME_CATALOG_TABLES`] must always exist;
+/// entries on optional tables (`nanostore_retention_policy`) must exist whenever that table exists.
+pub(crate) const PG_REQUIRED_MIGRATED_COLUMNS: &[(&str, &str)] = &[
+    ("nanostore_segments", "updated_seq"),
+    ("nanostore_segments", "raw_wire_bytes"),
+    ("nanostore_segments", "source_type_counts"),
+    ("nanostore_segments", "flush_id"),
+    ("nanostore_retention_policy", "hot_tier_source"),
+    ("nanostore_retention_policy", "cold_tier_source"),
+    ("nanostore_retention_policy", "hot_tier_forever"),
+    ("nanostore_retention_policy", "cold_tier_forever"),
+    ("nanostore_retention_policy", "applied_hot_tier_forever"),
+    ("nanostore_retention_policy", "applied_cold_tier_forever"),
 ];
 
 /// Encode a tiny, valid, zero-PII empty lossless prevalence builder state marker stamped with
@@ -2656,6 +3172,33 @@ pub trait SegmentCatalog: Send + Sync {
         Ok(false)
     }
 
+    /// Atomically claim exclusive per-segment compaction advisory locks (`0x54...`) for ALL
+    /// `segment_ids` on `holder_id`'s pinned session and verify every segment is still active
+    /// (`tombstoned_at_ms IS NULL`) (`NAN-6275`).
+    ///
+    /// Returns `Ok(true)` iff ALL segments are active and claimed; returns `Ok(false)` (releasing
+    /// any locks acquired during this call) if ANY segment is already tombstoned or claimed by
+    /// another worker/pod.
+    ///
+    /// Safe default no-op implementation returns `Ok(true)` for custom mock/wrapper catalogs.
+    async fn try_claim_compaction_segments(
+        &self,
+        _holder_id: &str,
+        _segment_ids: &[String],
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// Release per-segment compaction advisory locks previously claimed by `holder_id` via
+    /// [`Self::try_claim_compaction_segments`] (`NAN-6275`).
+    async fn release_compaction_segments(
+        &self,
+        _holder_id: &str,
+        _segment_ids: &[String],
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Non-blocking, race-free probe checking whether ANY active session currently holds the
     /// exclusive advisory lock `lock_key` (used by standby replicas to detect whether the active
     /// global leader is an `rc.13+` sharded-compaction-aware leader before participating).
@@ -2893,6 +3436,17 @@ pub trait SegmentCatalog: Send + Sync {
         Ok(0)
     }
 
+    /// Emit a post-commit, non-fatal, best-effort `pg_notify('nanostore_segments_changed', ...)`
+    /// wakeup for Multi-VM search pods (`NAN-6223`, Fable P0-1 & P1-3). Default is a no-op for
+    /// non-PostgreSQL catalogs.
+    async fn notify_segments_changed_best_effort(
+        &self,
+        _max_seq: i64,
+        _class_uid: u32,
+        _op: &str,
+    ) {
+    }
+
     /// List ALL tombstoned (not yet GC-deleted) catalog rows matching `tenant_id` (including empty
     /// `tenant_ids` when `tenant_id == "default"`), covering both pre-upgrade failed-delete
     /// tombstones and recent compaction L1 predecessors still inside GC grace (`P0-04`).
@@ -2969,6 +3523,30 @@ pub trait SegmentCatalog: Send + Sync {
             .await
     }
 
+    /// Atomically register `record`, WAL frame `receipts`, GDPR fence, AND any coalesced
+    /// `extra_flush_ids` (from retried/merged ingest buckets) in ONE catalog transaction before
+    /// emitting `NOTIFY nanostore_segments_changed` (`NAN-6224` Fable P1-3).
+    async fn register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
+        &self,
+        record: CatalogSegmentRecord,
+        receipts: &[WalFrameReceipt],
+        expected_gdpr_gen: Option<(i64, i64)>,
+        extra_flush_ids: &[String],
+    ) -> Result<()> {
+        let committed_at_ms = record.created_at_ms.max(now_unix_ms());
+        self.register_segment_with_wal_receipts_and_gdpr_fence(
+            record,
+            receipts,
+            expected_gdpr_gen,
+        )
+        .await?;
+        if !extra_flush_ids.is_empty() {
+            self.record_committed_flush_ids(extra_flush_ids, committed_at_ms)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Batch-check which `segment_id` values in `candidates` currently correspond to an ACTIVE
     /// (non-tombstoned) catalog segment. Used by leader Phase 1d to ensure standby / fast-lane
     /// entity-directory `.idl` deltas are folded ONLY when their segment is actively committed!
@@ -2983,6 +3561,25 @@ pub trait SegmentCatalog: Send + Sync {
             .filter(|s| needle.contains(s.segment_id.as_str()))
             .map(|s| s.segment_id)
             .collect())
+    }
+
+    /// Record additional committed `flush_id`s (e.g., when a retried/merged ingest bucket commits
+    /// multiple coalesced flush generations atomically; `NAN-6224`).
+    async fn record_committed_flush_ids(
+        &self,
+        _flush_ids: &[String],
+        _committed_at_ms: i64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// List currently active (`ready` / `draining`) ingest replicas from `nanostore_ingest_nodes`
+    /// whose heartbeat is within `max_heartbeat_age_secs` (`NAN-6224`).
+    async fn list_active_ingest_nodes(
+        &self,
+        _max_heartbeat_age_secs: i64,
+    ) -> Result<Vec<ActiveIngestNode>> {
+        Ok(Vec::new())
     }
 }
 
@@ -3018,6 +3615,12 @@ struct InMemoryCatalogState {
     keyed_locks: HashMap<i64, (String, u64)>,
     /// Monotonic per-key fencing epoch counters for `keyed_locks`.
     keyed_epochs: HashMap<i64, u64>,
+    /// Active per-segment compaction claims (`segment_id -> holder_id`) preventing shifted
+    /// overlapping chunks across pods or local workers from duplicating compaction work (`NAN-6275`).
+    claimed_compaction_segments: HashMap<String, String>,
+    /// Active per-segment 64-bit lock keys (`lock_key -> holder_id`) mirroring PostgreSQL's
+    /// 56-bit advisory lock key exclusion and preventing hash-collision re-entrancy (`NAN-6275`).
+    claimed_compaction_segment_keys: HashMap<i64, String>,
     /// Monotonic counter bumped whenever a standby compactor uploads a prevalence delta sidecar.
     prevalence_delta_seq: u64,
     /// Monotonic per-namespace prevalence erasure generation (`P0-06`).
@@ -3031,9 +3634,25 @@ struct InMemoryCatalogState {
     server_clock_ms: Option<i64>,
     retention_policy: Option<CatalogRetentionPolicy>,
     retention_runs: Vec<InMemoryRetentionRunState>,
+    /// Recently committed `flush_id -> (committed_at_ms, updated_seq)` surviving L1->L2 compaction
+    /// and tombstone deletion for exact-once hot-tail deduplication (`NAN-6224`).
+    committed_flushes: HashMap<String, (i64, u64)>,
+    /// Simulated active `nanostore_ingest_nodes` entries for offline Multi-VM hot-tail tests.
+    active_ingest_nodes: BTreeMap<String, ActiveIngestNode>,
 }
 
 impl InMemoryCatalogState {
+    fn record_committed_flush(&mut self, flush_id: Option<&str>, committed_at_ms: i64, seq: u64) {
+        let Some(fid) = flush_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        self.committed_flushes
+            .insert(fid.to_string(), (committed_at_ms, seq));
+        if self.committed_flushes.len() > 32_768 {
+            let cutoff = committed_at_ms.saturating_sub(COMMITTED_FLUSH_RETENTION_MS);
+            self.committed_flushes.retain(|_, (ts, _)| *ts >= cutoff);
+        }
+    }
     #[inline]
     fn bump_seq(&mut self, segment_id: &str) -> u64 {
         self.next_seq = self.next_seq.saturating_add(1);
@@ -3165,6 +3784,14 @@ impl InMemorySegmentCatalog {
                 if g.keyed_locks.len() != before {
                     lost = true;
                 }
+                let before_segs = g.claimed_compaction_segments.len();
+                g.claimed_compaction_segments
+                    .retain(|_, h| h != holder_id);
+                g.claimed_compaction_segment_keys
+                    .retain(|_, h| h != holder_id);
+                if g.claimed_compaction_segments.len() != before_segs {
+                    lost = true;
+                }
                 lost
             })
             .unwrap_or(false)
@@ -3197,6 +3824,21 @@ impl InMemorySegmentCatalog {
             .lock()
             .ok()
             .and_then(|g| g.segments.get(segment_id).cloned())
+    }
+
+    /// Register or update an active ingest node in this in-memory catalog (simulates
+    /// `nanostore_ingest_nodes` for offline Multi-VM hot-tail discovery & chaos tests).
+    pub fn upsert_ingest_node(&self, node: ActiveIngestNode) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_ingest_nodes.insert(node.node_id.clone(), node);
+        }
+    }
+
+    /// Remove an ingest node from this in-memory catalog (simulates HPA scale-down / stop).
+    pub fn remove_ingest_node(&self, node_id: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_ingest_nodes.remove(node_id);
+        }
     }
 
     /// Return the assigned monotonic `updated_seq` for `segment_id` (for pagination tests).
@@ -3391,8 +4033,11 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             );
         }
         let seg_id = record.segment_id.clone();
+        let flush_id = record.flush_id.clone();
+        let committed_at_ms = record.created_at_ms.max(now_unix_ms());
         guard.segments.insert(seg_id.clone(), record);
-        guard.bump_seq(&seg_id);
+        let seq = guard.bump_seq(&seg_id);
+        guard.record_committed_flush(flush_id.as_deref(), committed_at_ms, seq);
         Ok(())
     }
 
@@ -3463,9 +4108,31 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             sa.cmp(sb).then_with(|| ra.segment_id.cmp(&rb.segment_id))
         });
         let max_seq = guard.next_seq.max(since_seq);
+        let cutoff_ms = guard
+            .server_clock_ms
+            .unwrap_or_else(now_unix_ms)
+            .saturating_sub(COMMITTED_FLUSH_RETENTION_MS);
+        let mut committed_flush_set: BTreeSet<String> = BTreeSet::new();
+        for (_, rec) in &changed {
+            if let Some(ref fid) = rec.flush_id {
+                if !fid.is_empty() {
+                    committed_flush_set.insert(fid.clone());
+                }
+            }
+        }
+        for (fid, &(ts_ms, fseq)) in &guard.committed_flushes {
+            if since_seq == 0 {
+                if ts_ms >= cutoff_ms {
+                    committed_flush_set.insert(fid.clone());
+                }
+            } else if fseq > since_seq {
+                committed_flush_set.insert(fid.clone());
+            }
+        }
         Ok(CatalogChanges {
             records: changed.into_iter().map(|(_, r)| r).collect(),
             max_seq,
+            committed_flush_ids: committed_flush_set.into_iter().collect(),
         })
     }
 
@@ -3908,6 +4575,12 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             .state
             .lock()
             .map_err(|_| anyhow!("InMemorySegmentCatalog lock poisoned"))?;
+        guard
+            .claimed_compaction_segments
+            .retain(|_, h| h != holder_id);
+        guard
+            .claimed_compaction_segment_keys
+            .retain(|_, h| h != holder_id);
         if guard.lock_holder.as_deref() == Some(holder_id) {
             guard.lock_holder = None;
             if guard
@@ -4103,6 +4776,96 @@ impl SegmentCatalog for InMemorySegmentCatalog {
         }
     }
 
+    async fn try_claim_compaction_segments(
+        &self,
+        holder_id: &str,
+        segment_ids: &[String],
+    ) -> Result<bool> {
+        if holder_id.trim().is_empty() {
+            bail!("compaction segment claim holder_id cannot be empty");
+        }
+        let unique_ids: BTreeSet<&str> = segment_ids.iter().map(String::as_str).collect();
+        if unique_ids.is_empty() {
+            return Ok(true);
+        }
+        let mut unique_keys: Vec<i64> = unique_ids
+            .iter()
+            .map(|id| compactor_segment_lock_key(id))
+            .collect();
+        unique_keys.sort_unstable();
+        unique_keys.dedup();
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("InMemorySegmentCatalog lock poisoned"))?;
+        for &seg_id in &unique_ids {
+            if !guard.segments.get(seg_id).is_some_and(|s| s.is_active()) {
+                return Ok(false);
+            }
+            if guard.claimed_compaction_segments.contains_key(seg_id) {
+                return Ok(false);
+            }
+        }
+        for &k in &unique_keys {
+            if guard.claimed_compaction_segment_keys.contains_key(&k) {
+                return Ok(false);
+            }
+        }
+        for &seg_id in &unique_ids {
+            guard
+                .claimed_compaction_segments
+                .insert(seg_id.to_string(), holder_id.to_string());
+        }
+        for k in unique_keys {
+            guard
+                .claimed_compaction_segment_keys
+                .insert(k, holder_id.to_string());
+        }
+        Ok(true)
+    }
+
+    async fn release_compaction_segments(
+        &self,
+        holder_id: &str,
+        segment_ids: &[String],
+    ) -> Result<()> {
+        if segment_ids.is_empty() {
+            return Ok(());
+        }
+        let unique_ids: BTreeSet<&str> = segment_ids.iter().map(String::as_str).collect();
+        let mut unique_keys: Vec<i64> = unique_ids
+            .iter()
+            .map(|id| compactor_segment_lock_key(id))
+            .collect();
+        unique_keys.sort_unstable();
+        unique_keys.dedup();
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("InMemorySegmentCatalog lock poisoned"))?;
+        for &seg_id in &unique_ids {
+            if guard
+                .claimed_compaction_segments
+                .get(seg_id)
+                .is_some_and(|h| h == holder_id)
+            {
+                guard.claimed_compaction_segments.remove(seg_id);
+            }
+        }
+        for k in unique_keys {
+            if guard
+                .claimed_compaction_segment_keys
+                .get(&k)
+                .is_some_and(|h| h == holder_id)
+            {
+                guard.claimed_compaction_segment_keys.remove(&k);
+            }
+        }
+        Ok(())
+    }
+
     async fn is_advisory_lock_held(&self, lock_key: i64) -> Result<bool> {
         let guard = self
             .state
@@ -4111,7 +4874,8 @@ impl SegmentCatalog for InMemorySegmentCatalog {
         if lock_key == NANO_COMPACTOR_LOCK_KEY {
             Ok(guard.lock_holder.is_some())
         } else {
-            Ok(guard.keyed_locks.contains_key(&lock_key))
+            Ok(guard.keyed_locks.contains_key(&lock_key)
+                || guard.claimed_compaction_segment_keys.contains_key(&lock_key))
         }
     }
 
@@ -4146,6 +4910,12 @@ impl SegmentCatalog for InMemorySegmentCatalog {
                 guard.lock_holder = None;
             }
             guard.keyed_locks.retain(|_, (h, _)| h != holder_id);
+            guard
+                .claimed_compaction_segments
+                .retain(|_, h| h != holder_id);
+            guard
+                .claimed_compaction_segment_keys
+                .retain(|_, h| h != holder_id);
         }
     }
 
@@ -4416,9 +5186,25 @@ impl SegmentCatalog for InMemorySegmentCatalog {
 
     async fn register_segment_with_wal_receipts_and_gdpr_fence(
         &self,
+        record: CatalogSegmentRecord,
+        receipts: &[WalFrameReceipt],
+        expected_gdpr_gen: Option<(i64, i64)>,
+    ) -> Result<()> {
+        self.register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
+            record,
+            receipts,
+            expected_gdpr_gen,
+            &[],
+        )
+        .await
+    }
+
+    async fn register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
+        &self,
         mut record: CatalogSegmentRecord,
         receipts: &[WalFrameReceipt],
         expected_gdpr_gen: Option<(i64, i64)>,
+        extra_flush_ids: &[String],
     ) -> Result<()> {
         if record.segment_id.trim().is_empty() {
             bail!("segment_id cannot be empty");
@@ -4449,6 +5235,12 @@ impl SegmentCatalog for InMemorySegmentCatalog {
 
         if let Some(existing) = guard.segments.get(&record.segment_id) {
             if existing.sha256 == record.sha256 && existing.object_uri == record.object_uri {
+                let committed_at_ms = record.created_at_ms.max(now_unix_ms());
+                let seq = guard.next_seq;
+                guard.record_committed_flush(record.flush_id.as_deref(), committed_at_ms, seq);
+                for fid in extra_flush_ids {
+                    guard.record_committed_flush(Some(fid.as_str()), committed_at_ms, seq);
+                }
                 guard.insert_wal_receipts(receipts);
                 return Ok(());
             }
@@ -4468,8 +5260,14 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             );
         }
         let seg_id = record.segment_id.clone();
+        let flush_id = record.flush_id.clone();
+        let committed_at_ms = record.created_at_ms.max(now_unix_ms());
         guard.segments.insert(seg_id.clone(), record);
-        guard.bump_seq(&seg_id);
+        let seq = guard.bump_seq(&seg_id);
+        guard.record_committed_flush(flush_id.as_deref(), committed_at_ms, seq);
+        for fid in extra_flush_ids {
+            guard.record_committed_flush(Some(fid.as_str()), committed_at_ms, seq);
+        }
         guard.insert_wal_receipts(receipts);
         Ok(())
     }
@@ -4848,6 +5646,44 @@ impl SegmentCatalog for InMemorySegmentCatalog {
         }
         Ok(count)
     }
+
+    async fn record_committed_flush_ids(
+        &self,
+        flush_ids: &[String],
+        committed_at_ms: i64,
+    ) -> Result<()> {
+        if flush_ids.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("InMemorySegmentCatalog lock poisoned"))?;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let seq = guard.next_seq;
+        for fid in flush_ids {
+            guard.record_committed_flush(Some(fid), committed_at_ms, seq);
+        }
+        Ok(())
+    }
+
+    async fn list_active_ingest_nodes(
+        &self,
+        _max_heartbeat_age_secs: i64,
+    ) -> Result<Vec<ActiveIngestNode>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("InMemorySegmentCatalog lock poisoned"))?;
+        Ok(guard
+            .active_ingest_nodes
+            .values()
+            .filter(|n| {
+                matches!(n.state.as_str(), "ready" | "draining") && !n.base_url.trim().is_empty()
+            })
+            .cloned()
+            .collect())
+    }
 }
 
 // =============================================================================
@@ -4861,6 +5697,9 @@ struct PinnedPgLease {
     /// Multiplexing all advisory locks of one compactor pod onto ONE session guarantees zero
     /// PgPool exhaustion even when many sharded chunk workers run concurrently.
     locks: HashMap<i64, u64>,
+    /// Active per-segment compaction advisory lock keys (`0x54...`) held on this pinned session
+    /// (zero `nanostore_compactor_leases` rows; strictly non-reentrant within this pod; `NAN-6275`).
+    segment_locks: HashSet<i64>,
     /// Shared index of `(lock_key -> owning holder_id)` maintained across acquisitions, releases,
     /// and cancel-safe drops (`NEW-P1-12`).
     active_key_owners: Arc<Mutex<HashMap<i64, String>>>,
@@ -4883,8 +5722,39 @@ impl PinnedPgLease {
             holder_id,
             conn: Some(conn),
             locks,
+            segment_locks: HashSet::new(),
             active_key_owners,
         }
+    }
+
+    fn new_for_segment_locks(
+        holder_id: String,
+        conn: PoolConnection<Postgres>,
+        keys: &[i64],
+        active_key_owners: Arc<Mutex<HashMap<i64, String>>>,
+    ) -> Self {
+        let mut segment_locks = HashSet::with_capacity(keys.len());
+        if let Ok(mut owners) = active_key_owners.lock() {
+            for &k in keys {
+                segment_locks.insert(k);
+                owners.insert(k, holder_id.clone());
+            }
+        } else {
+            for &k in keys {
+                segment_locks.insert(k);
+            }
+        }
+        Self {
+            holder_id,
+            conn: Some(conn),
+            locks: HashMap::new(),
+            segment_locks,
+            active_key_owners,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.locks.is_empty() && self.segment_locks.is_empty()
     }
 
     fn insert_lock(&mut self, lock_key: i64, fencing_epoch: u64) {
@@ -4906,18 +5776,47 @@ impl PinnedPgLease {
         removed
     }
 
-    fn clear_all_owner_entries(&mut self) {
-        if self.locks.is_empty() {
+    fn insert_segment_locks(&mut self, keys: &[i64]) {
+        if keys.is_empty() {
             return;
         }
         if let Ok(mut owners) = self.active_key_owners.lock() {
-            for lock_key in self.locks.keys() {
+            for &k in keys {
+                self.segment_locks.insert(k);
+                owners.insert(k, self.holder_id.clone());
+            }
+        } else {
+            for &k in keys {
+                self.segment_locks.insert(k);
+            }
+        }
+    }
+
+    fn remove_segment_lock(&mut self, lock_key: i64) -> bool {
+        let removed = self.segment_locks.remove(&lock_key);
+        if removed {
+            if let Ok(mut owners) = self.active_key_owners.lock() {
+                if owners.get(&lock_key).map(String::as_str) == Some(self.holder_id.as_str()) {
+                    owners.remove(&lock_key);
+                }
+            }
+        }
+        removed
+    }
+
+    fn clear_all_owner_entries(&mut self) {
+        if self.locks.is_empty() && self.segment_locks.is_empty() {
+            return;
+        }
+        if let Ok(mut owners) = self.active_key_owners.lock() {
+            for lock_key in self.locks.keys().chain(self.segment_locks.iter()) {
                 if owners.get(lock_key).map(String::as_str) == Some(self.holder_id.as_str()) {
                     owners.remove(lock_key);
                 }
             }
         }
         self.locks.clear();
+        self.segment_locks.clear();
     }
 
     fn conn_mut(&mut self) -> &mut PoolConnection<Postgres> {
@@ -5017,6 +5916,9 @@ pub struct PgSegmentCatalog {
     /// startup WAL recovery so checking 100k rows against `nanostore_wal_frame_receipts` takes
     /// one SQL query per WAL file (`P1-04`).
     wal_receipt_cache: Mutex<HashMap<(String, u64), HashSet<PgWalReceiptEntry>>>,
+    /// Periodic counter throttling opportunistic pruning of expired `nanostore_committed_flushes`
+    /// rows to once every 256 hot-tail commits (`NAN-6224`).
+    committed_flush_prune_counter: AtomicU64,
 }
 
 impl std::fmt::Debug for PgSegmentCatalog {
@@ -5047,10 +5949,24 @@ impl PgSegmentCatalog {
     /// Connect eagerly to PostgreSQL using `catalog_url` (e.g. `postgres://user:pass@host/db`),
     /// sizing the pool via `NANO_CATALOG_MAX_CONNECTIONS` (default `8`).
     pub async fn connect(catalog_url: &str) -> Result<Self> {
-        let mut opts = PgPoolOptions::new()
-            .max_connections(configured_catalog_max_connections());
+        Self::connect_with_max_connections(catalog_url, configured_catalog_max_connections()).await
+    }
+
+    /// Connect eagerly to PostgreSQL using `catalog_url` with an explicit bounded pool cap
+    /// (e.g. `max_connections = 1` for lightweight hot-tail ingest node discovery so it never
+    /// inflates the cluster PostgreSQL connection budget).
+    pub async fn connect_with_max_connections(
+        catalog_url: &str,
+        max_connections: u32,
+    ) -> Result<Self> {
+        let cap = max_connections.max(1);
+        let mut opts = PgPoolOptions::new().max_connections(cap);
         if let Some(idle) = configured_catalog_idle_timeout() {
             opts = opts.min_connections(0).idle_timeout(idle);
+        } else if cap == 1 {
+            opts = opts
+                .min_connections(0)
+                .idle_timeout(std::time::Duration::from_secs(30));
         }
         let pool = opts
             .connect(catalog_url)
@@ -5082,6 +5998,76 @@ impl PgSegmentCatalog {
             active_key_owners: Arc::new(Mutex::new(HashMap::new())),
             dropped_holders: Mutex::new(HashSet::new()),
             wal_receipt_cache: Mutex::new(HashMap::new()),
+            committed_flush_prune_counter: AtomicU64::new(0),
+        }
+    }
+
+    /// Emit a best-effort, post-commit `pg_notify('nanostore_segments_changed', ...)` outside any
+    /// SQL transaction (`NAN-6223`, Fable P0-1).
+    ///
+    /// Keeping `pg_notify` strictly post-commit and non-fatal with a short timeout guarantees:
+    /// 1. A full PG async notify SLRU queue (`55000`/`54000`) or pooler restriction can NEVER roll
+    ///    back segment registrations, compactions, TTL sweeps, or GDPR erasures.
+    /// 2. Exclusive `nanostore_catalog_revision (id = 1)` lock hold time is NOT extended by an
+    ///    extra DB RTT or `PreCommit_Notify` `NotifyQueueLock` contention.
+    /// 3. Search pods retain the 2s incremental poll fallback whenever a best-effort notify fails.
+    async fn emit_segments_changed_notify_best_effort(
+        &self,
+        max_seq: i64,
+        class_uid: u32,
+        op: &str,
+    ) {
+        let payload = format_segments_changed_notify_payload(max_seq, class_uid, op);
+        let res = tokio::time::timeout(
+            SEGMENTS_CHANGED_NOTIFY_TIMEOUT,
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(NANOSTORE_SEGMENTS_CHANGED_CHANNEL)
+                .bind(&payload)
+                .execute(&self.pool),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let n = PG_NOTIFY_BEST_EFFORT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 50 == 0 {
+                    tracing::warn!(
+                        channel = NANOSTORE_SEGMENTS_CHANGED_CHANNEL,
+                        payload = %payload,
+                        failures = n,
+                        error = %format!("{err:#}"),
+                        "Best-effort post-commit pg_notify failed; search pods will catch up via 2s incremental poll"
+                    );
+                } else {
+                    tracing::debug!(
+                        channel = NANOSTORE_SEGMENTS_CHANGED_CHANNEL,
+                        payload = %payload,
+                        failures = n,
+                        error = %format!("{err:#}"),
+                        "Best-effort post-commit pg_notify failed"
+                    );
+                }
+            }
+            Err(_) => {
+                let n = PG_NOTIFY_BEST_EFFORT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 50 == 0 {
+                    tracing::warn!(
+                        channel = NANOSTORE_SEGMENTS_CHANGED_CHANNEL,
+                        payload = %payload,
+                        failures = n,
+                        timeout_ms = SEGMENTS_CHANGED_NOTIFY_TIMEOUT.as_millis() as u64,
+                        "Best-effort post-commit pg_notify timed out; search pods will catch up via 2s incremental poll"
+                    );
+                } else {
+                    tracing::debug!(
+                        channel = NANOSTORE_SEGMENTS_CHANGED_CHANNEL,
+                        payload = %payload,
+                        failures = n,
+                        timeout_ms = SEGMENTS_CHANGED_NOTIFY_TIMEOUT.as_millis() as u64,
+                        "Best-effort post-commit pg_notify timed out"
+                    );
+                }
+            }
         }
     }
 
@@ -5196,6 +6182,89 @@ impl PgSegmentCatalog {
         self.prune_empty_holder_slot_if_unused(holder_id);
     }
 
+    fn any_local_key_owned(&self, keys: &[i64]) -> bool {
+        let owners = match self.active_key_owners.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        keys.iter().any(|k| owners.contains_key(k))
+    }
+
+    /// Execute the two-step deadlock-free, TOCTOU-free per-segment advisory lock claim on a
+    /// pinned PostgreSQL connection (`NAN-6275`):
+    /// 1. Acquire `pg_try_advisory_lock(k)` in ascending sorted order for all `keys`; if ANY key
+    ///    is busy, atomically unlock ONLY the keys acquired in this statement inside the same RTT.
+    /// 2. In a second autocommit `READ COMMITTED` statement (fresh MVCC snapshot strictly AFTER
+    ///    every lock is held!), verify ALL `unique_ids` still have `tombstoned_at_ms IS NULL`;
+    ///    if ANY was already tombstoned or missing, immediately unlock ALL `keys` in the same RTT.
+    ///
+    /// Returns `Ok(Some(true))` when claimed, `Ok(Some(false))` when contended/tombstoned with
+    /// clean rollback, or `Ok(None)` if rollback unlock failed (caller MUST detach the session!).
+    async fn pg_try_claim_segments_on_conn(
+        conn: &mut PoolConnection<Postgres>,
+        unique_ids: &[String],
+        sorted_keys: &[i64],
+    ) -> Result<Option<bool>> {
+        let (all_locked, lock_cleanup_ok): (bool, bool) = sqlx::query_as(
+            "WITH locked AS MATERIALIZED ( \
+                 SELECT u.k, pg_try_advisory_lock(u.k) AS acquired \
+                 FROM unnest($1::BIGINT[]) WITH ORDINALITY AS u(k, ord) \
+                 ORDER BY u.ord \
+             ), \
+             all_ok AS MATERIALIZED ( \
+                 SELECT COALESCE(bool_and(acquired), false) AS ok FROM locked \
+             ), \
+             rollback_locks AS MATERIALIZED ( \
+                 SELECT pg_advisory_unlock(l.k) AS unlocked \
+                 FROM locked l \
+                 CROSS JOIN all_ok a \
+                 WHERE l.acquired AND NOT a.ok \
+             ) \
+             SELECT \
+                 a.ok AS all_locked, \
+                 COALESCE((SELECT bool_and(unlocked) FROM rollback_locks), true) AS cleanup_ok \
+             FROM all_ok a",
+        )
+        .bind(sorted_keys)
+        .fetch_one(&mut **conn)
+        .await
+        .context("execute pg_try_advisory_lock for compaction segment claim")?;
+
+        if !all_locked {
+            return Ok(if lock_cleanup_ok { Some(false) } else { None });
+        }
+
+        let expected_active = i64::try_from(unique_ids.len()).unwrap_or(i64::MAX);
+        let (all_active, active_cleanup_ok): (bool, bool) = sqlx::query_as(
+            "WITH active_ok AS MATERIALIZED ( \
+                 SELECT COUNT(*)::BIGINT = $2 AS all_active \
+                 FROM nanostore_segments \
+                 WHERE segment_id = ANY($1::TEXT[]) AND tombstoned_at_ms IS NULL \
+             ), \
+             rollback_locks AS MATERIALIZED ( \
+                 SELECT pg_advisory_unlock(k) AS unlocked \
+                 FROM unnest($3::BIGINT[]) AS k \
+                 CROSS JOIN active_ok a \
+                 WHERE NOT a.all_active \
+             ) \
+             SELECT \
+                 a.all_active, \
+                 COALESCE((SELECT bool_and(unlocked) FROM rollback_locks), true) AS cleanup_ok \
+             FROM active_ok a",
+        )
+        .bind(unique_ids)
+        .bind(expected_active)
+        .bind(sorted_keys)
+        .fetch_one(&mut **conn)
+        .await
+        .context("verify active segments after acquiring compaction segment locks")?;
+
+        if !all_active {
+            return Ok(if active_cleanup_ok { Some(false) } else { None });
+        }
+        Ok(Some(true))
+    }
+
     fn local_owner_for_key(&self, lock_key: i64) -> Option<String> {
         let owners = match self.active_key_owners.lock() {
             Ok(g) => g,
@@ -5248,6 +6317,21 @@ impl PgSegmentCatalog {
         let st_ids_i32: Vec<i32> = row.try_get("source_type_ids")?;
         let st_names_json: sqlx::types::Json<BTreeMap<String, String>> =
             row.try_get("source_type_names")?;
+        let source_type_counts = match row
+            .try_get::<sqlx::types::Json<BTreeMap<String, u64>>, _>("source_type_counts")
+        {
+            Ok(json_map) => {
+                let mut counts = BTreeMap::new();
+                for (k, v) in json_map.0 {
+                    if let Ok(id) = k.parse::<u16>() {
+                        counts.insert(id, v);
+                    }
+                }
+                counts
+            }
+            Err(sqlx::Error::ColumnNotFound(_)) => BTreeMap::new(),
+            Err(e) => return Err(e.into()),
+        };
 
         let source_type_ids: Vec<u16> = st_ids_i32
             .into_iter()
@@ -5259,6 +6343,12 @@ impl PgSegmentCatalog {
                 source_type_names.insert(id, v);
             }
         }
+
+        let flush_id: Option<String> = match row.try_get::<Option<String>, _>("flush_id") {
+            Ok(v) => v.filter(|s| !s.trim().is_empty()),
+            Err(sqlx::Error::ColumnNotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
 
         Ok(CatalogSegmentRecord {
             segment_id: row.try_get("segment_id")?,
@@ -5276,11 +6366,13 @@ impl PgSegmentCatalog {
             raw_wire_bytes: u64::try_from(raw_wire_bytes_i64).unwrap_or(0),
             source_type_ids,
             source_type_names,
+            source_type_counts,
             tenant_ids: row.try_get("tenant_ids")?,
             tier: CatalogTier::parse(&tier_str)?,
             compaction_level: u8::try_from(compaction_level_i16).unwrap_or(1),
             created_at_ms: row.try_get("created_at_ms")?,
             tombstoned_at_ms: row.try_get("tombstoned_at_ms")?,
+            flush_id,
         })
     }
 
@@ -5288,6 +6380,14 @@ impl PgSegmentCatalog {
         let converted: BTreeMap<String, String> = map
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        sqlx::types::Json(converted)
+    }
+
+    fn encode_source_type_counts(map: &BTreeMap<u16, u64>) -> sqlx::types::Json<BTreeMap<String, u64>> {
+        let converted: BTreeMap<String, u64> = map
+            .iter()
+            .map(|(k, &v)| (k.to_string(), v))
             .collect();
         sqlx::types::Json(converted)
     }
@@ -6150,6 +7250,7 @@ impl SegmentCatalog for PgSegmentCatalog {
                 .iter()
                 .chain(PG_RETENTION_CONTROL_SCHEMA_STATEMENTS.iter())
                 .chain(PG_DURABILITY_GDPR_SCHEMA_STATEMENTS.iter())
+                .chain(PG_HOT_TAIL_SCHEMA_STATEMENTS.iter())
             {
                 sqlx::query("SAVEPOINT sp_nanostore_ddl")
                     .execute(&mut *tx)
@@ -6281,6 +7382,41 @@ impl SegmentCatalog for PgSegmentCatalog {
                         ));
                     }
                 }
+                // Fail closed if any required migrated column is still missing after 42501 DDL
+                // skip (e.g. migrator has not yet applied migration 448 for `source_type_counts`).
+                for &(table_name, col_name) in PG_REQUIRED_MIGRATED_COLUMNS {
+                    let is_required_table = PG_REQUIRED_RUNTIME_CATALOG_TABLES
+                        .iter()
+                        .any(|(t, _)| *t == table_name);
+                    let (table_exists, col_exists): (bool, bool) = sqlx::query_as(
+                        "SELECT to_regclass($1) IS NOT NULL, \
+                                CASE \
+                                    WHEN to_regclass($1) IS NULL THEN FALSE \
+                                    ELSE EXISTS ( \
+                                        SELECT 1 \
+                                        FROM pg_attribute a \
+                                        WHERE a.attrelid = to_regclass($1) \
+                                          AND a.attname = $2 \
+                                          AND a.attnum > 0 \
+                                          AND NOT a.attisdropped \
+                                    ) \
+                                END",
+                    )
+                    .bind(table_name)
+                    .bind(col_name)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "verify migrated column {table_name}.{col_name} after 42501 DDL skip"
+                        )
+                    })?;
+                    if (is_required_table || table_exists) && !col_exists {
+                        missing_or_inaccessible.push(format!(
+                            "{table_name}.{col_name} (missing migrated column)"
+                        ));
+                    }
+                }
                 if !missing_or_inaccessible.is_empty() {
                     let _ = tx.rollback().await;
                     bail!(
@@ -6313,8 +7449,8 @@ impl SegmentCatalog for PgSegmentCatalog {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
              class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-             row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
-             tier, compaction_level, created_at_ms, tombstoned_at_ms \
+             row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
+             tier, compaction_level, created_at_ms, tombstoned_at_ms, flush_id \
              FROM nanostore_segments WHERE tombstoned_at_ms IS NULL",
         );
 
@@ -6426,8 +7562,8 @@ impl SegmentCatalog for PgSegmentCatalog {
                     sqlx::query(
                         "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                          class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-                         row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
-                         tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq \
+                         row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
+                         tier, compaction_level, created_at_ms, tombstoned_at_ms, flush_id, updated_seq \
                          FROM nanostore_segments \
                          WHERE tombstoned_at_ms IS NULL \
                            AND ((updated_seq > $1) OR (updated_seq = $1 AND segment_id > $2)) \
@@ -6443,8 +7579,8 @@ impl SegmentCatalog for PgSegmentCatalog {
                     sqlx::query(
                         "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                          class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-                         row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
-                         tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq \
+                         row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
+                         tier, compaction_level, created_at_ms, tombstoned_at_ms, flush_id, updated_seq \
                          FROM nanostore_segments \
                          WHERE tombstoned_at_ms IS NULL AND updated_seq > $1 \
                          ORDER BY updated_seq ASC, segment_id ASC LIMIT $2",
@@ -6472,10 +7608,60 @@ impl SegmentCatalog for PgSegmentCatalog {
                 }
             }
 
+            let mut committed_flush_set: BTreeSet<String> = BTreeSet::new();
+            for rec in &records {
+                if let Some(ref fid) = rec.flush_id {
+                    if !fid.is_empty() {
+                        committed_flush_set.insert(fid.clone());
+                    }
+                }
+            }
+            let recent_cutoff_ms = now_unix_ms().saturating_sub(COMMITTED_FLUSH_RETENTION_MS);
+            sqlx::query("SAVEPOINT sp_nanostore_committed_flushes")
+                .execute(&mut *tx)
+                .await
+                .context("create savepoint for committed flushes full snapshot query")?;
+            match sqlx::query_scalar::<_, String>(
+                "SELECT flush_id FROM nanostore_committed_flushes \
+                 WHERE committed_at_ms >= $1 \
+                 ORDER BY committed_at_ms DESC LIMIT 65536",
+            )
+            .bind(recent_cutoff_ms)
+            .fetch_all(&mut *tx)
+            .await
+            {
+                Ok(fids) => {
+                    sqlx::query("RELEASE SAVEPOINT sp_nanostore_committed_flushes")
+                        .execute(&mut *tx)
+                        .await
+                        .context("release savepoint after committed flushes full snapshot query")?;
+                    committed_flush_set.extend(fids);
+                }
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT sp_nanostore_committed_flushes")
+                        .execute(&mut *tx)
+                        .await
+                        .context("rollback savepoint after 42P01 on nanostore_committed_flushes")?;
+                    sqlx::query("RELEASE SAVEPOINT sp_nanostore_committed_flushes")
+                        .execute(&mut *tx)
+                        .await
+                        .context("release savepoint after 42P01 on nanostore_committed_flushes")?;
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err)
+                        .context("query recent nanostore_committed_flushes from PostgreSQL");
+                }
+            }
+
             tx.commit()
                 .await
                 .context("commit REPEATABLE READ catalog snapshot transaction")?;
-            return Ok(CatalogChanges { records, max_seq });
+            return Ok(CatalogChanges {
+                records,
+                max_seq,
+                committed_flush_ids: committed_flush_set.into_iter().collect(),
+            });
         }
 
         // Incremental delta poll (P1-12):
@@ -6507,8 +7693,8 @@ impl SegmentCatalog for PgSegmentCatalog {
                 sqlx::query(
                     "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                      class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-                     row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
-                     tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq \
+                     row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
+                     tier, compaction_level, created_at_ms, tombstoned_at_ms, flush_id, updated_seq \
                      FROM nanostore_segments \
                      WHERE (updated_seq > $1) OR (updated_seq = $1 AND segment_id > $2) \
                      ORDER BY updated_seq ASC, segment_id ASC LIMIT $3",
@@ -6523,8 +7709,8 @@ impl SegmentCatalog for PgSegmentCatalog {
                 sqlx::query(
                     "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                      class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-                     row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
-                     tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq \
+                     row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
+                     tier, compaction_level, created_at_ms, tombstoned_at_ms, flush_id, updated_seq \
                      FROM nanostore_segments \
                      WHERE updated_seq > $1 \
                      ORDER BY updated_seq ASC, segment_id ASC LIMIT $2",
@@ -6551,10 +7737,58 @@ impl SegmentCatalog for PgSegmentCatalog {
                 break;
             }
         }
+        let mut committed_flush_set: BTreeSet<String> = BTreeSet::new();
+        for rec in &records {
+            if let Some(ref fid) = rec.flush_id {
+                if !fid.is_empty() {
+                    committed_flush_set.insert(fid.clone());
+                }
+            }
+        }
+        sqlx::query("SAVEPOINT sp_nanostore_committed_flushes_inc")
+            .execute(&mut *tx)
+            .await
+            .context("create savepoint for committed flushes incremental query")?;
+        match sqlx::query_scalar::<_, String>(
+            "SELECT flush_id FROM nanostore_committed_flushes \
+             WHERE updated_seq > $1 \
+             ORDER BY updated_seq ASC LIMIT 65536",
+        )
+        .bind(since_i64)
+        .fetch_all(&mut *tx)
+        .await
+        {
+            Ok(fids) => {
+                sqlx::query("RELEASE SAVEPOINT sp_nanostore_committed_flushes_inc")
+                    .execute(&mut *tx)
+                    .await
+                    .context("release savepoint after committed flushes incremental query")?;
+                committed_flush_set.extend(fids);
+            }
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => {
+                sqlx::query("ROLLBACK TO SAVEPOINT sp_nanostore_committed_flushes_inc")
+                    .execute(&mut *tx)
+                    .await
+                    .context("rollback savepoint after 42P01 on incremental committed flushes")?;
+                sqlx::query("RELEASE SAVEPOINT sp_nanostore_committed_flushes_inc")
+                    .execute(&mut *tx)
+                    .await
+                    .context("release savepoint after 42P01 on incremental committed flushes")?;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err)
+                    .context("query incremental nanostore_committed_flushes from PostgreSQL");
+            }
+        }
         tx.commit()
             .await
             .context("commit REPEATABLE READ incremental catalog poll transaction")?;
-        Ok(CatalogChanges { records, max_seq })
+        Ok(CatalogChanges {
+            records,
+            max_seq,
+            committed_flush_ids: committed_flush_set.into_iter().collect(),
+        })
     }
 
     async fn commit_compaction(
@@ -6631,18 +7865,19 @@ impl SegmentCatalog for PgSegmentCatalog {
             };
             let st_ids: Vec<i32> = new_seg.source_type_ids.iter().map(|&id| id as i32).collect();
             let st_names = Self::encode_source_type_names(&new_seg.source_type_names);
+            let st_counts = Self::encode_source_type_counts(&new_seg.source_type_counts);
 
             sqlx::query(
                 r#"INSERT INTO nanostore_segments (
                     segment_id, node_id, object_key, object_uri, format, sha256,
                     class_uid, ocsf_version, min_event_time_ms, max_event_time_ms,
-                    row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids,
+                    row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids,
                     tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6,
                     $7, $8, $9, $10,
-                    $11, $12, $13, $14, $15, $16,
-                    $17, $18, $19, $20, $21
+                    $11, $12, $13, $14, $15, $16, $17,
+                    $18, $19, $20, $21, $22
                 )"#,
             )
             .bind(&new_seg.segment_id)
@@ -6660,6 +7895,7 @@ impl SegmentCatalog for PgSegmentCatalog {
             .bind(i64::try_from(new_seg.raw_wire_bytes).unwrap_or(i64::MAX))
             .bind(&st_ids)
             .bind(st_names)
+            .bind(st_counts)
             .bind(&new_seg.tenant_ids)
             .bind(new_seg.tier.as_str())
             .bind(new_seg.compaction_level as i16)
@@ -6671,9 +7907,14 @@ impl SegmentCatalog for PgSegmentCatalog {
             .context("insert compacted replacement segment in PostgreSQL")?;
         }
 
+        let notify_seq = new_seqs.last().copied().unwrap_or(0);
+        let notify_class = new_segs.first().map_or(0, |s| s.class_uid);
+
         tx.commit()
             .await
             .context("commit PostgreSQL compaction transaction")?;
+        self.emit_segments_changed_notify_best_effort(notify_seq, notify_class, "cmp")
+            .await;
         Ok(unique_old.len())
     }
 
@@ -6723,10 +7964,16 @@ impl SegmentCatalog for PgSegmentCatalog {
         .execute(&mut *tx)
         .await
         .context("mark expired segments tombstoned in PostgreSQL")?;
+        let affected = res.rows_affected();
+        let notify_seq = seqs.last().copied().unwrap_or(0);
         tx.commit()
             .await
             .context("commit PostgreSQL TTL tombstone transaction")?;
-        Ok(res.rows_affected() as usize)
+        if affected > 0 {
+            self.emit_segments_changed_notify_best_effort(notify_seq, 0, "ttl")
+                .await;
+        }
+        Ok(affected as usize)
     }
 
     async fn list_reclaimable_tombstones(
@@ -6745,7 +7992,7 @@ impl SegmentCatalog for PgSegmentCatalog {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
              class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-             row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
+             row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
              tier, compaction_level, created_at_ms, tombstoned_at_ms \
              FROM nanostore_segments \
              WHERE tombstoned_at_ms IS NOT NULL AND tombstoned_at_ms <= ",
@@ -7269,18 +8516,19 @@ impl SegmentCatalog for PgSegmentCatalog {
 
         let st_ids: Vec<i32> = new_seg.source_type_ids.iter().map(|&id| id as i32).collect();
         let st_names = Self::encode_source_type_names(&new_seg.source_type_names);
+        let st_counts = Self::encode_source_type_counts(&new_seg.source_type_counts);
 
         sqlx::query(
             r#"INSERT INTO nanostore_segments (
                 segment_id, node_id, object_key, object_uri, format, sha256,
                 class_uid, ocsf_version, min_event_time_ms, max_event_time_ms,
-                row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids,
+                row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids,
                 tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16,
-                $17, $18, $19, $20, $21
+                $11, $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21, $22
             )"#,
         )
         .bind(&new_seg.segment_id)
@@ -7298,6 +8546,7 @@ impl SegmentCatalog for PgSegmentCatalog {
         .bind(i64::try_from(new_seg.raw_wire_bytes).unwrap_or(i64::MAX))
         .bind(&st_ids)
         .bind(st_names)
+        .bind(st_counts)
         .bind(&new_seg.tenant_ids)
         .bind(new_seg.tier.as_str())
         .bind(new_seg.compaction_level as i16)
@@ -7311,6 +8560,8 @@ impl SegmentCatalog for PgSegmentCatalog {
         tx.commit()
             .await
             .context("commit fenced PostgreSQL compaction transaction")?;
+        self.emit_segments_changed_notify_best_effort(new_seq, new_seg.class_uid, "cmp")
+            .await;
         Ok(unique_old.len())
     }
 
@@ -7453,7 +8704,7 @@ impl SegmentCatalog for PgSegmentCatalog {
             .await
             .context("execute pg_advisory_unlock")?;
         if unlocked {
-            if lease.locks.is_empty() {
+            if lease.is_empty() {
                 lease.return_unlocked_to_pool();
             } else {
                 *slot_guard = Some(lease);
@@ -7465,6 +8716,223 @@ impl SegmentCatalog for PgSegmentCatalog {
         drop(slot_guard);
         self.recheck_dropped_holder_after_unlock(holder_id);
         Ok(unlocked)
+    }
+
+    async fn try_claim_compaction_segments(
+        &self,
+        holder_id: &str,
+        segment_ids: &[String],
+    ) -> Result<bool> {
+        if holder_id.trim().is_empty() {
+            bail!("compaction segment claim holder_id cannot be empty");
+        }
+        let unique_ids: Vec<String> = segment_ids
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(true);
+        }
+        let mut sorted_keys: Vec<i64> = unique_ids
+            .iter()
+            .map(|id| compactor_segment_lock_key(id))
+            .collect();
+        sorted_keys.sort_unstable();
+        sorted_keys.dedup();
+
+        self.drain_other_dropped_holders(Some(holder_id));
+        // Non-reentrant fast-path: reject immediately if ANY key is already held locally
+        // (by another holder OR another concurrent worker on this same pod!).
+        if self.any_local_key_owned(&sorted_keys) {
+            return Ok(false);
+        }
+
+        let slot = self.get_or_create_holder_slot(holder_id);
+        let mut slot_guard = slot.lock().await;
+        let _ = self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+
+        if self.any_local_key_owned(&sorted_keys) {
+            drop(slot_guard);
+            self.recheck_dropped_holder_after_unlock(holder_id);
+            return Ok(false);
+        }
+
+        if let Some(mut lease) = slot_guard.take() {
+            if sorted_keys.iter().any(|k| lease.segment_locks.contains(k)) {
+                *slot_guard = Some(lease);
+                let _ = self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+                drop(slot_guard);
+                self.recheck_dropped_holder_after_unlock(holder_id);
+                return Ok(false);
+            }
+            // Cancel-safe: `lease` was moved out of `slot_guard`, so task cancellation or SQL
+            // error drops `lease` and detaches the pinned session (zero leaked locks!).
+            let outcome = Self::pg_try_claim_segments_on_conn(
+                lease.conn_mut(),
+                &unique_ids,
+                &sorted_keys,
+            )
+            .await;
+            match outcome {
+                Ok(Some(true)) => {
+                    lease.insert_segment_locks(&sorted_keys);
+                    *slot_guard = Some(lease);
+                    let was_dropped =
+                        self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+                    drop(slot_guard);
+                    self.recheck_dropped_holder_after_unlock(holder_id);
+                    return Ok(!was_dropped);
+                }
+                Ok(Some(false)) => {
+                    *slot_guard = Some(lease);
+                    let _ = self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+                    drop(slot_guard);
+                    self.recheck_dropped_holder_after_unlock(holder_id);
+                    return Ok(false);
+                }
+                Ok(None) => {
+                    lease.detach();
+                    drop(slot_guard);
+                    self.recheck_dropped_holder_after_unlock(holder_id);
+                    bail!(
+                        "failed rolling back partial PostgreSQL compaction segment advisory locks for holder {holder_id:?}"
+                    );
+                }
+                Err(err) => {
+                    lease.detach();
+                    drop(slot_guard);
+                    self.recheck_dropped_holder_after_unlock(holder_id);
+                    return Err(err);
+                }
+            }
+        }
+
+        // No pinned session yet for `holder_id`: acquire a fresh session under `DetachConnOnDrop`.
+        let conn = self
+            .pool
+            .acquire()
+            .await
+            .context("acquire PostgreSQL session connection for compaction segment claim")?;
+        self.drain_other_dropped_holders(Some(holder_id));
+        let mut guarded_conn = DetachConnOnDrop::new(conn);
+        let outcome = match Self::pg_try_claim_segments_on_conn(
+            guarded_conn.conn_mut(),
+            &unique_ids,
+            &sorted_keys,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                drop(guarded_conn);
+                drop(slot_guard);
+                self.recheck_dropped_holder_after_unlock(holder_id);
+                return Err(err);
+            }
+        };
+        match outcome {
+            Some(true) => {
+                let lease = PinnedPgLease::new_for_segment_locks(
+                    holder_id.to_string(),
+                    guarded_conn.into_inner(),
+                    &sorted_keys,
+                    Arc::clone(&self.active_key_owners),
+                );
+                *slot_guard = Some(lease);
+                let was_dropped =
+                    self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+                drop(slot_guard);
+                self.recheck_dropped_holder_after_unlock(holder_id);
+                Ok(!was_dropped)
+            }
+            Some(false) => {
+                // Confirmed all acquired locks rolled back cleanly: return unlocked conn to pool.
+                let _ = guarded_conn.into_inner();
+                drop(slot_guard);
+                self.recheck_dropped_holder_after_unlock(holder_id);
+                Ok(false)
+            }
+            None => {
+                // Drop `guarded_conn` to detach the session immediately so no partial lock leaks.
+                drop(guarded_conn);
+                drop(slot_guard);
+                self.recheck_dropped_holder_after_unlock(holder_id);
+                bail!(
+                    "failed rolling back partial PostgreSQL compaction segment advisory locks for holder {holder_id:?}"
+                );
+            }
+        }
+    }
+
+    async fn release_compaction_segments(
+        &self,
+        holder_id: &str,
+        segment_ids: &[String],
+    ) -> Result<()> {
+        if segment_ids.is_empty() {
+            return Ok(());
+        }
+        self.drain_other_dropped_holders(Some(holder_id));
+        let mut sorted_keys: Vec<i64> = segment_ids
+            .iter()
+            .map(|id| compactor_segment_lock_key(id))
+            .collect();
+        sorted_keys.sort_unstable();
+        sorted_keys.dedup();
+
+        let Some(slot) = self.get_existing_holder_slot(holder_id) else {
+            return Ok(());
+        };
+        let mut slot_guard = slot.lock().await;
+        let _ = self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+        let Some(mut lease) = slot_guard.take() else {
+            drop(slot_guard);
+            self.recheck_dropped_holder_after_unlock(holder_id);
+            return Ok(());
+        };
+        let held_keys: Vec<i64> = sorted_keys
+            .into_iter()
+            .filter(|&k| lease.remove_segment_lock(k))
+            .collect();
+        if held_keys.is_empty() {
+            *slot_guard = Some(lease);
+            let _ = self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+            drop(slot_guard);
+            self.recheck_dropped_holder_after_unlock(holder_id);
+            return Ok(());
+        }
+        let unlock_res = sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE(bool_and(pg_advisory_unlock(k)), false) \
+             FROM unnest($1::BIGINT[]) AS k",
+        )
+        .bind(&held_keys)
+        .fetch_one(&mut **lease.conn_mut())
+        .await
+        .context("execute pg_advisory_unlock for compaction segments");
+        let all_unlocked = match unlock_res {
+            Ok(v) => v,
+            Err(err) => {
+                lease.detach();
+                drop(slot_guard);
+                self.recheck_dropped_holder_after_unlock(holder_id);
+                return Err(err);
+            }
+        };
+        if all_unlocked {
+            if lease.is_empty() {
+                lease.return_unlocked_to_pool();
+            } else {
+                *slot_guard = Some(lease);
+                let _ = self.consume_dropped_for_holder_locked(holder_id, &mut slot_guard);
+            }
+        } else {
+            lease.detach();
+        }
+        drop(slot_guard);
+        self.recheck_dropped_holder_after_unlock(holder_id);
+        Ok(())
     }
 
     async fn is_advisory_lock_held(&self, lock_key: i64) -> Result<bool> {
@@ -7684,9 +9152,14 @@ impl SegmentCatalog for PgSegmentCatalog {
         .fetch_all(&mut *tx)
         .await
         .context("mark expired segments tombstoned in PostgreSQL using NOW()")?;
+        let notify_seq = seqs.last().copied().unwrap_or(0);
         tx.commit()
             .await
             .context("commit fenced PostgreSQL TTL tombstone-with-rows transaction")?;
+        if !row_counts.is_empty() {
+            self.emit_segments_changed_notify_best_effort(notify_seq, 0, "ttl")
+                .await;
+        }
         let segs = row_counts.len();
         let rows: u64 = row_counts
             .into_iter()
@@ -8291,9 +9764,25 @@ impl SegmentCatalog for PgSegmentCatalog {
 
     async fn register_segment_with_wal_receipts_and_gdpr_fence(
         &self,
+        record: CatalogSegmentRecord,
+        receipts: &[WalFrameReceipt],
+        expected_gdpr_gen: Option<(i64, i64)>,
+    ) -> Result<()> {
+        self.register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
+            record,
+            receipts,
+            expected_gdpr_gen,
+            &[],
+        )
+        .await
+    }
+
+    async fn register_segment_with_wal_receipts_and_gdpr_fence_and_flushes(
+        &self,
         mut record: CatalogSegmentRecord,
         receipts: &[WalFrameReceipt],
         expected_gdpr_gen: Option<(i64, i64)>,
+        extra_flush_ids: &[String],
     ) -> Result<()> {
         record.sha256 = validate_sha256_hex(&record.sha256)?;
         let object_key = if record.object_key.is_empty() {
@@ -8303,6 +9792,7 @@ impl SegmentCatalog for PgSegmentCatalog {
         };
         let st_ids: Vec<i32> = record.source_type_ids.iter().map(|&id| id as i32).collect();
         let st_names = Self::encode_source_type_names(&record.source_type_names);
+        let st_counts = Self::encode_source_type_counts(&record.source_type_counts);
 
         let mut tx = self
             .pool
@@ -8342,17 +9832,17 @@ impl SegmentCatalog for PgSegmentCatalog {
         let seqs = Self::allocate_commit_ordered_seq_block(&mut tx, 1).await?;
         let row_seq = seqs[0];
 
-        sqlx::query(
+        let insert_res = sqlx::query(
             r#"INSERT INTO nanostore_segments (
                 segment_id, node_id, object_key, object_uri, format, sha256,
                 class_uid, ocsf_version, min_event_time_ms, max_event_time_ms,
-                row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids,
-                tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq
+                row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids,
+                tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq, flush_id
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16,
-                $17, $18, $19, $20, $21
+                $11, $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21, $22, $23
             )
             ON CONFLICT (segment_id) DO NOTHING"#,
         )
@@ -8371,19 +9861,117 @@ impl SegmentCatalog for PgSegmentCatalog {
         .bind(i64::try_from(record.raw_wire_bytes).unwrap_or(i64::MAX))
         .bind(&st_ids)
         .bind(st_names)
+        .bind(st_counts)
         .bind(&record.tenant_ids)
         .bind(record.tier.as_str())
         .bind(record.compaction_level as i16)
         .bind(record.created_at_ms)
         .bind(record.tombstoned_at_ms)
         .bind(row_seq)
+        .bind(record.flush_id.as_deref())
         .execute(&mut *tx)
         .await
         .with_context(|| format!("register segment {} in PostgreSQL catalog", record.segment_id))?;
 
+        let inserted = insert_res.rows_affected() > 0;
+        let notify_class = record.class_uid;
+        // Fable P1-3: Commit BOTH the primary `record.flush_id` AND all coalesced
+        // `extra_flush_ids` inside the SAME PostgreSQL transaction BEFORE `NOTIFY` so search pods
+        // NEVER observe the segment without every coalesced `flush_id` already recorded!
+        let mut all_flush_ids: Vec<&str> = Vec::with_capacity(1 + extra_flush_ids.len());
+        let mut seen_flush_ids: HashSet<&str> = HashSet::with_capacity(1 + extra_flush_ids.len());
+        if let Some(fid) = record
+            .flush_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if seen_flush_ids.insert(fid) {
+                all_flush_ids.push(fid);
+            }
+        }
+        for raw in extra_flush_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_flush_ids.insert(trimmed) {
+                all_flush_ids.push(trimmed);
+            }
+        }
+        let had_flush_id = !all_flush_ids.is_empty();
+        if had_flush_id {
+            let committed_at_ms = record.created_at_ms.max(now_unix_ms());
+            sqlx::query("SAVEPOINT sp_nanostore_reg_committed_flush")
+                .execute(&mut *tx)
+                .await
+                .context("create savepoint for committed flush insert")?;
+            for fid in &all_flush_ids {
+                match sqlx::query(
+                    "INSERT INTO nanostore_committed_flushes (flush_id, committed_at_ms, updated_seq) \
+                     VALUES ($1, $2, $3) \
+                     ON CONFLICT (flush_id) DO NOTHING",
+                )
+                .bind(*fid)
+                .bind(committed_at_ms)
+                .bind(row_seq)
+                .execute(&mut *tx)
+                .await
+                {
+                    Ok(_) => {}
+                    Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => {
+                        sqlx::query("ROLLBACK TO SAVEPOINT sp_nanostore_reg_committed_flush")
+                            .execute(&mut *tx)
+                            .await
+                            .context("rollback savepoint after 42P01 on committed flush insert")?;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        return Err(err).context("insert nanostore_committed_flushes in PostgreSQL");
+                    }
+                }
+            }
+            sqlx::query("RELEASE SAVEPOINT sp_nanostore_reg_committed_flush")
+                .execute(&mut *tx)
+                .await
+                .context("release savepoint after committed flush insert")?;
+        }
+
         tx.commit()
             .await
             .context("commit PostgreSQL segment registration transaction")?;
+        if inserted {
+            self.emit_segments_changed_notify_best_effort(row_seq, notify_class, "reg")
+                .await;
+        }
+        if had_flush_id
+            && self
+                .committed_flush_prune_counter
+                .fetch_add(1, Ordering::Relaxed)
+                % 256
+                == 0
+        {
+            let prune_cutoff = now_unix_ms().saturating_sub(COMMITTED_FLUSH_RETENTION_MS);
+            if let Err(err) = sqlx::query(
+                "DELETE FROM nanostore_committed_flushes \
+                 WHERE flush_id IN ( \
+                     SELECT flush_id FROM nanostore_committed_flushes \
+                     WHERE committed_at_ms < $1 \
+                     ORDER BY committed_at_ms ASC \
+                     LIMIT 1000 \
+                     FOR UPDATE SKIP LOCKED \
+                 )",
+            )
+            .bind(prune_cutoff)
+            .execute(&self.pool)
+            .await
+            {
+                let err_anyhow = anyhow::Error::from(err);
+                tracing::warn!(
+                    error = %format!("{err_anyhow:#}"),
+                    prune_cutoff,
+                    "opportunistic nanostore_committed_flushes GC failed"
+                );
+            }
+        }
         self.record_wal_receipts_in_cache(receipts);
         Ok(())
     }
@@ -8580,18 +10168,19 @@ impl SegmentCatalog for PgSegmentCatalog {
 
         let st_ids: Vec<i32> = new_seg.source_type_ids.iter().map(|&id| id as i32).collect();
         let st_names = Self::encode_source_type_names(&new_seg.source_type_names);
+        let st_counts = Self::encode_source_type_counts(&new_seg.source_type_counts);
 
         sqlx::query(
             r#"INSERT INTO nanostore_segments (
                 segment_id, node_id, object_key, object_uri, format, sha256,
                 class_uid, ocsf_version, min_event_time_ms, max_event_time_ms,
-                row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids,
+                row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids,
                 tier, compaction_level, created_at_ms, tombstoned_at_ms, updated_seq
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16,
-                $17, $18, $19, $20, $21
+                $11, $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21, $22
             )"#,
         )
         .bind(&new_seg.segment_id)
@@ -8609,6 +10198,7 @@ impl SegmentCatalog for PgSegmentCatalog {
         .bind(i64::try_from(new_seg.raw_wire_bytes).unwrap_or(i64::MAX))
         .bind(&st_ids)
         .bind(st_names)
+        .bind(st_counts)
         .bind(&new_seg.tenant_ids)
         .bind(new_seg.tier.as_str())
         .bind(new_seg.compaction_level as i16)
@@ -8624,6 +10214,8 @@ impl SegmentCatalog for PgSegmentCatalog {
         tx.commit()
             .await
             .context("commit PostgreSQL GDPR compaction transaction")?;
+        self.emit_segments_changed_notify_best_effort(new_seq, new_seg.class_uid, "gdpr")
+            .await;
         Ok(unique_old.len())
     }
 
@@ -8670,9 +10262,17 @@ impl SegmentCatalog for PgSegmentCatalog {
             );
         }
         Self::insert_pending_gdpr_deletes_tx(&mut tx, pending_deletes).await?;
+        let notify_seq = seqs.last().copied().unwrap_or(0);
+        let notify_op = if pending_deletes.is_empty() {
+            "tomb"
+        } else {
+            "gdpr"
+        };
         tx.commit()
             .await
             .context("commit PostgreSQL tombstone transaction")?;
+        self.emit_segments_changed_notify_best_effort(notify_seq, 0, notify_op)
+            .await;
         Ok(unique.len())
     }
 
@@ -8759,7 +10359,7 @@ impl SegmentCatalog for PgSegmentCatalog {
             sqlx::query(
                 "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                         class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-                        row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
+                        row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
                         tier, compaction_level, created_at_ms, tombstoned_at_ms \
                  FROM nanostore_segments \
                  WHERE tombstoned_at_ms IS NOT NULL \
@@ -8773,7 +10373,7 @@ impl SegmentCatalog for PgSegmentCatalog {
             sqlx::query(
                 "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                         class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
-                        row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids, \
+                        row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids, \
                         tier, compaction_level, created_at_ms, tombstoned_at_ms \
                  FROM nanostore_segments \
                  WHERE tombstoned_at_ms IS NOT NULL \
@@ -8971,6 +10571,11 @@ impl SegmentCatalog for PgSegmentCatalog {
         }
     }
 
+    async fn notify_segments_changed_best_effort(&self, max_seq: i64, class_uid: u32, op: &str) {
+        self.emit_segments_changed_notify_best_effort(max_seq, class_uid, op)
+            .await;
+    }
+
     async fn bump_prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
         let norm = normalize_prevalence_namespace(namespace);
         let lock_key = prevalence_namespace_lock_key(&norm);
@@ -9038,6 +10643,103 @@ impl SegmentCatalog for PgSegmentCatalog {
             Ok(gen) => Ok(u64::try_from(gen).unwrap_or(1).max(1)),
             Err(err) => Err(err).context("bump prevalence erasure generation in PostgreSQL"),
         }
+    }
+
+    async fn record_committed_flush_ids(
+        &self,
+        flush_ids: &[String],
+        committed_at_ms: i64,
+    ) -> Result<()> {
+        let cleaned: Vec<&str> = flush_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin PostgreSQL committed flush IDs transaction")?;
+        let seqs = Self::allocate_commit_ordered_seq_block(&mut tx, 1).await?;
+        let row_seq = seqs[0];
+        sqlx::query("SAVEPOINT sp_nanostore_record_committed_flushes")
+            .execute(&mut *tx)
+            .await
+            .context("create savepoint for record_committed_flush_ids")?;
+        for fid in cleaned {
+            match sqlx::query(
+                "INSERT INTO nanostore_committed_flushes (flush_id, committed_at_ms, updated_seq) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (flush_id) DO NOTHING",
+            )
+            .bind(fid)
+            .bind(committed_at_ms)
+            .bind(row_seq)
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(_) => {}
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT sp_nanostore_record_committed_flushes")
+                        .execute(&mut *tx)
+                        .await
+                        .context("rollback savepoint after 42P01 on record_committed_flush_ids")?;
+                    break;
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err).context("insert extra nanostore_committed_flushes");
+                }
+            }
+        }
+        sqlx::query("RELEASE SAVEPOINT sp_nanostore_record_committed_flushes")
+            .execute(&mut *tx)
+            .await
+            .context("release savepoint after record_committed_flush_ids")?;
+        tx.commit()
+            .await
+            .context("commit PostgreSQL record_committed_flush_ids transaction")?;
+        Ok(())
+    }
+
+    async fn list_active_ingest_nodes(
+        &self,
+        max_heartbeat_age_secs: i64,
+    ) -> Result<Vec<ActiveIngestNode>> {
+        let ttl_secs = max_heartbeat_age_secs.clamp(5, 600) as f64;
+        let res = sqlx::query(
+            "SELECT node_id, base_url, boot_id, state \
+             FROM nanostore_ingest_nodes \
+             WHERE state IN ('ready', 'draining') \
+               AND base_url <> '' \
+               AND last_heartbeat_at >= NOW() - make_interval(secs => $1) \
+             ORDER BY node_id ASC",
+        )
+        .bind(ttl_secs)
+        .fetch_all(&self.pool)
+        .await;
+        let rows = match res {
+            Ok(r) => r,
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(err).context("list active nanostore_ingest_nodes from PostgreSQL");
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ActiveIngestNode {
+                node_id: row.try_get("node_id")?,
+                base_url: row.try_get("base_url")?,
+                boot_id: row.try_get("boot_id")?,
+                state: row.try_get("state")?,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -9131,8 +10833,13 @@ pub struct CompactorGcConfig {
     /// Maximum number of remote OTel blobs deleted per GC cycle (default `1_000`).
     pub otel_gc_max_deletes_per_cycle: usize,
     /// Hard cap on unreferenced segment orphan blobs deleted in a single `sweep_orphans` cycle
-    /// (default `500`, A2.2).
+    /// (env `NANO_ORPHAN_MAX_DELETES_PER_CYCLE`; auto-scales `500` on small pods up to `5_000` on
+    /// `>= 16 GiB` pods, A2.2).
     pub orphan_max_deletes_per_cycle: usize,
+    /// Optional explicit cap on aged orphan candidates buffered in RAM per `sweep_orphans` cycle
+    /// (`None` auto-bounds to `clamp(max_deletes * 2, 10_000, 50_000)` while tracking exact
+    /// `total_aged_orphan_count` across all streamed pages for safety circuit-breakers).
+    pub orphan_candidate_buffer_cap: Option<usize>,
     /// Maximum ratio (percent, `0..=100`) of aged orphan candidates to cataloged segments before
     /// the orphan-sweep safety circuit-breaker aborts (default `20` when `orphans > orphan_ratio_min_count`).
     pub orphan_max_delete_ratio_pct: u8,
@@ -9163,6 +10870,29 @@ pub struct CompactorGcConfig {
     pub behavior_ledger_publish_min_interval_secs: u64,
     /// Cgroup-scaled RAM/disk budget for the Continuous Behavior Ledger reducer.
     pub behavior_ledger_budget: nano_budget::BehaviorLedgerBudget,
+    /// Cgroup-scaled compressed/decoded byte & concurrency budget for Phase 1e `.bhd` micro-batch
+    /// downloading, decoding, and folding (`NAN-6246`), wired into
+    /// `sizing.rs::worst_case_total_budgeted_mib()`.
+    pub behavior_delta_fold_budget: nano_budget::BehaviorDeltaFoldBudget,
+    /// Per-cycle wall-clock time budget in seconds for Phase 1e `.bhd` backlog draining
+    /// (`NANO_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS`, default `30s`; `0` = unlimited) so huge
+    /// backlogs drain steadily without starving Phase 1 compaction / Retention / GC (`NAN-6246`).
+    pub behavior_delta_fold_cycle_budget_secs: u64,
+    /// True iff `behavior_delta_fold_cycle_budget_secs` was explicitly configured via
+    /// `NANO_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS` (disables automatic concurrent Phase 1a
+    /// budget extension; `NAN-6275`).
+    pub behavior_delta_fold_cycle_budget_explicit: bool,
+    /// Number of byte-capped `.bhd` micro-batches folded between intermediate checkpoint publishes
+    /// & `.bhd` cleanup passes while draining a multi-batch backlog (`default = 8`; `0` disables
+    /// intermediate publishes; steady-state 1-batch cycles always obey
+    /// `behavior_ledger_publish_min_interval_secs`; `NAN-6246`).
+    pub behavior_delta_intermediate_checkpoint_batches: usize,
+    /// Optional explicit hard ceiling (bytes) on per-worker decoded `OcsfRecord` AST heap inside
+    /// `merge_compaction_chunks` (`None` = auto-resolve via
+    /// [`resolve_compaction_max_ast_heap_bytes`]). Used by `--role ingest --embedded-compactor`
+    /// (`NAN-6266`) so an embedded compactor sharing RAM with the live ingest buffer never claims
+    /// a dedicated compactor's `35%–42%` AST share on top of `50%` ingest buffer + scratch.
+    pub max_ast_heap_bytes_override: Option<u64>,
 }
 
 pub fn resolve_compactor_sharded_workers(raw: Option<&str>) -> bool {
@@ -9225,64 +10955,172 @@ pub fn resolve_distributed_compaction_workers_for(
 }
 
 /// Resolve how many concurrent compaction tasks may hold decoded `OcsfRecord` ASTs and active
-/// `SegmentWriter` / Parquet stripe encoder buffers simultaneously (`workers * 2 / 3`, min 2 when
-/// `workers >= 2`). Remaining worker tasks overlap shard-lock handoff, GCS/S3 uploads, SHA-256
-/// verification, and PostgreSQL catalog commits without inflating peak AST RSS (`rc.14`).
+/// `SegmentWriter` / Parquet stripe encoder buffers simultaneously
+/// (`clamp(workers * 2 / 3, 1, 6)` bounded `<= effective_workers`, `NAN-6247` / `NAN-6266`).
+/// Remaining worker tasks overlap shard-lock handoff, GCS/S3/Blob uploads, SHA-256 verification,
+/// and PostgreSQL catalog commits without inflating peak concurrent AST RSS (e.g.
+/// `24 GiB / 6 workers` -> `4` active decode/encode tasks + `2` upload/commit overlap,
+/// `28 GiB / 7 workers` -> `4` active + `3` overlap, `32 GiB / 8 workers` -> `5` active + `3`
+/// overlap, while `<= 8 GiB` pods stay lean at `1` active permit).
 pub fn compaction_active_mem_permits(effective_workers: usize) -> usize {
     (effective_workers.saturating_mul(2) / 3)
-        .max(2)
-        .min(effective_workers)
-        .max(1)
+        .clamp(1, 6)
+        .min(effective_workers.max(1))
 }
 
-/// Resolve the per-worker decoded raw-wire byte ceiling inside [`DistributedCompactorGc`] (`rc.14`).
+/// Resolve the hard per-worker decoded `OcsfRecord` AST heap ceiling inside
+/// [`DistributedCompactorGc`] (`NAN-6247` / `NAN-6266`):
+/// - `SegmentFormat::Parquet`: `<= 25%` of `effective_memory_bytes / active_mem_workers` across
+///   all pod sizes (tighter because Arrow `RecordBatch` + Parquet `Vec<u8>` buffers coexist with
+///   decoded ASTs).
+/// - `SegmentFormat::Seg` on `<= 16 GiB` containers: `<= 35%` of
+///   `effective_memory_bytes / active_mem_workers` (keeps small/mid Single-VM and 16 GiB pods lean
+///   with `~11.4× planner_raw` headroom at `16 GiB`).
+/// - `SegmentFormat::Seg` on `> 16 GiB` dedicated compactors (`24–128+ GiB`): `<= 42%` of
+///   `effective_memory_bytes / active_mem_workers` so `4–6` active decode/encode permits keep
+///   full batch headroom (`~2.5–8.9 GiB/worker`) while aggregate live AST RSS across all active
+///   workers NEVER exceeds `42%` of pod RAM — leaving ample OOM margin for leader Prevalence +
+///   EntityDir snapshots and single-segment overshoot!
 ///
-/// Parsed `OcsfRecord` `serde_json::Value` ASTs expand raw JSON wire bytes by ~`3.5–4.5×`.
-/// Previously `max_decoded_wire_bytes` blindly doubled `max_batch_raw_wire_bytes` (`256 MiB -> 512 MiB`,
-/// ~`2.2 GiB` AST heap per worker), causing `6`-worker pods to peak at `13–14.8 GiB` RSS under
-/// `15+ TB/day` load. This helper keeps `+40%` slack above `max_batch_raw_wire_bytes` (so planned
-/// chunks decode without mid-chunk truncation) AND clamps against
-/// `effective_memory_bytes / 16 / active_mem_workers` (with a `32 MiB` floor for forward progress).
+/// Metered directly via [`crate::storage::writer::estimate_record_heap_bytes`] (jemalloc-accurate
+/// `BTreeMap` / `Vec` / `String` AST heap accounting) so even adversarial `5.0–7.5×` AST-expanding
+/// payloads commit a safe partial subset and defer remaining inputs instead of OOMKilling!
+pub fn resolve_compaction_max_ast_heap_bytes(
+    active_mem_workers: usize,
+    effective_memory_bytes: u64,
+    output_format: SegmentFormat,
+) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const FLOOR: u64 = 64 * 1024 * 1024;
+    let workers = active_mem_workers.max(1) as u64;
+    let pct: u64 = match output_format {
+        SegmentFormat::Parquet => 25,
+        SegmentFormat::Seg => {
+            if effective_memory_bytes <= 16 * GIB {
+                35
+            } else {
+                42
+            }
+        }
+    };
+    effective_memory_bytes
+        .saturating_mul(pct)
+        .saturating_div(100)
+        .saturating_div(workers)
+        .max(FLOOR)
+}
+
+/// Conservative AST heap cap (`clamp(15% RAM, 64 MiB, 1 GiB)`) for an embedded compactor colocated
+/// inside `--role ingest --embedded-compactor` (`NAN-6266`), keeping ingest buffer + seal scratch
+/// + embedded compaction safely inside `<= 72%` pod RAM across `1..=128+ GiB`.
+pub fn embedded_compactor_max_ast_heap_bytes(effective_memory_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    effective_memory_bytes
+        .saturating_mul(15)
+        .saturating_div(100)
+        .clamp(64 * MIB, 1024 * MIB)
+}
+
+/// Resolve the per-worker decoded raw-wire byte ceiling inside [`DistributedCompactorGc`] (`rc.14` / `NAN-6247` / `NAN-6266`).
+///
+/// Paired with [`resolve_compaction_max_ast_heap_bytes`] (real jemalloc AST heap metering inside
+/// `merge_compaction_chunks`) so wire-byte planning AND live AST RSS are both strictly bounded:
+/// - On `<= 8 GiB` containers, clamps conservatively to `effective_memory_bytes / 16 / active_mem_workers`
+///   so small Single-VM / 4 GiB pods stay lean and OOM-proof.
+/// - On `> 8 GiB` dedicated Multi-VM compactors (`16–128+ GiB`), uses
+///   `effective_memory_bytes / 10 / active_mem_workers` paired with
+///   `compaction_active_mem_permits(workers) = clamp(workers * 2 / 3, 1, 6)` so `planner_raw`
+///   scales smoothly & monotonically across `4..=128 GiB` (`~376 MiB` @ `24 GiB` × `4` active,
+///   `~439 MiB` @ `28 GiB` × `4` active, `~458 MiB` @ `32 GiB` × `5` active, `~752 MiB` @
+///   `64–128 GiB` × `6` active) while packing `12+` wide enterprise L1 segments!
 pub fn resolve_compaction_max_decoded_wire_bytes(
     max_batch_raw_wire_bytes: u64,
     active_mem_workers: usize,
     effective_memory_bytes: u64,
 ) -> u64 {
     const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
     const FLOOR: u64 = 32 * MIB;
     let workers = active_mem_workers.max(1) as u64;
-    let ram_cap = (effective_memory_bytes / 16 / workers).max(FLOOR);
+    let ram_divisor: u64 = if effective_memory_bytes <= 8 * GIB {
+        16
+    } else {
+        10
+    };
+    let ram_cap = (effective_memory_bytes / ram_divisor / workers).max(FLOOR);
     let desired = if max_batch_raw_wire_bytes > 0 {
         max_batch_raw_wire_bytes
             .saturating_add((max_batch_raw_wire_bytes / 5).saturating_mul(2))
             .max(64 * MIB)
     } else if effective_memory_bytes <= 5_120 * MIB {
         96 * MIB
-    } else {
+    } else if effective_memory_bytes <= 16 * GIB {
         192 * MIB
+    } else {
+        384 * MIB
     };
     desired.min(ram_cap).max(FLOOR)
 }
 
-/// Align the chunk planner's cumulative raw-wire byte cap to `max_decoded_wire_bytes` (`~70%` of
-/// the decoded ceiling, floored at `32 MiB`) so planned chunks fit comfortably inside the worker's
-/// `estimate_json_bytes` ceiling without chronic mid-chunk truncation (`rc.14`).
-pub fn resolve_compaction_planner_raw_wire_cap(
+/// Align the chunk planner's cumulative raw-wire byte cap to `max_decoded_wire_bytes` (floored at
+/// `32 MiB`) so planned chunks fit comfortably inside the worker's `estimate_json_bytes` ceiling
+/// without chronic mid-chunk truncation (`rc.14` / `NAN-6275`).
+///
+/// - For [`SegmentFormat::Seg`]: `CatalogSegmentRecord::raw_wire_bytes` records pre-VRL input wire
+///   bytes (`~1.6 KB/ev`), whereas `decode_catalog_segment_records_streaming` meters post-VRL OCSF
+///   JSON (`rec.payload`, carrying both OCSF fields AND `raw_data`, typically `~2.0–2.5×` larger).
+///   Aligning the planner to `50%` of `max_decoded_wire_bytes` prevents packing 5 segments that
+///   always truncate at 3 and defer 2 tail segments every chunk.
+/// - For [`SegmentFormat::Parquet`]: retains the `70%` alignment factor (Parquet chunks are
+///   already tightly bounded by the `25%` RAM AST cap in [`resolve_compaction_max_ast_heap_bytes`]).
+pub fn resolve_compaction_planner_raw_wire_cap_for_format(
     cfg_max_batch_raw_wire_bytes: u64,
     max_decoded_wire_bytes: u64,
+    output_format: SegmentFormat,
 ) -> u64 {
     const FLOOR: u64 = 32 * 1024 * 1024;
     if cfg_max_batch_raw_wire_bytes == 0 {
         return 0;
     }
-    let aligned = (max_decoded_wire_bytes.saturating_mul(7) / 10).max(FLOOR);
+    let floor = if max_decoded_wire_bytes > 0 {
+        FLOOR.min(max_decoded_wire_bytes)
+    } else {
+        FLOOR
+    };
+    let aligned = match output_format {
+        SegmentFormat::Seg => (max_decoded_wire_bytes / 2).max(floor),
+        SegmentFormat::Parquet => (max_decoded_wire_bytes.saturating_mul(7) / 10).max(floor),
+    };
     cfg_max_batch_raw_wire_bytes.min(aligned)
 }
 
-/// Resolve Multi-VM compactor worker concurrency from `NANO_OCSF_COMPACTION_WORKERS` clamped
-/// to the container/host RAM budget.
+/// Align the chunk planner's cumulative raw-wire byte cap to `max_decoded_wire_bytes` for the
+/// default [`SegmentFormat::Seg`] output format (`50%` of `max_decoded_wire_bytes`, floored at
+/// `32 MiB`, accounting for `~2×` post-VRL OCSF payload expansion; `NAN-6275`).
+pub fn resolve_compaction_planner_raw_wire_cap(
+    cfg_max_batch_raw_wire_bytes: u64,
+    max_decoded_wire_bytes: u64,
+) -> u64 {
+    resolve_compaction_planner_raw_wire_cap_for_format(
+        cfg_max_batch_raw_wire_bytes,
+        max_decoded_wire_bytes,
+        SegmentFormat::Seg,
+    )
+}
+
+/// Resolve Multi-VM compactor worker concurrency from `NANO_OCSF_COMPACTION_WORKERS`
+/// (unset/empty/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::distributed_compactor_workers`],
+/// clamped `1..=32`, and bounded by the container/host RAM floor; explicit positive overrides are
+/// respected and RAM-clamped, `NAN-6223`).
 pub fn configured_distributed_compaction_workers() -> usize {
-    let requested = configured_compaction_workers();
+    let requested = match std::env::var(crate::storage::live_store::COMPACTION_WORKERS_ENV) {
+        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => {
+            crate::storage::live_store::parse_compaction_workers(Some(&raw))
+        }
+        _ => nano_budget::RuntimeResourceBudget::detect()
+            .distributed_compactor_workers()
+            .clamp(1, crate::storage::live_store::MAX_COMPACTION_WORKERS),
+    };
     let mem_limit = read_effective_compaction_memory_limit_bytes();
     let effective = resolve_distributed_compaction_workers_for(requested, mem_limit);
     if effective < requested
@@ -9300,6 +11138,8 @@ pub fn configured_distributed_compaction_workers() -> usize {
 
 impl CompactorGcConfig {
     pub fn new(holder_id: impl Into<String>, scratch_dir: impl AsRef<Path>) -> Self {
+        let (behavior_delta_fold_cycle_budget_secs, behavior_delta_fold_cycle_budget_explicit) =
+            configured_behavior_delta_fold_cycle_budget_secs_with_override();
         Self {
             holder_id: holder_id.into(),
             object_prefix: "segments".to_string(),
@@ -9330,7 +11170,8 @@ impl CompactorGcConfig {
             otel_gc_enabled: true,
             otel_object_prefix: "otel".to_string(),
             otel_gc_max_deletes_per_cycle: DEFAULT_REMOTE_OTEL_GC_MAX_DELETES,
-            orphan_max_deletes_per_cycle: DEFAULT_ORPHAN_MAX_DELETES_PER_CYCLE,
+            orphan_max_deletes_per_cycle: configured_orphan_max_deletes_per_cycle(),
+            orphan_candidate_buffer_cap: None,
             orphan_max_delete_ratio_pct: DEFAULT_ORPHAN_MAX_DELETE_RATIO_PCT,
             orphan_ratio_min_count: DEFAULT_ORPHAN_RATIO_MIN_COUNT,
             orphan_sweep_override_safety: configured_orphan_sweep_override_safety(),
@@ -9341,6 +11182,12 @@ impl CompactorGcConfig {
             behavior_ledger_publish_min_interval_secs:
                 crate::storage::behavior_ledger::DEFAULT_BEHAVIOR_CHECKPOINT_MIN_INTERVAL_SECS,
             behavior_ledger_budget: crate::sizing::resolved_behavior_ledger_budget(),
+            behavior_delta_fold_budget: crate::sizing::resolved_behavior_delta_fold_budget(),
+            behavior_delta_fold_cycle_budget_secs,
+            behavior_delta_fold_cycle_budget_explicit,
+            behavior_delta_intermediate_checkpoint_batches:
+                DEFAULT_BEHAVIOR_DELTA_INTERMEDIATE_CHECKPOINT_BATCHES,
+            max_ast_heap_bytes_override: None,
         }
     }
 
@@ -9356,6 +11203,11 @@ impl CompactorGcConfig {
 
     pub fn with_orphan_sweep_interval_secs(mut self, secs: u64) -> Self {
         self.orphan_sweep_interval_secs = secs;
+        self
+    }
+
+    pub fn with_orphan_max_deletes_per_cycle(mut self, max_deletes: usize) -> Self {
+        self.orphan_max_deletes_per_cycle = max_deletes;
         self
     }
 
@@ -9427,6 +11279,13 @@ pub struct CompactorCycleReport {
     /// `compaction_cycle_budget_secs` so downstream Cold Tiering / Retention / GC never starve.
     #[serde(default)]
     pub compaction_budget_reached: bool,
+    /// True iff eligible L1 or small-L2 compaction backlog remained at the end of Phase 1
+    /// (cycle budget reached, `max_chunks_per_cycle` exhausted with remaining planned chunks,
+    /// SQL candidate page saturated with forward progress, or a chunk committed a partial subset
+    /// under `max_decoded_wire_bytes` and deferred remaining inputs). Signals `run_compactor_daemon`
+    /// to re-trigger after a short jittered pause instead of sleeping a full 30s interval (`NAN-6247`).
+    #[serde(default)]
+    pub compaction_backlog_remaining: bool,
     #[serde(default)]
     pub fencing_epoch: Option<u64>,
     pub compaction_groups_merged: usize,
@@ -10213,6 +12072,10 @@ pub struct DistributedCompactorGc {
     /// Optional live `BehaviorLedgerHandle` (wired in `--embedded-compactor` mode so newly
     /// published `.bhl` SSTables immediately refresh `GET /internal/baseline/{entity,routes}`).
     behavior_ledger_handle: Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>>,
+    #[cfg(test)]
+    concurrent_phase1e_override: Option<bool>,
+    #[cfg(test)]
+    phase1e_budget_override_ms: Option<(Option<u64>, Option<u64>)>,
     /// Dynamically reloaded effective hot-tier retention TTL in days (initialized from
     /// `cfg.retention_days` and refreshed from PostgreSQL `nanostore_retention_policy` on every
     /// leader cycle / control poll, WS3 P0-1). `0` = retention disabled.
@@ -10407,7 +12270,7 @@ impl DistributedCompactorGc {
                 Err(err) => {
                     tracing::warn!(
                         scratch_dir = %cfg.scratch_dir.display(),
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "Multi-VM compactor failed initializing prevalence_spill dir; continuing with RAM-only prevalence"
                     );
                     None
@@ -10497,6 +12360,10 @@ impl DistributedCompactorGc {
             behavior_checkpointed_segment_ids: Arc::new(Mutex::new(HashSet::new())),
             behavior_pending_delete_deltas: Mutex::new(Vec::new()),
             behavior_ledger_handle: None,
+            #[cfg(test)]
+            concurrent_phase1e_override: None,
+            #[cfg(test)]
+            phase1e_budget_override_ms: None,
             effective_retention_days: AtomicU32::new(init_retention_days),
             effective_cold_tier_retention_days: AtomicU32::new(encode_cold_retention_policy(
                 init_cold_policy,
@@ -10753,7 +12620,7 @@ impl DistributedCompactorGc {
                     holder_id = %self.cfg.holder_id,
                     retention_days = eff_hot,
                     cold_tier_retention_days = ?eff_cold_days,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "failed persisting acknowledged compactor retention policy in catalog (P1-15 fail-closed)"
                 );
                 return Err(err).context(
@@ -10986,12 +12853,12 @@ impl DistributedCompactorGc {
                     }
                 }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = format!("{err:#}");
                     tracing::error!(
                         holder_id = %self.cfg.holder_id,
                         request_id = %req.id,
                         retention_days = req.retention_days,
-                        error = %msg,
+                        error = %format!("{err:#}"),
                         "Multi-VM compactor manual retention run failed"
                     );
                     if let Err(rec_err) = self
@@ -11232,7 +13099,9 @@ impl DistributedCompactorGc {
     }
 
     fn reset_prevalence_on_leadership_loss(&self) {
-        if self.prevalence_bootstrapped_epoch.swap(0, Ordering::SeqCst) != 0 {
+        if self.prevalence_bootstrapped_epoch.swap(0, Ordering::SeqCst) != 0
+            || self.prevalence_dirty.load(Ordering::Acquire)
+        {
             let window_days = self.cfg.prevalence_window_days.max(1);
             // P0-1: Do NOT wipe local `prevalence_spill/` on non-GDPR leadership loss/reset!
             // GDPR generation jumps clear spill via `clear_prevalence_spill_for_erasure()` and
@@ -11321,22 +13190,32 @@ impl DistributedCompactorGc {
     /// `deviations` (`class_uid = 2099`) `.seg` segments to catalog, and publish checkpoint +
     /// chunked `.bhl` SSTable under catalog namespace lock + ETag CAS at most once per
     /// `behavior_ledger_publish_min_interval_secs` (default 60s = <= 1 R2 PUT/min).
+    fn should_run_phase1e_concurrent_with_compaction(&self) -> bool {
+        #[cfg(test)]
+        if let Some(forced) = self.concurrent_phase1e_override {
+            return self.cfg.behavior_ledger_enabled && forced;
+        }
+        should_run_phase1e_concurrent_with_compaction(
+            self.cfg.behavior_ledger_enabled,
+            crate::sizing::effective_container_memory_bytes(),
+            crate::sizing::effective_container_cpus(),
+        )
+    }
+
     async fn fold_and_publish_behavior_ledger_if_due(
         &self,
         now_ms: i64,
         epoch: u64,
+        phase1a_done: Option<&AtomicBool>,
         report: &mut CompactorCycleReport,
     ) -> Result<()> {
         use crate::storage::behavior_ledger::{
             behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
-            behavior_ledger_manifest_object_key, behavior_ledger_parts_prefix,
-            decode_behavior_delta_zstd, is_unsupported_future_delta_error,
-            sync_behavior_ledger_from_store, upload_behavior_ledger_chunked, BehaviorLedgerConfig,
-            BehaviorLedgerDiskIndex, BehaviorLedgerReducer, SegmentBehaviorDelta,
-            BEHAVIOR_LEDGER_FILE_NAME, DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES, DEVIATION_CLASS_UID,
+            behavior_ledger_manifest_object_key, decode_behavior_delta_zstd_compact,
+            is_unsupported_future_delta_error, sync_behavior_ledger_from_store,
+            BehaviorLedgerConfig, BehaviorLedgerReducer, CompactBehaviorDelta,
+            BEHAVIOR_LEDGER_FILE_NAME,
         };
-        use crate::storage::reader::{MemoryByteReader, SegmentReader};
-        use crate::storage::writer::{SegmentWriter, WriterConfig};
 
         let root_prefix = self.behavior_ledger_root_prefix();
         let bhl_ns = normalize_prevalence_namespace(&behavior_ledger_manifest_object_key(
@@ -11418,7 +13297,7 @@ impl DistributedCompactorGc {
                                     // remote `.bhl` SSTable BEFORE failing closed!
                                     tracing::error!(
                                         key = %ckpt_key,
-                                        error = %ckpt_err,
+                                        error = %format!("{ckpt_err:#}"),
                                         "compactor failed to decode remote behavior checkpoint; attempting fallback to remote .bhl SSTable"
                                     );
                                     match try_bhl_fallback(current_gen) {
@@ -11546,437 +13425,1057 @@ impl DistributedCompactorGc {
                 .store(epoch, Ordering::Release);
         }
 
-        // 2. Fetch and decode pending `OCSFBHD1` deltas (bounded per cycle for <250ms small batches).
+        // 2-4. Dynamic cgroup-RAM-scaled byte-capped `.bhd` micro-batch backlog drain (`NAN-6246`):
+        //
         //    CRITICAL DURABILITY INVARIANT (P0-1):
         //    - Skip any key already queued in `behavior_pending_delete_deltas`!
         //    - ONLY add a key to `immediate_delete_keys` if it is corrupt, its
         //      `erasure_generation < current_gen`, OR its `segment_id` is already inside
         //      `behavior_checkpointed_segment_ids` (the LAST successfully published checkpoint!).
-        //    - NEVER delete an uncheckpointed delta that is merely folded in RAM!
-        // 2. Fetch pending `OCSFBHD1` deltas fairly across ALL ingest pods (chronological ULID
-        //    sort, filtering `already_pending_delete` BEFORE capping at 1024, and parallel 16-way
-        //    ObjectStore GETs so multi-TB/day ingest fleets never starve!).
-        const MAX_BEHAVIOR_DELTAS_PER_CYCLE: usize = 1024;
-        const BEHAVIOR_DELTA_IO_CONCURRENCY: usize = 16;
+        //    - NEVER delete an uncheckpointed `.bhd` delta that is merely folded in RAM!
+        //    - Do NOT queue `defer_delete_keys` for deletion or mark `behavior_dirty = true` until
+        //      ALL emitted deviation `.seg` uploads + catalog registrations SUCCEED!
+        //
+        //    MEMORY INVARIANT (`NAN-6246` OOM fix):
+        //    - Never download/decode 1,024 `.bhd` files into a single unbounded `Vec`.
+        //    - Pack chronologically sorted `.bhd` candidates by `obj.size` into byte-capped
+        //      micro-batches (`behavior_delta_fold_budget.max_compressed_bytes`,
+        //      `max_decoded_bytes`, `max_files_per_batch`, `io_concurrency`), while always
+        //      admitting any single oversized `.bhd` file individually so it can never deadlock.
+        //    - Drop every decoded `SegmentBehaviorDelta` immediately as it folds via
+        //      `try_fold_deltas_deterministic_owned`.
+        //    - During multi-batch backlog drains, periodically publish an intermediate checkpoint
+        //      and delete ONLY already-checkpointed `.bhd` keys while checking leadership fencing
+        //      and graceful shutdown between micro-batches.
+        let fold_budget = self.cfg.behavior_delta_fold_budget;
+        let io_concurrency = fold_budget.io_concurrency.max(1);
+        let decode_concurrency = fold_budget
+            .decode_concurrency(crate::sizing::effective_container_cpus())
+            .max(1);
+        let max_compressed_bytes = fold_budget.max_compressed_bytes.max(1);
+        let max_decoded_bytes = fold_budget.max_decoded_bytes.max(1);
+        let max_files_per_batch = fold_budget.max_files_per_batch.max(1);
+        let max_pending_dev_bytes = fold_budget.max_pending_deviations_bytes();
+        let intermediate_ckpt_batches = self.cfg.behavior_delta_intermediate_checkpoint_batches;
+        let (base_cycle_budget, extended_cycle_budget) = {
+            #[cfg(test)]
+            let override_opt = self.phase1e_budget_override_ms;
+            #[cfg(not(test))]
+            let override_opt: Option<(Option<u64>, Option<u64>)> = None;
+            if let Some((base_ms, ext_ms)) = override_opt {
+                (
+                    base_ms.map(Duration::from_millis),
+                    if phase1a_done.is_some() {
+                        ext_ms.map(Duration::from_millis)
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                resolve_phase1e_concurrent_cycle_budgets(
+                    self.cfg.behavior_delta_fold_cycle_budget_secs,
+                    self.cfg.behavior_delta_fold_cycle_budget_explicit,
+                    self.cfg.compaction_cycle_budget_secs,
+                    phase1a_done.is_some(),
+                )
+            }
+        };
+        let cycle_started = std::time::Instant::now();
+        let effective_now_ms = |started: &std::time::Instant| -> i64 {
+            now_ms.saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX))
+        };
 
         let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
         let store_list = Arc::clone(&self.store);
-        let reducer_for_check = Arc::clone(&self.behavior_reducer);
-        let checkpointed_for_check = Arc::clone(&self.behavior_checkpointed_segment_ids);
         let already_pending_delete: HashSet<String> = self
             .behavior_pending_delete_deltas
             .lock()
             .map(|v| v.iter().cloned().collect())
             .unwrap_or_default();
-        let (pending_deltas, defer_delete_keys, immediate_delete_keys) = tokio::task::spawn_blocking(
-            move || -> Result<(Vec<SegmentBehaviorDelta>, Vec<String>, Vec<String>)> {
+        let mut remaining: VecDeque<(String, u64)> =
+            tokio::task::spawn_blocking(move || -> Result<VecDeque<(String, u64)>> {
                 let objs = match store_list.list_prefix(&deltas_prefix) {
                     Ok(v) => v,
-                    Err(StorageError::NotFound { .. }) => {
-                        return Ok((Vec::new(), Vec::new(), Vec::new()));
-                    }
+                    Err(StorageError::NotFound { .. }) => return Ok(VecDeque::new()),
                     Err(e) => return Err(e.into()),
                 };
-                // Filter `.bhd` and skip already-queued-for-delete keys BEFORE sorting & capping,
-                // sorting chronologically by trailing ULID so no ingest node is starved behind
+                // Filter `.bhd` and skip already-queued-for-delete keys BEFORE sorting, sorting
+                // chronologically by trailing ULID so no ingest node is starved behind
                 // lexicographically earlier `node_id` prefixes!
-                let mut candidate_keys: Vec<String> = objs
+                let mut candidates: Vec<(String, u64)> = objs
                     .into_iter()
                     .filter(|obj| {
                         obj.key.ends_with(".bhd") && !already_pending_delete.contains(&obj.key)
                     })
-                    .map(|obj| obj.key)
+                    .map(|obj| (obj.key, obj.size))
                     .collect();
-                candidate_keys.sort_unstable_by(|a, b| {
-                    behavior_delta_chrono_sort_key(a).cmp(&behavior_delta_chrono_sort_key(b))
+                candidates.sort_unstable_by(|a, b| {
+                    behavior_delta_chrono_sort_key(&a.0).cmp(&behavior_delta_chrono_sort_key(&b.0))
                 });
-                candidate_keys.truncate(MAX_BEHAVIOR_DELTAS_PER_CYCLE);
+                Ok(VecDeque::from(candidates))
+            })
+            .await
+            .context("join behavior delta listing")??;
 
-                // Parallel bounded GET + zstd decode across up to 16 threads.
-                enum FetchResult {
-                    Decoded(String, SegmentBehaviorDelta),
-                    UnsupportedFutureVersion(String, String),
-                    Corrupt(String, String),
-                    TransientErr,
+        let initial_candidates = remaining.len();
+        let initial_compressed_bytes: u64 = remaining.iter().map(|(_, s)| *s).sum();
+        let mut total_batches_processed = 0usize;
+        let mut batches_since_publish = 0usize;
+        let mut hit_cycle_budget = false;
+        let mut hit_transient_get_err = false;
+        let mut deferred_by_barrier = 0usize;
+        let mut aborted_for_shutdown = false;
+        let mut publish_aborted_conflict_or_gen = false;
+        let mut pending_deviations: Vec<crate::storage::behavior_ledger::DeviationRecord> =
+            Vec::new();
+        let mut pending_dev_agg_idx: HashMap<(String, u8, String, String, String), usize> =
+            HashMap::new();
+        let mut pending_dev_est_bytes = 0usize;
+        let mut uncommitted_delta_count = 0usize;
+        let mut uncommitted_defer_keys: Vec<String> = Vec::new();
+        let mut peak_batch_decoded_bytes = 0usize;
+        let mut peak_batch_compressed_bytes = 0u64;
+        // P0-1: Tracks whether `self.behavior_reducer` has been mutated by folded micro-batches
+        // whose emitted deviations have NOT YET been persisted + committed. If ANY error aborts
+        // mid-drain (fencing loss, worker panic, spill read failure, deviation upload error),
+        // we unconditionally roll back to the last durable checkpoint so ZERO deviations are lost!
+        let mut uncommitted_fold_active = false;
+
+        let drain_res: Result<()> = async {
+            type FetchedBehaviorBatch = (
+                Vec<CompactBehaviorDelta>,
+                Vec<String>,
+                Vec<String>,
+                Vec<(String, u64)>,
+                usize,
+                bool,
+                usize,
+            );
+
+            // P0-2 + NAN-6267: Conservative pre-decode working-RAM reservation for streaming
+            // `CompactBehaviorDelta` (18× protects uncompacted sections like `web_routes`,
+            // `auth_outcomes`, and transient `BehaviorDeltaExtJson` parse peaks under
+            // `decode_concurrency` while still unlocking parallel GCS GET throughput).
+            // `obj.size == 0` must NEVER reserve 0 bytes.
+            #[inline]
+            fn est_decoded_for_comp_size(comp_size: u64) -> usize {
+                if comp_size == 0 {
+                    256 * 1024
+                } else {
+                    (comp_size as usize).saturating_mul(18).max(16 * 1024)
                 }
-                let worker_count = BEHAVIOR_DELTA_IO_CONCURRENCY.min(candidate_keys.len()).max(1);
-                let chunk_size = candidate_keys.len().div_ceil(worker_count).max(1);
-                let mut fetched: Vec<FetchResult> = Vec::with_capacity(candidate_keys.len());
-                if !candidate_keys.is_empty() {
-                    let parts: Vec<Vec<FetchResult>> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = candidate_keys
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                let store_ref = Arc::clone(&store_list);
-                                scope.spawn(move || {
-                                    let mut local = Vec::with_capacity(chunk.len());
-                                    for key in chunk {
-                                        let raw = match store_ref.get_all(key) {
-                                            Ok(b) => b,
-                                            Err(_) => {
-                                                local.push(FetchResult::TransientErr);
-                                                continue;
+            }
+
+            // Spawn a bounded parallel fetch + streaming compact decode task for one micro-batch
+            // (`NAN-6246` / `NAN-6267`). Never locks `behavior_reducer` (so it can safely overlap
+            // with folding Batch N in double-buffered pipelined mode!) and performs ZERO ObjectStore
+            // deletes or state mutations — all side effects happen strictly when the batch becomes
+            // active after shutdown/fencing checks!
+            let spawn_fetch_batch = |mut micro_batch: Vec<(String, u64)>,
+                                     slot_max_decoded_bytes: usize,
+                                     allow_oversize_first: bool,
+                                     store_fetch: Arc<dyn ObjectStore>,
+                                     checkpointed_for_check: Arc<Mutex<HashSet<String>>>|
+             -> tokio::task::JoinHandle<Result<FetchedBehaviorBatch>> {
+                tokio::task::spawn_blocking(move || -> Result<FetchedBehaviorBatch> {
+                    enum FetchOutcome {
+                        Decoded(usize, String, CompactBehaviorDelta),
+                        ImmediateDelete(usize, String),
+                        UnsupportedFutureVersion(usize, String, String),
+                        Corrupt(usize, String, String),
+                        NotFound(usize),
+                        TransientErr(usize),
+                    }
+                    impl FetchOutcome {
+                        #[inline]
+                        fn batch_idx(&self) -> usize {
+                            match self {
+                                Self::Decoded(i, _, _)
+                                | Self::ImmediateDelete(i, _)
+                                | Self::UnsupportedFutureVersion(i, _, _)
+                                | Self::Corrupt(i, _, _)
+                                | Self::NotFound(i)
+                                | Self::TransientErr(i) => *i,
+                            }
+                        }
+                    }
+
+                    struct ClaimState {
+                        next_idx: usize,
+                        claimed_any: bool,
+                        decoded_bytes: usize,
+                        in_flight_est_bytes: usize,
+                        in_flight_workers: usize,
+                        active_decoders: usize,
+                        budget_exhausted: bool,
+                        min_transient_err_idx: Option<usize>,
+                        max_decoded_bytes: usize,
+                    }
+
+                    struct InFlightGuard<'a> {
+                        state: &'a Mutex<ClaimState>,
+                        cvar: &'a Condvar,
+                        est: usize,
+                        actual_bytes: usize,
+                        transient_err_idx: Option<usize>,
+                        completed: bool,
+                    }
+                    impl Drop for InFlightGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Ok(mut st) = self.state.lock() {
+                                st.in_flight_est_bytes =
+                                    st.in_flight_est_bytes.saturating_sub(self.est);
+                                st.in_flight_workers = st.in_flight_workers.saturating_sub(1);
+                                if self.completed {
+                                    st.decoded_bytes =
+                                        st.decoded_bytes.saturating_add(self.actual_bytes);
+                                    if st.decoded_bytes >= st.max_decoded_bytes {
+                                        st.budget_exhausted = true;
+                                    }
+                                    if let Some(err_idx) = self.transient_err_idx {
+                                        st.min_transient_err_idx = Some(
+                                            st.min_transient_err_idx
+                                                .map_or(err_idx, |m| m.min(err_idx)),
+                                        );
+                                    }
+                                }
+                                self.cvar.notify_all();
+                            }
+                        }
+                    }
+
+                    struct DecodeSlotGuard<'a> {
+                        state: &'a Mutex<ClaimState>,
+                        cvar: &'a Condvar,
+                    }
+                    impl Drop for DecodeSlotGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Ok(mut st) = self.state.lock() {
+                                st.active_decoders = st.active_decoders.saturating_sub(1);
+                                self.cvar.notify_all();
+                            }
+                        }
+                    }
+
+                    let claim_state = Mutex::new(ClaimState {
+                        next_idx: 0,
+                        claimed_any: false,
+                        decoded_bytes: 0,
+                        in_flight_est_bytes: 0,
+                        in_flight_workers: 0,
+                        active_decoders: 0,
+                        budget_exhausted: false,
+                        min_transient_err_idx: None,
+                        max_decoded_bytes: slot_max_decoded_bytes.max(1),
+                    });
+                    let claim_cvar = Condvar::new();
+                    let worker_count = io_concurrency.min(micro_batch.len()).max(1);
+                    let eff_decode_concurrency = decode_concurrency.min(worker_count).max(1);
+
+                    let run_worker = |store_ref: Arc<dyn ObjectStore>,
+                                      ckpt_ref: Arc<Mutex<HashSet<String>>>,
+                                      batch_ref: &[(String, u64)],
+                                      state_ref: &Mutex<ClaimState>,
+                                      cvar_ref: &Condvar|
+                     -> Result<Vec<FetchOutcome>> {
+                        let mut local = Vec::new();
+                        loop {
+                            let claimed: Option<(usize, usize)> = {
+                                let mut st = state_ref.lock().map_err(|_| {
+                                    anyhow!("behavior delta fetch claim_state poisoned")
+                                })?;
+                                loop {
+                                    if st.budget_exhausted
+                                        || st.min_transient_err_idx.is_some()
+                                        || st.next_idx >= batch_ref.len()
+                                    {
+                                        break None;
+                                    }
+                                    if st.claimed_any && st.decoded_bytes >= st.max_decoded_bytes {
+                                        st.budget_exhausted = true;
+                                        cvar_ref.notify_all();
+                                        break None;
+                                    }
+                                    let idx = st.next_idx;
+                                    let est = est_decoded_for_comp_size(batch_ref[idx].1);
+                                    let fits = (!st.claimed_any && allow_oversize_first)
+                                        || st
+                                            .decoded_bytes
+                                            .saturating_add(st.in_flight_est_bytes)
+                                            .saturating_add(est)
+                                            <= st.max_decoded_bytes;
+                                    if fits {
+                                        st.next_idx += 1;
+                                        st.claimed_any = true;
+                                        st.in_flight_est_bytes =
+                                            st.in_flight_est_bytes.saturating_add(est);
+                                        st.in_flight_workers += 1;
+                                        break Some((idx, est));
+                                    }
+                                    if st.in_flight_workers == 0 {
+                                        st.budget_exhausted = true;
+                                        cvar_ref.notify_all();
+                                        break None;
+                                    }
+                                    st = cvar_ref.wait(st).map_err(|_| {
+                                        anyhow!("behavior delta fetch claim_state poisoned")
+                                    })?;
+                                }
+                            };
+                            let Some((idx, est_decoded)) = claimed else {
+                                break;
+                            };
+                            let mut flight_guard = InFlightGuard {
+                                state: state_ref,
+                                cvar: cvar_ref,
+                                est: est_decoded,
+                                actual_bytes: 0,
+                                transient_err_idx: None,
+                                completed: false,
+                            };
+
+                            let key = &batch_ref[idx].0;
+                            let (outcome, actual_decoded_bytes, transient_idx) =
+                                match store_ref.get_all(key) {
+                                    Err(StorageError::NotFound { .. }) => {
+                                        (FetchOutcome::NotFound(idx), 0, None)
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            key = %key,
+                                            batch_idx = idx,
+                                            error = %err,
+                                            "transient ObjectStore GET failure for .bhd behavior delta; holding chronological barrier for retry"
+                                        );
+                                        (FetchOutcome::TransientErr(idx), 0, Some(idx))
+                                    }
+                                    Ok(raw) => {
+                                        let decode_guard = {
+                                            let mut st = state_ref.lock().map_err(|_| {
+                                                anyhow!(
+                                                    "behavior delta decode slot claim_state poisoned"
+                                                )
+                                            })?;
+                                            while st.active_decoders >= eff_decode_concurrency {
+                                                st = cvar_ref.wait(st).map_err(|_| {
+                                                    anyhow!(
+                                                        "behavior delta decode slot claim_state poisoned"
+                                                    )
+                                                })?;
+                                            }
+                                            st.active_decoders += 1;
+                                            DecodeSlotGuard {
+                                                state: state_ref,
+                                                cvar: cvar_ref,
                                             }
                                         };
-                                        match decode_behavior_delta_zstd(&raw) {
-                                            Ok(d) => local.push(FetchResult::Decoded(key.clone(), d)),
-                                            Err(err) if is_unsupported_future_delta_error(&err) => {
-                                                local.push(FetchResult::UnsupportedFutureVersion(
-                                                    key.clone(),
-                                                    err.to_string(),
-                                                ));
+                                        let decoded = decode_behavior_delta_zstd_compact(raw);
+                                        drop(decode_guard);
+                                        match decoded {
+                                            Ok(delta) => {
+                                                let already_ckpt = ckpt_ref
+                                                    .lock()
+                                                    .map_err(|_| {
+                                                        anyhow!(
+                                                            "behavior_checkpointed_segment_ids mutex poisoned"
+                                                        )
+                                                    })?
+                                                    .contains(&delta.segment_id);
+                                                if delta.erasure_generation < current_gen
+                                                    || already_ckpt
+                                                {
+                                                    drop(delta);
+                                                    (
+                                                        FetchOutcome::ImmediateDelete(
+                                                            idx,
+                                                            key.clone(),
+                                                        ),
+                                                        0,
+                                                        None,
+                                                    )
+                                                } else {
+                                                    let heap_bytes =
+                                                        delta.estimated_heap_bytes().max(1);
+                                                    (
+                                                        FetchOutcome::Decoded(
+                                                            idx,
+                                                            key.clone(),
+                                                            delta,
+                                                        ),
+                                                        heap_bytes,
+                                                        None,
+                                                    )
+                                                }
                                             }
-                                            Err(err) => local.push(FetchResult::Corrupt(
-                                                key.clone(),
-                                                err.to_string(),
-                                            )),
+                                            Err(err)
+                                                if is_unsupported_future_delta_error(&err) =>
+                                            {
+                                                (
+                                                    FetchOutcome::UnsupportedFutureVersion(
+                                                        idx,
+                                                        key.clone(),
+                                                        format!("{err:#}"),
+                                                    ),
+                                                    0,
+                                                    None,
+                                                )
+                                            }
+                                            Err(err) => (
+                                                FetchOutcome::Corrupt(
+                                                    idx,
+                                                    key.clone(),
+                                                    format!("{err:#}"),
+                                                ),
+                                                0,
+                                                None,
+                                            ),
                                         }
                                     }
-                                    local
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect()
-                    });
-                    for part in parts {
-                        fetched.extend(part);
-                    }
-                }
+                                };
 
-                let checkpointed_snap: HashSet<String> = checkpointed_for_check
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
-                let mut deltas = Vec::new();
-                let mut defer_keys = Vec::new();
-                let mut immediate_keys = Vec::new();
-                let mut future_skipped = 0usize;
-                for item in fetched {
-                    match item {
-                        FetchResult::TransientErr => continue,
-                        FetchResult::UnsupportedFutureVersion(k, reason) => {
-                            if future_skipped < 5 {
-                                tracing::warn!(
-                                    key = %k,
-                                    error = %reason,
-                                    "skipping unsupported future-version .bhd delta during rolling upgrade (preserving in ObjectStore)"
-                                );
+                            local.push(outcome);
+                            flight_guard.actual_bytes = actual_decoded_bytes;
+                            flight_guard.transient_err_idx = transient_idx;
+                            flight_guard.completed = true;
+                            drop(flight_guard);
+                        }
+                        Ok(local)
+                    };
+
+                    let parts: Vec<Vec<FetchOutcome>> = std::thread::scope(
+                        |scope| -> Result<Vec<Vec<FetchOutcome>>> {
+                            let mut handles = Vec::with_capacity(worker_count);
+                            for _ in 0..worker_count {
+                                let store_ref = Arc::clone(&store_fetch);
+                                let ckpt_ref = Arc::clone(&checkpointed_for_check);
+                                let batch_ref = &micro_batch;
+                                let state_ref = &claim_state;
+                                let cvar_ref = &claim_cvar;
+                                match std::thread::Builder::new()
+                                    .name("bhl-bhd-fetch".into())
+                                    .spawn_scoped(scope, move || {
+                                        run_worker(
+                                            store_ref,
+                                            ckpt_ref,
+                                            batch_ref,
+                                            state_ref,
+                                            cvar_ref,
+                                        )
+                                    }) {
+                                    Ok(h) => handles.push(h),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            spawned = handles.len(),
+                                            "failed spawning bhl-bhd-fetch worker thread; running remaining work with active threads / inline"
+                                        );
+                                        break;
+                                    }
+                                }
                             }
-                            future_skipped += 1;
-                            continue;
-                        }
-                        FetchResult::Corrupt(k, reason) => {
-                            tracing::warn!(
-                                key = %k,
-                                error = %reason,
-                                "deleting corrupt/undecodable .bhd behavior delta from ObjectStore"
-                            );
-                            immediate_keys.push(k);
-                        }
-                        FetchResult::Decoded(key, delta) => {
-                            if delta.erasure_generation < current_gen
-                                || checkpointed_snap.contains(&delta.segment_id)
-                            {
-                                immediate_keys.push(key);
-                                continue;
-                            }
-                            let already_folded_in_ram = reducer_for_check
-                                .lock()
-                                .map(|r| r.has_folded_segment(&delta.segment_id))
-                                .unwrap_or(false);
-                            if already_folded_in_ram {
-                                defer_keys.push(key);
-                                continue;
-                            }
-                            defer_keys.push(key);
-                            deltas.push(delta);
-                        }
-                    }
-                }
-                if future_skipped > 5 {
-                    tracing::warn!(
-                        skipped_count = future_skipped,
-                        "skipped additional unsupported future-version .bhd deltas during rolling upgrade"
-                    );
-                }
-                Ok((deltas, defer_keys, immediate_keys))
-            },
-        )
-        .await
-        .context("join behavior delta fetch")??;
-
-        // Safe immediate cleanup ONLY for corrupt, stale-generation, or already-checkpointed deltas
-        // (parallel 16-way ObjectStore DELETEs).
-        if !immediate_delete_keys.is_empty() {
-            let store_del = Arc::clone(&self.store);
-            let _ = tokio::task::spawn_blocking(move || {
-                delete_object_keys_parallel(store_del, immediate_delete_keys, BEHAVIOR_DELTA_IO_CONCURRENCY);
-            })
-            .await;
-        }
-
-        // 3. Fold deterministically in a blocking worker and materialize single-source `deviations` `.seg` segments!
-        //    CRITICAL DEVIATION DURABILITY INVARIANT:
-        //    Do NOT queue `defer_delete_keys` for deletion or mark `behavior_dirty = true` until
-        //    ALL emitted deviation `.seg` uploads + catalog registrations SUCCEED! If deviation
-        //    upload or catalog registration fails, force a clean re-bootstrap from the last
-        //    durable checkpoint (`behavior_bootstrapped_epoch = 0`) so `folded_segment_ids` is NOT
-        //    advanced for the failed cycle and the next cycle retries cleanly with ZERO lost alerts!
-        let delta_count = pending_deltas.len();
-        let deviations = if !pending_deltas.is_empty() {
-            let reducer_fold = Arc::clone(&self.behavior_reducer);
-            tokio::task::spawn_blocking(
-                move || -> Result<Vec<crate::storage::behavior_ledger::DeviationRecord>> {
-                    let mut g = reducer_fold
-                        .lock()
-                        .map_err(|_| anyhow!("behavior reducer mutex poisoned"))?;
-                    g.try_fold_deltas_deterministic(&pending_deltas)
-                },
-            )
-            .await
-            .context("join behavior delta fold")??
-        } else {
-            Vec::new()
-        };
-
-        if !deviations.is_empty() {
-            let dev_persist_res: Result<usize> = async {
-                // Crash-safe duplicate prevention (P0-1):
-                // Group emitted deviations by `(tenant_id, utc_day, source_segment_id)` and derive a
-                // deterministic `seg_id` + `obj_key` so replaying an uncheckpointed `.bhd` after a
-                // compactor crash NEVER emits duplicate `class_uid = 2099` `.seg` segments!
-                let existing_dev_seg_ids: HashSet<String> = self
-                    .catalog
-                    .list_active_segments(&CatalogFilter {
-                        class_uid: Some(DEVIATION_CLASS_UID),
-                        ..Default::default()
-                    })
-                    .await
-                    .context("list active deviation segments for crash dedup")?
-                    .into_iter()
-                    .map(|s| s.segment_id)
-                    .collect();
-
-                let publish_ms = chrono::Utc::now().timestamp_millis();
-                let mut by_bucket: BTreeMap<(String, i64, String), Vec<OcsfRecord>> = BTreeMap::new();
-                for dev in &deviations {
-                    let day = dev.event_time_ms.div_euclid(MS_PER_DAY);
-                    let src_seg = dev
-                        .source_segment_id
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "batch".to_string());
-                    let bucket = by_bucket
-                        .entry((dev.tenant_id.clone(), day, src_seg))
-                        .or_default();
-                    bucket.push(dev.to_published_ocsf_record(publish_ms));
-                }
-                let seg_prefix = self.cfg.object_prefix.trim_matches('/').to_string();
-                let pending_buckets: Vec<(String, String, String, Vec<OcsfRecord>)> = by_bucket
-                    .into_iter()
-                    .filter_map(|((tenant, utc_day, src_seg_id), recs)| {
-                        if recs.is_empty() {
-                            return None;
-                        }
-                        let det_hash = xxhash_rust::xxh3::xxh3_64(
-                            format!("{tenant}|{utc_day}|{src_seg_id}").as_bytes(),
-                        );
-                        let safe_src = sanitize_key_component(&src_seg_id, "src");
-                        let short_src = &safe_src[..safe_src.len().min(32)];
-                        let seg_id = format!("dev_{short_src}_{det_hash:016x}");
-                        if existing_dev_seg_ids.contains(&seg_id) {
-                            // Already registered before crash: skip duplicate emission cleanly!
-                            return None;
-                        }
-                        let obj_key = format!(
-                            "{}/d={}/c={}/{}.seg",
-                            if seg_prefix.is_empty() {
-                                "segments"
+                            let mut collected = Vec::with_capacity(handles.len() + 1);
+                            if handles.is_empty() {
+                                collected.push(run_worker(
+                                    Arc::clone(&store_fetch),
+                                    Arc::clone(&checkpointed_for_check),
+                                    &micro_batch,
+                                    &claim_state,
+                                    &claim_cvar,
+                                )?);
                             } else {
-                                &seg_prefix
-                            },
-                            utc_day,
-                            DEVIATION_CLASS_UID,
-                            seg_id
-                        );
-                        Some((tenant, seg_id, obj_key, recs))
-                    })
-                    .collect();
+                                for h in handles {
+                                    let part = h
+                                        .join()
+                                        .map_err(|_| {
+                                            anyhow!("behavior delta fetch worker panicked")
+                                        })??;
+                                    collected.push(part);
+                                }
+                            }
+                            Ok(collected)
+                        },
+                    )?;
 
-                // Encode & upload deviation `.seg` files in bounded parallel chunks (16-way ObjectStore
-                // PUTs, 64 buckets per chunk) so high-throughput bursts never stall on serial GCS RTTs!
-                const DEV_UPLOAD_CHUNK: usize = 64;
-                let mut total_emitted = 0usize;
-                let mut bucket_iter = pending_buckets.into_iter();
-                loop {
-                    let chunk: Vec<(String, String, String, Vec<OcsfRecord>)> =
-                        bucket_iter.by_ref().take(DEV_UPLOAD_CHUNK).collect();
-                    if chunk.is_empty() {
+                    let (unclaimed_start, total_decoded_bytes, min_transient_err_idx) = {
+                        let st = claim_state.lock().map_err(|_| {
+                            anyhow!("behavior delta fetch claim_state poisoned")
+                        })?;
+                        (
+                            st.next_idx.min(micro_batch.len()),
+                            st.decoded_bytes,
+                            st.min_transient_err_idx,
+                        )
+                    };
+                    let unclaimed: Vec<(String, u64)> =
+                        micro_batch.drain(unclaimed_start..).collect();
+
+                    // P1-2: Never fold later ULIDs past a transiently failed earlier `.bhd` GET!
+                    let barrier_idx = min_transient_err_idx.unwrap_or(usize::MAX);
+                    let mut deltas = Vec::new();
+                    let mut defer_keys = Vec::new();
+                    let mut immediate_keys = Vec::new();
+                    let mut future_skipped = 0usize;
+                    let mut barrier_deferred = 0usize;
+                    for part in parts {
+                        for item in part {
+                            if item.batch_idx() >= barrier_idx {
+                                barrier_deferred += 1;
+                                continue;
+                            }
+                            match item {
+                                FetchOutcome::TransientErr(_) | FetchOutcome::NotFound(_) => {
+                                    continue;
+                                }
+                                FetchOutcome::ImmediateDelete(_, k) => immediate_keys.push(k),
+                                FetchOutcome::UnsupportedFutureVersion(_, k, reason) => {
+                                    if future_skipped < 5 {
+                                        tracing::warn!(
+                                            key = %k,
+                                            reason = %reason,
+                                            "skipping unsupported future-version .bhd delta during rolling upgrade (preserving in ObjectStore)"
+                                        );
+                                    }
+                                    future_skipped += 1;
+                                }
+                                FetchOutcome::Corrupt(_, k, reason) => {
+                                    tracing::warn!(
+                                        key = %k,
+                                        reason = %reason,
+                                        "deleting corrupt/undecodable .bhd behavior delta from ObjectStore"
+                                    );
+                                    immediate_keys.push(k);
+                                }
+                                FetchOutcome::Decoded(_, key, delta) => {
+                                    defer_keys.push(key);
+                                    deltas.push(delta);
+                                }
+                            }
+                        }
+                    }
+                    if future_skipped > 5 {
+                        tracing::warn!(
+                            skipped_count = future_skipped,
+                            "skipped additional unsupported future-version .bhd deltas during rolling upgrade"
+                        );
+                    }
+                    Ok((
+                        deltas,
+                        defer_keys,
+                        immediate_keys,
+                        unclaimed,
+                        total_decoded_bytes,
+                        min_transient_err_idx.is_some(),
+                        barrier_deferred,
+                    ))
+                })
+            };
+
+            // Double-buffered pipelining (`NAN-6267`): when `max_decoded_bytes >= 8 MiB` and a
+            // backlog remains, split working decoded & compressed budgets 50/50 between active
+            // fold (Batch N) and overlapped fetch+decode (Batch N+1) so
+            // `live(Batch N) + live(Batch N+1) <= max_decoded_bytes` ALWAYS holds while hiding
+            // GCS network + Zstd decode latency completely behind CPU fold!
+            let enable_pipelining =
+                max_decoded_bytes >= 8 * 1024 * 1024 && max_compressed_bytes >= 1024 * 1024;
+            let mut prefetched_next: Option<(
+                u64,
+                usize,
+                Vec<(String, u64)>,
+                tokio::task::JoinHandle<Result<FetchedBehaviorBatch>>,
+            )> = None;
+
+            while !remaining.is_empty() || prefetched_next.is_some() {
+                if total_batches_processed > 0 {
+                    if self.shutdown.load(Ordering::Acquire) {
+                        if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                            let _ = handle.await;
+                            for item in pf_keys.into_iter().rev() {
+                                remaining.push_front(item);
+                            }
+                        }
+                        report.aborted_for_shutdown = true;
+                        aborted_for_shutdown = true;
                         break;
                     }
-                    let store_put = Arc::clone(&self.store);
-                    let holder_id = self.cfg.holder_id.clone();
-                    let uri_base = self.cfg.uri_base.clone();
-                    let uploaded: Vec<(CatalogSegmentRecord, usize)> = tokio::task::spawn_blocking(
-                        move || -> Result<Vec<(CatalogSegmentRecord, usize)>> {
-                            let workers = BEHAVIOR_DELTA_IO_CONCURRENCY.min(chunk.len()).max(1);
-                            let per_worker = chunk.len().div_ceil(workers).max(1);
-                            let mut batches: Vec<Vec<(String, String, String, Vec<OcsfRecord>)>> =
-                                Vec::with_capacity(workers);
-                            let mut iter = chunk.into_iter();
-                            loop {
-                                let part: Vec<_> = iter.by_ref().take(per_worker).collect();
-                                if part.is_empty() {
-                                    break;
-                                }
-                                batches.push(part);
+                    if phase1e_budget_exceeded(
+                        cycle_started.elapsed(),
+                        base_cycle_budget,
+                        extended_cycle_budget,
+                        phase1a_done,
+                    ) {
+                        if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                            let _ = handle.await;
+                            for item in pf_keys.into_iter().rev() {
+                                remaining.push_front(item);
                             }
-                            let results: Vec<Result<Vec<(CatalogSegmentRecord, usize)>>> =
-                                std::thread::scope(|scope| {
-                                    let handles: Vec<_> = batches
-                                        .into_iter()
-                                        .map(|part| {
-                                            let store_ref = Arc::clone(&store_put);
-                                            let holder_ref = holder_id.clone();
-                                            let uri_ref = uri_base.clone();
-                                            scope.spawn(move || -> Result<Vec<(CatalogSegmentRecord, usize)>> {
-                                                let mut local = Vec::with_capacity(part.len());
-                                                for (tenant, seg_id, obj_key, mut recs) in part {
-                                                    let count = recs.len();
-                                                    for r in &mut recs {
-                                                        r.strip_internal_tenant_id();
-                                                    }
-                                                    let wcfg = WriterConfig {
-                                                        segment_id: seg_id.clone(),
-                                                        tenant_id: tenant.clone(),
-                                                        logical_path: Some(obj_key.clone()),
-                                                        ..Default::default()
-                                                    };
-                                                    let (bytes, meta) =
-                                                        SegmentWriter::write_to_vec(recs, wcfg)?;
-                                                    let (final_sha256, final_bytes, final_meta) =
-                                                        match store_ref.put_if_match(&obj_key, &bytes, None) {
-                                                            Ok(_) => {
-                                                                let sha = hex_encode(
-                                                                    &crate::storage::sha256(&bytes),
-                                                                );
-                                                                (sha, bytes.len() as u64, meta)
-                                                            }
-                                                            Err(StorageError::CasConflict { .. }) => {
-                                                                // Prior crash uploaded this exact deterministic segment before
-                                                                // catalog registration completed: register the already-uploaded
-                                                                // object's exact checksum & metadata cleanly!
-                                                                let existing_bytes =
-                                                                    store_ref.get_all(&obj_key)?;
-                                                                let sha = hex_encode(
-                                                                    &crate::storage::sha256(
-                                                                        &existing_bytes,
-                                                                    ),
-                                                                );
-                                                                let blen = existing_bytes.len() as u64;
-                                                                let reader = SegmentReader::open_header(
-                                                                    Arc::new(MemoryByteReader::new(
-                                                                        existing_bytes,
-                                                                    )),
-                                                                )
-                                                                .with_context(|| {
-                                                                    format!(
-                                                                        "open pre-existing deterministic deviation segment {seg_id}"
-                                                                    )
-                                                                })?;
-                                                                (
-                                                                    sha,
-                                                                    blen,
-                                                                    reader.footer().meta.clone(),
-                                                                )
-                                                            }
-                                                            Err(e) => return Err(e.into()),
-                                                        };
-                                                    local.push((
-                                                        CatalogSegmentRecord {
-                                                            segment_id: seg_id,
-                                                            node_id: holder_ref.clone(),
-                                                            object_key: obj_key.clone(),
-                                                            object_uri: build_object_uri(
-                                                                &uri_ref, &obj_key,
-                                                            ),
-                                                            format: SegmentFormat::Seg,
-                                                            sha256: final_sha256,
-                                                            class_uid: DEVIATION_CLASS_UID,
-                                                            ocsf_version: OcsfVersion::V1_10,
-                                                            min_event_time_ms: final_meta
-                                                                .min_event_time_ms,
-                                                            max_event_time_ms: final_meta
-                                                                .max_event_time_ms,
-                                                            row_count: final_meta.row_count,
-                                                            bytes: final_bytes,
-                                                            raw_wire_bytes: final_meta.raw_wire_bytes,
-                                                            source_type_ids: final_meta.source_type_ids,
-                                                            source_type_names: final_meta
-                                                                .source_type_names,
-                                                            tenant_ids: vec![tenant],
-                                                            tier: CatalogTier::Hot,
-                                                            compaction_level: 2,
-                                                            created_at_ms: now_ms,
-                                                            tombstoned_at_ms: None,
-                                                        },
-                                                        count,
-                                                    ));
-                                                }
-                                                Ok(local)
-                                            })
-                                        })
-                                        .collect();
-                                    handles
-                                        .into_iter()
-                                        .map(|h| {
-                                            h.join().map_err(|_| {
-                                                anyhow!("deviation segment upload worker panicked")
-                                            })?
-                                        })
-                                        .collect()
-                                });
-                            let mut out = Vec::new();
-                            for part in results {
-                                out.extend(part?);
+                        }
+                        hit_cycle_budget = true;
+                        break;
+                    }
+                    if phase1a_done.is_some() && !self.is_leader() {
+                        if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                            let _ = handle.await;
+                            for item in pf_keys.into_iter().rev() {
+                                remaining.push_front(item);
                             }
-                            Ok(out)
+                        }
+                        bail!(
+                            "compactor leadership/fencing epoch {epoch} lost during concurrent Phase 1a for holder {:?}; aborting Phase 1e immediately",
+                            self.cfg.holder_id
+                        );
+                    }
+                    if let Err(err) = self.assert_fencing_epoch(epoch).await {
+                        if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                            let _ = handle.await;
+                            for item in pf_keys.into_iter().rev() {
+                                remaining.push_front(item);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+
+                let (batch_compressed_bytes, overlapped_prev_decoded_bytes, fetch_handle) =
+                    if let Some((comp_bytes, prev_dec_bytes, _pf_keys, h)) = prefetched_next.take()
+                    {
+                        (comp_bytes, prev_dec_bytes, h)
+                    } else {
+                        let use_split_slot = enable_pipelining
+                            && (remaining.len() > max_files_per_batch
+                                || remaining.iter().map(|(_, s)| *s).sum::<u64>()
+                                    > (max_compressed_bytes / 2) as u64
+                                || remaining
+                                    .iter()
+                                    .map(|(_, s)| est_decoded_for_comp_size(*s) as u64)
+                                    .sum::<u64>()
+                                    > (max_decoded_bytes / 2) as u64);
+                        let slot_comp = if use_split_slot {
+                            (max_compressed_bytes / 2).max(1)
+                        } else {
+                            max_compressed_bytes
+                        };
+                        let slot_dec = if use_split_slot {
+                            (max_decoded_bytes / 2).max(1)
+                        } else {
+                            max_decoded_bytes
+                        };
+                        let micro_batch = take_next_behavior_delta_micro_batch(
+                            &mut remaining,
+                            slot_comp,
+                            max_files_per_batch,
+                        );
+                        if micro_batch.is_empty() {
+                            break;
+                        }
+                        let comp_bytes: u64 = micro_batch.iter().map(|(_, s)| *s).sum();
+                        let h = spawn_fetch_batch(
+                            micro_batch,
+                            slot_dec,
+                            true,
+                            Arc::clone(&self.store),
+                            Arc::clone(&self.behavior_checkpointed_segment_ids),
+                        );
+                        (comp_bytes, 0usize, h)
+                    };
+
+                peak_batch_compressed_bytes =
+                    peak_batch_compressed_bytes.max(batch_compressed_bytes);
+
+                let (
+                    batch_deltas,
+                    batch_defer_keys,
+                    immediate_delete_keys,
+                    unclaimed_items,
+                    batch_decoded_bytes,
+                    batch_hit_transient_err,
+                    batch_barrier_deferred,
+                ) = fetch_handle
+                    .await
+                    .context("join behavior delta fetch")??;
+
+                peak_batch_decoded_bytes = peak_batch_decoded_bytes
+                    .max(batch_decoded_bytes.saturating_add(overlapped_prev_decoded_bytes));
+
+                // Return any unclaimed tail of this micro-batch (when decoded heap budget filled
+                // before all compressed keys were claimed) to the FRONT of `remaining` in exact
+                // chronological order so the next micro-batch processes them immediately!
+                for item in unclaimed_items.into_iter().rev() {
+                    remaining.push_front(item);
+                }
+
+                // Safe immediate cleanup ONLY for corrupt, stale-generation, or already-checkpointed
+                // deltas strictly before any transient GET barrier (bounded parallel DELETEs).
+                if !immediate_delete_keys.is_empty() {
+                    let store_del = Arc::clone(&self.store);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        delete_object_keys_parallel(
+                            store_del,
+                            immediate_delete_keys,
+                            io_concurrency,
+                        );
+                    })
+                    .await;
+                }
+
+                // Start overlapped prefetch of Batch N+1 while Batch N folds (only when safe:
+                // pipelining enabled, no transient error barrier, not shutting down, within cycle
+                // budget, and not immediately followed by an intermediate checkpoint publish!).
+                let will_intermediate_publish = !remaining.is_empty()
+                    && intermediate_ckpt_batches > 0
+                    && batches_since_publish.saturating_add(1) >= intermediate_ckpt_batches;
+                let within_budget_for_prefetch = !phase1e_budget_exceeded(
+                    cycle_started.elapsed(),
+                    base_cycle_budget,
+                    extended_cycle_budget,
+                    phase1a_done,
+                );
+                if enable_pipelining
+                    && !batch_hit_transient_err
+                    && !remaining.is_empty()
+                    && !batch_deltas.is_empty()
+                    && !will_intermediate_publish
+                    && !self.shutdown.load(Ordering::Acquire)
+                    && within_budget_for_prefetch
+                {
+                    // Strictly bound prefetch decoded ceiling to the remaining headroom inside
+                    // `max_decoded_bytes` so `live(Batch N) + live(Batch N+1) <= max_decoded_bytes`!
+                    // Never allow an oversized next delta into overlapped prefetch (`allow_oversize_first = false`);
+                    // if `remaining[0]` won't fit in the remaining headroom, skip prefetch so it
+                    // runs solo in foreground after Batch N drops.
+                    let prefetch_dec_cap = max_decoded_bytes
+                        .saturating_sub(batch_decoded_bytes)
+                        .min(max_decoded_bytes / 2);
+                    let prefetch_comp_cap = (max_compressed_bytes / 2).max(1);
+                    let front_fits_prefetch = remaining.front().is_some_and(|&(_, front_sz)| {
+                        front_sz <= prefetch_comp_cap as u64
+                            && est_decoded_for_comp_size(front_sz) <= prefetch_dec_cap
+                    });
+                    if prefetch_dec_cap >= 2 * 1024 * 1024 && front_fits_prefetch {
+                        let next_micro = take_next_behavior_delta_micro_batch(
+                            &mut remaining,
+                            prefetch_comp_cap,
+                            max_files_per_batch,
+                        );
+                        if !next_micro.is_empty() {
+                            let next_comp: u64 = next_micro.iter().map(|(_, s)| *s).sum();
+                            let pf_keys_backup = next_micro.clone();
+                            let h = spawn_fetch_batch(
+                                next_micro,
+                                prefetch_dec_cap,
+                                false,
+                                Arc::clone(&self.store),
+                                Arc::clone(&self.behavior_checkpointed_segment_ids),
+                            );
+                            prefetched_next =
+                                Some((next_comp, batch_decoded_bytes, pf_keys_backup, h));
+                        }
+                    }
+                }
+
+                let (batch_delta_count, batch_deviations) = if !batch_deltas.is_empty() {
+                    let reducer_fold = Arc::clone(&self.behavior_reducer);
+                    let fold_res = tokio::task::spawn_blocking(
+                        move || -> Result<(usize, Vec<crate::storage::behavior_ledger::DeviationRecord>)> {
+                            let mut g = reducer_fold
+                                .lock()
+                                .map_err(|_| anyhow!("behavior reducer mutex poisoned"))?;
+                            // Filter out segments already folded in RAM (deferred from fetch
+                            // workers so prefetch never contends on `behavior_reducer`!).
+                            let to_fold: Vec<CompactBehaviorDelta> = batch_deltas
+                                .into_iter()
+                                .filter(|d| !g.has_folded_segment(&d.segment_id))
+                                .collect();
+                            let count = to_fold.len();
+                            if count == 0 {
+                                return Ok((0, Vec::new()));
+                            }
+                            let devs = g.try_fold_compact_deltas_deterministic_owned(to_fold)?;
+                            Ok((count, devs))
                         },
                     )
                     .await
-                    .context("join deviation segment upload")??;
-                    for (cat_rec, count) in uploaded {
-                        self.catalog.register_segment(cat_rec).await?;
-                        total_emitted += count;
+                    .context("join behavior delta fold");
+                    match fold_res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(err)) => {
+                            if let Some((_, _, _, handle)) = prefetched_next.take() {
+                                let _ = handle.await;
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            if let Some((_, _, _, handle)) = prefetched_next.take() {
+                                let _ = handle.await;
+                            }
+                            return Err(err);
+                        }
                     }
-                }
-                Ok(total_emitted)
-            }
-            .await;
+                } else {
+                    (0, Vec::new())
+                };
 
-            match dev_persist_res {
-                Ok(emitted) => {
-                    report.behavior_deviations_emitted += emitted;
+                if batch_delta_count > 0 || !batch_deviations.is_empty() {
+                    uncommitted_fold_active = true;
                 }
-                Err(err) => {
-                    // Roll back in-RAM folded state by forcing clean re-bootstrap from the last
-                    // durable checkpoint on the next cycle. Pending `.bhd` deltas stay untouched
-                    // in ObjectStore so ZERO deviations are ever lost!
-                    self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
-                    self.behavior_dirty.store(false, Ordering::Release);
-                    if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
-                        pd.clear();
+                if !batch_deviations.is_empty() {
+                    for dev in &batch_deviations {
+                        pending_dev_est_bytes = pending_dev_est_bytes.saturating_add(
+                            1024 + dev.exemplar_event_uids.len().saturating_mul(64),
+                        );
                     }
-                    return Err(err).context(
-                        "deviation segment upload/registration failed; rolling back behavior fold so deltas retry cleanly",
+                    crate::storage::behavior_ledger::merge_deviation_records_into(
+                        &mut pending_deviations,
+                        &mut pending_dev_agg_idx,
+                        batch_deviations,
                     );
                 }
+                uncommitted_delta_count += batch_delta_count;
+                uncommitted_defer_keys.extend(batch_defer_keys);
+                total_batches_processed += 1;
+                batches_since_publish += 1;
+
+                if batch_hit_transient_err {
+                    // P1-2: Stop draining further ULIDs this cycle so the transiently failed
+                    // `.bhd` retries first in exact chronological order on the next cycle.
+                    hit_transient_get_err = true;
+                    deferred_by_barrier = deferred_by_barrier.saturating_add(batch_barrier_deferred);
+                    break;
+                }
+
+                // Bound pending deviation buffer RAM during massive Day-1 bursts.
+                let should_flush_devs = !pending_deviations.is_empty()
+                    && pending_dev_est_bytes >= max_pending_dev_bytes;
+                let should_intermediate_publish = !remaining.is_empty()
+                    && intermediate_ckpt_batches > 0
+                    && batches_since_publish >= intermediate_ckpt_batches
+                    && (uncommitted_delta_count > 0
+                        || !uncommitted_defer_keys.is_empty()
+                        || self.behavior_dirty.load(Ordering::Acquire));
+
+                if should_flush_devs || should_intermediate_publish {
+                    // If `should_flush_devs` triggered while a prefetch was in-flight and fencing or
+                    // deviation persistence fails, join/drop the prefetch cleanly before returning.
+                    if !pending_deviations.is_empty() {
+                        if phase1a_done.is_some() && !self.is_leader() {
+                            if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                                let _ = handle.await;
+                                for item in pf_keys.into_iter().rev() {
+                                    remaining.push_front(item);
+                                }
+                            }
+                            bail!(
+                                "compactor leadership/fencing epoch {epoch} lost during concurrent Phase 1a before persisting behavior deviations for holder {:?}",
+                                self.cfg.holder_id
+                            );
+                        }
+                        if let Err(err) = self.assert_fencing_epoch(epoch).await {
+                            if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                                let _ = handle.await;
+                                for item in pf_keys.into_iter().rev() {
+                                    remaining.push_front(item);
+                                }
+                            }
+                            return Err(err);
+                        }
+                        let devs = std::mem::take(&mut pending_deviations);
+                        pending_dev_agg_idx.clear();
+                        pending_dev_est_bytes = 0;
+                        let emitted = match self
+                            .persist_behavior_deviations(
+                                effective_now_ms(&cycle_started),
+                                io_concurrency,
+                                devs,
+                            )
+                            .await
+                            .context("deviation segment upload/registration failed; rolling back behavior fold so deltas retry cleanly")
+                        {
+                            Ok(n) => n,
+                            Err(err) => {
+                                if let Some((_, _, _, handle)) = prefetched_next.take() {
+                                    let _ = handle.await;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        report.behavior_deviations_emitted += emitted;
+                    }
+                    if uncommitted_delta_count > 0 || !uncommitted_defer_keys.is_empty() {
+                        let commit_count = std::mem::take(&mut uncommitted_delta_count);
+                        let commit_keys = std::mem::take(&mut uncommitted_defer_keys);
+                        self.commit_folded_behavior_deltas(commit_count, commit_keys, report);
+                    }
+                    uncommitted_fold_active = false;
+
+                    if should_intermediate_publish && self.behavior_dirty.load(Ordering::Acquire) {
+                        if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                            let _ = handle.await;
+                            for item in pf_keys.into_iter().rev() {
+                                remaining.push_front(item);
+                            }
+                        }
+                        match self
+                            .publish_behavior_ledger_checkpoint(
+                                now_ms,
+                                &cycle_started,
+                                epoch,
+                                &root_prefix,
+                                &bhl_ns,
+                                current_gen,
+                                io_concurrency,
+                                report,
+                            )
+                            .await?
+                        {
+                            BehaviorCheckpointPublishStatus::Published => {
+                                batches_since_publish = 0;
+                                crate::sizing::purge_jemalloc_unused_pages();
+                            }
+                            BehaviorCheckpointPublishStatus::LockBusy => {
+                                // Keep draining or retry on next intermediate interval.
+                            }
+                            BehaviorCheckpointPublishStatus::CasConflictOrGenChanged => {
+                                publish_aborted_conflict_or_gen = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
+            if let Some((_, _, pf_keys, handle)) = prefetched_next.take() {
+                let _ = handle.await;
+                for item in pf_keys.into_iter().rev() {
+                    remaining.push_front(item);
+                }
+            }
+
+            // Flush any remaining pending deviations & commit remaining folded delta keys.
+            if aborted_for_shutdown && !pending_deviations.is_empty() {
+                // Fast shutdown path: never block SIGTERM on extra uploads; roll back uncommitted
+                // in-RAM fold so next leader replays those uncheckpointed `.bhd` deltas cleanly!
+                pending_deviations.clear();
+                pending_dev_agg_idx.clear();
+                self.rollback_uncheckpointed_behavior_fold();
+                uncommitted_fold_active = false;
+            } else {
+                if !pending_deviations.is_empty() {
+                    if phase1a_done.is_some() && !self.is_leader() {
+                        bail!(
+                            "compactor leadership/fencing epoch {epoch} lost during concurrent Phase 1a before persisting behavior deviations for holder {:?}",
+                            self.cfg.holder_id
+                        );
+                    }
+                    self.assert_fencing_epoch(epoch).await?;
+                    let devs = std::mem::take(&mut pending_deviations);
+                    pending_dev_agg_idx.clear();
+                    let emitted = self
+                        .persist_behavior_deviations(
+                            effective_now_ms(&cycle_started),
+                            io_concurrency,
+                            devs,
+                        )
+                        .await
+                        .context("deviation segment upload/registration failed; rolling back behavior fold so deltas retry cleanly")?;
+                    report.behavior_deviations_emitted += emitted;
+                }
+                if !publish_aborted_conflict_or_gen
+                    && (uncommitted_delta_count > 0 || !uncommitted_defer_keys.is_empty())
+                {
+                    let commit_count = std::mem::take(&mut uncommitted_delta_count);
+                    let commit_keys = std::mem::take(&mut uncommitted_defer_keys);
+                    self.commit_folded_behavior_deltas(commit_count, commit_keys, report);
+                }
+                uncommitted_fold_active = false;
+            }
+
+            // 4. Rate-limited checkpoint + `.bhl` SSTable publish (at most 1 R2 PUT/min in steady
+            //    state!), OR durable progress checkpoint when yielding mid-backlog after reaching
+            //    `intermediate_ckpt_batches` (avoiding redundant 25–30s uploads after only 2–4
+            //    batches when `min_interval` has not yet elapsed; `NAN-6275`).
+            if !aborted_for_shutdown && !publish_aborted_conflict_or_gen {
+                let min_interval_ms = self
+                    .cfg
+                    .behavior_ledger_publish_min_interval_secs
+                    .saturating_mul(1_000) as i64;
+                let last_pub = self.last_behavior_publish_ms.load(Ordering::Acquire);
+                let eff_now_ms = effective_now_ms(&cycle_started);
+                let due = min_interval_ms == 0
+                    || last_pub == i64::MIN
+                    || eff_now_ms.saturating_sub(last_pub) >= min_interval_ms;
+                let backlog_yield_checkpoint = hit_cycle_budget
+                    && !remaining.is_empty()
+                    && intermediate_ckpt_batches > 0
+                    && batches_since_publish >= intermediate_ckpt_batches;
+                if self.behavior_dirty.load(Ordering::Acquire) && (due || backlog_yield_checkpoint)
+                {
+                    let _ = self
+                        .publish_behavior_ledger_checkpoint(
+                            now_ms,
+                            &cycle_started,
+                            epoch,
+                            &root_prefix,
+                            &bhl_ns,
+                            current_gen,
+                            io_concurrency,
+                            report,
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = drain_res {
+            if uncommitted_fold_active
+                || uncommitted_delta_count > 0
+                || !pending_deviations.is_empty()
+            {
+                self.rollback_uncheckpointed_behavior_fold();
+            }
+            return Err(err);
         }
 
+        if total_batches_processed > 1 || hit_transient_get_err {
+            crate::sizing::purge_jemalloc_unused_pages();
+            tracing::info!(
+                initial_candidates,
+                initial_compressed_bytes,
+                batches_processed = total_batches_processed,
+                deltas_folded = report.behavior_deltas_folded,
+                deviations_emitted = report.behavior_deviations_emitted,
+                checkpoints_uploaded = report.behavior_ledger_checkpoints_uploaded,
+                remaining_candidates = remaining.len().saturating_add(deferred_by_barrier),
+                peak_batch_compressed_bytes,
+                peak_batch_decoded_bytes,
+                budget_max_compressed_bytes = max_compressed_bytes,
+                budget_max_decoded_bytes = max_decoded_bytes,
+                hit_cycle_budget,
+                hit_transient_get_err,
+                aborted_for_shutdown,
+                elapsed_ms = cycle_started.elapsed().as_millis() as u64,
+                "Phase 1e byte-capped behavior delta micro-batch drain completed"
+            );
+        }
+        Ok(())
+    }
+
+    fn rollback_uncheckpointed_behavior_fold(&self) {
+        // Roll back in-RAM folded state by forcing clean re-bootstrap from the last
+        // durable checkpoint on the next cycle. Pending `.bhd` deltas stay untouched
+        // in ObjectStore so ZERO deviations are ever lost!
+        self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
+        self.behavior_dirty.store(false, Ordering::Release);
+        if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+            pd.clear();
+        }
+    }
+
+    fn commit_folded_behavior_deltas(
+        &self,
+        delta_count: usize,
+        defer_delete_keys: Vec<String>,
+        report: &mut CompactorCycleReport,
+    ) {
         // Only mark deltas as folded/pending-delete AFTER deviation upload & registration SUCCEEDED!
         if delta_count > 0 {
             report.behavior_deltas_folded += delta_count;
@@ -11992,262 +14491,635 @@ impl DistributedCompactorGc {
                 }
             }
         }
+    }
 
-        // 4. Rate-limited checkpoint + `.bhl` SSTable publish (at most 1 R2 PUT/min by default!),
-        //    serialized under the catalog namespace lock + conditional ETag CAS so a stale
-        //    compactor can NEVER overwrite a GDPR-scrubbed checkpoint!
-        let min_interval_ms = self
-            .cfg
-            .behavior_ledger_publish_min_interval_secs
-            .saturating_mul(1_000) as i64;
-        let last_pub = self.last_behavior_publish_ms.load(Ordering::Acquire);
-        let due = last_pub == i64::MIN || now_ms.saturating_sub(last_pub) >= min_interval_ms;
-        if self.behavior_dirty.load(Ordering::Acquire) && due {
-            let lock_acquired = acquire_prevalence_namespace_lock(
-                self.catalog.as_ref(),
-                &bhl_ns,
-                &self.cfg.holder_id,
-                Duration::from_secs(2),
-            )
-            .await
-            .context("acquire behavior ledger namespace lock for publish")?;
-            if !lock_acquired {
-                tracing::warn!(
-                    namespace = %bhl_ns,
-                    holder_id = %self.cfg.holder_id,
-                    "behavior ledger namespace lock busy (concurrent GDPR scrub in progress); deferring publish"
-                );
-                return Ok(());
-            }
+    async fn persist_behavior_deviations(
+        &self,
+        now_ms: i64,
+        io_concurrency: usize,
+        deviations: Vec<crate::storage::behavior_ledger::DeviationRecord>,
+    ) -> Result<usize> {
+        use crate::storage::behavior_ledger::DEVIATION_CLASS_UID;
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
 
-            struct BhlLockDropGuard<'a> {
-                catalog: &'a dyn SegmentCatalog,
-                holder: String,
-                armed: bool,
-            }
-            impl Drop for BhlLockDropGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.catalog.on_holder_dropped(&self.holder);
-                    }
-                }
-            }
-            let mut bhl_lock_guard = BhlLockDropGuard {
-                catalog: self.catalog.as_ref(),
-                holder: self.cfg.holder_id.clone(),
-                armed: true,
-            };
-
-            let publish_res: Result<()> = async {
-                self.assert_fencing_epoch(epoch).await?;
-                // Re-verify authoritative GDPR generation fail-closed under the lock!
-                let post_gen = self
-                    .catalog
-                    .prevalence_erasure_generation(&bhl_ns)
-                    .await
-                    .context("re-verify behavior ledger erasure generation under lock")?;
-                if post_gen != current_gen {
-                    self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
-                    if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
-                        pd.clear();
-                    }
-                    return Ok(());
-                }
-
-                let bhl_tmp_path = self
-                    .cfg
-                    .scratch_dir
-                    .join(format!("{BEHAVIOR_LEDGER_FILE_NAME}.pub.{epoch}"));
-                let expected_ckpt_etag = self
-                    .behavior_checkpoint_etag
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-                let expected_manifest_etag = self
-                    .behavior_manifest_etag
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-                let ckpt_key = behavior_ledger_checkpoint_object_key(&root_prefix);
-                let parts_prefix = behavior_ledger_parts_prefix(&root_prefix);
-                let store_pub = Arc::clone(&self.store);
-                let reducer_pub = Arc::clone(&self.behavior_reducer);
-                let root_prefix_cl = root_prefix.clone();
-                let bhl_tmp_cl = bhl_tmp_path.clone();
-                let local_handle_opt = self.behavior_ledger_handle.clone();
-
-                enum BhlPublishOutcome {
-                    Published {
-                        ckpt_etag: String,
-                        manifest_etag: String,
-                        checkpointed_ids: HashSet<String>,
-                        reloaded_index: Option<Arc<BehaviorLedgerDiskIndex>>,
-                    },
-                    CasConflict,
-                }
-
-                let outcome = tokio::task::spawn_blocking(move || -> Result<BhlPublishOutcome> {
-                    let (ckpt_bytes, checkpointed_ids) = {
-                        let g = reducer_pub
-                            .lock()
-                            .map_err(|_| anyhow!("behavior reducer mutex poisoned"))?;
-                        let bytes = g.encode_checkpoint_zstd()?;
-                        let _ = g.write_sstable_atomic(&bhl_tmp_cl, now_ms)?;
-                        (bytes, g.folded_segment_ids_snapshot())
-                    };
-                    // Conditional CAS write on checkpoint: if a concurrent GDPR scrub updated
-                    // `ckpt_key`, abort without overwriting scrubbed state or deleting deltas!
-                    let ckpt_meta = match store_pub.put_if_match(
-                        &ckpt_key,
-                        &ckpt_bytes,
-                        expected_ckpt_etag.as_deref(),
-                    ) {
-                        Ok(m) => m,
-                        Err(StorageError::CasConflict { .. }) => {
-                            let _ = std::fs::remove_file(&bhl_tmp_cl);
-                            return Ok(BhlPublishOutcome::CasConflict);
-                        }
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&bhl_tmp_cl);
-                            return Err(e.into());
-                        }
-                    };
-                    let prior_parts = store_pub.list_prefix(&parts_prefix).unwrap_or_default();
-                    let (manifest, manifest_etag) = match upload_behavior_ledger_chunked(
-                        store_pub.as_ref(),
-                        &root_prefix_cl,
-                        &bhl_tmp_cl,
-                        expected_manifest_etag.as_deref(),
-                        DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES,
-                    ) {
-                        Ok(pair) => pair,
-                        Err(err)
-                            if err
-                                .downcast_ref::<StorageError>()
-                                .is_some_and(|se| matches!(se, StorageError::CasConflict { .. })) =>
-                        {
-                            let _ = std::fs::remove_file(&bhl_tmp_cl);
-                            return Ok(BhlPublishOutcome::CasConflict);
-                        }
-                        Err(err) => {
-                            let _ = std::fs::remove_file(&bhl_tmp_cl);
-                            return Err(err);
-                        }
-                    };
-                    // Best-effort GC of superseded `.bhl.zst` parts no longer referenced by manifest.
-                    let new_part_keys: HashSet<&str> = manifest
-                        .parts
-                        .iter()
-                        .map(|p| p.object_key.as_str())
-                        .collect();
-                    for old_part in prior_parts {
-                        if !new_part_keys.contains(old_part.key.as_str()) {
-                            let _ = store_pub.delete(&old_part.key);
-                        }
-                    }
-                    // Embedded compactor direct reload: install freshly built `.bhl` atomically!
-                    let reloaded_index = if let Some(ref handle) = local_handle_opt {
-                        let target_bhl = handle
-                            .data_dir()
-                            .map(|d| d.join(BEHAVIOR_LEDGER_FILE_NAME))
-                            .unwrap_or_else(|| bhl_tmp_cl.with_extension("bhl.live"));
-                        let copy_tmp = target_bhl.with_extension("bhl.reload.tmp");
-                        if std::fs::copy(&bhl_tmp_cl, &copy_tmp).is_ok()
-                            && std::fs::rename(&copy_tmp, &target_bhl).is_ok()
-                        {
-                            BehaviorLedgerDiskIndex::open(&target_bhl).ok().map(Arc::new)
-                        } else {
-                            let _ = std::fs::remove_file(&copy_tmp);
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let _ = std::fs::remove_file(&bhl_tmp_cl);
-                    Ok(BhlPublishOutcome::Published {
-                        ckpt_etag: ckpt_meta.etag,
-                        manifest_etag,
-                        checkpointed_ids,
-                        reloaded_index,
-                    })
-                })
-                .await
-                .context("join behavior ledger publish")??;
-
-                match outcome {
-                    BhlPublishOutcome::CasConflict => {
-                        tracing::warn!(
-                            namespace = %bhl_ns,
-                            "behavior ledger publish hit CAS conflict (concurrent GDPR scrub or leader); forcing re-bootstrap"
-                        );
-                        self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
-                        if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
-                            pd.clear();
-                        }
-                    }
-                    BhlPublishOutcome::Published {
-                        ckpt_etag,
-                        manifest_etag,
-                        checkpointed_ids,
-                        reloaded_index,
-                    } => {
-                        if let Ok(mut ce) = self.behavior_checkpoint_etag.lock() {
-                            *ce = Some(ckpt_etag);
-                        }
-                        if let Ok(mut m) = self.behavior_manifest_etag.lock() {
-                            *m = Some(manifest_etag);
-                        }
-                        if let Ok(mut ck) = self.behavior_checkpointed_segment_ids.lock() {
-                            *ck = checkpointed_ids;
-                        }
-                        if let (Some(ref handle), Some(idx)) =
-                            (&self.behavior_ledger_handle, reloaded_index)
-                        {
-                            handle.apply_synced_disk_index(idx);
-                        }
-                        self.last_behavior_publish_ms
-                            .store(now_ms, Ordering::Release);
-                        self.behavior_dirty.store(false, Ordering::Release);
-                        report.behavior_ledger_checkpoints_uploaded += 1;
-
-                        // Delete folded `.bhd` deltas ONLY after checkpoint publish succeeded!
-                        let to_delete = self
-                            .behavior_pending_delete_deltas
-                            .lock()
-                            .map(|mut v| std::mem::take(&mut *v))
-                            .unwrap_or_default();
-                        if !to_delete.is_empty() {
-                            let store_del = Arc::clone(&self.store);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                delete_object_keys_parallel(store_del, to_delete, BEHAVIOR_DELTA_IO_CONCURRENCY);
-                            })
-                            .await;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            .await;
-
-            if let Err(err) = release_prevalence_namespace_lock(
-                self.catalog.as_ref(),
-                &bhl_ns,
-                &self.cfg.holder_id,
-            )
-            .await
-            {
-                tracing::warn!(
-                    namespace = %bhl_ns,
-                    holder_id = %self.cfg.holder_id,
-                    error = %err,
-                    "failed releasing behavior ledger namespace lock"
-                );
-            } else {
-                bhl_lock_guard.armed = false;
-            }
-            publish_res?;
+        if deviations.is_empty() {
+            return Ok(0);
         }
-        Ok(())
+
+        // Coalesce emitted `class_uid = 2099` deviations per `(tenant_id, utc_day)`
+        // (bounded at `<= 65,536` rows per `.seg` and never exceeding the L2 row cap)
+        // instead of 1 micro-segment per ingest source segment (NAN-6220).
+        //
+        // Crash-safe duplicate prevention (P0-1) WITHOUT unbounded full-table scans:
+        // - Each coalesced chunk derives a deterministic `dev_b_<utc_day>_<xxh3:016x>`
+        //   segment ID from `(tenant, utc_day, chunk_idx, sorted source_segment_ids,
+        //   sorted record IDs)`.
+        // - Exact-set crash replays check ONLY the bounded candidate `object_key`s via
+        //   indexed `filter_known_keys_or_uris` (covering both active AND tombstoned rows
+        //   in case a prior L1 batch already compacted into L2 before crash!).
+        // - Partial crash replays where new `.bhd` deltas arrived before restart carry
+        //   deterministic per-deviation `UUIDv8` IDs (`DeviationRecord::to_published_ocsf_record`),
+        //   so L1->L2 compaction (`CompactDedupFilter`) deduplicates replayed rows by `rec.id`.
+        let eff_max_l2_rows = if self.cfg.max_batch_rows > 0 {
+            self.cfg.max_rows_per_l2.min(self.cfg.max_batch_rows).max(1)
+        } else {
+            self.cfg.max_rows_per_l2.max(1)
+        };
+        let max_dev_rows_per_seg = eff_max_l2_rows.min(65_536);
+        // P1-2: Also bound every coalesced L1 deviation chunk by half the planner's
+        // raw-wire and compressed-wire byte ceilings (when configured) so NO emitted
+        // `dev_b_*` segment can exceed single-segment oversize caps or fail to pair with
+        // a peer chunk during L1->L2 compaction!
+        let planner_max_raw = self.effective_planner_max_raw_wire_bytes();
+        let planner_max_wire = self.cfg.max_batch_wire_bytes;
+        let mut max_chunk_raw_bytes = u64::MAX;
+        if planner_max_raw > 0 {
+            max_chunk_raw_bytes = max_chunk_raw_bytes.min((planner_max_raw / 2).max(1));
+        }
+        if planner_max_wire > 0 {
+            max_chunk_raw_bytes = max_chunk_raw_bytes.min((planner_max_wire / 2).max(1));
+        }
+
+        let publish_ms = chrono::Utc::now().timestamp_millis();
+        let published =
+            crate::storage::behavior_ledger::publish_deviations_deterministic(&deviations, publish_ms);
+        // P2-1: Partition `source_segment_id.is_some()` separately from ad-hoc `None`
+        // deviations so a `None`-source item can NEVER poison a deterministic coalesced
+        // chunk's `det_hash` or crash-replay skip!
+        let mut by_bucket: BTreeMap<(String, i64, bool), Vec<(Option<String>, OcsfRecord)>> =
+            BTreeMap::new();
+        for (tenant, day, src_seg, rec) in published {
+            let has_src = src_seg.is_some();
+            by_bucket
+                .entry((tenant, day, has_src))
+                .or_default()
+                .push((src_seg, rec));
+        }
+        let seg_prefix = self.cfg.object_prefix.trim_matches('/').to_string();
+        let key_root = if seg_prefix.is_empty() {
+            "segments"
+        } else {
+            seg_prefix.as_str()
+        };
+        let mut candidate_buckets: Vec<(String, String, String, Vec<OcsfRecord>)> = Vec::new();
+        for ((tenant, utc_day, _has_src), mut items) in by_bucket {
+            // P2-2: Deterministically sort BEFORE multi-chunk slicing so chunk boundaries
+            // and deterministic segment IDs are 100% invariant to input ordering.
+            items.sort_by(|a, b| {
+                a.1.event_time_ms
+                    .cmp(&b.1.event_time_ms)
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let mut chunk_idx = 0usize;
+            while !items.is_empty() {
+                let mut take = 0usize;
+                let mut chunk_raw_bytes = 0u64;
+                for (_, rec) in &items {
+                    let rec_raw = crate::storage::writer::estimate_json_bytes(&rec.payload)
+                        .max(rec.wire_bytes) as u64;
+                    if take > 0
+                        && (take >= max_dev_rows_per_seg
+                            || chunk_raw_bytes.saturating_add(rec_raw) > max_chunk_raw_bytes)
+                    {
+                        break;
+                    }
+                    chunk_raw_bytes = chunk_raw_bytes.saturating_add(rec_raw);
+                    take += 1;
+                }
+                let take = take.max(1);
+                let chunk: Vec<(Option<String>, OcsfRecord)> = items.drain(..take).collect();
+                let src_refs: Vec<&str> = chunk
+                    .iter()
+                    .map(|(s, _)| s.as_deref().unwrap_or("batch"))
+                    .collect();
+                let rec_ids: Vec<[u8; 16]> = chunk.iter().map(|(_, r)| r.id).collect();
+                let seg_id =
+                    crate::storage::behavior_ledger::deterministic_coalesced_deviation_segment_id(
+                        &tenant,
+                        utc_day,
+                        chunk_idx,
+                        &src_refs,
+                        &rec_ids,
+                    );
+                chunk_idx += 1;
+                let obj_key =
+                    format!("{key_root}/d={utc_day}/c={DEVIATION_CLASS_UID}/{seg_id}.seg");
+                let recs: Vec<OcsfRecord> = chunk.into_iter().map(|(_, r)| r).collect();
+                candidate_buckets.push((tenant.clone(), seg_id, obj_key, recs));
+            }
+        }
+        let candidate_keys: Vec<String> = candidate_buckets
+            .iter()
+            .map(|(_, _, obj_key, _)| obj_key.clone())
+            .collect();
+        let known_keys = self
+            .catalog
+            .filter_known_keys_or_uris(&candidate_keys)
+            .await
+            .context("check existing coalesced deviation segments for crash dedup")?;
+        let pending_buckets: Vec<(String, String, String, Vec<OcsfRecord>)> = candidate_buckets
+            .into_iter()
+            .filter(|(_, _, obj_key, _)| !known_keys.contains(obj_key))
+            .collect();
+
+        // Encode & upload deviation `.seg` files in bounded parallel chunks so high-throughput
+        // bursts never stall on serial ObjectStore RTTs!
+        const DEV_UPLOAD_CHUNK: usize = 64;
+        let mut total_emitted = 0usize;
+        let mut bucket_iter = pending_buckets.into_iter();
+        loop {
+            let chunk: Vec<(String, String, String, Vec<OcsfRecord>)> =
+                bucket_iter.by_ref().take(DEV_UPLOAD_CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let store_put = Arc::clone(&self.store);
+            let holder_id = self.cfg.holder_id.clone();
+            let uri_base = self.cfg.uri_base.clone();
+            let uploaded: Vec<(CatalogSegmentRecord, usize)> = tokio::task::spawn_blocking(
+                move || -> Result<Vec<(CatalogSegmentRecord, usize)>> {
+                    let workers = io_concurrency.max(1).min(chunk.len()).max(1);
+                    let per_worker = chunk.len().div_ceil(workers).max(1);
+                    let mut batches: Vec<Vec<(String, String, String, Vec<OcsfRecord>)>> =
+                        Vec::with_capacity(workers);
+                    let mut iter = chunk.into_iter();
+                    loop {
+                        let part: Vec<_> = iter.by_ref().take(per_worker).collect();
+                        if part.is_empty() {
+                            break;
+                        }
+                        batches.push(part);
+                    }
+                    let results: Vec<Result<Vec<(CatalogSegmentRecord, usize)>>> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batches
+                                .into_iter()
+                                .map(|part| {
+                                    let store_ref = Arc::clone(&store_put);
+                                    let holder_ref = holder_id.clone();
+                                    let uri_ref = uri_base.clone();
+                                    scope.spawn(
+                                        move || -> Result<Vec<(CatalogSegmentRecord, usize)>> {
+                                            let mut local = Vec::with_capacity(part.len());
+                                            for (tenant, seg_id, obj_key, mut recs) in part {
+                                                let count = recs.len();
+                                                for r in &mut recs {
+                                                    r.strip_internal_tenant_id();
+                                                }
+                                                let wcfg = WriterConfig {
+                                                    segment_id: seg_id.clone(),
+                                                    tenant_id: tenant.clone(),
+                                                    logical_path: Some(obj_key.clone()),
+                                                    ..Default::default()
+                                                };
+                                                let (bytes, meta) =
+                                                    SegmentWriter::write_to_vec(recs, wcfg)?;
+                                                let (final_sha256, final_bytes, final_meta) =
+                                                    match store_ref
+                                                        .put_if_match(&obj_key, &bytes, None)
+                                                    {
+                                                        Ok(_) => {
+                                                            let sha = hex_encode(
+                                                                &crate::storage::sha256(&bytes),
+                                                            );
+                                                            (sha, bytes.len() as u64, meta)
+                                                        }
+                                                        Err(StorageError::CasConflict { .. }) => {
+                                                            // Prior crash uploaded this exact deterministic segment before
+                                                            // catalog registration completed: register the already-uploaded
+                                                            // object's exact checksum & metadata cleanly!
+                                                            let existing_bytes =
+                                                                store_ref.get_all(&obj_key)?;
+                                                            let sha = hex_encode(
+                                                                &crate::storage::sha256(
+                                                                    &existing_bytes,
+                                                                ),
+                                                            );
+                                                            let blen = existing_bytes.len() as u64;
+                                                            let reader = SegmentReader::open_header(
+                                                                Arc::new(MemoryByteReader::new(
+                                                                    existing_bytes,
+                                                                )),
+                                                            )
+                                                            .with_context(|| {
+                                                                format!(
+                                                                    "open pre-existing deterministic deviation segment {seg_id}"
+                                                                )
+                                                            })?;
+                                                            (
+                                                                sha,
+                                                                blen,
+                                                                reader.footer().meta.clone(),
+                                                            )
+                                                        }
+                                                        Err(e) => return Err(e.into()),
+                                                    };
+                                                local.push((
+                                                    CatalogSegmentRecord {
+                                                        segment_id: seg_id,
+                                                        node_id: holder_ref.clone(),
+                                                        object_key: obj_key.clone(),
+                                                        object_uri: build_object_uri(
+                                                            &uri_ref, &obj_key,
+                                                        ),
+                                                        format: SegmentFormat::Seg,
+                                                        sha256: final_sha256,
+                                                        class_uid: DEVIATION_CLASS_UID,
+                                                        ocsf_version: OcsfVersion::V1_10,
+                                                        min_event_time_ms: final_meta
+                                                            .min_event_time_ms,
+                                                        max_event_time_ms: final_meta
+                                                            .max_event_time_ms,
+                                                        row_count: final_meta.row_count,
+                                                        bytes: final_bytes,
+                                                        raw_wire_bytes: final_meta.raw_wire_bytes,
+                                                        source_type_ids: final_meta.source_type_ids,
+                                                        source_type_names: final_meta
+                                                            .source_type_names,
+                                                        source_type_counts: final_meta
+                                                            .source_type_counts,
+                                                        tenant_ids: vec![tenant],
+                                                        tier: CatalogTier::Hot,
+                                                        compaction_level: 1,
+                                                        created_at_ms: now_ms,
+                                                        tombstoned_at_ms: None,
+                                                        flush_id: None,
+                                                    },
+                                                    count,
+                                                ));
+                                            }
+                                            Ok(local)
+                                        },
+                                    )
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| {
+                                    h.join().map_err(|_| {
+                                        anyhow!("deviation segment upload worker panicked")
+                                    })?
+                                })
+                                .collect()
+                        });
+                    let mut out = Vec::new();
+                    for part in results {
+                        out.extend(part?);
+                    }
+                    Ok(out)
+                },
+            )
+            .await
+            .context("join deviation segment upload")??;
+            for (cat_rec, count) in uploaded {
+                self.catalog.register_segment(cat_rec).await?;
+                total_emitted += count;
+            }
+        }
+        Ok(total_emitted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_behavior_ledger_checkpoint(
+        &self,
+        cycle_start_now_ms: i64,
+        cycle_started: &std::time::Instant,
+        epoch: u64,
+        root_prefix: &str,
+        bhl_ns: &str,
+        current_gen: u64,
+        io_concurrency: usize,
+        report: &mut CompactorCycleReport,
+    ) -> Result<BehaviorCheckpointPublishStatus> {
+        use crate::storage::behavior_ledger::{
+            behavior_ledger_checkpoint_object_key, behavior_ledger_parts_prefix,
+            upload_behavior_ledger_chunked, BehaviorLedgerDiskIndex, BEHAVIOR_LEDGER_FILE_NAME,
+            DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES,
+        };
+
+        // Verify leadership & fencing BEFORE acquiring the namespace lock so a deposed leader
+        // never contends for `bhl_ns` or spins up a checkpoint publish (`NAN-6275` Fable P1 #1).
+        if !self.is_leader() {
+            bail!(
+                "compactor leadership/fencing epoch {epoch} lost before acquiring behavior ledger namespace lock for holder {:?}",
+                self.cfg.holder_id
+            );
+        }
+        self.assert_fencing_epoch(epoch).await?;
+        let build_now_ms = cycle_start_now_ms.saturating_add(
+            i64::try_from(cycle_started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        );
+
+        let lock_acquired = acquire_prevalence_namespace_lock(
+            self.catalog.as_ref(),
+            bhl_ns,
+            &self.cfg.holder_id,
+            Duration::from_secs(2),
+        )
+        .await
+        .context("acquire behavior ledger namespace lock for publish")?;
+        if !lock_acquired {
+            tracing::warn!(
+                namespace = %bhl_ns,
+                holder_id = %self.cfg.holder_id,
+                "behavior ledger namespace lock busy (concurrent GDPR scrub in progress); deferring publish"
+            );
+            return Ok(BehaviorCheckpointPublishStatus::LockBusy);
+        }
+
+        struct BhlLockDropGuard<'a> {
+            catalog: &'a dyn SegmentCatalog,
+            holder: String,
+            armed: bool,
+        }
+        impl Drop for BhlLockDropGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.catalog.on_holder_dropped(&self.holder);
+                }
+            }
+        }
+        let mut bhl_lock_guard = BhlLockDropGuard {
+            catalog: self.catalog.as_ref(),
+            holder: self.cfg.holder_id.clone(),
+            armed: true,
+        };
+
+        let publish_res: Result<BehaviorCheckpointPublishStatus> = async {
+            self.assert_fencing_epoch(epoch).await?;
+            // Re-verify authoritative GDPR generation fail-closed under the lock!
+            let post_gen = self
+                .catalog
+                .prevalence_erasure_generation(bhl_ns)
+                .await
+                .context("re-verify behavior ledger erasure generation under lock")?;
+            if post_gen != current_gen {
+                self.rollback_uncheckpointed_behavior_fold();
+                return Ok(BehaviorCheckpointPublishStatus::CasConflictOrGenChanged);
+            }
+
+            let bhl_tmp_path = self
+                .cfg
+                .scratch_dir
+                .join(format!("{BEHAVIOR_LEDGER_FILE_NAME}.pub.{epoch}"));
+            let expected_ckpt_etag = self
+                .behavior_checkpoint_etag
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let expected_manifest_etag = self
+                .behavior_manifest_etag
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let ckpt_key = behavior_ledger_checkpoint_object_key(root_prefix);
+            let parts_prefix = behavior_ledger_parts_prefix(root_prefix);
+            let store_pub = Arc::clone(&self.store);
+            let reducer_pub = Arc::clone(&self.behavior_reducer);
+            let root_prefix_cl = root_prefix.to_string();
+            let bhl_tmp_cl = bhl_tmp_path.clone();
+            let local_handle_opt = self.behavior_ledger_handle.clone();
+
+            enum BhlPublishOutcome {
+                Published {
+                    ckpt_etag: String,
+                    manifest_etag: String,
+                    checkpointed_ids: HashSet<String>,
+                    reloaded_index: Option<Arc<BehaviorLedgerDiskIndex>>,
+                },
+                CasConflict,
+            }
+
+            let outcome = tokio::task::spawn_blocking(move || -> Result<BhlPublishOutcome> {
+                let (ckpt_bytes, checkpointed_ids) = {
+                    let mut g = reducer_pub
+                        .lock()
+                        .map_err(|_| anyhow!("behavior reducer mutex poisoned"))?;
+                    let limit = g.checkpoint_byte_limit();
+                    if let Err(err) = g.enforce_checkpoint_edge_budget_if_needed(limit) {
+                        tracing::warn!(
+                            error = %format!("{err:#}"),
+                            limit,
+                            "pre-publish behavior checkpoint edge budget enforcement failed; proceeding to encode_checkpoint_zstd"
+                        );
+                    }
+                    let mut bytes = g.encode_checkpoint_zstd()?;
+                    let mut bhl_res = g.write_sstable_atomic(&bhl_tmp_cl, build_now_ms);
+                    for attempt in 1..=4usize {
+                        let Err(first_err) = bhl_res else {
+                            break;
+                        };
+                        let first_msg = first_err.to_string();
+                        if !first_msg.contains("behavior ledger disk cap exceeded") {
+                            return Err(first_err);
+                        }
+                        tracing::warn!(
+                            attempt,
+                            error = %format!("{first_err:#}"),
+                            "Multi-VM behavior ledger .bhl write exceeded local scratch disk cap; reclaiming spills/edges and retrying"
+                        );
+                        let edges_before = g.edge_count();
+                        let spills_before = g.spill_run_count();
+                        let used_before = bhl_tmp_cl
+                            .parent()
+                            .map(|p| {
+                                crate::storage::behavior_ledger::behavior_dir_used_bytes(
+                                    p,
+                                    Some(&bhl_tmp_cl),
+                                )
+                            })
+                            .unwrap_or(0);
+                        if let Some(parent) = bhl_tmp_cl.parent() {
+                            let needed =
+                                crate::storage::behavior_ledger::parse_disk_cap_incoming_bytes(
+                                    &first_msg,
+                                )
+                                .unwrap_or(0)
+                                .max(g.estimated_bhl_file_bytes());
+                            let _ = g.reclaim_disk_cap_for_write(
+                                parent,
+                                needed,
+                                Some(&bhl_tmp_cl),
+                            );
+                        }
+                        let used_after = bhl_tmp_cl
+                            .parent()
+                            .map(|p| {
+                                crate::storage::behavior_ledger::behavior_dir_used_bytes(
+                                    p,
+                                    Some(&bhl_tmp_cl),
+                                )
+                            })
+                            .unwrap_or(0);
+                        let made_progress = g.edge_count() < edges_before
+                            || g.spill_run_count() < spills_before
+                            || used_after < used_before;
+                        if !made_progress {
+                            let pruned = g.prune_oldest_idle_for_disk_cap();
+                            if pruned == 0
+                                && g.edge_count() == edges_before
+                                && g.spill_run_count() == spills_before
+                            {
+                                return Err(first_err);
+                            }
+                        }
+                        // Re-encode checkpoint so `.ckpt.zst` and `.bhl` stay 100% consistent.
+                        bytes = g.encode_checkpoint_zstd()?;
+                        bhl_res = g.write_sstable_atomic(&bhl_tmp_cl, build_now_ms);
+                    }
+                    let _ = bhl_res?;
+                    (bytes, g.folded_segment_ids_snapshot())
+                };
+                // Conditional CAS write on checkpoint: if a concurrent GDPR scrub updated
+                // `ckpt_key`, abort without overwriting scrubbed state or deleting deltas!
+                let ckpt_meta = match store_pub.put_if_match(
+                    &ckpt_key,
+                    &ckpt_bytes,
+                    expected_ckpt_etag.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(StorageError::CasConflict { .. }) => {
+                        let _ = std::fs::remove_file(&bhl_tmp_cl);
+                        return Ok(BhlPublishOutcome::CasConflict);
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&bhl_tmp_cl);
+                        return Err(e.into());
+                    }
+                };
+                let prior_parts = store_pub.list_prefix(&parts_prefix).unwrap_or_default();
+                let (manifest, manifest_etag) = match upload_behavior_ledger_chunked(
+                    store_pub.as_ref(),
+                    &root_prefix_cl,
+                    &bhl_tmp_cl,
+                    expected_manifest_etag.as_deref(),
+                    DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err)
+                        if err
+                            .downcast_ref::<StorageError>()
+                            .is_some_and(|se| matches!(se, StorageError::CasConflict { .. })) =>
+                    {
+                        let _ = std::fs::remove_file(&bhl_tmp_cl);
+                        return Ok(BhlPublishOutcome::CasConflict);
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&bhl_tmp_cl);
+                        return Err(err);
+                    }
+                };
+                // Best-effort GC of superseded `.bhl.zst` parts no longer referenced by manifest.
+                let new_part_keys: HashSet<&str> = manifest
+                    .parts
+                    .iter()
+                    .map(|p| p.object_key.as_str())
+                    .collect();
+                for old_part in prior_parts {
+                    if !new_part_keys.contains(old_part.key.as_str()) {
+                        let _ = store_pub.delete(&old_part.key);
+                    }
+                }
+                // Embedded compactor direct reload: install freshly built `.bhl` atomically!
+                let reloaded_index = if let Some(ref handle) = local_handle_opt {
+                    let target_bhl = handle
+                        .data_dir()
+                        .map(|d| d.join(BEHAVIOR_LEDGER_FILE_NAME))
+                        .unwrap_or_else(|| bhl_tmp_cl.with_extension("bhl.live"));
+                    let copy_tmp = target_bhl.with_extension("bhl.reload.tmp");
+                    if std::fs::copy(&bhl_tmp_cl, &copy_tmp).is_ok()
+                        && std::fs::rename(&copy_tmp, &target_bhl).is_ok()
+                    {
+                        BehaviorLedgerDiskIndex::open(&target_bhl).ok().map(Arc::new)
+                    } else {
+                        let _ = std::fs::remove_file(&copy_tmp);
+                        None
+                    }
+                } else {
+                    None
+                };
+                let _ = std::fs::remove_file(&bhl_tmp_cl);
+                Ok(BhlPublishOutcome::Published {
+                    ckpt_etag: ckpt_meta.etag,
+                    manifest_etag,
+                    checkpointed_ids,
+                    reloaded_index,
+                })
+            })
+            .await
+            .context("join behavior ledger publish")??;
+
+            match outcome {
+                BhlPublishOutcome::CasConflict => {
+                    tracing::warn!(
+                        namespace = %bhl_ns,
+                        "behavior ledger publish hit CAS conflict (concurrent GDPR scrub or leader); forcing re-bootstrap"
+                    );
+                    self.rollback_uncheckpointed_behavior_fold();
+                    Ok(BehaviorCheckpointPublishStatus::CasConflictOrGenChanged)
+                }
+                BhlPublishOutcome::Published {
+                    ckpt_etag,
+                    manifest_etag,
+                    checkpointed_ids,
+                    reloaded_index,
+                } => {
+                    if let Ok(mut ce) = self.behavior_checkpoint_etag.lock() {
+                        *ce = Some(ckpt_etag);
+                    }
+                    if let Ok(mut m) = self.behavior_manifest_etag.lock() {
+                        *m = Some(manifest_etag);
+                    }
+                    if let Ok(mut ck) = self.behavior_checkpointed_segment_ids.lock() {
+                        *ck = checkpointed_ids;
+                    }
+                    if let (Some(ref handle), Some(idx)) =
+                        (&self.behavior_ledger_handle, reloaded_index)
+                    {
+                        handle.apply_synced_disk_index(idx);
+                    }
+                    let published_now_ms = cycle_start_now_ms.saturating_add(
+                        i64::try_from(cycle_started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                    );
+                    self.last_behavior_publish_ms
+                        .store(published_now_ms, Ordering::Release);
+                    self.behavior_dirty.store(false, Ordering::Release);
+                    report.behavior_ledger_checkpoints_uploaded += 1;
+
+                    // Delete folded `.bhd` deltas ONLY after checkpoint publish succeeded!
+                    let to_delete = self
+                        .behavior_pending_delete_deltas
+                        .lock()
+                        .map(|mut v| std::mem::take(&mut *v))
+                        .unwrap_or_default();
+                    if !to_delete.is_empty() {
+                        let store_del = Arc::clone(&self.store);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            delete_object_keys_parallel(store_del, to_delete, io_concurrency);
+                        })
+                        .await;
+                    }
+                    Ok(BehaviorCheckpointPublishStatus::Published)
+                }
+            }
+        }
+        .await;
+
+        if let Err(err) =
+            release_prevalence_namespace_lock(self.catalog.as_ref(), bhl_ns, &self.cfg.holder_id)
+                .await
+        {
+            tracing::warn!(
+                namespace = %bhl_ns,
+                holder_id = %self.cfg.holder_id,
+                error = %format!("{err:#}"),
+                "failed releasing behavior ledger namespace lock"
+            );
+        } else {
+            bhl_lock_guard.armed = false;
+        }
+        publish_res
     }
 
     fn reset_entity_dir_on_leadership_loss(&self) {
@@ -12510,7 +15382,7 @@ impl DistributedCompactorGc {
                             tracing::error!(
                                 key = %snap_key,
                                 dir = %sd.dir().display(),
-                                error = %err,
+                                error = %format!("{err:#}"),
                                 "Failed clearing local prevalence_spill on compactor bootstrap; failing closed"
                             );
                             return false;
@@ -12954,15 +15826,57 @@ impl DistributedCompactorGc {
         }
         check_shutdown_and_finish!();
 
-        // Phase 1e: Continuous Behavior Ledger incremental reduction, native `deviations` `.seg`
-        // emission (`class_uid = 2099`), and rate-limited (<= 1 PUT/min) checkpoint/SSTable publish.
-        // Run BEFORE heavy L1->L2 compaction so multi-TB/day L2 compaction bursts never starve
-        // `.bhd` delta draining or baseline maturation!
-        if self.cfg.behavior_ledger_enabled {
-            if let Err(err) = self
-                .fold_and_publish_behavior_ledger_if_due(now_ms, epoch, &mut report)
+        // Phase 1e + Phase 1 (NAN-6275):
+        // - On pods with `>= 8 GiB` RAM and `>= 4` vCPUs, overlap Phase 1e (`.bhd` behavior ledger
+        //   reduction & checkpoint publish) concurrently with Phase 1 (cross-node L1->L2 &
+        //   small-L2->L2 compaction) via `tokio::join!`. While Phase 1a is still active
+        //   (`!phase1a_done`), Phase 1e dynamically extends its default `30s` cycle budget up to
+        //   `compaction_cycle_budget_secs.clamp(30, 300)` — lifting Phase 1e duty cycle from ~12.8%
+        //   to ~85% on 20 TB/day loads without slowing down fast/idle cycles!
+        // - On smaller pods (`< 8 GiB` RAM or `< 4` vCPUs), keep Phase 1e strictly sequential before
+        //   Phase 1a so peak memory footprints never overlap.
+        if self.should_run_phase1e_concurrent_with_compaction() {
+            let phase1a_done = AtomicBool::new(false);
+            struct SetDoneOnDrop<'a>(&'a AtomicBool);
+            impl Drop for SetDoneOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let mut bhl_report = CompactorCycleReport::default();
+            let phase1e_fut = self.fold_and_publish_behavior_ledger_if_due(
+                now_ms,
+                epoch,
+                Some(&phase1a_done),
+                &mut bhl_report,
+            );
+            let phase1a_fut = async {
+                let _done_guard = SetDoneOnDrop(&phase1a_done);
+                self.compact_l1_cross_node_sharded(
+                    now_ms,
+                    Some(epoch),
+                    use_shard_locks,
+                    &mut report,
+                )
                 .await
-            {
+            };
+            let (phase1e_res, phase1a_res) = tokio::join!(phase1e_fut, phase1a_fut);
+
+            report.behavior_deltas_folded += bhl_report.behavior_deltas_folded;
+            report.behavior_deviations_emitted += bhl_report.behavior_deviations_emitted;
+            report.behavior_ledger_checkpoints_uploaded +=
+                bhl_report.behavior_ledger_checkpoints_uploaded;
+            report.aborted_for_shutdown |= bhl_report.aborted_for_shutdown;
+
+            if !self.is_leader() {
+                self.reset_prevalence_on_leadership_loss();
+                self.reset_entity_dir_on_leadership_loss();
+                self.reset_behavior_on_leadership_loss();
+            }
+            if let Err(err) = phase1a_res {
+                return Err(err);
+            }
+            if let Err(err) = phase1e_res {
                 if !self.is_leader() {
                     return Err(err);
                 }
@@ -12970,18 +15884,59 @@ impl DistributedCompactorGc {
                 tracing::error!(
                     holder_id = %self.cfg.holder_id,
                     fencing_epoch = epoch,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "Phase 1e Continuous Behavior Ledger cycle failed; continuing to compaction, Retention, Tombstone GC, and Orphan Sweep"
                 );
             }
-        }
-        check_shutdown_and_finish!();
+            if !self.is_leader() {
+                bail!(
+                    "compactor leadership/fencing epoch {epoch} lost during concurrent Phase 1e/1a for holder {:?}; aborting cycle to prevent split-brain",
+                    self.cfg.holder_id
+                );
+            }
+            check_shutdown_and_finish!();
 
-        // Phase 1: Cross-node L1 -> L2 & small-L2 -> L2 Compaction (fenced by monotonic `epoch`
-        // + per-chunk shard locks when sharded mode is active, bounded by `compaction_cycle_budget_secs`
-        // so Phase 1b Cold Tiering / Retention / GC never starve behind L1 bursts).
-        self.compact_l1_cross_node_sharded(now_ms, Some(epoch), use_shard_locks, &mut report)
-            .await?;
+            // If Phase 1a was idle (0 groups merged, budget not reached) while concurrent Phase 1e
+            // emitted fresh `class_uid=2099` deviation L1 segments, run one fast follow-up pass so
+            // newly emitted deviation L1 pairs compact immediately in the same cycle.
+            if report.compaction_groups_merged == 0
+                && !report.compaction_budget_reached
+                && bhl_report.behavior_deviations_emitted > 0
+            {
+                self.compact_l1_cross_node_sharded(
+                    now_ms,
+                    Some(epoch),
+                    use_shard_locks,
+                    &mut report,
+                )
+                .await?;
+            }
+        } else {
+            if self.cfg.behavior_ledger_enabled {
+                if let Err(err) = self
+                    .fold_and_publish_behavior_ledger_if_due(now_ms, epoch, None, &mut report)
+                    .await
+                {
+                    if !self.is_leader() {
+                        return Err(err);
+                    }
+                    report.behavior_ledger_error = Some(format!("{err:#}"));
+                    tracing::error!(
+                        holder_id = %self.cfg.holder_id,
+                        fencing_epoch = epoch,
+                        error = %format!("{err:#}"),
+                        "Phase 1e Continuous Behavior Ledger cycle failed; continuing to compaction, Retention, Tombstone GC, and Orphan Sweep"
+                    );
+                }
+            }
+            check_shutdown_and_finish!();
+
+            // Phase 1: Cross-node L1 -> L2 & small-L2 -> L2 Compaction (fenced by monotonic `epoch`
+            // + per-chunk shard locks when sharded mode is active, bounded by `compaction_cycle_budget_secs`
+            // so Phase 1b Cold Tiering / Retention / GC never starve behind L1 bursts).
+            self.compact_l1_cross_node_sharded(now_ms, Some(epoch), use_shard_locks, &mut report)
+                .await?;
+        }
         check_shutdown_and_finish!();
 
         // Phase 1b: Optional Multi-VM Hot L2 -> Cold Tiering (.seg native default or Parquet)
@@ -13007,7 +15962,7 @@ impl DistributedCompactorGc {
                 tracing::error!(
                     holder_id = %self.cfg.holder_id,
                     fencing_epoch = epoch,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "Phase 1c Multi-VM PrevalenceSnapshot upload failed; continuing to Retention, Tombstone GC, and Orphan Sweep (D30-3)"
                 );
             }
@@ -13027,7 +15982,7 @@ impl DistributedCompactorGc {
             tracing::error!(
                 holder_id = %self.cfg.holder_id,
                 fencing_epoch = epoch,
-                error = %err,
+                error = %format!("{err:#}"),
                 "Phase 1d Multi-VM EntityDirectorySnapshot sync/upload failed; continuing to Retention, Tombstone GC, and Orphan Sweep"
             );
         }
@@ -13036,7 +15991,9 @@ impl DistributedCompactorGc {
         // Phase 1e already ran before L1->L2 compaction so L2 bursts never starve `.bhd` folding.
         check_shutdown_and_finish!();
 
-        // Phase 2: Retention TTL Tombstoning (optional, fenced by `epoch`, batched `LIMIT 5000`).
+        // Phase 2: Retention TTL Tombstoning (optional, fenced by `epoch`, batched `LIMIT 5000`
+        // and drained in lockstep up to `max(5_000, max_tombstones_per_cycle)` per cycle so 30d
+        // roll-off keeps pace with Phase 3 tombstone GC).
         // WS3 P0-1 + P0-10 + P1-15: Reload authoritative retention policy from PostgreSQL on every
         // leader cycle (respecting per-tier deployment vs operator provenance) and plan hot/cold
         // expiration using the explicit 3-state `ColdRetentionPolicy` (`Forever` NEVER expires cold!).
@@ -13049,100 +16006,98 @@ impl DistributedCompactorGc {
                     cold_tier_retention_days: active_cold_retention_days,
                     manual_hot_override: false,
                 };
-                let ttl_res: Result<usize> = async {
-                    match ColdRetentionPolicy::from_optional_days(active_cold_retention_days) {
-                        ColdRetentionPolicy::Forever => {
-                            // P0-10: Cold tier is retained forever — expire ONLY `tier = 'hot'`.
-                            if active_retention_days > 0 {
-                                let hot_cutoff_ms = now_ms.saturating_sub(
-                                    (active_retention_days as i64).saturating_mul(MS_PER_DAY),
-                                );
-                                let (segs, _) = self
-                                    .catalog
-                                    .mark_expired_tombstones_with_rows_for_tier_fenced_checked(
-                                        &self.cfg.holder_id,
-                                        epoch,
-                                        Some(CatalogTier::Hot),
-                                        hot_cutoff_ms,
-                                        now_ms,
-                                        DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT,
-                                        Some(&policy_guard),
-                                    )
-                                    .await?;
-                                Ok(segs)
-                            } else {
-                                Ok(0)
-                            }
+                let phase2_budget =
+                    DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT.max(self.cfg.max_tombstones_per_cycle);
+                let ttl_res: Result<()> = match ColdRetentionPolicy::from_optional_days(
+                    active_cold_retention_days,
+                ) {
+                    ColdRetentionPolicy::Forever => {
+                        // P0-10: Cold tier is retained forever — expire ONLY `tier = 'hot'`.
+                        if active_retention_days > 0 {
+                            let hot_cutoff_ms = now_ms.saturating_sub(
+                                (active_retention_days as i64).saturating_mul(MS_PER_DAY),
+                            );
+                            self.expire_tier_batches(
+                                epoch,
+                                Some(CatalogTier::Hot),
+                                hot_cutoff_ms,
+                                now_ms,
+                                phase2_budget,
+                                &policy_guard,
+                                &mut report,
+                            )
+                            .await
+                            .map(|_| ())
+                        } else {
+                            Ok(())
                         }
-                        ColdRetentionPolicy::Days(cold_days) => {
-                            let mut expired_total = 0usize;
-                            if active_retention_days > 0 {
-                                let hot_cutoff_ms = now_ms.saturating_sub(
-                                    (active_retention_days as i64).saturating_mul(MS_PER_DAY),
-                                );
-                                let (segs, _) = self
-                                    .catalog
-                                    .mark_expired_tombstones_with_rows_for_tier_fenced_checked(
-                                        &self.cfg.holder_id,
-                                        epoch,
-                                        Some(CatalogTier::Hot),
-                                        hot_cutoff_ms,
-                                        now_ms,
-                                        DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT,
-                                        Some(&policy_guard),
-                                    )
-                                    .await?;
-                                expired_total += segs;
-                            }
+                    }
+                    ColdRetentionPolicy::Days(cold_days) => async {
+                        let mut hot_expired = 0usize;
+                        if active_retention_days > 0 {
+                            let hot_cutoff_ms = now_ms.saturating_sub(
+                                (active_retention_days as i64).saturating_mul(MS_PER_DAY),
+                            );
+                            hot_expired = self
+                                .expire_tier_batches(
+                                    epoch,
+                                    Some(CatalogTier::Hot),
+                                    hot_cutoff_ms,
+                                    now_ms,
+                                    phase2_budget,
+                                    &policy_guard,
+                                    &mut report,
+                                )
+                                .await?;
+                        }
+                        let cold_budget = phase2_budget.saturating_sub(hot_expired);
+                        if !report.aborted_for_shutdown && cold_budget > 0 {
                             let cold_cutoff_ms = now_ms
                                 .saturating_sub((cold_days as i64).saturating_mul(MS_PER_DAY));
-                            let (segs, _) = self
-                                .catalog
-                                .mark_expired_tombstones_with_rows_for_tier_fenced_checked(
-                                    &self.cfg.holder_id,
+                            let _ = self
+                                .expire_tier_batches(
                                     epoch,
                                     Some(CatalogTier::Cold),
                                     cold_cutoff_ms,
                                     now_ms,
-                                    DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT,
-                                    Some(&policy_guard),
+                                    cold_budget,
+                                    &policy_guard,
+                                    &mut report,
                                 )
                                 .await?;
-                            expired_total += segs;
-                            Ok(expired_total)
                         }
-                        ColdRetentionPolicy::InheritHot => {
-                            if active_retention_days > 0 {
-                                let cutoff_ms = now_ms.saturating_sub(
-                                    (active_retention_days as i64).saturating_mul(MS_PER_DAY),
-                                );
-                                let (segs, _) = self
-                                    .catalog
-                                    .mark_expired_tombstones_with_rows_for_tier_fenced_checked(
-                                        &self.cfg.holder_id,
-                                        epoch,
-                                        None,
-                                        cutoff_ms,
-                                        now_ms,
-                                        DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT,
-                                        Some(&policy_guard),
-                                    )
-                                    .await?;
-                                Ok(segs)
-                            } else {
-                                Ok(0)
-                            }
+                        Ok(())
+                    }
+                    .await,
+                    ColdRetentionPolicy::InheritHot => {
+                        if active_retention_days > 0 {
+                            let cutoff_ms = now_ms.saturating_sub(
+                                (active_retention_days as i64).saturating_mul(MS_PER_DAY),
+                            );
+                            self.expire_tier_batches(
+                                epoch,
+                                None,
+                                cutoff_ms,
+                                now_ms,
+                                phase2_budget,
+                                &policy_guard,
+                                &mut report,
+                            )
+                            .await
+                            .map(|_| ())
+                        } else {
+                            Ok(())
                         }
                     }
-                }
-                .await;
+                };
                 match ttl_res {
-                    Ok(expired) => report.expired_segments_tombstoned = expired,
+                    Ok(()) => {}
                     Err(err) if is_retention_policy_changed_error(&err) => {
                         tracing::warn!(
                             holder_id = %self.cfg.holder_id,
                             fencing_epoch = epoch,
-                            error = %err,
+                            expired_before_abort = report.expired_segments_tombstoned,
+                            error = %format!("{err:#}"),
                             "Phase 2 aborted finite retention TTL batch because retention policy changed concurrently inside transaction (P1-15); will apply updated policy on next cycle"
                         );
                     }
@@ -13153,7 +16108,7 @@ impl DistributedCompactorGc {
                 tracing::error!(
                     holder_id = %self.cfg.holder_id,
                     fencing_epoch = epoch,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "Phase 2 skipping destructive retention TTL expiry because authoritative retention policy could not be loaded/persisted in catalog (P1-15 fail-closed)"
                 );
             }
@@ -13293,12 +16248,39 @@ impl DistributedCompactorGc {
     /// uncompressed raw OCSF wire bytes (`max_batch_raw_bytes`, evaluated via
     /// [`CatalogSegmentRecord::effective_raw_wire_bytes`]) so high-compression segments (`15–30×`)
     /// can NEVER blow past compactor container RAM during AST merge!
+    #[cfg(test)]
     pub(crate) fn select_compaction_candidates_bounded_with_raw_cap(
         segments: Vec<CatalogSegmentRecord>,
         target_rows: usize,
         min_segs: usize,
         max_batch_wire_bytes: u64,
         max_batch_raw_bytes: u64,
+    ) -> (
+        Vec<((Vec<String>, u32, OcsfVersion, i64), Vec<CatalogSegmentRecord>)>,
+        Vec<((Vec<String>, u32, OcsfVersion, i64), Vec<CatalogSegmentRecord>)>,
+    ) {
+        Self::select_compaction_candidates_bounded_with_raw_caps(
+            segments,
+            target_rows,
+            min_segs,
+            max_batch_wire_bytes,
+            max_batch_raw_bytes,
+            max_batch_raw_bytes,
+        )
+    }
+
+    /// Full memory-bounded compaction candidate planner with decoupled multi-segment packing cap
+    /// (`max_batch_raw_bytes`, e.g. `50%` of `max_decoded_wire_bytes` for `.seg`) and
+    /// single-segment oversize rejection ceiling (`max_single_segment_raw_bytes`, anchored to the
+    /// un-halved raw cap so heterogeneous `4–8 GiB` compactors do not permanently skip `60–90 MiB`
+    /// L1 segments emitted by larger ingest pods; `NAN-6275` Fable P2 #2).
+    pub(crate) fn select_compaction_candidates_bounded_with_raw_caps(
+        segments: Vec<CatalogSegmentRecord>,
+        target_rows: usize,
+        min_segs: usize,
+        max_batch_wire_bytes: u64,
+        max_batch_raw_bytes: u64,
+        max_single_segment_raw_bytes: u64,
     ) -> (
         Vec<((Vec<String>, u32, OcsfVersion, i64), Vec<CatalogSegmentRecord>)>,
         Vec<((Vec<String>, u32, OcsfVersion, i64), Vec<CatalogSegmentRecord>)>,
@@ -13375,8 +16357,8 @@ impl DistributedCompactorGc {
                         let single_exceeds_rows = seg.row_count > max_rows as u64;
                         let single_exceeds_wire =
                             max_batch_wire_bytes > 0 && seg.bytes > max_batch_wire_bytes;
-                        let single_exceeds_raw =
-                            max_batch_raw_bytes > 0 && seg_raw > max_batch_raw_bytes;
+                        let single_exceeds_raw = max_single_segment_raw_bytes > 0
+                            && seg_raw > max_single_segment_raw_bytes;
                         if single_exceeds_rows || single_exceeds_wire || single_exceeds_raw {
                             tracing::warn!(
                                 segment_id = %seg.segment_id,
@@ -13387,6 +16369,7 @@ impl DistributedCompactorGc {
                                 max_rows,
                                 max_batch_wire_bytes,
                                 max_batch_raw_bytes,
+                                max_single_segment_raw_bytes,
                                 "skipping single oversized segment in compaction planner to prevent compactor OOM loop"
                             );
                             if cur_chunk.len() >= chunk_min_segs
@@ -13446,6 +16429,80 @@ impl DistributedCompactorGc {
         )
     }
 
+    /// Compute `(reserved_l2_chunks, l2_budget_ms)` for Phase 1b (`small_l2 -> L2`) so sustained
+    /// L1 ingest can NEVER starve small-L2 re-compaction while idle small-L2 cycles waste zero
+    /// chunk or wall-clock budget (NAN-6220).
+    pub(crate) fn resolve_small_l2_reservation(
+        max_chunks: usize,
+        cycle_budget_secs: u64,
+        cycle_ordinal: u64,
+    ) -> (usize, Option<u64>) {
+        let reserved_l2_chunks = if max_chunks == 0 {
+            0
+        } else if max_chunks >= 2 {
+            (max_chunks / 5).max(1)
+        } else {
+            // `max_chunks == 1`: reserve 1 out of every 5 cycles for small-L2 so neither phase
+            // starves under sustained load; idle-L1 cycles still spill leftover budget to small-L2.
+            if cycle_ordinal % 5 == 0 { 1 } else { 0 }
+        };
+        let l2_budget_ms = if cycle_budget_secs > 0 {
+            let total_ms = cycle_budget_secs.saturating_mul(1_000);
+            let floor_ms = if total_ms >= 2_000 { 1_000 } else { 200 };
+            let cap_ms = total_ms.saturating_sub(floor_ms).max(1);
+            Some((total_ms / 5).max(floor_ms).min(cap_ms))
+        } else {
+            None
+        };
+        (reserved_l2_chunks, l2_budget_ms)
+    }
+
+    async fn plan_small_l2_chunks(
+        &self,
+        max_rows: usize,
+        l2_min_segs: usize,
+        max_wire: u64,
+        max_raw: u64,
+        max_single_raw: u64,
+        sql_limit: Option<usize>,
+        use_shard_locks: bool,
+    ) -> Result<(
+        Vec<((Vec<String>, u32, OcsfVersion, i64), Vec<CatalogSegmentRecord>)>,
+        bool,
+    )> {
+        let small_l2_row_ceiling = (max_rows / 4) as u64;
+        let fetched = self
+            .catalog
+            .list_active_segments(&CatalogFilter {
+                tier: Some(CatalogTier::Hot),
+                compaction_level: Some(2),
+                max_row_count_below: Some(small_l2_row_ceiling),
+                limit: sql_limit,
+                order_oldest_first: true,
+                ..CatalogFilter::default()
+            })
+            .await?;
+        let sql_saturated = sql_limit.is_some_and(|lim| fetched.len() >= lim);
+        let l2_segments: Vec<CatalogSegmentRecord> = fetched
+            .into_iter()
+            .filter(|s| !self.is_quarantined(&s.segment_id))
+            .collect();
+        let (_, mut small_l2_chunks) = Self::select_compaction_candidates_bounded_with_raw_caps(
+            l2_segments,
+            max_rows,
+            l2_min_segs,
+            max_wire,
+            max_raw,
+            max_single_raw,
+        );
+        if use_shard_locks && small_l2_chunks.len() > 1 {
+            let offset = (xxhash_rust::xxh3::xxh3_64(self.cfg.holder_id.as_bytes()) as usize)
+                % small_l2_chunks.len();
+            small_l2_chunks.rotate_left(offset);
+        }
+        Ok((small_l2_chunks, sql_saturated))
+    }
+
     async fn compact_l1_cross_node_sharded(
         &self,
         now_ms: i64,
@@ -13466,111 +16523,190 @@ impl DistributedCompactorGc {
         };
         let max_wire = self.cfg.max_batch_wire_bytes;
         let max_raw = self.effective_planner_max_raw_wire_bytes();
-        let deadline = if self.cfg.compaction_cycle_budget_secs > 0 {
-            Some(Instant::now() + Duration::from_secs(self.cfg.compaction_cycle_budget_secs))
+        let max_single_raw = self.effective_single_segment_oversize_raw_wire_bytes();
+        let cycle_start = Instant::now();
+        let total_deadline = if self.cfg.compaction_cycle_budget_secs > 0 {
+            Some(cycle_start + Duration::from_secs(self.cfg.compaction_cycle_budget_secs))
         } else {
             None
         };
 
         let max_chunks = self.cfg.max_chunks_per_cycle;
-        let l1_sql_limit = if max_chunks > 0 {
-            Some(max_chunks.saturating_mul(128).clamp(256, 8_192))
-        } else {
-            None
-        };
-
-        // Phase 1a: Cross-node Hot L1 -> L2 compaction (bounded SQL + poison-segment filter, D30-2).
-        let l1_segments: Vec<CatalogSegmentRecord> = self
-            .catalog
-            .list_active_segments(&CatalogFilter {
-                tier: Some(CatalogTier::Hot),
-                compaction_level: Some(1),
-                limit: l1_sql_limit,
-                order_oldest_first: true,
-                ..CatalogFilter::default()
-            })
-            .await?
-            .into_iter()
-            .filter(|s| !self.is_quarantined(&s.segment_id))
-            .collect();
-        let (mut l1_chunks, _) = Self::select_compaction_candidates_bounded_with_raw_cap(
-            l1_segments,
-            max_rows,
-            l1_min_segs,
-            max_wire,
-            max_raw,
+        let cycle_ordinal = self.metrics.cycles_total.load(Ordering::Relaxed);
+        let (reserved_l2_chunks, l2_budget_ms) = Self::resolve_small_l2_reservation(
+            max_chunks,
+            self.cfg.compaction_cycle_budget_secs,
+            cycle_ordinal,
         );
-        if use_shard_locks && l1_chunks.len() > 1 {
-            let offset = (xxhash_rust::xxh3::xxh3_64(self.cfg.holder_id.as_bytes()) as usize)
-                % l1_chunks.len();
-            l1_chunks.rotate_left(offset);
-        }
-        let l1_attempted = self
-            .merge_compaction_chunks(
-                l1_chunks,
-                true,
-                now_ms,
-                leader_epoch,
-                use_shard_locks,
-                max_chunks,
-                deadline,
-                report,
-            )
-            .await?;
-        if self.is_shutdown_requested() {
-            report.aborted_for_shutdown = true;
-            return Ok(());
-        }
-        if report.compaction_budget_reached
-            || deadline.is_some_and(|d| Instant::now() >= d)
-        {
-            report.compaction_budget_reached = true;
-            return Ok(());
-        }
+        let l2_reserved_deadline =
+            l2_budget_ms.map(|ms| cycle_start + Duration::from_millis(ms));
 
-        // Phase 1b (P1-3 / D30-2): Size-Tiered Hot L2 -> L2 compaction — push `row_count < max_rows / 4`
-        // AND `LIMIT` directly into PostgreSQL SQL so the compactor never `.fetch_all()`s millions
-        // of full Hot L2 rows, and stay within the remaining per-cycle chunk budget!
-        let remaining_chunks = if max_chunks > 0 {
-            max_chunks.saturating_sub(l1_attempted)
-        } else {
-            usize::MAX
-        };
-        if max_rows >= 4 && remaining_chunks > 0 {
-            let small_l2_row_ceiling = (max_rows / 4) as u64;
+        // Step 1 (NAN-6220): Fair-reserved Phase 1b (size-tiered small Hot L2 -> L2).
+        // Runs FIRST with a bounded 20% share of chunks/time (`>= 1` chunk when `max_chunks >= 2`).
+        // - If there are NO small L2 candidates, this performs 1 indexed PG query (`LIMIT`),
+        //   dispatches 0 chunks, and Phase 1a receives 100% of `max_chunks` and remaining time.
+        // - Under sustained L1 ingest + small L2 accumulation, Phase 1b is guaranteed forward
+        //   progress every cycle instead of starving behind L1 backlog.
+        let mut l2_attempted_1 = 0usize;
+        let mut l2_has_more = false;
+        let mut ran_l2_step1 = false;
+        if max_rows >= 4 && (max_chunks == 0 || reserved_l2_chunks > 0) {
+            ran_l2_step1 = true;
             let l2_sql_limit = if max_chunks > 0 {
-                Some(remaining_chunks.saturating_mul(64).clamp(128, 4_096))
+                Some(max_chunks.saturating_mul(64).clamp(128, 4_096))
             } else {
                 None
             };
-            let l2_segments: Vec<CatalogSegmentRecord> = self
+            let (small_l2_chunks, sql_saturated) = self
+                .plan_small_l2_chunks(
+                    max_rows,
+                    l2_min_segs,
+                    max_wire,
+                    max_raw,
+                    max_single_raw,
+                    l2_sql_limit,
+                    use_shard_locks,
+                )
+                .await?;
+            let total_planned_l2 = small_l2_chunks.len();
+            let (attempted, sub_deadline_hit, l2_partial_deferred) = self
+                .merge_compaction_chunks(
+                    small_l2_chunks,
+                    false,
+                    now_ms,
+                    leader_epoch,
+                    use_shard_locks,
+                    reserved_l2_chunks,
+                    l2_reserved_deadline,
+                    report,
+                )
+                .await?;
+            l2_attempted_1 = attempted;
+            l2_has_more = sub_deadline_hit
+                || l2_partial_deferred
+                || (reserved_l2_chunks > 0
+                    && attempted >= reserved_l2_chunks
+                    && total_planned_l2 > attempted)
+                || (sql_saturated && attempted > 0);
+            if self.is_shutdown_requested() {
+                report.aborted_for_shutdown = true;
+                return Ok(());
+            }
+            if total_deadline.is_some_and(|d| Instant::now() >= d) {
+                report.compaction_budget_reached = true;
+                report.compaction_backlog_remaining = true;
+                return Ok(());
+            }
+        }
+
+        // Step 2: Phase 1a (Cross-node Hot L1 -> L2 compaction, bounded SQL + poison filter)
+        // receives 100% of remaining cycle chunk budget and remaining wall-clock deadline!
+        let l1_chunk_budget = if max_chunks > 0 {
+            max_chunks.saturating_sub(l2_attempted_1)
+        } else {
+            0
+        };
+        let mut l1_attempted = 0usize;
+        let mut l1_has_more = false;
+        if max_chunks == 0 || l1_chunk_budget > 0 {
+            let l1_sql_limit = if max_chunks > 0 {
+                Some(l1_chunk_budget.saturating_mul(128).clamp(256, 8_192))
+            } else {
+                None
+            };
+            let l1_fetched = self
                 .catalog
                 .list_active_segments(&CatalogFilter {
                     tier: Some(CatalogTier::Hot),
-                    compaction_level: Some(2),
-                    max_row_count_below: Some(small_l2_row_ceiling),
-                    limit: l2_sql_limit,
+                    compaction_level: Some(1),
+                    limit: l1_sql_limit,
                     order_oldest_first: true,
                     ..CatalogFilter::default()
                 })
-                .await?
+                .await?;
+            let l1_sql_saturated = l1_sql_limit.is_some_and(|lim| l1_fetched.len() >= lim);
+            let l1_segments: Vec<CatalogSegmentRecord> = l1_fetched
                 .into_iter()
                 .filter(|s| !self.is_quarantined(&s.segment_id))
                 .collect();
-            let (_, mut small_l2_chunks) = Self::select_compaction_candidates_bounded_with_raw_cap(
-                l2_segments,
+            let (mut l1_chunks, _) = Self::select_compaction_candidates_bounded_with_raw_caps(
+                l1_segments,
                 max_rows,
-                l2_min_segs,
+                l1_min_segs,
                 max_wire,
                 max_raw,
+                max_single_raw,
             );
-            if use_shard_locks && small_l2_chunks.len() > 1 {
+            let total_planned_l1 = l1_chunks.len();
+            if use_shard_locks && l1_chunks.len() > 1 {
                 let offset = (xxhash_rust::xxh3::xxh3_64(self.cfg.holder_id.as_bytes()) as usize)
-                    % small_l2_chunks.len();
-                small_l2_chunks.rotate_left(offset);
+                    % l1_chunks.len();
+                l1_chunks.rotate_left(offset);
             }
-            let max_l2_dispatch = if max_chunks > 0 { remaining_chunks } else { 0 };
-            let _ = self
+            let (attempted, l1_deadline_hit, l1_partial_deferred) = self
+                .merge_compaction_chunks(
+                    l1_chunks,
+                    true,
+                    now_ms,
+                    leader_epoch,
+                    use_shard_locks,
+                    l1_chunk_budget,
+                    total_deadline,
+                    report,
+                )
+                .await?;
+            l1_attempted = attempted;
+            let l1_hit_chunk_budget = l1_chunk_budget > 0
+                && attempted >= l1_chunk_budget
+                && total_planned_l1 > attempted;
+            l1_has_more = l1_deadline_hit
+                || l1_hit_chunk_budget
+                || l1_partial_deferred
+                || (l1_sql_saturated && attempted > 0);
+            if self.is_shutdown_requested() {
+                report.aborted_for_shutdown = true;
+                return Ok(());
+            }
+            if l1_deadline_hit || total_deadline.is_some_and(|d| Instant::now() >= d) {
+                report.compaction_budget_reached = true;
+                report.compaction_backlog_remaining = true;
+                return Ok(());
+            }
+        }
+
+        // Step 3 (NAN-6220): Zero-waste leftover spillover to Phase 1b (`small_l2 -> L2`) when L1
+        // backlog is light/idle and small-L2 hit its Step 1 reservation cap (or Step 1 was skipped
+        // on a `max_chunks == 1` cycle). Lets idle-L1 cycles drain a small-L2 backlog at full speed!
+        let leftover_chunks = if max_chunks > 0 {
+            max_chunks.saturating_sub(l2_attempted_1.saturating_add(l1_attempted))
+        } else {
+            usize::MAX
+        };
+        let mut l2_remaining_after_step3 = l2_has_more;
+        if max_rows >= 4
+            && leftover_chunks > 0
+            && (l2_has_more || !ran_l2_step1)
+            && total_deadline.is_none_or(|d| Instant::now() < d)
+        {
+            let l2_sql_limit = if max_chunks > 0 {
+                Some(leftover_chunks.saturating_mul(64).clamp(128, 4_096))
+            } else {
+                None
+            };
+            let (small_l2_chunks, l2_final_sql_saturated) = self
+                .plan_small_l2_chunks(
+                    max_rows,
+                    l2_min_segs,
+                    max_wire,
+                    max_raw,
+                    max_single_raw,
+                    l2_sql_limit,
+                    use_shard_locks,
+                )
+                .await?;
+            let total_planned_l2_final = small_l2_chunks.len();
+            let max_l2_dispatch = if max_chunks > 0 { leftover_chunks } else { 0 };
+            let (l2_final_attempted, l2_final_deadline_hit, l2_final_partial_deferred) = self
                 .merge_compaction_chunks(
                     small_l2_chunks,
                     false,
@@ -13578,11 +16714,27 @@ impl DistributedCompactorGc {
                     leader_epoch,
                     use_shard_locks,
                     max_l2_dispatch,
-                    deadline,
+                    total_deadline,
                     report,
                 )
                 .await?;
+            let l2_final_hit_budget = max_l2_dispatch > 0
+                && l2_final_attempted >= max_l2_dispatch
+                && total_planned_l2_final > l2_final_attempted;
+            l2_remaining_after_step3 = l2_final_deadline_hit
+                || l2_final_hit_budget
+                || l2_final_partial_deferred
+                || (l2_final_sql_saturated && l2_final_attempted > 0);
+            if self.is_shutdown_requested() {
+                report.aborted_for_shutdown = true;
+                return Ok(());
+            }
+            if l2_final_deadline_hit || total_deadline.is_some_and(|d| Instant::now() >= d) {
+                report.compaction_budget_reached = true;
+            }
         }
+        report.compaction_backlog_remaining =
+            report.compaction_budget_reached || l1_has_more || l2_remaining_after_step3;
 
         Ok(())
     }
@@ -13596,10 +16748,36 @@ impl DistributedCompactorGc {
         )
     }
 
+    fn effective_max_ast_heap_bytes(&self) -> u64 {
+        let active_mem_workers = compaction_active_mem_permits(self.compaction_workers());
+        let auto_cap = resolve_compaction_max_ast_heap_bytes(
+            active_mem_workers,
+            crate::sizing::effective_container_memory_bytes(),
+            self.cfg.output_format,
+        );
+        match self.cfg.max_ast_heap_bytes_override {
+            Some(cap) if cap > 0 => auto_cap.min(cap.max(64 * 1024 * 1024)),
+            _ => auto_cap,
+        }
+    }
+
     fn effective_planner_max_raw_wire_bytes(&self) -> u64 {
-        resolve_compaction_planner_raw_wire_cap(
+        resolve_compaction_planner_raw_wire_cap_for_format(
             self.cfg.max_batch_raw_wire_bytes,
             self.effective_max_decoded_wire_bytes(),
+            self.cfg.output_format,
+        )
+    }
+
+    /// Un-halved single-segment oversize ceiling (`70%` of `max_decoded_wire_bytes`, bounded by
+    /// `cfg.max_batch_raw_wire_bytes`) so heterogeneous `4–8 GiB` compactors do not permanently
+    /// skip `60–90 MiB` L1 segments emitted by larger ingest pods while multi-segment `.seg` chunk
+    /// packing stays aligned at `50%` (`NAN-6275` Fable P2 #2).
+    fn effective_single_segment_oversize_raw_wire_bytes(&self) -> u64 {
+        resolve_compaction_planner_raw_wire_cap_for_format(
+            self.cfg.max_batch_raw_wire_bytes,
+            self.effective_max_decoded_wire_bytes(),
+            SegmentFormat::Parquet,
         )
     }
 
@@ -13610,10 +16788,10 @@ impl DistributedCompactorGc {
             self.cfg.max_rows_per_l2.max(1)
         };
         let max_wire = self.cfg.max_batch_wire_bytes;
-        let max_raw = self.effective_planner_max_raw_wire_bytes();
+        let max_single_raw = self.effective_single_segment_oversize_raw_wire_bytes();
         seg.row_count > max_rows as u64
             || (max_wire > 0 && seg.bytes > max_wire)
-            || (max_raw > 0 && seg.effective_raw_wire_bytes() > max_raw)
+            || (max_single_raw > 0 && seg.effective_raw_wire_bytes() > max_single_raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13627,9 +16805,9 @@ impl DistributedCompactorGc {
         max_chunks_to_dispatch: usize,
         deadline: Option<Instant>,
         report: &mut CompactorCycleReport,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool, bool)> {
         if chunks.is_empty() {
-            return Ok(0);
+            return Ok((0, false, false));
         }
         enum ChunkMergeOutcome {
             AbortedForShutdown,
@@ -13661,28 +16839,38 @@ impl DistributedCompactorGc {
                 dups_removed: u64,
                 sidecar: SegmentPrevalenceSidecar,
                 id_sidecar: SegmentIdentitySidecar,
+                partial_chunk_deferred: bool,
             },
         }
 
         let is_leader_mode = leader_epoch.is_some();
         let workers = self.compaction_workers();
-        // Bound simultaneous in-memory decode + dedup + sort + encode chunks (`workers * 2 / 3`,
-        // min 2 when `workers >= 2`) so peak live AST + stripe-encoder RSS drops cleanly while
-        // remaining workers overlap GCS uploads, SHA-256 verification, and PG catalog commits (`rc.14`).
+        // Bound simultaneous in-memory decode + dedup + sort + encode chunks
+        // (`clamp(workers * 2 / 3, 1, 6)` via `compaction_active_mem_permits`) so peak live AST +
+        // stripe-encoder RSS stays bounded while remaining workers overlap uploads, SHA-256
+        // verification, and PG catalog commits (`rc.14` / `NAN-6266`).
         let mem_permits = compaction_active_mem_permits(workers);
         let chunk_mem_sem = Arc::new(tokio::sync::Semaphore::new(mem_permits));
         let prefix = self.cfg.object_prefix.trim_matches('/').to_string();
         let cancel_batch = Arc::new(AtomicBool::new(false));
-        let mut join_set: tokio::task::JoinSet<(Option<i64>, ChunkMergeOutcome)> =
+        let mut join_set: tokio::task::JoinSet<(Option<i64>, Vec<String>, ChunkMergeOutcome)> =
             tokio::task::JoinSet::new();
         let active_shard_keys: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
+        // Same-pod per-segment exclusion (`(segment_ids, segment_lock_keys)`) guarantees two
+        // concurrent worker tasks on THIS pod NEVER request the same PG segment lock key
+        // (making PG session re-entrancy impossible even under shifted overlapping chunks or a
+        // hypothetical 56-bit hash collision; `NAN-6275`).
+        let active_segments: Arc<Mutex<(HashSet<String>, HashSet<i64>)>> =
+            Arc::new(Mutex::new((HashSet::new(), HashSet::new())));
         // P1 #5: Synchronous RAII cancel guard — if the outer `run_cycle` future is cancelled/dropped
-        // while sharded workers hold per-chunk advisory locks on Postgres, immediately detach the
-        // holder's pinned session via `on_holder_dropped` so ZERO advisory locks leak!
+        // while sharded workers hold per-chunk or per-segment advisory locks on Postgres,
+        // immediately detach the holder's pinned session via `on_holder_dropped` so ZERO advisory
+        // locks leak!
         struct ShardKeyCancelGuard<'a> {
             catalog: &'a dyn SegmentCatalog,
             holder_id: &'a str,
             active_shard_keys: Arc<Mutex<HashSet<i64>>>,
+            active_segments: Arc<Mutex<(HashSet<String>, HashSet<i64>)>>,
             is_leader_flag: &'a AtomicBool,
             fencing_epoch_flag: &'a AtomicU64,
             armed: bool,
@@ -13692,12 +16880,17 @@ impl DistributedCompactorGc {
                 if !self.armed {
                     return;
                 }
-                let has_unreleased = self
+                let has_unreleased_shards = self
                     .active_shard_keys
                     .lock()
                     .map(|g| !g.is_empty())
                     .unwrap_or(true);
-                if has_unreleased {
+                let has_unreleased_segs = self
+                    .active_segments
+                    .lock()
+                    .map(|g| !g.0.is_empty() || !g.1.is_empty())
+                    .unwrap_or(true);
+                if has_unreleased_shards || has_unreleased_segs {
                     self.fencing_epoch_flag.store(0, Ordering::SeqCst);
                     self.is_leader_flag.store(false, Ordering::SeqCst);
                     self.catalog.on_holder_dropped(self.holder_id);
@@ -13708,21 +16901,26 @@ impl DistributedCompactorGc {
             catalog: self.catalog.as_ref(),
             holder_id: &self.cfg.holder_id,
             active_shard_keys: Arc::clone(&active_shard_keys),
+            active_segments: Arc::clone(&active_segments),
             is_leader_flag: &self.is_leader,
             fencing_epoch_flag: &self.fencing_epoch,
             armed: true,
         };
         let mut fatal_err: Option<anyhow::Error> = None;
         let mut dispatched_chunks = 0usize;
+        let mut deadline_reached = false;
+        let mut partial_chunk_deferred = false;
 
         let handle_outcome = |joined: std::result::Result<
-            (Option<i64>, ChunkMergeOutcome),
+            (Option<i64>, Vec<String>, ChunkMergeOutcome),
             tokio::task::JoinError,
         >,
                               active_shard_keys: &Arc<Mutex<HashSet<i64>>>,
+                              active_segments: &Arc<Mutex<(HashSet<String>, HashSet<i64>)>>,
                               report: &mut CompactorCycleReport,
-                              fatal_err: &mut Option<anyhow::Error>| {
-            let (released_key, outcome) = match joined {
+                              fatal_err: &mut Option<anyhow::Error>,
+                              partial_deferred_flag: &mut bool| {
+            let (released_key, released_segment_ids, outcome) = match joined {
                 Ok(v) => v,
                 Err(join_err) => {
                     cancel_batch.store(true, Ordering::Release);
@@ -13737,6 +16935,14 @@ impl DistributedCompactorGc {
             if let Some(k) = released_key {
                 if let Ok(mut g) = active_shard_keys.lock() {
                     g.remove(&k);
+                }
+            }
+            if !released_segment_ids.is_empty() {
+                if let Ok(mut g) = active_segments.lock() {
+                    for seg_id in &released_segment_ids {
+                        g.0.remove(seg_id);
+                        g.1.remove(&compactor_segment_lock_key(seg_id));
+                    }
                 }
             }
             match outcome {
@@ -13796,7 +17002,7 @@ impl DistributedCompactorGc {
                         // without surfacing a fatal error to the outer daemon loop.
                         tracing::warn!(
                             holder_id = %self.cfg.holder_id,
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "standby sharded compactor lost shard/coord fencing; stopping remaining chunks this cycle"
                         );
                         cancel_batch.store(true, Ordering::Release);
@@ -13815,14 +17021,21 @@ impl DistributedCompactorGc {
                     dups_removed,
                     sidecar,
                     id_sidecar,
+                    partial_chunk_deferred: chunk_deferred,
                 } => {
+                    if chunk_deferred {
+                        *partial_deferred_flag = true;
+                    }
                     for seg_id in &old_ids {
                         self.clear_poison_failure(seg_id);
                     }
-                    // On the leader, fold L1->L2 prevalence sidecar directly into `prevalence_builder`.
+                    // On the leader, fold L1->L2 prevalence sidecar directly into `prevalence_builder`
+                    // ONLY while leadership is still active (concurrent Phase 1e may have cleared
+                    // `self.is_leader` on fencing loss; `NAN-6275` Fable P1 #2).
                     // On standby sharded workers, the worker task already persisted a delta sidecar
                     // to `prevalence/delta/<l2_seg_id>.snap` for the leader to fold in Phase 1c!
                     if is_leader_mode
+                        && self.is_leader()
                         && is_l1_pass
                         && self.cfg.prevalence_enabled
                         && !sidecar.observations.is_empty()
@@ -13833,9 +17046,10 @@ impl DistributedCompactorGc {
                         }
                     }
                     // On the leader, fold L1->L2 entity-directory identity sidecar directly into
-                    // `entity_dir_builder`. Standby sharded workers upload `entity_directory/delta/g{gen}_{seg_id}.idl`
-                    // before catalog commit for leader Phase 1d folding!
-                    if is_leader_mode && is_l1_pass && !id_sidecar.is_empty() {
+                    // `entity_dir_builder` ONLY while leadership is still active. Standby sharded
+                    // workers upload `entity_directory/delta/g{gen}_{seg_id}.idl` before catalog
+                    // commit for leader Phase 1d folding!
+                    if is_leader_mode && self.is_leader() && is_l1_pass && !id_sidecar.is_empty() {
                         if let Ok(mut edb) = self.entity_dir_builder.lock() {
                             edb.fold_sidecar(&id_sidecar);
                             self.entity_dir_dirty.store(true, Ordering::Release);
@@ -13868,62 +17082,182 @@ impl DistributedCompactorGc {
                 report.aborted_for_shutdown = true;
                 break;
             }
+            if is_leader_mode && !self.is_leader() {
+                cancel_batch.store(true, Ordering::Release);
+                break;
+            }
             if cancel_batch.load(Ordering::Acquire) {
                 break;
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                report.compaction_budget_reached = true;
+                deadline_reached = true;
                 break;
             }
             while join_set.len() >= workers {
                 if let Some(joined) = join_set.join_next().await {
-                    handle_outcome(joined, &active_shard_keys, report, &mut fatal_err);
+                    handle_outcome(
+                        joined,
+                        &active_shard_keys,
+                        &active_segments,
+                        report,
+                        &mut fatal_err,
+                        &mut partial_chunk_deferred,
+                    );
                 }
                 if self.is_shutdown_requested() {
                     report.aborted_for_shutdown = true;
+                    break;
+                }
+                if is_leader_mode && !self.is_leader() {
+                    cancel_batch.store(true, Ordering::Release);
                     break;
                 }
                 if cancel_batch.load(Ordering::Acquire) {
                     break;
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    report.compaction_budget_reached = true;
+                    deadline_reached = true;
                     break;
                 }
             }
             if self.is_shutdown_requested()
                 || cancel_batch.load(Ordering::Acquire)
-                || report.compaction_budget_reached
+                || deadline_reached
             {
                 break;
             }
 
-            // P1 #6: Pass `owned_shard_key: Option<i64>` (instead of hardcoding
-            // `NANO_COMPACTOR_LOCK_KEY`) so when `use_shard_locks == false`, the worker uses the
-            // catalog's configured `self.lock_key` (`PgSegmentCatalog::with_lock_key`) cleanly!
-            let (commit_epoch, owned_shard_key) = if use_shard_locks {
+            // P1 #6 + NAN-6275: Pass `owned_shard_key: Option<i64>` (instead of hardcoding
+            // `NANO_COMPACTOR_LOCK_KEY`) AND when `use_shard_locks == true`, claim ALL segment IDs
+            // in `chunk` (both locally on this pod and cluster-wide via sorted per-segment PG
+            // advisory locks + active verification) BEFORE downloading a single byte from GCS!
+            let (commit_epoch, owned_shard_key, claimed_segment_ids) = if use_shard_locks {
+                let chunk_segment_ids: Vec<String> = chunk
+                    .iter()
+                    .map(|s| s.segment_id.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut chunk_segment_keys: Vec<i64> = chunk_segment_ids
+                    .iter()
+                    .map(|id| compactor_segment_lock_key(id))
+                    .collect();
+                chunk_segment_keys.sort_unstable();
+                chunk_segment_keys.dedup();
+
+                // 1. Same-pod exclusion before any PG RPC (guarantees zero local PG lock re-entrancy!).
+                let reserved_locally = match active_segments.lock() {
+                    Ok(mut g) => {
+                        let any_busy = chunk_segment_ids.iter().any(|id| g.0.contains(id))
+                            || chunk_segment_keys.iter().any(|k| g.1.contains(k));
+                        if any_busy {
+                            false
+                        } else {
+                            for id in &chunk_segment_ids {
+                                g.0.insert(id.clone());
+                            }
+                            for &k in &chunk_segment_keys {
+                                g.1.insert(k);
+                            }
+                            true
+                        }
+                    }
+                    Err(_) => false,
+                };
+                if !reserved_locally {
+                    continue;
+                }
+                let unreserve_local_segments = |ids: &[String], keys: &[i64]| {
+                    if let Ok(mut g) = active_segments.lock() {
+                        for id in ids {
+                            g.0.remove(id);
+                        }
+                        for &k in keys {
+                            g.1.remove(&k);
+                        }
+                    }
+                };
+
+                // 2. Acquire per-chunk shard fencing lock (`0x53...`).
                 let shard_key = compactor_chunk_shard_lock_key(
                     is_l1_pass,
                     &bucket_key,
                     &chunk[0].segment_id,
                 );
-                match self
+                let shard_epoch = match self
                     .catalog
                     .try_advisory_lock_for_key_fenced(shard_key, &self.cfg.holder_id)
                     .await
                 {
-                    Ok(Some(shard_epoch)) => {
+                    Ok(Some(ep)) => {
                         self.has_held_any_lock.store(true, Ordering::SeqCst);
                         if let Ok(mut g) = active_shard_keys.lock() {
                             g.insert(shard_key);
                         }
-                        (shard_epoch, Some(shard_key))
+                        ep
                     }
                     Ok(None) => {
+                        unreserve_local_segments(&chunk_segment_ids, &chunk_segment_keys);
                         // Another compactor replica (or local worker) already owns this chunk!
                         continue;
                     }
                     Err(err) => {
+                        unreserve_local_segments(&chunk_segment_ids, &chunk_segment_keys);
+                        if is_leader_mode {
+                            self.fencing_epoch.store(0, Ordering::SeqCst);
+                            self.is_leader.store(false, Ordering::SeqCst);
+                            self.reset_prevalence_on_leadership_loss();
+                            self.reset_entity_dir_on_leadership_loss();
+                        }
+                        if fatal_err.is_none() {
+                            fatal_err = Some(err);
+                        }
+                        cancel_batch.store(true, Ordering::Release);
+                        break;
+                    }
+                };
+
+                // 3. Atomically claim EVERY segment in `chunk` (`0x54...`) + verify still active!
+                //    Eliminates shifted-chunk overlap waste across sharded compactor replicas!
+                match self
+                    .catalog
+                    .try_claim_compaction_segments(&self.cfg.holder_id, &chunk_segment_ids)
+                    .await
+                {
+                    Ok(true) => (shard_epoch, Some(shard_key), chunk_segment_ids),
+                    Ok(false) => {
+                        let release_res = self
+                            .catalog
+                            .release_advisory_lock_for_key(shard_key, &self.cfg.holder_id)
+                            .await;
+                        if let Ok(mut g) = active_shard_keys.lock() {
+                            g.remove(&shard_key);
+                        }
+                        unreserve_local_segments(&chunk_segment_ids, &chunk_segment_keys);
+                        if let Err(release_err) = release_res {
+                            if is_leader_mode {
+                                self.fencing_epoch.store(0, Ordering::SeqCst);
+                                self.is_leader.store(false, Ordering::SeqCst);
+                                self.reset_prevalence_on_leadership_loss();
+                                self.reset_entity_dir_on_leadership_loss();
+                            }
+                            if fatal_err.is_none() {
+                                fatal_err = Some(release_err);
+                            }
+                            cancel_batch.store(true, Ordering::Release);
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .catalog
+                            .release_advisory_lock_for_key(shard_key, &self.cfg.holder_id)
+                            .await;
+                        if let Ok(mut g) = active_shard_keys.lock() {
+                            g.remove(&shard_key);
+                        }
+                        unreserve_local_segments(&chunk_segment_ids, &chunk_segment_keys);
                         if is_leader_mode {
                             self.fencing_epoch.store(0, Ordering::SeqCst);
                             self.is_leader.store(false, Ordering::SeqCst);
@@ -13941,7 +17275,7 @@ impl DistributedCompactorGc {
                 let Some(le) = leader_epoch else {
                     break;
                 };
-                (le, None)
+                (le, None, Vec::new())
             };
 
             dispatched_chunks += 1;
@@ -13957,10 +17291,16 @@ impl DistributedCompactorGc {
             let output_format = self.cfg.output_format;
             let scratch_dir = self.cfg.scratch_dir.clone();
             let max_decoded_wire_bytes: u64 = self.effective_max_decoded_wire_bytes();
+            let max_ast_heap_bytes: u64 = self.effective_max_ast_heap_bytes();
             let chunk_mem_sem_cl = Arc::clone(&chunk_mem_sem);
-            let upload_prevalence_delta =
-                !is_leader_mode && is_l1_pass && self.cfg.prevalence_enabled;
-            let upload_entity_dir_delta = !is_leader_mode && is_l1_pass;
+            let excluded_from_baselines =
+                crate::storage::writer::is_prevalence_excluded_class(class_uid);
+            let upload_prevalence_delta = !is_leader_mode
+                && is_l1_pass
+                && self.cfg.prevalence_enabled
+                && !excluded_from_baselines;
+            let upload_entity_dir_delta =
+                !is_leader_mode && is_l1_pass && !excluded_from_baselines;
             let prevalence_obj_key = self.cfg.prevalence_object_key.clone();
 
             join_set.spawn(async move {
@@ -14043,6 +17383,7 @@ impl DistributedCompactorGc {
                     let mut input_rows_total: u64 = 0;
                     let mut input_raw_wire_sum: u64 = 0;
                     let mut merged_decoded_wire_bytes: u64 = 0;
+                    let mut merged_ast_heap_bytes: u64 = 0;
                     let mut all_inputs_have_raw_wire = true;
                     let mut old_ids: Vec<String> = Vec::with_capacity(chunk.len());
 
@@ -14053,13 +17394,19 @@ impl DistributedCompactorGc {
                         if cancel_cl.load(Ordering::Acquire) {
                             return ChunkMergeOutcome::Cancelled;
                         }
-                        if old_ids.len() >= 2 && merged_decoded_wire_bytes >= max_decoded_wire_bytes {
+                        if old_ids.len() >= 2
+                            && (merged_decoded_wire_bytes >= max_decoded_wire_bytes
+                                || merged_ast_heap_bytes >= max_ast_heap_bytes)
+                        {
                             tracing::info!(
                                 merged_segments = old_ids.len(),
                                 chunk_len = chunk.len(),
                                 merged_decoded_wire_bytes,
                                 max_decoded_wire_bytes,
-                                "Multi-VM compaction chunk hit decoded wire-byte ceiling; committing decoded subset and deferring remaining inputs to next cycle"
+                                merged_ast_heap_bytes,
+                                max_ast_heap_bytes,
+                                output_format = ?output_format,
+                                "Multi-VM compaction chunk hit decoded wire/AST heap ceiling; committing decoded subset and deferring remaining inputs to next cycle"
                             );
                             break;
                         }
@@ -14095,7 +17442,8 @@ impl DistributedCompactorGc {
                             let mut stids = moved_stids;
                             let mut stnames = moved_stnames;
                             let mut seg_decoded_wire: u64 = 0;
-                            let res = (|| -> Result<(u64, u64)> {
+                            let mut seg_ast_heap: u64 = 0;
+                            let res = (|| -> Result<(u64, u64, u64)> {
                                 let raw_bytes = store_fetch.get_all(&obj_key).map_err(|e| {
                                     anyhow!("fetch compaction input object {obj_key}: {e}")
                                 })?;
@@ -14110,7 +17458,11 @@ impl DistributedCompactorGc {
                                         )
                                         .max(rec.wire_bytes)
                                             as u64;
+                                        let ast_est =
+                                            crate::storage::writer::estimate_record_heap_bytes(&rec)
+                                                as u64;
                                         seg_decoded_wire = seg_decoded_wire.saturating_add(est);
+                                        seg_ast_heap = seg_ast_heap.saturating_add(ast_est);
                                         stids.insert(rec.source_type_id);
                                         stnames
                                             .entry(rec.source_type_id)
@@ -14118,7 +17470,7 @@ impl DistributedCompactorGc {
                                         d.push(rec, &mut m);
                                     },
                                 )?;
-                                Ok((decoded, seg_decoded_wire))
+                                Ok((decoded, seg_decoded_wire, seg_ast_heap))
                             })();
                             (d, m, stids, stnames, res)
                         })
@@ -14139,10 +17491,12 @@ impl DistributedCompactorGc {
                         source_type_ids_set = step_res.2;
                         source_type_names = step_res.3;
                         match step_res.4 {
-                            Ok((n, decoded_wire)) => {
+                            Ok((n, decoded_wire, decoded_ast_heap)) => {
                                 input_rows_total = input_rows_total.saturating_add(n);
                                 merged_decoded_wire_bytes =
                                     merged_decoded_wire_bytes.saturating_add(decoded_wire);
+                                merged_ast_heap_bytes =
+                                    merged_ast_heap_bytes.saturating_add(decoded_ast_heap);
                                 old_ids.push(seg.segment_id.clone());
                             }
                             Err(err) => {
@@ -14249,6 +17603,12 @@ impl DistributedCompactorGc {
                     });
 
                     let deduped_rows = merged_records.len() as u64;
+                    let mut source_type_counts: BTreeMap<u16, u64> = BTreeMap::new();
+                    let mut deduped_source_type_ids: BTreeSet<u16> = BTreeSet::new();
+                    for r in &merged_records {
+                        deduped_source_type_ids.insert(r.source_type_id);
+                        *source_type_counts.entry(r.source_type_id).or_insert(0) += 1;
+                    }
                     // Opus MEDIUM #5: Carry forward exact catalog `raw_wire_bytes` scaled by the dedup
                     // ratio (falling back to `meta.raw_wire_bytes` only when legacy inputs had `0`) so
                     // repeated small-L2 -> L2 compactions never inflate or shrink `raw_wire_bytes`.
@@ -14293,7 +17653,7 @@ impl DistributedCompactorGc {
                     let scratch_cl = scratch_dir.clone();
                     let build_upload_res = match tokio::task::spawn_blocking(
                         move || -> Result<(u64, u64, String, SegmentPrevalenceSidecar, SegmentIdentitySidecar)> {
-                            let id_sidecar = if is_l1_pass {
+                            let id_sidecar = if is_l1_pass && !excluded_from_baselines {
                                 build_identity_sidecar_for_records(
                                     &seg_id_cl,
                                     &tenant_cl,
@@ -14420,8 +17780,13 @@ impl DistributedCompactorGc {
                         } else {
                             l2_raw_wire_bytes
                         },
-                        source_type_ids: source_type_ids_set.into_iter().collect(),
+                        source_type_ids: if deduped_source_type_ids.is_empty() {
+                            source_type_ids_set.into_iter().collect()
+                        } else {
+                            deduped_source_type_ids.into_iter().collect()
+                        },
                         source_type_names,
+                        source_type_counts,
                         tenant_ids: if tenant_ids.is_empty() {
                             vec![primary_tenant.clone()]
                         } else {
@@ -14431,6 +17796,7 @@ impl DistributedCompactorGc {
                         compaction_level: 2,
                         created_at_ms: now_ms,
                         tombstoned_at_ms: None,
+                        flush_id: None,
                     };
 
                     // P0 #2 + P0-06 Linearizable GDPR ordering: on standby sharded workers, upload
@@ -14509,7 +17875,7 @@ impl DistributedCompactorGc {
                                         Err(e) => {
                                             tracing::warn!(
                                                 key = %delta_key_cl,
-                                                error = %e,
+                                                error = %format!("{e:#}"),
                                                 "failed conditional put_if_absent uploading standby compactor prevalence delta sidecar"
                                             );
                                             false
@@ -14804,6 +18170,7 @@ impl DistributedCompactorGc {
                         let _ = catalog_cl.bump_prevalence_delta_seq(&holder_id).await;
                     }
 
+                    let partial_chunk_deferred = old_ids.len() < chunk.len();
                     ChunkMergeOutcome::Committed {
                         l2_seg_id,
                         old_ids,
@@ -14811,35 +18178,68 @@ impl DistributedCompactorGc {
                         dups_removed,
                         sidecar,
                         id_sidecar,
+                        partial_chunk_deferred,
                     }
                 }
                 .await;
 
+                if !claimed_segment_ids.is_empty() {
+                    let _ = catalog_cl
+                        .release_compaction_segments(&holder_id, &claimed_segment_ids)
+                        .await;
+                }
                 if let Some(shard_key) = owned_shard_key {
                     let _ = catalog_cl
                         .release_advisory_lock_for_key(shard_key, &holder_id)
                         .await;
                 }
-                (owned_shard_key, outcome)
+                (owned_shard_key, claimed_segment_ids, outcome)
             });
         }
 
         // Always drain ALL in-flight worker tasks before returning so dropping `JoinSet` never
         // aborts a worker mid-`verify_fencing_epoch` or mid-upload.
         while let Some(joined) = join_set.join_next().await {
-            handle_outcome(joined, &active_shard_keys, report, &mut fatal_err);
+            handle_outcome(
+                joined,
+                &active_shard_keys,
+                &active_segments,
+                report,
+                &mut fatal_err,
+                &mut partial_chunk_deferred,
+            );
         }
 
-        // Safety cleanup: release any shard lock whose worker panicked before running its epilogue.
+        // Safety cleanup: release any per-segment or shard lock whose worker panicked before
+        // running its epilogue. Clone first and clear ONLY AFTER the awaits complete so
+        // `ShardKeyCancelGuard::drop` still detaches the pinned session if cancelled mid-cleanup
+        // (`NAN-6275` Fable P3 #1).
+        let leftover_seg_ids: Vec<String> = active_segments
+            .lock()
+            .map(|g| g.0.iter().cloned().collect())
+            .unwrap_or_default();
+        if !leftover_seg_ids.is_empty() {
+            let _ = self
+                .catalog
+                .release_compaction_segments(&self.cfg.holder_id, &leftover_seg_ids)
+                .await;
+            if let Ok(mut g) = active_segments.lock() {
+                g.0.clear();
+                g.1.clear();
+            }
+        }
         let leftover_keys: Vec<i64> = active_shard_keys
             .lock()
-            .map(|mut g| g.drain().collect())
+            .map(|g| g.iter().copied().collect())
             .unwrap_or_default();
         for leftover_key in leftover_keys {
             let _ = self
                 .catalog
                 .release_advisory_lock_for_key(leftover_key, &self.cfg.holder_id)
                 .await;
+            if let Ok(mut g) = active_shard_keys.lock() {
+                g.remove(&leftover_key);
+            }
         }
         cancel_guard.armed = false;
 
@@ -14847,7 +18247,7 @@ impl DistributedCompactorGc {
             return Err(err);
         }
 
-        Ok(dispatched_chunks)
+        Ok((dispatched_chunks, deadline_reached, partial_chunk_deferred))
     }
 
     /// Phase 1b: Multi-VM Hot L2 (and truly sparse aged Hot L1) -> Cold Tiering
@@ -15231,11 +18631,15 @@ impl DistributedCompactorGc {
             let uri_base = self.cfg.uri_base.clone();
             let scratch_cl = self.cfg.scratch_dir.clone();
             let cold_cfg_cl = cold_cfg.clone();
-            // D30-3: NEVER re-fold already-compacted Hot L2 segments into `PrevalenceBuilder`
-            // (eliminating double-counting and full AST decode overhead on L2 -> Cold export!).
-            // Only extract prevalence if an uncompacted sparse Hot L1 ages directly into Cold.
-            let capture_prev = self.cfg.prevalence_enabled && seg.compaction_level == 1;
-            let capture_entity_dir = seg.compaction_level == 1;
+            // D30-3 + NAN-6220: NEVER re-fold already-compacted Hot L2 segments or synthetic
+            // finding/deviation classes (`2004`, `2099`) into `PrevalenceBuilder` or
+            // `EntityDirectoryBuilder` (eliminating double-counting, feedback loops, and wasted
+            // AST decode overhead on native `.seg` Cold export!).
+            let excluded_from_baselines =
+                crate::storage::writer::is_prevalence_excluded_class(seg.class_uid);
+            let capture_prev =
+                self.cfg.prevalence_enabled && seg.compaction_level == 1 && !excluded_from_baselines;
+            let capture_entity_dir = seg.compaction_level == 1 && !excluded_from_baselines;
 
             join_set.spawn(async move {
                 if shutdown_cl.load(Ordering::Acquire) {
@@ -15593,11 +18997,13 @@ impl DistributedCompactorGc {
                     raw_wire_bytes: seg.raw_wire_bytes,
                     source_type_ids: seg.source_type_ids.clone(),
                     source_type_names: seg.source_type_names.clone(),
+                    source_type_counts: seg.source_type_counts.clone(),
                     tenant_ids: seg.tenant_ids.clone(),
                     tier: CatalogTier::Cold,
                     compaction_level: 2,
                     created_at_ms: now_ms,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 };
 
                 let old_ids = vec![seg.segment_id.clone()];
@@ -16849,7 +20255,7 @@ impl DistributedCompactorGc {
                                                         tracing::warn!(
                                                             key = %snap_k_disk,
                                                             quarantined_runs = quarantined,
-                                                            error = %first_err,
+                                                            error = %format!("{first_err:#}"),
                                                             "Multi-VM compactor quarantined corrupt spill run(s); retrying .prev compaction"
                                                         );
                                                         crate::storage::prevalence_disk::PrevalenceDiskCompactor::compact_to_disk_index_with_max_bytes(
@@ -17109,7 +20515,7 @@ impl DistributedCompactorGc {
                                                 disk_compact_failed = true;
                                                 tracing::warn!(
                                                     key = %snap_key_pub,
-                                                    error = %err,
+                                                    error = %format!("{err:#}"),
                                                     "Multi-VM .prev disk index compaction/upload failed; hot RAM prevalence.snap remains healthy (backing off next disk compaction)"
                                                 );
                                             }
@@ -17635,7 +21041,7 @@ impl DistributedCompactorGc {
                     Ok(None) => {}
                     Err(err) => {
                         tracing::warn!(
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "Phase 1d Postgres user_registry/lookup_assets sync failed (non-fatal); continuing with self-learned entity directory sidecars"
                         );
                     }
@@ -18337,6 +21743,50 @@ impl DistributedCompactorGc {
         Ok(())
     }
 
+    /// Drain Phase 2 retention TTL expiry in bounded `DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT`
+    /// transactions up to `budget` segments per cycle, stopping early as soon as a batch returns
+    /// fewer than `DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT` segments or graceful shutdown is requested.
+    #[allow(clippy::too_many_arguments)]
+    async fn expire_tier_batches(
+        &self,
+        epoch: u64,
+        tier: Option<CatalogTier>,
+        cutoff_ms: i64,
+        now_ms: i64,
+        budget: usize,
+        policy_guard: &ExpectedRetentionPolicyGuard,
+        report: &mut CompactorCycleReport,
+    ) -> Result<usize> {
+        let mut expired_total = 0usize;
+        while expired_total < budget {
+            if self.is_shutdown_requested() {
+                report.aborted_for_shutdown = true;
+                break;
+            }
+            let remaining = budget.saturating_sub(expired_total);
+            let batch_limit = remaining.min(DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT);
+            let (segs, _) = self
+                .catalog
+                .mark_expired_tombstones_with_rows_for_tier_fenced_checked(
+                    &self.cfg.holder_id,
+                    epoch,
+                    tier,
+                    cutoff_ms,
+                    now_ms,
+                    batch_limit,
+                    Some(policy_guard),
+                )
+                .await?;
+            expired_total = expired_total.saturating_add(segs);
+            report.expired_segments_tombstoned =
+                report.expired_segments_tombstoned.saturating_add(segs);
+            if segs < DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT || segs == 0 {
+                break;
+            }
+        }
+        Ok(expired_total)
+    }
+
     async fn sweep_tombstones(
         &self,
         now_ms: i64,
@@ -18357,13 +21807,16 @@ impl DistributedCompactorGc {
         }
 
         // D30-2: Checkpoint catalog tombstone deletes every 100 deleted blobs so a crash or lock
-        // loss preserves forward progress, and pipeline up to 16 concurrent remote DELETEs while
-        // re-verifying fencing leadership immediately before EVERY blob delete starts!
+        // loss preserves forward progress, pipeline concurrent remote DELETEs, and verify live
+        // fencing leadership once per checkpoint chunk plus mid-chunk refresh whenever > 2s elapsed
+        // (eliminating 20,000 sequential PostgreSQL pings per cycle at 20–30 TB/day).
         for checkpoint_chunk in reclaimable.chunks(TOMBSTONE_GC_DELETE_CHECKPOINT) {
             if self.is_shutdown_requested() {
                 report.aborted_for_shutdown = true;
                 break;
             }
+            self.assert_fencing_epoch(fencing_epoch).await?;
+            let mut last_fencing_check = std::time::Instant::now();
             let mut batch_deleted_ids = Vec::with_capacity(checkpoint_chunk.len());
             let mut batch_bytes_freed = 0u64;
             let mut join_set = tokio::task::JoinSet::new();
@@ -18400,8 +21853,10 @@ impl DistributedCompactorGc {
                         collect_delete_result(joined)?;
                     }
                 }
-                // Verify live pinned advisory lock + fencing epoch before EVERY single blob delete.
-                self.assert_fencing_epoch(fencing_epoch).await?;
+                if last_fencing_check.elapsed() >= TOMBSTONE_GC_FENCING_REFRESH_INTERVAL {
+                    self.assert_fencing_epoch(fencing_epoch).await?;
+                    last_fencing_check = std::time::Instant::now();
+                }
                 let seg_id = seg.segment_id.clone();
                 let seg_bytes = seg.bytes;
                 let obj_key = seg.effective_object_key().to_string();
@@ -18460,31 +21915,15 @@ impl DistributedCompactorGc {
             }
         }
 
-        // CRITICAL ORDERING: list remote objects across all stores FIRST, snapshot catalog
-        // URIs/keys SECOND! Any object uploaded BEFORE `list_prefix` that commits to the catalog
-        // BEFORE the snapshot is guaranteed to be seen as known; any in-flight upload that hasn't
-        // committed yet is younger than `orphan_grace_secs` and preserved cleanly.
+        // CRITICAL ORDERING: stream remote object pages FIRST, check each page's candidates
+        // against catalog `ANY($1)` (`filter_known_keys_or_uris`) SECOND! Any object uploaded
+        // BEFORE its page was listed that commits to the catalog BEFORE the chunk query is
+        // guaranteed to be seen as known; any in-flight upload not yet committed is younger than
+        // `orphan_grace_secs` and preserved cleanly.
         //
         // P1-16: Always normalize non-empty listing prefixes with a trailing `/` so a prefix like
         // `"segments"` can NEVER list sibling buckets/prefixes such as `"segments-backup/..."`.
         let normalized_list_prefix = normalize_orphan_list_prefix(&self.cfg.object_prefix);
-        let mut listed_objects: Vec<(Arc<dyn ObjectStore>, crate::storage::ObjectMeta)> =
-            Vec::new();
-        for target_store in &stores_to_sweep {
-            let store_list = Arc::clone(target_store);
-            let list_prefix = normalized_list_prefix.clone();
-            let objs = tokio::task::spawn_blocking(move || store_list.list_prefix(&list_prefix))
-                .await
-                .context("join orphan list_prefix task")?
-                .map_err(|e| anyhow!("list remote objects for orphan sweep: {e}"))?;
-            for obj in objs {
-                listed_objects.push((Arc::clone(target_store), obj));
-            }
-        }
-        if listed_objects.is_empty() {
-            return Ok(());
-        }
-
         let otel_prefix_trimmed = self.cfg.otel_object_prefix.trim().trim_matches('/');
         let otel_prefix_slash = if otel_prefix_trimmed.is_empty() {
             "otel/".to_string()
@@ -18500,6 +21939,20 @@ impl DistributedCompactorGc {
         let ed_delta_prefix = entity_dir_delta_prefix(&self.cfg.object_prefix);
         let ed_snap_key = entity_dir_object_key(&self.cfg.object_prefix);
         let ed_gen_key = entity_dir_gen_marker_key(&self.cfg.object_prefix);
+        let prevalence_state_key = if !self.cfg.prevalence_object_key.is_empty() {
+            Some(prevalence_state_object_key(&self.cfg.prevalence_object_key))
+        } else {
+            None
+        };
+        let prevalence_disk_manifest_key = if !self.cfg.prevalence_object_key.is_empty() {
+            Some(
+                crate::storage::prevalence_disk::prevalence_disk_manifest_object_key(
+                    &self.cfg.prevalence_object_key,
+                ),
+            )
+        } else {
+            None
+        };
 
         let is_exempt_prefix = |key: &str| -> bool {
             let stripped = if !obj_prefix_trimmed.is_empty() {
@@ -18530,94 +21983,170 @@ impl DistributedCompactorGc {
                 || stripped.starts_with(&ed_delta_prefix)
         };
 
-        // Pass 1: enforce positive managed-key grammar (P1-16) and filter exempt prefixes, then
-        // check remaining listed objects in bounded chunks against catalog `ANY($1)`
-        // (`filter_known_keys_or_uris`) instead of materializing full-catalog `HashSet`s in RAM.
-        let prevalence_state_key = if !self.cfg.prevalence_object_key.is_empty() {
-            Some(prevalence_state_object_key(&self.cfg.prevalence_object_key))
-        } else {
-            None
-        };
-        let prevalence_disk_manifest_key = if !self.cfg.prevalence_object_key.is_empty() {
-            Some(
-                crate::storage::prevalence_disk::prevalence_disk_manifest_object_key(
-                    &self.cfg.prevalence_object_key,
-                ),
-            )
-        } else {
-            None
-        };
-        let candidate_objects: Vec<(Arc<dyn ObjectStore>, crate::storage::ObjectMeta, String)> =
-            listed_objects
-                .into_iter()
-                .filter_map(|(target_store, obj)| {
-                    if obj.key == ed_snap_key || obj.key == ed_gen_key {
-                        return None;
-                    }
-                    if !self.cfg.prevalence_object_key.is_empty()
-                        && (obj.key == self.cfg.prevalence_object_key
-                            || prevalence_state_key.as_deref() == Some(obj.key.as_str())
-                            || prevalence_disk_manifest_key.as_deref() == Some(obj.key.as_str()))
-                    {
-                        return None;
-                    }
-                    if is_exempt_prefix(&obj.key) {
-                        return None;
-                    }
-                    if !is_managed_nanostore_segment_key(&self.cfg.object_prefix, &obj.key) {
-                        tracing::debug!(
-                            holder_id = %self.cfg.holder_id,
-                            object_key = %obj.key,
-                            object_prefix = %self.cfg.object_prefix,
-                            "orphan sweep skipped non-managed object key outside NanoStore segment grammar"
-                        );
-                        return None;
-                    }
-                    let canonical_uri = build_object_uri(&self.cfg.uri_base, &obj.key);
-                    Some((target_store, obj, canonical_uri))
-                })
-                .collect();
-
+        // Pass 1 (streaming): stream pages via `ObjectStore::list_prefix_pages` bridged over a
+        // bounded `mpsc::channel(4)` so 1M–5M container objects are NEVER materialized in RAM!
+        // Accumulate exact `total_listed_count`, `known_matched_count`, and
+        // `total_aged_orphan_count` while capping retained `aged_orphans` candidates cleanly.
         const ORPHAN_CATALOG_CHECK_CHUNK: usize = 500;
+        let max_deletes = self.cfg.orphan_max_deletes_per_cycle;
+        // Bound the retained candidate slice in RAM while still counting every streamed page into
+        // exact `total_listed_count`, `known_matched_count`, and `total_aged_orphan_count` (so the
+        // empty-catalog and 20% delete-ratio circuit-breakers evaluate exact container-wide ratios).
+        // Positive-evidence readability classification (`classify_segment_readability`) and
+        // quarantine inspect this bounded buffered slice; any aged orphans beyond the buffer cap
+        // are left untouched in the current cycle and inspected/quarantined on subsequent cycles.
+        let aged_orphan_buffer_cap = self.cfg.orphan_candidate_buffer_cap.unwrap_or_else(|| {
+            if max_deletes > 0 {
+                max_deletes
+                    .saturating_mul(2)
+                    .clamp(
+                        DEFAULT_ORPHAN_CANDIDATE_BUFFER_MIN,
+                        DEFAULT_ORPHAN_CANDIDATE_BUFFER_MAX,
+                    )
+            } else {
+                DEFAULT_ORPHAN_CANDIDATE_BUFFER_MAX
+            }
+        });
+        let mut total_listed_count: usize = 0;
+        let mut known_matched_count: usize = 0;
+        let mut total_aged_orphan_count: usize = 0;
         let mut aged_orphans: Vec<(Arc<dyn ObjectStore>, crate::storage::ObjectMeta, String)> =
             Vec::new();
-        let mut known_matched_count: usize = 0;
-        for chunk in candidate_objects.chunks(ORPHAN_CATALOG_CHECK_CHUNK) {
+
+        for target_store in &stores_to_sweep {
             if self.is_shutdown_requested() {
                 report.aborted_for_shutdown = true;
                 return Ok(());
             }
-            let mut batch_needles: Vec<String> = Vec::with_capacity(chunk.len().saturating_mul(2));
-            for (_, obj, canonical_uri) in chunk {
-                batch_needles.push(obj.key.clone());
-                if canonical_uri != &obj.key {
-                    batch_needles.push(canonical_uri.clone());
+            let (page_tx, mut page_rx) = tokio::sync::mpsc::channel::<
+                Vec<crate::storage::ObjectMeta>,
+            >(ORPHAN_LIST_PAGE_CHANNEL_CAPACITY);
+            let store_list = Arc::clone(target_store);
+            let list_prefix = normalized_list_prefix.clone();
+            let shutdown_list = Arc::clone(&self.shutdown);
+            let list_handle = tokio::task::spawn_blocking(move || -> crate::storage::Result<()> {
+                store_list.list_prefix_pages(&list_prefix, &mut |page| {
+                    if shutdown_list.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    if page.is_empty() {
+                        return Ok(true);
+                    }
+                    if page_tx.blocking_send(page).is_err() {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+            });
+
+            let mut consumer_err: Option<anyhow::Error> = None;
+            'pages: while let Some(page) = page_rx.recv().await {
+                if self.is_shutdown_requested() {
+                    report.aborted_for_shutdown = true;
+                    break 'pages;
+                }
+                total_listed_count = total_listed_count.saturating_add(page.len());
+                let page_candidates: Vec<(crate::storage::ObjectMeta, String)> = page
+                    .into_iter()
+                    .filter_map(|obj| {
+                        if obj.key == ed_snap_key || obj.key == ed_gen_key {
+                            return None;
+                        }
+                        if !self.cfg.prevalence_object_key.is_empty()
+                            && (obj.key == self.cfg.prevalence_object_key
+                                || prevalence_state_key.as_deref() == Some(obj.key.as_str())
+                                || prevalence_disk_manifest_key.as_deref()
+                                    == Some(obj.key.as_str()))
+                        {
+                            return None;
+                        }
+                        if is_exempt_prefix(&obj.key) {
+                            return None;
+                        }
+                        if !is_managed_nanostore_segment_key(&self.cfg.object_prefix, &obj.key) {
+                            tracing::debug!(
+                                holder_id = %self.cfg.holder_id,
+                                object_key = %obj.key,
+                                object_prefix = %self.cfg.object_prefix,
+                                "orphan sweep skipped non-managed object key outside NanoStore segment grammar"
+                            );
+                            return None;
+                        }
+                        let canonical_uri = build_object_uri(&self.cfg.uri_base, &obj.key);
+                        Some((obj, canonical_uri))
+                    })
+                    .collect();
+
+                for chunk in page_candidates.chunks(ORPHAN_CATALOG_CHECK_CHUNK) {
+                    if self.is_shutdown_requested() {
+                        report.aborted_for_shutdown = true;
+                        break 'pages;
+                    }
+                    let mut batch_needles: Vec<String> =
+                        Vec::with_capacity(chunk.len().saturating_mul(2));
+                    for (obj, canonical_uri) in chunk {
+                        batch_needles.push(obj.key.clone());
+                        if canonical_uri != &obj.key {
+                            batch_needles.push(canonical_uri.clone());
+                        }
+                    }
+                    let known_in_chunk = match self
+                        .catalog
+                        .filter_known_keys_or_uris(&batch_needles)
+                        .await
+                    {
+                        Ok(k) => k,
+                        Err(err) => {
+                            consumer_err = Some(err);
+                            break 'pages;
+                        }
+                    };
+                    for (obj, canonical_uri) in chunk {
+                        if known_in_chunk.contains(&obj.key)
+                            || known_in_chunk.contains(canonical_uri)
+                        {
+                            known_matched_count = known_matched_count.saturating_add(1);
+                            continue;
+                        }
+                        match obj.last_modified_ms {
+                            Some(lm) if lm <= orphan_cutoff_ms => {
+                                total_aged_orphan_count = total_aged_orphan_count.saturating_add(1);
+                                if aged_orphans.len() < aged_orphan_buffer_cap {
+                                    aged_orphans.push((
+                                        Arc::clone(target_store),
+                                        obj.clone(),
+                                        canonical_uri.clone(),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                // Fresh or timestamp-unknown object: preserve so in-flight uploads stay safe.
+                                report.orphans_preserved_fresh += 1;
+                            }
+                        }
+                    }
                 }
             }
-            let known_in_chunk = self
-                .catalog
-                .filter_known_keys_or_uris(&batch_needles)
-                .await?;
-            for (target_store, obj, canonical_uri) in chunk {
-                if known_in_chunk.contains(&obj.key) || known_in_chunk.contains(canonical_uri) {
-                    known_matched_count += 1;
-                    continue;
-                }
-                match obj.last_modified_ms {
-                    Some(lm) if lm <= orphan_cutoff_ms => {
-                        aged_orphans.push((
-                            Arc::clone(target_store),
-                            obj.clone(),
-                            canonical_uri.clone(),
-                        ));
-                    }
-                    _ => {
-                        // Fresh or timestamp-unknown object: preserve so in-flight uploads stay safe.
-                        report.orphans_preserved_fresh += 1;
-                    }
-                }
+
+            // Drop receiver BEFORE awaiting `list_handle` so a backpressured `blocking_send`
+            // unblocks immediately on shutdown or consumer error instead of deadlocking.
+            drop(page_rx);
+            let list_res = list_handle
+                .await
+                .context("join orphan list_prefix_pages task")?;
+            if let Some(err) = consumer_err {
+                return Err(err);
             }
+            if report.aborted_for_shutdown {
+                return Ok(());
+            }
+            list_res.map_err(|e| anyhow!("list remote objects for orphan sweep: {e}"))?;
         }
+
+        if total_listed_count == 0 {
+            return Ok(());
+        }
+
         // P2 #13: Reclaim unreferenced `prevalence/prev/*.zst` disk parts older than 300s grace
         // (protects slow readers mid-download while reclaiming crash-orphaned or superseded parts).
         self.sweep_orphan_prevalence_disk_parts(now_ms, fencing_epoch, report)
@@ -18625,9 +22154,20 @@ impl DistributedCompactorGc {
         if report.aborted_for_shutdown {
             return Ok(());
         }
-        if aged_orphans.is_empty() {
+        if total_aged_orphan_count == 0 {
             return Ok(());
         }
+        if total_aged_orphan_count > aged_orphans.len() {
+            tracing::info!(
+                holder_id = %self.cfg.holder_id,
+                total_listed_count,
+                total_aged_orphan_count,
+                buffered_candidates = aged_orphans.len(),
+                "orphan sweep capped in-memory candidate buffer; remaining aged orphans will be swept on subsequent cycles"
+            );
+        }
+
+        let orphan_io_concurrency = (self.compaction_workers().saturating_mul(4)).clamp(4, 16);
 
         // A2.2 + P0-07 Safety Circuit-Breakers against empty/restored PostgreSQL catalog
         // regressions, post-restore watermark advancement, and transient footer I/O errors.
@@ -18640,10 +22180,11 @@ impl DistributedCompactorGc {
                 if active_count == 0 {
                     tracing::error!(
                         holder_id = %self.cfg.holder_id,
-                        aged_orphans = aged_orphans.len(),
+                        total_listed_count,
+                        aged_orphans = total_aged_orphan_count,
                         known_catalog_keys = known_matched_count,
                         "ORPHAN SWEEP ABORTED (empty-catalog safety guard): active catalog has 0 segments while object store holds {} aged unreferenced objects (possible Postgres wipe/restore); set {}=true to override",
-                        aged_orphans.len(),
+                        total_aged_orphan_count,
                         ORPHAN_SWEEP_OVERRIDE_SAFETY_ENV
                     );
                     report.orphan_sweep_aborted_safety = true;
@@ -18651,21 +22192,24 @@ impl DistributedCompactorGc {
                 }
 
                 // (c) Delete-ratio guard: abort loudly if aged orphans exceed threshold ratio
-                //     (default 20% of cataloged segments when aged_orphans > 50).
+                //     (default 20% of cataloged segments when aged_orphans > 50). Uses exact
+                //     `total_aged_orphan_count` across all streamed pages even when the retained
+                //     candidate buffer was capped.
                 let catalog_count = known_matched_count.max(active_count);
-                if aged_orphans.len() > self.cfg.orphan_ratio_min_count {
-                    let lhs = (aged_orphans.len() as u128).saturating_mul(100);
+                if total_aged_orphan_count > self.cfg.orphan_ratio_min_count {
+                    let lhs = (total_aged_orphan_count as u128).saturating_mul(100);
                     let rhs = (catalog_count as u128)
                         .saturating_mul(self.cfg.orphan_max_delete_ratio_pct as u128);
                     if lhs > rhs {
                         tracing::error!(
                             holder_id = %self.cfg.holder_id,
-                            aged_orphans = aged_orphans.len(),
+                            total_listed_count,
+                            aged_orphans = total_aged_orphan_count,
                             catalog_segments = catalog_count,
                             max_ratio_pct = self.cfg.orphan_max_delete_ratio_pct,
                             min_count = self.cfg.orphan_ratio_min_count,
                             "ORPHAN SWEEP ABORTED (delete-ratio safety guard): {} aged orphan candidates exceed {}% of {} cataloged segments (possible Postgres point-in-time restore regression); set {}=true to override",
-                            aged_orphans.len(),
+                            total_aged_orphan_count,
                             self.cfg.orphan_max_delete_ratio_pct,
                             catalog_count,
                             ORPHAN_SWEEP_OVERRIDE_SAFETY_ENV
@@ -18675,7 +22219,8 @@ impl DistributedCompactorGc {
                     }
                 }
 
-                // (d) Positive-evidence readability & quarantine gate (P0-07):
+                // (d) Positive-evidence readability & quarantine gate (P0-07), parallelized with
+                //     bounded concurrency `(compaction_workers * 4).clamp(4, 16)`:
                 //     NEVER delete a candidate unless its footer/magic is PROVEN corrupt/partial!
                 //     - `Readable`: unexplained complete segment (even if `lm <= catalog_newest_ms`
                 //       after a partial restore + subsequent L2 write!). Quarantine/preserve and
@@ -18683,16 +22228,24 @@ impl DistributedCompactorGc {
                 //     - `TransientIoError`: uncertain read failure (timeout/5xx/EOF). NEVER classify
                 //       as partial garbage; skip deletion and trip safety guard if newer than catalog.
                 //     - `DefinitelyCorrupt`: proven truncated/corrupt partial upload -> safe to sweep.
-                let classified = tokio::task::spawn_blocking(move || {
-                    let mut proven_corrupt = Vec::new();
-                    let mut readable_candidates: Vec<(String, String, bool)> = Vec::new();
-                    let mut io_error_candidates: Vec<(String, String, bool)> = Vec::new();
+                let mut proven_corrupt = Vec::new();
+                let mut readable_candidates: Vec<(String, String, bool)> = Vec::new();
+                let mut io_error_candidates: Vec<(String, String, bool)> = Vec::new();
+                let mut classify_set = tokio::task::JoinSet::new();
 
-                    for (st, obj, canonical_uri) in aged_orphans {
-                        let is_newer = obj
-                            .last_modified_ms
-                            .is_some_and(|lm| lm > catalog_newest_ms);
-                        match classify_segment_readability(st.as_ref(), &obj) {
+                type OrphanClassificationOutput = (
+                    Arc<dyn ObjectStore>,
+                    crate::storage::ObjectMeta,
+                    String,
+                    bool,
+                    SegmentReadability,
+                );
+                let mut collect_classification =
+                    |joined: std::result::Result<OrphanClassificationOutput, tokio::task::JoinError>|
+                     -> Result<()> {
+                        let (st, obj, canonical_uri, is_newer, readability) =
+                            joined.context("join orphan readability classification task")?;
+                        match readability {
                             SegmentReadability::Readable => {
                                 readable_candidates.push((obj.key, canonical_uri, is_newer));
                             }
@@ -18703,14 +22256,33 @@ impl DistributedCompactorGc {
                                 proven_corrupt.push((st, obj, canonical_uri));
                             }
                         }
+                        Ok(())
+                    };
+
+                for (st, obj, canonical_uri) in aged_orphans {
+                    if self.is_shutdown_requested() {
+                        report.aborted_for_shutdown = true;
+                        break;
                     }
-
-                    (proven_corrupt, readable_candidates, io_error_candidates)
-                })
-                .await
-                .context("join orphan readability classification task")?;
-
-                let (proven_corrupt, readable_candidates, io_error_candidates) = classified;
+                    if classify_set.len() >= orphan_io_concurrency {
+                        if let Some(joined) = classify_set.join_next().await {
+                            collect_classification(joined)?;
+                        }
+                    }
+                    classify_set.spawn_blocking(move || {
+                        let is_newer = obj
+                            .last_modified_ms
+                            .is_some_and(|lm| lm > catalog_newest_ms);
+                        let readability = classify_segment_readability(st.as_ref(), &obj);
+                        (st, obj, canonical_uri, is_newer, readability)
+                    });
+                }
+                while let Some(joined) = classify_set.join_next().await {
+                    collect_classification(joined)?;
+                }
+                if report.aborted_for_shutdown {
+                    return Ok(());
+                }
 
                 // Point-in-time re-check against the catalog before quarantining or aborting:
                 // a valid segment that finished registering right after Pass 1's snapshot is a
@@ -18816,11 +22388,52 @@ impl DistributedCompactorGc {
                 aged_orphans
             };
 
+        if deletable_orphans.is_empty() {
+            return Ok(());
+        }
+
         // Pass 2: delete proven-corrupt aged orphans (or all aged orphans when explicitly
-        // operator-overridden) subject to (b) `orphan_max_deletes_per_cycle` cap (default 500),
-        // re-verifying fencing epoch and point-in-time `key_exists` before every single delete.
-        let max_deletes = self.cfg.orphan_max_deletes_per_cycle;
+        // operator-overridden) with bounded concurrency `(compaction_workers * 4).clamp(4, 16)`,
+        // subject to (b) `orphan_max_deletes_per_cycle` cap, verifying fencing epoch, point-in-time
+        // `key_exists`, and `HEAD` ETag/size/mtime CAS identity before every single delete.
+        self.assert_fencing_epoch(fencing_epoch).await?;
+        let mut last_fencing_check = std::time::Instant::now();
+        let mut dispatched_since_fence = 0usize;
+        let mut delete_set = tokio::task::JoinSet::new();
+
+        let collect_orphan_delete =
+            |joined: std::result::Result<(String, u64, crate::storage::Result<()>), tokio::task::JoinError>,
+             report: &mut CompactorCycleReport|
+             -> Result<()> {
+                let (key, size, del_res) = joined.context("join orphan blob delete task")?;
+                match del_res {
+                    Ok(()) => {
+                        report.orphans_swept += 1;
+                        report.orphans_bytes_freed =
+                            report.orphans_bytes_freed.saturating_add(size);
+                        report.deleted_orphan_keys.push(key);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            object_key = %key,
+                            error = %err,
+                            "failed deleting aged orphan blob"
+                        );
+                    }
+                }
+                Ok(())
+            };
+
         for (idx, (target_store, obj, canonical_uri)) in deletable_orphans.into_iter().enumerate() {
+            while !delete_set.is_empty()
+                && (delete_set.len() >= orphan_io_concurrency
+                    || (max_deletes > 0
+                        && report.orphans_swept.saturating_add(delete_set.len()) >= max_deletes))
+            {
+                if let Some(joined) = delete_set.join_next().await {
+                    collect_orphan_delete(joined, report)?;
+                }
+            }
             if self.is_shutdown_requested() {
                 report.aborted_for_shutdown = true;
                 break;
@@ -18837,11 +22450,17 @@ impl DistributedCompactorGc {
             }
 
             // P1-4 Defense-in-Depth:
-            // 1. Re-verify live pinned advisory lock + fencing epoch before every delete!
-            self.assert_fencing_epoch(fencing_epoch).await?;
+            // 1. Refresh live pinned advisory lock + fencing epoch every 100 dispatches or > 2s.
+            if dispatched_since_fence >= TOMBSTONE_GC_DELETE_CHECKPOINT
+                || last_fencing_check.elapsed() >= TOMBSTONE_GC_FENCING_REFRESH_INTERVAL
+            {
+                self.assert_fencing_epoch(fencing_epoch).await?;
+                last_fencing_check = std::time::Instant::now();
+                dispatched_since_fence = 0;
+            }
             // 2. Point-in-time re-check `!catalog.key_exists(&obj.key)` IMMEDIATELY before
-            //    `store.delete(&obj.key)` so a segment registered after `all_known_object_keys`
-            //    can NEVER be deleted!
+            //    spawning `HEAD` CAS + `store.delete(&obj.key)` so a segment registered after
+            //    Pass 1 can NEVER be deleted!
             let registered_now = self.catalog.key_exists(&obj.key).await?
                 || (!canonical_uri.is_empty()
                     && canonical_uri != obj.key
@@ -18854,15 +22473,10 @@ impl DistributedCompactorGc {
                 continue;
             }
 
-            let store_del = Arc::clone(&target_store);
-            let key_del = obj.key.clone();
-            let expected_etag = obj.etag.clone();
-            let expected_size = obj.size;
-            let expected_last_modified_ms = obj.last_modified_ms;
             // P0-07: If `expected_etag` is empty (the object store does not provide an ETag to
             // verify object identity didn't change between HEAD and DELETE), quarantine/preserve
             // rather than issuing a blind unconditional DELETE!
-            if expected_etag.trim().is_empty() {
+            if obj.etag.trim().is_empty() {
                 tracing::warn!(
                     object_key = %obj.key,
                     "orphan sweep refusing unconditional DELETE for object lacking ETag verification (P0-07); preserving candidate"
@@ -18870,50 +22484,51 @@ impl DistributedCompactorGc {
                 report.orphans_skipped_io_error = report.orphans_skipped_io_error.saturating_add(1);
                 continue;
             }
-            let del_res = tokio::task::spawn_blocking(move || {
+
+            let store_del = Arc::clone(&target_store);
+            let key_del = obj.key;
+            let expected_etag = obj.etag;
+            let expected_size = obj.size;
+            let expected_last_modified_ms = obj.last_modified_ms;
+            dispatched_since_fence += 1;
+
+            delete_set.spawn_blocking(move || {
                 // P0-07: Version-bound orphan delete — verify ETag, byte length, and mtime still
                 // match the inspected proven-corrupt object immediately prior to DELETE so a
                 // concurrently repaired/replaced object at the same key is NEVER deleted!
-                match store_del.head(&key_del) {
-                    Ok(cur) => {
-                        let mtime_changed = match (expected_last_modified_ms, cur.last_modified_ms) {
-                            (Some(exp), Some(cur_lm)) => exp.div_euclid(1_000) != cur_lm.div_euclid(1_000),
-                            _ => false,
-                        };
-                        if cur.etag.trim().is_empty()
-                            || cur.etag != expected_etag
-                            || cur.size != expected_size
-                            || mtime_changed
-                        {
-                            return Err(StorageError::CasConflict {
-                                key: key_del,
-                                expected: Some(expected_etag),
-                                actual: Some(cur.etag),
-                            });
+                let res = (|| {
+                    match store_del.head(&key_del) {
+                        Ok(cur) => {
+                            let mtime_changed =
+                                match (expected_last_modified_ms, cur.last_modified_ms) {
+                                    (Some(exp), Some(cur_lm)) => {
+                                        exp.div_euclid(1_000) != cur_lm.div_euclid(1_000)
+                                    }
+                                    _ => false,
+                                };
+                            if cur.etag.trim().is_empty()
+                                || cur.etag != expected_etag
+                                || cur.size != expected_size
+                                || mtime_changed
+                            {
+                                return Err(StorageError::CasConflict {
+                                    key: key_del.clone(),
+                                    expected: Some(expected_etag),
+                                    actual: Some(cur.etag),
+                                });
+                            }
                         }
+                        Err(StorageError::NotFound { .. }) => return Ok(()),
+                        Err(err) => return Err(err),
                     }
-                    Err(StorageError::NotFound { .. }) => return Ok(()),
-                    Err(err) => return Err(err),
-                }
-                store_del.delete(&key_del)
-            })
-            .await
-            .context("join orphan blob delete task")?;
-            match del_res {
-                Ok(()) => {
-                    report.orphans_swept += 1;
-                    report.orphans_bytes_freed =
-                        report.orphans_bytes_freed.saturating_add(obj.size);
-                    report.deleted_orphan_keys.push(obj.key);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        object_key = %obj.key,
-                        error = %err,
-                        "failed deleting aged orphan blob"
-                    );
-                }
-            }
+                    store_del.delete(&key_del)
+                })();
+                (key_del, expected_size, res)
+            });
+        }
+
+        while let Some(joined) = delete_set.join_next().await {
+            collect_orphan_delete(joined, report)?;
         }
         Ok(())
     }
@@ -20968,9 +24583,21 @@ fn parse_object_key_hints(key: &str) -> ParsedObjectKeyHints {
             if let Ok(c) = v.parse::<u32>() {
                 hints.class_uid = Some(c);
             }
+        } else if let Some(v) = part.strip_prefix("c=") {
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(c) = v.parse::<u32>() {
+                    hints.class_uid = Some(c);
+                }
+            }
         } else if let Some(v) = part.strip_prefix("day=") {
             if let Some(ms) = parse_utc_date_start_ms(v) {
                 hints.day_start_ms = Some(ms);
+            }
+        } else if let Some(v) = part.strip_prefix("d=") {
+            if !v.starts_with('+') {
+                if let Ok(day_bucket) = v.parse::<i64>() {
+                    hints.day_start_ms = Some(day_bucket.saturating_mul(MS_PER_DAY));
+                }
             }
         }
     }
@@ -21097,6 +24724,7 @@ fn is_managed_nanostore_segment_stem(stem: &str) -> bool {
         "spillrec_",
         "reparse_",
         "gdpr_",
+        "dev_",
     ];
     for pfx in MANAGED_PREFIXES {
         let Some(rest) = core.strip_prefix(pfx) else {
@@ -21117,6 +24745,15 @@ fn is_managed_nanostore_segment_stem(stem: &str) -> bool {
                 .or_else(|| rest.strip_prefix("spillrec_"))
             {
                 if is_strict_writer_hex_token(hex_part) {
+                    return true;
+                }
+            }
+        }
+        // Coalesced & legacy behavioral deviation keys: `dev_b_<utc_day>_<16hex>` /
+        // `dev_<short_src>_<16hex>` (cold copies ending in `_<ULID>` match below).
+        if *pfx == "dev_" {
+            if let Some((owner_prefix, last_tok)) = rest.rsplit_once('_') {
+                if !owner_prefix.is_empty() && is_strict_writer_hex_token(last_tok) {
                     return true;
                 }
             }
@@ -21221,12 +24858,22 @@ pub fn is_managed_nanostore_segment_key(object_prefix: &str, key: &str) -> bool 
         })
     };
 
+    let is_short_day_kv = |s: &str| -> bool {
+        s.strip_prefix("d=")
+            .is_some_and(|v| !v.is_empty() && !v.starts_with('+') && v.parse::<i64>().is_ok())
+    };
+    let is_short_class_kv = |s: &str| -> bool {
+        s.strip_prefix("c=")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<u32>().is_ok())
+    };
+
     match dirs {
         [n, d] if is_kv(n, "node=") && is_day_kv(d) => true,
         [t, n, d] if is_kv(t, "tenant=") && is_kv(n, "node=") && is_day_kv(d) => true,
         [t, d, c] if is_kv(t, "tenant=") && is_day_kv(d) && is_class_kv(c) => true,
         [t, c, d] if is_kv(t, "tenant=") && is_class_kv(c) && is_day_kv(d) => true,
         [c, d] if is_class_kv(c) && is_day_kv(d) => true,
+        [d, c] if is_short_day_kv(d) && is_short_class_kv(c) => true,
         ["compacted", d] | ["l2", d] if is_day_kv(d) => true,
         ["compacted", t, d] if is_kv(t, "tenant=") && is_day_kv(d) => true,
         ["cold", t, c, d] if is_kv(t, "tenant=") && is_class_kv(c) && is_day_kv(d) => true,
@@ -22258,11 +25905,13 @@ fn recover_seg_catalog_record(
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: meta.source_type_ids.clone(),
             source_type_names: meta.source_type_names.clone(),
+            source_type_counts: meta.source_type_counts.clone(),
             tenant_ids: vec![tenant],
             tier,
             compaction_level,
             created_at_ms: obj.last_modified_ms.unwrap_or(meta.max_event_time_ms),
             tombstoned_at_ms: None,
+            flush_id: None,
         },
         footer_segment_id,
     ))
@@ -22360,11 +26009,13 @@ fn recover_parquet_catalog_record(
         raw_wire_bytes: 0,
         source_type_ids: summary.source_type_ids,
         source_type_names: summary.source_type_names,
+        source_type_counts: BTreeMap::new(),
         tenant_ids,
         tier,
         compaction_level,
         created_at_ms: obj.last_modified_ms.unwrap_or(max_event_time_ms),
         tombstoned_at_ms: None,
+        flush_id: None,
     })
 }
 
@@ -22764,11 +26415,13 @@ mod tests {
             raw_wire_bytes,
             source_type_ids: vec![7],
             source_type_names: BTreeMap::from([(7, "linux_audit".to_string())]),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".to_string()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         }
     }
 
@@ -23002,11 +26655,13 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![7],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: 1_760_000_010_000,
                 tombstoned_at_ms: None,
+                flush_id: None,
             }
         };
 
@@ -23280,6 +26935,24 @@ mod tests {
             async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
                 self.inner.release_advisory_lock(holder_id).await
             }
+            async fn try_claim_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<bool> {
+                self.inner
+                    .try_claim_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn release_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<()> {
+                self.inner
+                    .release_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
             fn on_holder_dropped(&self, holder_id: &str) {
                 self.inner.on_holder_dropped(holder_id);
             }
@@ -23353,11 +27026,13 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![7],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: 1_760_000_010_000,
                 tombstoned_at_ms: None,
+                flush_id: None,
             }
         };
 
@@ -23790,11 +27465,13 @@ mod tests {
             raw_wire_bytes: 0,
             source_type_ids: vec![7],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: 1_760_000_010_000,
             tombstoned_at_ms: None,
+            flush_id: None,
         }
     }
 
@@ -24039,11 +27716,13 @@ mod tests {
             raw_wire_bytes: 0,
             source_type_ids: vec![7],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: 1_760_000_010_000,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
 
         let cache = NvmeLruCache::open(cache_dir.path(), 2000).unwrap();
@@ -24822,11 +28501,13 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![11],
                 source_type_names: BTreeMap::from([(11, "windows_sysmon_ocsf".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec![tenant.to_string()],
                 tier,
                 compaction_level,
                 created_at_ms: base_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             }
         };
 
@@ -25115,6 +28796,24 @@ mod tests {
             async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
                 self.inner.release_advisory_lock(holder_id).await
             }
+            async fn try_claim_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<bool> {
+                self.inner
+                    .try_claim_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn release_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<()> {
+                self.inner
+                    .release_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
             fn on_holder_dropped(&self, holder_id: &str) {
                 self.inner.on_holder_dropped(holder_id);
             }
@@ -25297,11 +28996,13 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![11],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 2,
                 created_at_ms: boot_now,
                 tombstoned_at_ms: None,
+                flush_id: None,
             };
             cat2.register_segment(rec).await.unwrap();
         }
@@ -25597,11 +29298,13 @@ mod tests {
                 raw_wire_bytes,
                 source_type_ids: vec![7],
                 source_type_names: BTreeMap::from([(7, "linux_audit".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 tier: CatalogTier::Hot,
                 compaction_level: level,
                 created_at_ms: base_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             }
         };
 
@@ -25772,11 +29475,13 @@ mod tests {
                     raw_wire_bytes: raw_wire,
                     source_type_ids: vec![7],
                     source_type_names: BTreeMap::from([(7, "linux_audit".to_string())]),
+                    source_type_counts: std::collections::BTreeMap::new(),
                     tenant_ids: vec!["default".to_string()],
                     tier: CatalogTier::Hot,
                     compaction_level: 1,
                     created_at_ms: base_ts,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 })
                 .await
                 .unwrap();
@@ -26212,11 +29917,13 @@ mod tests {
             raw_wire_bytes: 200,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: old_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         catalog.register_segment(old_cold).await.unwrap();
 
@@ -26572,11 +30279,13 @@ mod tests {
                 raw_wire_bytes: 200,
                 source_type_ids: vec![1],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Cold,
                 compaction_level: 2,
                 created_at_ms: ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             }
         };
         catalog
@@ -27627,11 +31336,13 @@ mod tests {
             raw_wire_bytes: 64,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: Vec::new(),
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: same_day,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let default_filter = CatalogFilter {
             tenant_id: Some("default".into()),
@@ -27725,11 +31436,13 @@ mod tests {
             raw_wire_bytes: 256,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: same_day - MS_PER_DAY,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         upg_catalog.register_segment(existing_cold_pq).await.unwrap();
 
@@ -28113,11 +31826,13 @@ mod tests {
             raw_wire_bytes: 256,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 2,
             created_at_ms: 2_000,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let commit_err = catalog
             .commit_compaction_fenced_for_key(
@@ -28306,11 +32021,13 @@ mod tests {
                 raw_wire_bytes: 256,
                 source_type_ids: vec![1],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 2,
                 created_at_ms: base_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -28368,12 +32085,20 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 
-        // Active in-memory decode+encode permits scale at ~2/3 of workers (min 2 when workers >= 2).
+        // Active in-memory decode+encode permits scale at clamp(workers * 2 / 3, 1, 6) (NAN-6266):
+        // keeps `<= 8 GiB` lean at 1 permit while giving dedicated `24–32 GiB` compactors 4–5
+        // active permits and leaving 2–3 sharded workers overlapping uploads & PG commits!
         assert_eq!(compaction_active_mem_permits(1), 1);
-        assert_eq!(compaction_active_mem_permits(2), 2);
+        assert_eq!(compaction_active_mem_permits(2), 1);
+        assert_eq!(compaction_active_mem_permits(3), 2);
         assert_eq!(compaction_active_mem_permits(4), 2);
+        assert_eq!(compaction_active_mem_permits(5), 3);
         assert_eq!(compaction_active_mem_permits(6), 4);
+        assert_eq!(compaction_active_mem_permits(7), 4);
         assert_eq!(compaction_active_mem_permits(8), 5);
+        assert_eq!(compaction_active_mem_permits(9), 6);
+        assert_eq!(compaction_active_mem_permits(12), 6);
+        assert_eq!(compaction_active_mem_permits(16), 6);
 
         // 4 GiB pod, 1 active worker, default 64 MiB raw cap -> +40% slack (89.6 MiB), not 128 MiB.
         let dec_4g = resolve_compaction_max_decoded_wire_bytes(64 * MIB, 1, 4 * GIB);
@@ -28381,20 +32106,35 @@ mod tests {
         assert!(resolve_compaction_planner_raw_wire_cap(64 * MIB, dec_4g) <= 64 * MIB);
 
         // 24 GiB pod, 6 workers (4 active mem permits), 256 MiB raw cap -> ~358 MiB decoded cap
-        // (<= 384 MiB RAM/16/4), and aligned planner cap (~250 MiB) prevents chronic mid-chunk truncation.
+        // (<= 614.4 MiB RAM/10/4). For `.seg`, 50% alignment (~179 MiB) accounts for ~2x post-VRL
+        // OCSF JSON + `raw_data` expansion (`NAN-6275`); Parquet retains 70% alignment (~250 MiB).
         let dec_24g_6w =
             resolve_compaction_max_decoded_wire_bytes(256 * MIB, compaction_active_mem_permits(6), 24 * GIB);
         assert_eq!(dec_24g_6w, 256 * MIB + (256 * MIB / 5) * 2);
-        let plan_24g_6w = resolve_compaction_planner_raw_wire_cap(256 * MIB, dec_24g_6w);
-        assert!(plan_24g_6w <= 256 * MIB && plan_24g_6w >= 245 * MIB);
+        let plan_24g_6w_seg = resolve_compaction_planner_raw_wire_cap(256 * MIB, dec_24g_6w);
+        assert_eq!(plan_24g_6w_seg, dec_24g_6w / 2);
+        let plan_24g_6w_pq = resolve_compaction_planner_raw_wire_cap_for_format(
+            256 * MIB,
+            dec_24g_6w,
+            SegmentFormat::Parquet,
+        );
+        assert!(plan_24g_6w_pq <= 256 * MIB && plan_24g_6w_pq >= 245 * MIB);
         assert!(dec_24g_6w * 4 < (512 * MIB) * 6);
 
         // 4 GiB pod with oversized 256 MiB raw cap -> clamped to 4 GiB / 16 / 2 = 128 MiB decoded,
-        // and planner automatically scales chunks down to ~89.6 MiB so workers never OOM or truncate.
+        // and planner scales `.seg` down to 50% (64 MiB) / `.parquet` down to 70% (~89.6 MiB).
         let dec_4g_big = resolve_compaction_max_decoded_wire_bytes(256 * MIB, 2, 4 * GIB);
         assert_eq!(dec_4g_big, 128 * MIB);
         assert_eq!(
             resolve_compaction_planner_raw_wire_cap(256 * MIB, dec_4g_big),
+            128 * MIB / 2
+        );
+        assert_eq!(
+            resolve_compaction_planner_raw_wire_cap_for_format(
+                256 * MIB,
+                dec_4g_big,
+                SegmentFormat::Parquet,
+            ),
             (128 * MIB * 7) / 10
         );
 
@@ -28406,9 +32146,194 @@ mod tests {
         assert_eq!(resolve_compaction_planner_raw_wire_cap(256 * MIB, 32 * MIB), 32 * MIB);
         assert_eq!(resolve_compaction_planner_raw_wire_cap(0, 128 * MIB), 0);
 
-        // Unset raw cap (`0`) chooses cgroup-scaled defaults bounded by RAM / 16 / active_workers.
+        // Unset raw cap (`0`) chooses cgroup-scaled defaults bounded by RAM / divisor / active_workers.
         assert_eq!(resolve_compaction_max_decoded_wire_bytes(0, 1, 4 * GIB), 96 * MIB);
         assert_eq!(resolve_compaction_max_decoded_wire_bytes(0, 1, 16 * GIB), 192 * MIB);
+        assert_eq!(resolve_compaction_max_decoded_wire_bytes(0, 1, 32 * GIB), 384 * MIB);
+    }
+
+    #[test]
+    fn nan_6247_compaction_l1_batch_throughput_scales_across_small_and_large_pods() {
+        use nano_budget::{RuntimeResourceBudget, GIB, MIB};
+
+        // P1-1 + P3-1 + NAN-6266: Compare small (4 GiB) through large (128 GiB) dedicated compactors:
+        // - `planner_raw` MUST be strictly monotonically non-decreasing across 4..=128 GiB (no
+        //   16 GiB cliff and no dip above 28 GiB!).
+        // - Real jemalloc AST heap budget across all active memory permits stays strictly <= 35%
+        //   of container RAM on `<= 16 GiB` (`<= 42%` on `> 16 GiB`) for `.seg`, and <= 25% of
+        //   container RAM for `.parquet` across all tiers!
+        let profiles = [
+            (4 * GIB, 4usize),
+            (8 * GIB, 4),
+            (16 * GIB, 8),
+            (24 * GIB, 10),
+            (28 * GIB, 14),
+            (32 * GIB, 16),
+            (40 * GIB, 16),
+            (48 * GIB, 24),
+            (64 * GIB, 32),
+            (128 * GIB, 64),
+        ];
+        let mut prev_planner_raw = 0u64;
+        for (ram_bytes, cpus) in profiles {
+            let budget = RuntimeResourceBudget::for_testing(ram_bytes, cpus);
+            let workers = budget.distributed_compactor_workers();
+            let active_mem = compaction_active_mem_permits(workers);
+            let raw_cap = budget.compactor_max_batch_raw_bytes();
+            let decoded_cap =
+                resolve_compaction_max_decoded_wire_bytes(raw_cap, active_mem, ram_bytes);
+            let planner_raw = resolve_compaction_planner_raw_wire_cap(raw_cap, decoded_cap);
+            let ast_cap_seg =
+                resolve_compaction_max_ast_heap_bytes(active_mem, ram_bytes, SegmentFormat::Seg);
+            let ast_cap_parquet = resolve_compaction_max_ast_heap_bytes(
+                active_mem,
+                ram_bytes,
+                SegmentFormat::Parquet,
+            );
+
+            let max_seg_ast_pct: u64 = if ram_bytes <= 16 * GIB { 35 } else { 42 };
+            assert!(
+                (active_mem as u64).saturating_mul(ast_cap_seg) <= ram_bytes * max_seg_ast_pct / 100,
+                "ram={}GiB active_mem={active_mem}: aggregate .seg AST cap {} MiB > {max_seg_ast_pct}% RAM",
+                ram_bytes / GIB,
+                (active_mem as u64) * ast_cap_seg / MIB
+            );
+            // Embedded compactor colocated inside `--role ingest --embedded-compactor` stays
+            // strictly <= 15% RAM (clamped [64 MiB, 1 GiB]) across every tier (`NAN-6266`).
+            let emb_ast = embedded_compactor_max_ast_heap_bytes(ram_bytes);
+            assert!(
+                emb_ast <= ram_bytes * 15 / 100 && emb_ast <= 1024 * MIB && emb_ast >= 64 * MIB,
+                "ram={}GiB embedded compactor AST cap {} MiB out of [64 MiB, min(15% RAM, 1 GiB)]",
+                ram_bytes / GIB,
+                emb_ast / MIB
+            );
+            assert!(
+                (active_mem as u64).saturating_mul(ast_cap_parquet) <= ram_bytes * 25 / 100,
+                "ram={}GiB active_mem={active_mem}: aggregate .parquet AST cap {} MiB > 25% RAM",
+                ram_bytes / GIB,
+                (active_mem as u64) * ast_cap_parquet / MIB
+            );
+            assert!(
+                ast_cap_parquet < ast_cap_seg,
+                "Parquet AST cap must be strictly tighter than .seg AST cap"
+            );
+
+            // Strictly monotonically non-decreasing across the entire 4..=128 GiB range!
+            assert!(
+                planner_raw >= prev_planner_raw,
+                "ram={}GiB planner_raw={} MiB dipped below previous {} MiB",
+                ram_bytes / GIB,
+                planner_raw / MIB,
+                prev_planner_raw / MIB
+            );
+            prev_planner_raw = planner_raw;
+
+            if ram_bytes <= 4 * GIB {
+                assert_eq!(raw_cap, 64 * MIB);
+                assert!(planner_raw <= 64 * MIB && planner_raw >= 32 * MIB);
+            } else if ram_bytes == 24 * GIB {
+                assert_eq!(active_mem, 4, "24 GiB / 6w compactor must use 4 active decode/encode permits");
+                assert!(
+                    planner_raw >= 260 * MIB && planner_raw <= 280 * MIB,
+                    "24 GiB .seg planner_raw={} MiB should stay in 260..=280 MiB (~50% of 537 MiB decoded cap for ~2x OCSF expansion)",
+                    planner_raw / MIB
+                );
+            } else if ram_bytes >= 28 * GIB {
+                assert!(
+                    planner_raw >= 310 * MIB,
+                    "ram={}GiB .seg planner_raw={} MiB should stay >= 310 MiB (8+ enterprise 35 MiB segments without mid-chunk truncation)",
+                    ram_bytes / GIB,
+                    planner_raw / MIB
+                );
+            }
+        }
+
+        // Verify the planner packs >= 8 realistic enterprise L1 segments (~35 MiB raw, 22k rows
+        // each @ 1,625 B/ev -> ~75–85 MiB post-VRL OCSF decoded JSON each) into ONE L1->L2 merge
+        // batch on a 28 GiB / 14 vCPU compactor without tripping `max_decoded_wire_bytes`!
+        let b28 = RuntimeResourceBudget::for_testing(28 * GIB, 14);
+        let active28 = compaction_active_mem_permits(b28.distributed_compactor_workers());
+        assert_eq!(active28, 4, "28 GiB / 7 workers must use 4 active decode/encode permits");
+        let raw28 = b28.compactor_max_batch_raw_bytes();
+        let dec28 = resolve_compaction_max_decoded_wire_bytes(raw28, active28, 28 * GIB);
+        let plan_raw28 = resolve_compaction_planner_raw_wire_cap(raw28, dec28);
+        let wire28 = b28.compactor_max_batch_wire_bytes();
+        let rows28 = b28.compactor_max_batch_rows().min(DEFAULT_L2_TARGET_ROWS);
+
+        let now_ms = 1_760_000_000_000i64;
+        let wide_l1s: Vec<CatalogSegmentRecord> = (0..20u64)
+            .map(|i| CatalogSegmentRecord {
+                segment_id: format!("seg_wide_{i:03}"),
+                node_id: "ingest-0".into(),
+                object_key: format!("segments/l1/seg_wide_{i:03}.seg"),
+                object_uri: format!("gs://b/segments/l1/seg_wide_{i:03}.seg"),
+                format: SegmentFormat::Seg,
+                sha256: "0".repeat(64),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms + (i as i64) * 10_000,
+                max_event_time_ms: now_ms + (i as i64) * 10_000 + 9_999,
+                row_count: 22_000,
+                bytes: 5_000_000,          // ~5.0 MB compressed (7.24x)
+                raw_wire_bytes: 35 * MIB,  // ~35 MiB raw wire (~1,625 B/ev)
+                source_type_ids: vec![1],
+                source_type_names: BTreeMap::new(),
+                source_type_counts: BTreeMap::new(),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: now_ms + (i as i64) * 10_000,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .collect();
+        let (l1_chunks, _) = DistributedCompactorGc::select_compaction_candidates_bounded_with_raw_cap(
+            wide_l1s, rows28, 4, wire28, plan_raw28,
+        );
+        assert!(
+            !l1_chunks.is_empty(),
+            "28 GiB planner must emit chunks for 20 wide L1 segments"
+        );
+        assert!(
+            l1_chunks[0].1.len() >= 8,
+            "28 GiB .seg compactor should pack >= 8 enterprise L1 segments per batch without decoded truncation (got {})",
+            l1_chunks[0].1.len()
+        );
+
+        // Fable P1-1: Verify real jemalloc AST estimator catches 5x+ BTreeMap expansion on dense
+        // nested OCSF objects that naive `estimate_json_bytes` undercounts!
+        let dense_payload = serde_json::json!({
+            "a": {"x": 1, "y": 2},
+            "b": {"x": 1, "y": 2},
+            "c": {"x": 1, "y": 2},
+            "d": {"x": 1, "y": 2},
+            "e": {"x": 1, "y": 2},
+            "f": {"x": 1, "y": 2},
+        });
+        let wire_est = crate::storage::writer::estimate_json_bytes(&dense_payload);
+        let ast_est = crate::storage::writer::estimate_json_ast_heap_bytes(&dense_payload, 0);
+        assert!(
+            ast_est >= wire_est.saturating_mul(5),
+            "expected jemalloc AST estimator ({ast_est}B) >= 5x wire estimate ({wire_est}B) for nested BTreeMaps"
+        );
+
+        // NAN-6266 (Fable P2-3): Verify `CompactorGcConfig::max_ast_heap_bytes_override` bounds
+        // `DistributedCompactorGc::effective_max_ast_heap_bytes()` tightly (never exceeding the
+        // auto cap and flooring at 64 MiB for forward progress).
+        let scratch = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::new());
+        let mut cfg_emb = CompactorGcConfig::new("comp-embedded-ast", scratch.path());
+        cfg_emb.compaction_workers = 1;
+        cfg_emb.max_ast_heap_bytes_override = Some(96 * MIB);
+        let comp_emb = DistributedCompactorGc::new(cfg_emb, Arc::clone(&catalog), Arc::clone(&store));
+        assert_eq!(comp_emb.effective_max_ast_heap_bytes(), 96 * MIB);
+
+        let mut cfg_floor = CompactorGcConfig::new("comp-embedded-floor", scratch.path());
+        cfg_floor.compaction_workers = 1;
+        cfg_floor.max_ast_heap_bytes_override = Some(1 * MIB);
+        let comp_floor = DistributedCompactorGc::new(cfg_floor, catalog, store);
+        assert_eq!(comp_floor.effective_max_ast_heap_bytes(), 64 * MIB);
     }
 
     #[tokio::test]
@@ -28852,11 +32777,13 @@ mod tests {
                 raw_wire_bytes: 256,
                 source_type_ids: vec![7],
                 source_type_names: BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".into()],
                 tier: CatalogTier::Hot,
                 compaction_level: 1,
                 created_at_ms: expired_ts,
                 tombstoned_at_ms: None,
+                flush_id: None,
             };
             catalog.register_segment(rec).await.unwrap();
         }
@@ -28923,11 +32850,13 @@ mod tests {
             raw_wire_bytes: 1024,
             source_type_ids: vec![7],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: now_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         catalog.register_segment(concurrent).await.unwrap();
 
@@ -29480,6 +33409,8 @@ mod tests {
             async fn mark_expired_tombstones_fenced(&self, holder_id: &str, fencing_epoch: u64, cutoff_ms: i64, tombstoned_at_ms: i64) -> Result<usize> { self.inner.mark_expired_tombstones_fenced(holder_id, fencing_epoch, cutoff_ms, tombstoned_at_ms).await }
             async fn delete_tombstones_fenced(&self, holder_id: &str, fencing_epoch: u64, ids: &[String]) -> Result<usize> { self.inner.delete_tombstones_fenced(holder_id, fencing_epoch, ids).await }
             async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> { self.inner.release_advisory_lock(holder_id).await }
+            async fn try_claim_compaction_segments(&self, holder_id: &str, segment_ids: &[String]) -> Result<bool> { self.inner.try_claim_compaction_segments(holder_id, segment_ids).await }
+            async fn release_compaction_segments(&self, holder_id: &str, segment_ids: &[String]) -> Result<()> { self.inner.release_compaction_segments(holder_id, segment_ids).await }
             async fn load_retention_policy(&self) -> Result<Option<CatalogRetentionPolicy>> {
                 bail!("simulated transient PostgreSQL outage reading nanostore_retention_policy")
             }
@@ -29540,11 +33471,13 @@ mod tests {
                     raw_wire_bytes: 128,
                     source_type_ids: vec![7],
                     source_type_names: BTreeMap::new(),
+                    source_type_counts: std::collections::BTreeMap::new(),
                     tenant_ids: vec!["default".into()],
                     tier: CatalogTier::Hot,
                     compaction_level: 1,
                     created_at_ms: old_ts,
                     tombstoned_at_ms: None,
+                    flush_id: None,
                 })
                 .await
                 .unwrap();
@@ -29623,11 +33556,13 @@ mod tests {
             raw_wire_bytes: 512,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: tenants,
             tier,
             compaction_level: 1,
             created_at_ms: now_ms - 10_000,
             tombstoned_at_ms: tomb,
+            flush_id: None,
         };
 
         // 1. Pre-upgrade tombstone for `"default"` with legacy empty `tenant_ids = []`.
@@ -29810,11 +33745,13 @@ mod tests {
             raw_wire_bytes: 256,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 2,
             created_at_ms: base_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let put_delta = |seg_id: &str, l2_key: &str, domain: &str, gen: Option<u64>| {
             let dk = prevalence_delta_object_key(snap_key, seg_id);
@@ -30149,11 +34086,13 @@ mod tests {
             raw_wire_bytes: 256,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: now_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let mk_receipt = |seg_id: &str| WalFrameReceipt {
             node_id: "node-1".into(),
@@ -30404,11 +34343,13 @@ mod tests {
             raw_wire_bytes: 256,
             source_type_ids: vec![1],
             source_type_names: BTreeMap::new(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["pg-tenant".into()],
             tier: CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: now_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         let mk_pg_rcpt = |seg_id: &str| WalFrameReceipt {
             node_id: "pg-node-1".into(),
@@ -30492,11 +34433,12 @@ mod tests {
         let fast_path_start = src
             .find("async fn pg_catalog_schema_already_current")
             .expect("fast-path fn present");
-        let fast_path_src = &src[fast_path_start..fast_path_start + 7500];
+        let fast_path_src = &src[fast_path_start..(fast_path_start + 9500).min(src.len())];
         for stmt in PG_SCHEMA_STATEMENTS
             .iter()
             .chain(PG_RETENTION_CONTROL_SCHEMA_STATEMENTS.iter())
             .chain(PG_DURABILITY_GDPR_SCHEMA_STATEMENTS.iter())
+            .chain(PG_HOT_TAIL_SCHEMA_STATEMENTS.iter())
         {
             for prefix in [
                 "CREATE TABLE IF NOT EXISTS ",
@@ -30514,7 +34456,57 @@ mod tests {
                     );
                 }
             }
+            // Parity guard (NAN-6193): every `ALTER TABLE <table> ADD COLUMN IF NOT EXISTS <col>`
+            // MUST be tracked in BOTH `pg_catalog_schema_already_current()`'s `req_cols` AND
+            // `PG_REQUIRED_MIGRATED_COLUMNS` so upgrades never bypass additive column migrations!
+            let trimmed = stmt.trim_start();
+            if let Some(after_alter) = trimmed.strip_prefix("ALTER TABLE ") {
+                let tokens: Vec<&str> = after_alter.split_whitespace().collect();
+                if let Some(tbl) = tokens.first().copied() {
+                    let mut i = 1usize;
+                    while i + 4 < tokens.len() {
+                        if tokens[i].eq_ignore_ascii_case("ADD")
+                            && tokens[i + 1].eq_ignore_ascii_case("COLUMN")
+                            && tokens[i + 2].eq_ignore_ascii_case("IF")
+                            && tokens[i + 3].eq_ignore_ascii_case("NOT")
+                            && tokens[i + 4].eq_ignore_ascii_case("EXISTS")
+                        {
+                            if let Some(col_raw) = tokens.get(i + 5) {
+                                let col = col_raw.trim_end_matches([',', ';']);
+                                assert!(
+                                    fast_path_src.contains(&format!("('{tbl}', '{col}')")),
+                                    "pg_catalog_schema_already_current() req_cols is missing migrated column `{tbl}.{col}`"
+                                );
+                                assert!(
+                                    PG_REQUIRED_MIGRATED_COLUMNS
+                                        .iter()
+                                        .any(|&(t, c)| t == tbl && c == col),
+                                    "PG_REQUIRED_MIGRATED_COLUMNS is missing migrated column `{tbl}.{col}`"
+                                );
+                            }
+                            i += 6;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
         }
+        // Verify the companion SQL migration 448 adds `source_type_counts` idempotently.
+        let mig_448 = include_str!("../../../migrations/postgres/448_nanostore_segments_source_type_counts.sql");
+        assert!(mig_448.contains("to_regclass('public.nanostore_segments') IS NOT NULL"));
+        assert!(mig_448.contains("ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT"));
+        // Verify the companion SQL migration 450 adds `flush_id` (metadata-only, no blocking
+        // non-concurrent index on live `nanostore_segments`) and `nanostore_committed_flushes`
+        // idempotently (NAN-6224, Fable P1-6).
+        let mig_450 = include_str!("../../../migrations/postgres/450_nanostore_hot_tail_flush_id.sql");
+        assert!(mig_450.contains("to_regclass('public.nanostore_segments') IS NOT NULL"));
+        assert!(mig_450.contains("ADD COLUMN IF NOT EXISTS flush_id TEXT"));
+        assert!(
+            !mig_450.contains("idx_nanostore_segments_flush_id"),
+            "migration 450 must not create a blocking non-concurrent index on live nanostore_segments"
+        );
+        assert!(mig_450.contains("nanostore_committed_flushes"));
 
         let url = std::env::var("TEST_POSTGRES_URL")
             .ok()
@@ -31220,6 +35212,24 @@ mod tests {
             }
             async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
                 self.inner.release_advisory_lock(holder_id).await
+            }
+            async fn try_claim_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<bool> {
+                self.inner
+                    .try_claim_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn release_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<()> {
+                self.inner
+                    .release_compaction_segments(holder_id, segment_ids)
+                    .await
             }
             async fn load_retention_policy(&self) -> Result<Option<CatalogRetentionPolicy>> {
                 self.inner.load_retention_policy().await
@@ -32610,6 +36620,8 @@ mod tests {
                 self.inner.prevalence_erasure_generation(namespace).await
             }
             async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> { self.inner.release_advisory_lock(holder_id).await }
+            async fn try_claim_compaction_segments(&self, holder_id: &str, segment_ids: &[String]) -> Result<bool> { self.inner.try_claim_compaction_segments(holder_id, segment_ids).await }
+            async fn release_compaction_segments(&self, holder_id: &str, segment_ids: &[String]) -> Result<()> { self.inner.release_compaction_segments(holder_id, segment_ids).await }
         }
         let inner_post = Arc::new(InMemorySegmentCatalog::new());
         let post_cat_concrete = Arc::new(LoseFenceAfterFirstCheckCatalog {
@@ -32986,9 +36998,17 @@ mod tests {
         let root_prefix = compactor.behavior_ledger_root_prefix();
         let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
 
-        // Two distinct source segments with privileged IAM events at the EXACT same event_time_ms
-        // and stale pre-buffer ingest_time_ms!
-        for (idx, seg_id) in ["seg_same_ms_a", "seg_same_ms_b"].iter().enumerate() {
+        // Three distinct source segments with privileged IAM events at the EXACT same event_time_ms
+        // and stale pre-buffer ingest_time_ms: two in `"acme"` (coalesced into 1 L1 segment per
+        // NAN-6220) plus one in `"beta"` (distinct tenant bucket -> 2nd L1 segment)!
+        for (idx, (tenant, seg_id)) in [
+            ("acme", "seg_same_ms_a"),
+            ("acme", "seg_same_ms_b"),
+            ("beta", "seg_same_ms_c"),
+        ]
+        .iter()
+        .enumerate()
+        {
             let rec = OcsfRecord {
                 id: crate::types::mint_uuidv8(stale_event_ts, 6003, 1, (idx + 1) as u64),
                 event_time_ms: stale_event_ts,
@@ -33008,7 +37028,7 @@ mod tests {
             };
             let delta = build_behavior_delta_from_records(
                 *seg_id,
-                "acme",
+                *tenant,
                 &[rec],
                 cfg.behavior_ledger_budget,
                 0,
@@ -33034,7 +37054,17 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(dev_segs.len() >= 2, "expected >= 2 deviation segments across distinct source buckets");
+        // NAN-6220: 2 same-(tenant, utc_day) `"acme"` sources coalesce into 1 L1 segment and
+        // `"beta"` forms a 2nd L1 segment (2 coalesced L1 segments instead of 3 micro-segments).
+        assert_eq!(
+            dev_segs.len(),
+            2,
+            "expected 2 coalesced (tenant, utc_day) L1 deviation segments across acme + beta"
+        );
+        assert!(
+            dev_segs.iter().all(|s| s.compaction_level == 1),
+            "emitted deviation segments MUST register at compaction_level == 1 (NAN-6220)"
+        );
 
         let mut uids = HashSet::new();
         let mut total_rows = 0usize;
@@ -33060,6 +37090,4709 @@ mod tests {
                 );
             }
         }
-        assert!(total_rows >= 2);
+        assert!(total_rows >= 3);
+    }
+
+    #[tokio::test]
+    async fn nan_6193_catalog_source_type_counts_roundtrip_legacy_fallback_and_compaction() {
+        // 1. N-1 PG DDL safety: CREATE TABLE + idempotent ADD COLUMN IF NOT EXISTS with '{}' default
+        let all_ddl = PG_SCHEMA_STATEMENTS.join("\n");
+        assert!(
+            all_ddl.contains("source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb"),
+            "nanostore_segments DDL must include N-1-safe source_type_counts column"
+        );
+        assert!(
+            all_ddl.contains("ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb"),
+            "PG_SCHEMA_STATEMENTS must include idempotent ADD COLUMN IF NOT EXISTS for source_type_counts"
+        );
+
+        // 2. JSON round-trip + N-1 legacy JSON (without source_type_counts) deserialization + effective_source_type_counts()
+        let rec = CatalogSegmentRecord {
+            segment_id: "seg-counts-rt".into(),
+            node_id: "ingest-0".into(),
+            object_key: "segments/seg-counts-rt.seg".into(),
+            object_uri: "rustfs://bucket/segments/seg-counts-rt.seg".into(),
+            format: SegmentFormat::Seg,
+            sha256: "a".repeat(64),
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: 1_780_000_000_000,
+            max_event_time_ms: 1_780_000_060_000,
+            row_count: 15,
+            bytes: 1024,
+            raw_wire_bytes: 4096,
+            source_type_ids: vec![1, 2],
+            source_type_names: BTreeMap::from([(1, "sysmon".into()), (2, "okta".into())]),
+            source_type_counts: BTreeMap::from([(1, 10), (2, 5)]),
+            tenant_ids: vec!["default".into()],
+            tier: CatalogTier::Hot,
+            compaction_level: 1,
+            created_at_ms: 1_780_000_060_000,
+            tombstoned_at_ms: None,
+            flush_id: None,
+        };
+        let ser = serde_json::to_string(&rec).unwrap();
+        let de: CatalogSegmentRecord = serde_json::from_str(&ser).unwrap();
+        assert_eq!(de, rec);
+        assert_eq!(
+            de.effective_source_type_counts(),
+            BTreeMap::from([(1u16, 10u64), (2u16, 5u64)])
+        );
+
+        // Legacy N-1 JSON payload lacking `source_type_counts` key: single-source infers row_count!
+        let mut legacy_val: serde_json::Value = serde_json::to_value(&rec).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("source_type_counts");
+        legacy_val["source_type_ids"] = serde_json::json!([7]);
+        legacy_val["source_type_names"] = serde_json::json!({"7": "palo_alto"});
+        legacy_val["row_count"] = serde_json::json!(42);
+        let legacy_single: CatalogSegmentRecord = serde_json::from_value(legacy_val.clone()).unwrap();
+        assert!(legacy_single.source_type_counts.is_empty());
+        assert_eq!(
+            legacy_single.effective_source_type_counts(),
+            BTreeMap::from([(7u16, 42u64)]),
+            "N-1 legacy single-source catalog record must infer [(id, row_count)] with 0 opens"
+        );
+
+        // Legacy N-1 multi-source without counts returns empty (fail-closed -> caller opens footer).
+        legacy_val["source_type_ids"] = serde_json::json!([7, 8]);
+        let legacy_multi: CatalogSegmentRecord = serde_json::from_value(legacy_val).unwrap();
+        assert!(legacy_multi.effective_source_type_counts().is_empty());
+
+        // Zero-row single-source returns empty.
+        let mut zero_single = legacy_single;
+        zero_single.row_count = 0;
+        assert!(zero_single.effective_source_type_counts().is_empty());
+
+        // 3. DistributedCompactorGc L1 -> L2 compaction populates exact post-dedup source_type_counts!
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let scratch = tempfile::tempdir().unwrap();
+        let ts = 1_780_012_800_000i64;
+        let mk_l1 = |seg_id: &str, recs: Vec<OcsfRecord>| {
+            let mut st_ids = BTreeSet::new();
+            let mut st_names = BTreeMap::new();
+            let mut st_counts = BTreeMap::new();
+            for r in &recs {
+                st_ids.insert(r.source_type_id);
+                st_names.insert(r.source_type_id, r.source_type.clone());
+                *st_counts.entry(r.source_type_id).or_insert(0u64) += 1;
+            }
+            let (bytes, meta) = SegmentWriter::write_to_vec(
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let key = format!("segments/node=n0/day=2026-05-29/{seg_id}.seg");
+            let sha = hex_encode(&sha256(&bytes));
+            store.put(&key, &bytes).unwrap();
+            CatalogSegmentRecord {
+                segment_id: seg_id.to_string(),
+                node_id: "n0".into(),
+                object_key: key.clone(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: st_ids.into_iter().collect(),
+                source_type_names: st_names,
+                source_type_counts: st_counts,
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: ts,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            }
+        };
+        let mk_ev = |stid: u16, src: &str, seq: u64| OcsfRecord {
+            id: crate::types::mint_uuidv8(ts + (seq as i64) * 100, 1007, stid, seq),
+            event_time_ms: ts + (seq as i64) * 100,
+            ingest_time_ms: ts + (seq as i64) * 100,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: src.into(),
+            payload: serde_json::json!({"class_uid": 1007, "metadata": {"log_source": src}}),
+            wire_bytes: 100,
+            matched_rule_ids: Vec::new(),
+        };
+        // L1 a has 3 sysmon + 1 okta; L1 b has 2 okta + 1 duplicate sysmon (same UUIDv8 seq=1)
+        catalog
+            .register_segment(mk_l1(
+                "l1_a",
+                vec![mk_ev(1, "sysmon", 1), mk_ev(1, "sysmon", 2), mk_ev(1, "sysmon", 3), mk_ev(2, "okta", 10)],
+            ))
+            .await
+            .unwrap();
+        catalog
+            .register_segment(mk_l1(
+                "l1_b",
+                vec![mk_ev(1, "sysmon", 1), mk_ev(2, "okta", 11), mk_ev(2, "okta", 12)],
+            ))
+            .await
+            .unwrap();
+
+        let mut cfg = CompactorGcConfig::new("comp-counts", scratch.path());
+        cfg.min_segments_to_compact = 2;
+        let compactor = DistributedCompactorGc::new(cfg, catalog.clone(), store.clone());
+        let rep = compactor.run_cycle(ts + 60_000).await.unwrap();
+        assert_eq!(rep.l2_segments_written, 1);
+        assert_eq!(rep.l1_segments_compacted, 2);
+        let active = catalog
+            .list_active_segments(&CatalogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].row_count, 6);
+        assert_eq!(
+            active[0].source_type_counts,
+            BTreeMap::from([(1u16, 3u64), (2u16, 3u64)]),
+            "compacted L2 segment must record exact post-dedup source_type_counts"
+        );
+    }
+
+    #[test]
+    fn nan_6211_compactor_batch_resolvers_scale_with_budget_and_preserve_overrides() {
+        use nano_budget::{RuntimeResourceBudget, GIB, MIB};
+
+        let b4 = RuntimeResourceBudget::for_testing(4 * GIB, 4);
+        let b5 = RuntimeResourceBudget::for_testing(5 * GIB, 4);
+        let b8 = RuntimeResourceBudget::for_testing(8 * GIB, 8);
+        let b16 = RuntimeResourceBudget::for_testing(16 * GIB, 8);
+        let b24 = RuntimeResourceBudget::for_testing(24 * GIB, 10);
+        let b32 = RuntimeResourceBudget::for_testing(32 * GIB, 16);
+        let b64 = RuntimeResourceBudget::for_testing(64 * GIB, 32);
+
+        // Unset / empty / "auto" delegate to RuntimeResourceBudget across RAM tiers.
+        for auto_val in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO ")] {
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_wire_bytes(auto_val, &b4).unwrap(),
+                16 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_wire_bytes(auto_val, &b8).unwrap(),
+                32 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_wire_bytes(auto_val, &b16).unwrap(),
+                64 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_wire_bytes(auto_val, &b24).unwrap(),
+                96 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_wire_bytes(auto_val, &b32).unwrap(),
+                128 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_wire_bytes(auto_val, &b64).unwrap(),
+                192 * MIB
+            );
+
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_rows(auto_val, &b4).unwrap(),
+                131_072
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_rows(auto_val, &b5).unwrap(),
+                131_072
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_rows(auto_val, &b8).unwrap(),
+                262_144
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_rows(auto_val, &b16).unwrap(),
+                262_144
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_rows(auto_val, &b32).unwrap(),
+                524_288
+            );
+
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_raw_bytes(auto_val, &b4).unwrap(),
+                64 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_raw_bytes(auto_val, &b16).unwrap(),
+                256 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_raw_bytes(auto_val, &b24).unwrap(),
+                384 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_raw_bytes(auto_val, &b32).unwrap(),
+                512 * MIB
+            );
+            assert_eq!(
+                resolve_distributed_compaction_max_batch_raw_bytes(auto_val, &b64).unwrap(),
+                768 * MIB
+            );
+        }
+
+        // "0" strictly preserved verbatim (disables gating).
+        assert_eq!(resolve_distributed_compaction_max_batch_wire_bytes(Some("0"), &b32).unwrap(), 0);
+        assert_eq!(resolve_distributed_compaction_max_batch_wire_bytes(Some(" 0 "), &b32).unwrap(), 0);
+        assert_eq!(resolve_distributed_compaction_max_batch_rows(Some("0"), &b32).unwrap(), 0);
+        assert_eq!(resolve_distributed_compaction_max_batch_raw_bytes(Some("0"), &b32).unwrap(), 0);
+
+        // Explicit numeric, human-size, and K8s binary suffixes (`Mi`/`Gi`) preserved verbatim.
+        assert_eq!(
+            resolve_distributed_compaction_max_batch_wire_bytes(Some("25165824"), &b32).unwrap(),
+            24 * MIB
+        );
+        assert_eq!(
+            resolve_distributed_compaction_max_batch_wire_bytes(Some("48MiB"), &b4).unwrap(),
+            48 * MIB
+        );
+        assert_eq!(
+            resolve_distributed_compaction_max_batch_wire_bytes(Some("32Mi"), &b4).unwrap(),
+            32 * MIB
+        );
+        assert_eq!(
+            resolve_distributed_compaction_max_batch_rows(Some("400000"), &b4).unwrap(),
+            400_000
+        );
+        assert_eq!(
+            resolve_distributed_compaction_max_batch_raw_bytes(Some("128MB"), &b32).unwrap(),
+            128 * MIB
+        );
+        assert_eq!(
+            resolve_distributed_compaction_max_batch_raw_bytes(Some("1Gi"), &b32).unwrap(),
+            GIB
+        );
+
+        // Malformed values MUST fail closed (return Err, never silently fall back).
+        for bad in ["32mebibytes", "400_000", "-5", "0MB", "not-a-size"] {
+            assert!(
+                resolve_distributed_compaction_max_batch_wire_bytes(Some(bad), &b16).is_err(),
+                "wire_bytes should reject malformed {bad:?}"
+            );
+            assert!(
+                resolve_distributed_compaction_max_batch_raw_bytes(Some(bad), &b16).is_err(),
+                "raw_bytes should reject malformed {bad:?}"
+            );
+        }
+        for bad in ["400_000", "-5", "32Mi", "not-a-number"] {
+            assert!(
+                resolve_distributed_compaction_max_batch_rows(Some(bad), &b32).is_err(),
+                "max_batch_rows should reject malformed {bad:?}"
+            );
+        }
+
+        // Combined startup resolver validates all three fail-closed.
+        let caps_ok = resolve_compactor_batch_caps_from_lookup(&b32, |k| match k {
+            COMPACTION_MAX_BATCH_WIRE_BYTES_ENV => Some("64Mi".to_string()),
+            COMPACTION_MAX_BATCH_ROWS_ENV => Some("auto".to_string()),
+            COMPACTION_MAX_BATCH_RAW_BYTES_ENV => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(caps_ok.max_batch_wire_bytes, 64 * MIB);
+        assert_eq!(caps_ok.max_batch_rows, 524_288);
+        assert_eq!(caps_ok.max_batch_raw_wire_bytes, 0);
+
+        let caps_err = resolve_compactor_batch_caps_from_lookup(&b32, |k| match k {
+            COMPACTION_MAX_BATCH_WIRE_BYTES_ENV => Some("32mebibytes".to_string()),
+            _ => None,
+        });
+        assert!(caps_err.is_err());
+    }
+
+    #[test]
+    fn test_nan6212_resolve_orphan_max_deletes_per_cycle_env_and_scaling() {
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(None, 2_048), 500);
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(None, 4_096), 500);
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(Some("auto"), 8_192), 2_000);
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(Some(""), 16_384), 5_000);
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(None, 32_768), 5_000);
+        // Explicit env always wins (including 0 = unlimited).
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(Some("1234"), 4_096), 1_234);
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(Some("250"), 65_536), 250);
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(Some("0"), 16_384), 0);
+        // Malformed env falls back to RAM-based scaling.
+        assert_eq!(resolve_orphan_max_deletes_per_cycle(Some("not-a-num"), 16_384), 5_000);
+    }
+
+    #[tokio::test]
+    async fn test_nan6212_streaming_sweep_orphans_safety_guards_tight_cap_and_parallel_delete() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PagedConcurrentSpyStore {
+            inner: InMemoryObjectStore,
+            page_size: usize,
+            list_prefix_calls: AtomicUsize,
+            list_prefix_pages_calls: AtomicUsize,
+            pages_emitted: AtomicUsize,
+            active_io: AtomicUsize,
+            peak_io: AtomicUsize,
+            io_delay: Duration,
+        }
+
+        impl PagedConcurrentSpyStore {
+            fn new(page_size: usize, io_delay: Duration) -> Self {
+                Self {
+                    inner: InMemoryObjectStore::new(),
+                    page_size: page_size.max(1),
+                    list_prefix_calls: AtomicUsize::new(0),
+                    list_prefix_pages_calls: AtomicUsize::new(0),
+                    pages_emitted: AtomicUsize::new(0),
+                    active_io: AtomicUsize::new(0),
+                    peak_io: AtomicUsize::new(0),
+                    io_delay,
+                }
+            }
+            fn enter_io(&self) {
+                let cur = self.active_io.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_io.fetch_max(cur, Ordering::SeqCst);
+                if !self.io_delay.is_zero() {
+                    std::thread::sleep(self.io_delay);
+                }
+            }
+            fn leave_io(&self) {
+                self.active_io.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        impl ObjectStore for PagedConcurrentSpyStore {
+            fn head(&self, key: &str) -> crate::storage::Result<crate::storage::ObjectMeta> {
+                self.enter_io();
+                let res = self.inner.head(key);
+                self.leave_io();
+                res
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.enter_io();
+                let res = self.inner.get_range(key, offset, len);
+                self.leave_io();
+                res
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<crate::storage::ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<crate::storage::ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<crate::storage::ObjectMeta>> {
+                if prefix.is_empty() || prefix.starts_with("segments") {
+                    self.list_prefix_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.list_prefix(prefix)
+            }
+            fn list_prefix_pages(
+                &self,
+                prefix: &str,
+                on_page: &mut dyn FnMut(Vec<crate::storage::ObjectMeta>) -> crate::storage::Result<bool>,
+            ) -> crate::storage::Result<()> {
+                self.list_prefix_pages_calls.fetch_add(1, Ordering::SeqCst);
+                let all = self.inner.list_prefix(prefix)?;
+                for chunk in all.chunks(self.page_size) {
+                    self.pages_emitted.fetch_add(1, Ordering::SeqCst);
+                    if !on_page(chunk.to_vec())? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let boot_now = now_unix_ms();
+        let scratch = tempfile::tempdir().unwrap();
+
+        // 1. Multi-page streaming + parallel classification + parallel proven-corrupt delete.
+        let spy = Arc::new(PagedConcurrentSpyStore::new(3, Duration::from_millis(8)));
+        let cat = Arc::new(InMemorySegmentCatalog::new());
+        for i in 0..100usize {
+            let sid = format!("seg_01J0000000000000000001{i:04}");
+            let key = format!("segments/node=ing/day=2026-11-27/{sid}.seg");
+            spy.put(&key, b"live-data").unwrap();
+            cat.register_segment(CatalogSegmentRecord {
+                segment_id: sid,
+                node_id: "ing".into(),
+                object_key: key.clone(),
+                object_uri: key,
+                format: SegmentFormat::Seg,
+                sha256: "a".repeat(64),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: boot_now,
+                max_event_time_ms: boot_now,
+                row_count: 1,
+                bytes: 9,
+                raw_wire_bytes: 0,
+                source_type_ids: vec![1],
+                source_type_names: BTreeMap::new(),
+                source_type_counts: BTreeMap::new(),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 2,
+                created_at_ms: boot_now,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .await
+            .unwrap();
+        }
+        // Seed 12 proven-corrupt aged orphans (12% <= 20% ratio -> eligible to sweep!).
+        for i in 0..12usize {
+            let key = format!(
+                "segments/node=crashed/day=2026-11-27/seg_01J0000000000000000002{i:04}.seg"
+            );
+            spy.put(&key, b"truncated-partial-garbage").unwrap();
+        }
+
+        let mut cfg = CompactorGcConfig::new("comp-stream-par", scratch.path())
+            .with_orphan_sweep_interval_secs(0)
+            .with_compaction_workers(2) // concurrency = (2*4).clamp(4, 16) = 8
+            .with_orphan_max_deletes_per_cycle(9);
+        cfg.orphan_grace_secs = 60;
+        cfg.prevalence_enabled = false;
+        cfg.otel_gc_enabled = false;
+        let comp = DistributedCompactorGc::new(cfg, cat.clone(), spy.clone());
+        let rep = comp.run_cycle(boot_now + 600_000).await.unwrap();
+        assert!(!rep.orphan_sweep_aborted_safety);
+        assert_eq!(rep.orphans_swept, 9, "must honor exact max_deletes_per_cycle=9 under parallel delete");
+        assert_eq!(spy.list_prefix_calls.load(Ordering::SeqCst), 0, "sweep_orphans must stream via list_prefix_pages, never list_prefix");
+        assert_eq!(spy.list_prefix_pages_calls.load(Ordering::SeqCst), 1);
+        assert!(spy.pages_emitted.load(Ordering::SeqCst) >= 37);
+        assert!(
+            spy.peak_io.load(Ordering::SeqCst) >= 2 && spy.peak_io.load(Ordering::SeqCst) <= 8,
+            "parallel classification/delete must run concurrently within (workers*4).clamp(4,16)=8 (observed peak={})",
+            spy.peak_io.load(Ordering::SeqCst)
+        );
+        drop(comp);
+
+        // 2. Tight-cap scale-boundary test: orphan_candidate_buffer_cap = 4 while 60 aged orphans
+        //    stream across 20 pages -> exact total_aged_orphan_count (60 > 20% of 100) MUST still
+        //    trip the delete-ratio circuit breaker with 0 deletions!
+        let spy_ratio = Arc::new(PagedConcurrentSpyStore::new(3, Duration::ZERO));
+        for i in 0..100usize {
+            let sid = format!("seg_01J0000000000000000001{i:04}");
+            let key = format!("segments/node=ing/day=2026-11-27/{sid}.seg");
+            spy_ratio.put(&key, b"live-data").unwrap();
+        }
+        for i in 0..60usize {
+            let key = format!(
+                "segments/node=pitr/day=2026-11-27/seg_01J0000000000000000003{i:04}.seg"
+            );
+            spy_ratio.put(&key, b"partial-corrupt").unwrap();
+        }
+        let mut cfg_ratio = CompactorGcConfig::new("comp-stream-ratio", scratch.path())
+            .with_orphan_sweep_interval_secs(0);
+        cfg_ratio.orphan_grace_secs = 60;
+        cfg_ratio.orphan_candidate_buffer_cap = Some(4);
+        cfg_ratio.prevalence_enabled = false;
+        cfg_ratio.otel_gc_enabled = false;
+        let comp_ratio = DistributedCompactorGc::new(cfg_ratio, cat.clone(), spy_ratio.clone());
+        let rep_ratio = comp_ratio.run_cycle(boot_now + 600_000).await.unwrap();
+        assert!(
+            rep_ratio.orphan_sweep_aborted_safety,
+            "20% delete-ratio guard MUST trip on exact streamed count even when candidate buffer is capped tightly to 4"
+        );
+        assert_eq!(rep_ratio.orphans_swept, 0);
+        drop(comp_ratio);
+
+        // 3. Empty-catalog guard trips across multi-page stream with 0 deletions.
+        let empty_cat = Arc::new(InMemorySegmentCatalog::new());
+        let mut cfg_empty = CompactorGcConfig::new("comp-stream-empty", scratch.path())
+            .with_orphan_sweep_interval_secs(0);
+        cfg_empty.orphan_grace_secs = 60;
+        cfg_empty.prevalence_enabled = false;
+        cfg_empty.otel_gc_enabled = false;
+        let comp_empty = DistributedCompactorGc::new(cfg_empty, empty_cat, spy_ratio.clone());
+        let rep_empty = comp_empty.run_cycle(boot_now + 600_000).await.unwrap();
+        assert!(rep_empty.orphan_sweep_aborted_safety);
+        assert_eq!(rep_empty.orphans_swept, 0);
+        drop(comp_empty);
+
+        // 4. Readable-segment quarantine guard trips when a valid segment appears on a later page.
+        let spy_read = Arc::new(PagedConcurrentSpyStore::new(2, Duration::ZERO));
+        for i in 0..100usize {
+            let sid = format!("seg_01J0000000000000000001{i:04}");
+            let key = format!("segments/node=ing/day=2026-11-27/{sid}.seg");
+            spy_read.put(&key, b"live-data").unwrap();
+        }
+        spy_read
+            .put(
+                "segments/node=old/day=2026-11-27/seg_01J00000000000000000040001.seg",
+                b"corrupt-partial",
+            )
+            .unwrap();
+        let _valid_orphan = upload_test_seg(
+            spy_read.as_ref(),
+            "unregistered-node",
+            "seg_valid_unreg",
+            "segments/node=unreg/day=2026-11-27/seg_01J00000000000000000040002.seg",
+            vec![sample_record(boot_now, 1007, "host-unreg", 1)],
+            boot_now,
+        );
+        let mut cfg_read = CompactorGcConfig::new("comp-stream-read", scratch.path())
+            .with_orphan_sweep_interval_secs(0);
+        cfg_read.orphan_grace_secs = 60;
+        cfg_read.prevalence_enabled = false;
+        cfg_read.otel_gc_enabled = false;
+        let comp_read = DistributedCompactorGc::new(cfg_read, cat.clone(), spy_read.clone());
+        let rep_read = comp_read.run_cycle(boot_now + 600_000).await.unwrap();
+        assert!(rep_read.orphan_sweep_aborted_safety);
+        assert_eq!(rep_read.orphans_quarantined_readable, 1);
+        assert_eq!(rep_read.orphans_swept, 0);
+        assert!(spy_read
+            .head("segments/node=unreg/day=2026-11-27/seg_01J00000000000000000040002.seg")
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_nan6212_sweep_tombstones_chunk_level_fencing_count() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingFenceCatalog {
+            inner: Arc<InMemorySegmentCatalog>,
+            verify_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl SegmentCatalog for CountingFenceCatalog {
+            async fn ensure_schema(&self) -> Result<()> { self.inner.ensure_schema().await }
+            async fn register_segment(&self, record: CatalogSegmentRecord) -> Result<()> {
+                self.inner.register_segment(record).await
+            }
+            async fn list_active_segments(&self, filter: &CatalogFilter) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner.list_active_segments(filter).await
+            }
+            async fn list_changes_since(&self, since_seq: u64) -> Result<CatalogChanges> {
+                self.inner.list_changes_since(since_seq).await
+            }
+            async fn commit_compaction(&self, old_ids: &[String], new_seg: CatalogSegmentRecord, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.commit_compaction(old_ids, new_seg, tombstoned_at_ms).await
+            }
+            async fn mark_expired_tombstones_at(&self, cutoff_ms: i64, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.mark_expired_tombstones_at(cutoff_ms, tombstoned_at_ms).await
+            }
+            async fn list_reclaimable_tombstones(&self, gc_grace_cutoff_ms: i64) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner.list_reclaimable_tombstones(gc_grace_cutoff_ms).await
+            }
+            async fn list_reclaimable_tombstones_limited(
+                &self,
+                gc_grace_cutoff_ms: i64,
+                limit: usize,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner
+                    .list_reclaimable_tombstones_limited(gc_grace_cutoff_ms, limit)
+                    .await
+            }
+            async fn delete_tombstones(&self, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones(ids).await
+            }
+            async fn all_known_object_uris(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_uris().await
+            }
+            async fn all_known_object_keys(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_keys().await
+            }
+            async fn key_exists(&self, key_or_uri: &str) -> Result<bool> {
+                self.inner.key_exists(key_or_uri).await
+            }
+            async fn try_advisory_lock_fenced(&self, holder_id: &str) -> Result<Option<u64>> {
+                self.inner.try_advisory_lock_fenced(holder_id).await
+            }
+            async fn verify_fencing_epoch(&self, holder_id: &str, expected_epoch: u64) -> Result<bool> {
+                self.verify_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.verify_fencing_epoch(holder_id, expected_epoch).await
+            }
+            async fn commit_compaction_fenced(&self, holder_id: &str, fencing_epoch: u64, old_ids: &[String], new_seg: CatalogSegmentRecord, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.commit_compaction_fenced(holder_id, fencing_epoch, old_ids, new_seg, tombstoned_at_ms).await
+            }
+            async fn mark_expired_tombstones_fenced(&self, holder_id: &str, fencing_epoch: u64, cutoff_ms: i64, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.mark_expired_tombstones_fenced(holder_id, fencing_epoch, cutoff_ms, tombstoned_at_ms).await
+            }
+            async fn delete_tombstones_fenced(&self, holder_id: &str, fencing_epoch: u64, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones_fenced(holder_id, fencing_epoch, ids).await
+            }
+            async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
+                self.inner.release_advisory_lock(holder_id).await
+            }
+            async fn try_claim_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<bool> {
+                self.inner
+                    .try_claim_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn release_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<()> {
+                self.inner
+                    .release_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+        }
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let inner = Arc::new(InMemorySegmentCatalog::new());
+        let now = now_unix_ms();
+        // Seed 250 reclaimable tombstones across 3 checkpoint chunks (100 + 100 + 50).
+        for i in 0..250usize {
+            let sid = format!("seg_tomb_{i:04}");
+            let key = format!("segments/node=ing/day=2026-10-01/{sid}.seg");
+            store.put(&key, b"expired-payload").unwrap();
+            inner
+                .register_segment(CatalogSegmentRecord {
+                    segment_id: sid,
+                    node_id: "ing".into(),
+                    object_key: key.clone(),
+                    object_uri: key,
+                    format: SegmentFormat::Seg,
+                    sha256: "b".repeat(64),
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    min_event_time_ms: now - 40 * MS_PER_DAY,
+                    max_event_time_ms: now - 40 * MS_PER_DAY,
+                    row_count: 1,
+                    bytes: 15,
+                    raw_wire_bytes: 0,
+                    source_type_ids: vec![1],
+                    source_type_names: BTreeMap::new(),
+                    source_type_counts: BTreeMap::new(),
+                    tenant_ids: vec!["default".into()],
+                    tier: CatalogTier::Hot,
+                    compaction_level: 2,
+                    created_at_ms: now - 40 * MS_PER_DAY,
+                    tombstoned_at_ms: Some(now - 7_200_000),
+                    flush_id: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let counting_cat = Arc::new(CountingFenceCatalog {
+            inner: inner.clone(),
+            verify_calls: AtomicUsize::new(0),
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-tomb-fence", scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg.gc_grace_secs = 60;
+        cfg.max_tombstones_per_cycle = 1_000;
+        cfg.prevalence_enabled = false;
+        cfg.otel_gc_enabled = false;
+        cfg.behavior_ledger_enabled = false;
+        let comp = DistributedCompactorGc::new(cfg, counting_cat.clone(), store.clone());
+
+        let epoch = counting_cat
+            .try_advisory_lock_fenced("comp-tomb-fence")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rep = CompactorCycleReport::default();
+        comp.sweep_tombstones(now, epoch, &mut rep).await.unwrap();
+
+        assert_eq!(rep.tombstones_gc_deleted, 250);
+        assert_eq!(store.object_count(), 0);
+        assert_eq!(
+            counting_cat.verify_calls.load(Ordering::SeqCst),
+            3,
+            "250 tombstones across 3 checkpoint chunks of 100 must execute exactly 3 fencing checks (not 250!)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nan6212_phase2_retention_lockstep_multi_batch_drain() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let now = now_unix_ms();
+
+        // Seed 12,500 expired segments (> 30d old) + 10 fresh segments (< 30d old).
+        for i in 0..12_500usize {
+            let sid = format!("seg_exp_{i:05}");
+            let key = format!("segments/node=ing/day=2026-09-01/{sid}.seg");
+            catalog
+                .register_segment(CatalogSegmentRecord {
+                    segment_id: sid,
+                    node_id: "ing".into(),
+                    object_key: key.clone(),
+                    object_uri: key,
+                    format: SegmentFormat::Seg,
+                    sha256: "c".repeat(64),
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    min_event_time_ms: now - 35 * MS_PER_DAY,
+                    max_event_time_ms: now - 35 * MS_PER_DAY,
+                    row_count: 10,
+                    bytes: 128,
+                    raw_wire_bytes: 0,
+                    source_type_ids: vec![1],
+                    source_type_names: BTreeMap::new(),
+                    source_type_counts: BTreeMap::new(),
+                    tenant_ids: vec!["default".into()],
+                    tier: CatalogTier::Hot,
+                    compaction_level: 2,
+                    created_at_ms: now - 35 * MS_PER_DAY,
+                    tombstoned_at_ms: None,
+                    flush_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        for i in 0..10usize {
+            let sid = format!("seg_fresh_{i:02}");
+            let key = format!("segments/node=ing/day=2026-11-26/{sid}.seg");
+            catalog
+                .register_segment(CatalogSegmentRecord {
+                    segment_id: sid,
+                    node_id: "ing".into(),
+                    object_key: key.clone(),
+                    object_uri: key,
+                    format: SegmentFormat::Seg,
+                    sha256: "d".repeat(64),
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    min_event_time_ms: now - 2 * MS_PER_DAY,
+                    max_event_time_ms: now - 2 * MS_PER_DAY,
+                    row_count: 10,
+                    bytes: 128,
+                    raw_wire_bytes: 0,
+                    source_type_ids: vec![1],
+                    source_type_names: BTreeMap::new(),
+                    source_type_counts: BTreeMap::new(),
+                    tenant_ids: vec!["default".into()],
+                    tier: CatalogTier::Hot,
+                    compaction_level: 2,
+                    created_at_ms: now - 2 * MS_PER_DAY,
+                    tombstoned_at_ms: None,
+                    flush_id: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let mut cfg = CompactorGcConfig::new("comp-ret-drain", scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg.retention_days = 30;
+        cfg.max_tombstones_per_cycle = 12_000;
+        cfg.gc_grace_secs = 3_600;
+        cfg.min_segments_to_compact = 100_000;
+        cfg.prevalence_enabled = false;
+        cfg.otel_gc_enabled = false;
+        cfg.behavior_ledger_enabled = false;
+        let comp = DistributedCompactorGc::new(cfg, catalog.clone(), store);
+
+        // Cycle 1: drains 12,000 in 3 batches (5,000 + 5,000 + 2,000) in lockstep with
+        // `max_tombstones_per_cycle = 12_000`, leaving 500 expired + 10 fresh active!
+        let r1 = comp.run_cycle(now).await.unwrap();
+        assert_eq!(
+            r1.expired_segments_tombstoned, 12_000,
+            "Phase 2 must drain multiple 5,000-row batches up to max_tombstones_per_cycle (12,000)"
+        );
+        assert_eq!(catalog.active_segment_count(), 510);
+
+        // Cycle 2: drains final 500 expired segments in 1 batch (< 5,000 stops immediately).
+        let r2 = comp.run_cycle(now + 10_000).await.unwrap();
+        assert_eq!(r2.expired_segments_tombstoned, 500);
+        assert_eq!(catalog.active_segment_count(), 10);
+    }
+
+    #[tokio::test]
+    async fn nan_6220_coalesces_200_bhd_sources_into_single_l1_segment_and_compacts_with_zero_feedback_loop() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-nan6220-coalesce", scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        cfg.prevalence_enabled = true;
+        cfg.prevalence_upload_interval_secs = 0;
+        cfg.min_segments_to_compact = 2;
+        cfg.otel_gc_enabled = false;
+        let compactor = DistributedCompactorGc::new(cfg.clone(), catalog.clone(), store.clone());
+
+        // Pin all 200 `.bhd` source segments cleanly inside the same UTC day.
+        let day_start_ms = (now_unix_ms().div_euclid(MS_PER_DAY)) * MS_PER_DAY + 3_600_000;
+        let root_prefix = compactor.behavior_ledger_root_prefix();
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+
+        for i in 0..200usize {
+            let seg_id = format!("seg_ing0_01mahqf000000000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 1_000;
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("burst-priv-user-{i:03}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": format!("198.51.100.{}", (i % 250) + 1)},
+                    "device": {"hostname": format!("bastion-{i:03}")}
+                }),
+                wire_bytes: 160,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta = build_behavior_delta_from_records(
+                &seg_id,
+                "tenant-burst",
+                &[rec],
+                cfg.behavior_ledger_budget,
+                0,
+                false,
+            );
+            store
+                .put(
+                    &format!("{deltas_prefix}g0_{seg_id}.bhd"),
+                    &encode_behavior_delta_zstd(&delta).unwrap(),
+                )
+                .unwrap();
+        }
+
+        // Cycle 1: folds all 200 distinct `.bhd` sources and MUST emit EXACTLY 1 coalesced L1 segment!
+        // Note: each privileged Cloud IAM event with a novel `src_endpoint.ip` triggers 2 distinct
+        // behavioral relations (`CloudPrincipalOpFamily` + `CloudPrincipalSrcIp`), so 200 sources
+        // emit 400 deviations — ALL coalesced into ONE single L1 `.seg`!
+        let rep1 = compactor.run_cycle(day_start_ms + 300_000).await.unwrap();
+        assert!(
+            rep1.behavior_ledger_error.is_none(),
+            "cycle 1 behavior fold failed: {:?}",
+            rep1.behavior_ledger_error
+        );
+        assert_eq!(rep1.behavior_deltas_folded, 200);
+        let cycle1_rows = rep1.behavior_deviations_emitted;
+        assert!(
+            cycle1_rows >= 200,
+            "expected >= 200 emitted deviations across 200 sources, got {cycle1_rows}"
+        );
+
+        let dev_segs_1 = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            dev_segs_1.len(),
+            1,
+            "200 distinct .bhd sources on the same (tenant, utc_day) MUST coalesce into 1 segment, not 200!"
+        );
+        let seg1 = &dev_segs_1[0];
+        assert_eq!(
+            seg1.compaction_level, 1,
+            "coalesced deviation segment MUST be emitted at compaction_level == 1"
+        );
+        assert!(
+            seg1.segment_id.starts_with("dev_b_"),
+            "coalesced deviation segment ID must use deterministic dev_b_ prefix: {}",
+            seg1.segment_id
+        );
+        assert_eq!(seg1.row_count, cycle1_rows as u64);
+        assert!(
+            is_managed_nanostore_segment_key(&cfg.object_prefix, &seg1.object_key),
+            "coalesced deviation object_key must satisfy managed segment grammar: {}",
+            seg1.object_key
+        );
+        assert!(
+            !is_managed_nanostore_segment_key("segments", "segments/d=20550/c=2099/dev_backup.seg"),
+            "foreign dev_backup.seg must still be rejected by managed segment grammar"
+        );
+        assert!(
+            !is_managed_nanostore_segment_key("segments", "segments/d=20550/c=2099/dev_b_20550_deadbeef.seg"),
+            "short-hex dev_ stem must still be rejected by managed segment grammar"
+        );
+
+        // Verify catalog rebuild (`recover_seg_catalog_record`) recovers it at `compaction_level == 1`.
+        let obj_meta = store.head(&seg1.object_key).unwrap();
+        let (recovered, _) =
+            recover_seg_catalog_record(store.as_ref(), &obj_meta, &cfg.uri_base, &HashSet::new())
+                .unwrap();
+        assert_eq!(recovered.compaction_level, 1);
+        assert_eq!(recovered.class_uid, DEVIATION_CLASS_UID);
+        assert_eq!(recovered.row_count, cycle1_rows as u64);
+
+        // Verify all emitted deviations (covering all 200 distinct subjects) are present & readable
+        // inside the single coalesced `.seg`.
+        let raw1 = store.get_all(&seg1.object_key).unwrap();
+        let reader1 = SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw1))).unwrap();
+        let rows1 = crate::storage::live_store::read_all_records_from_segment(&reader1).unwrap();
+        assert_eq!(rows1.len(), cycle1_rows);
+        let subjects1: HashSet<String> = rows1
+            .iter()
+            .filter_map(|r| r.payload["deviation"]["subject"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(subjects1.len(), 200);
+
+        // Cycle 2: seed 5 more `.bhd` sources for the same `(tenant-burst, utc_day)` ->
+        // Phase 1e emits a 2nd L1 `2099` segment, and Phase 1 L1->L2 IMMEDIATELY compacts the
+        // 2 L1 `2099` segments into 1 L2 segment (`compaction_level == 2`) with ZERO prevalence /
+        // entity-directory / behavior-delta feedback loop!
+        for i in 200..205usize {
+            let seg_id = format!("seg_ing0_01mahqf000000000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 1_000;
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("burst-priv-user-{i:03}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": "198.51.100.251"},
+                    "device": {"hostname": format!("bastion-{i:03}")}
+                }),
+                wire_bytes: 160,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta = build_behavior_delta_from_records(
+                &seg_id,
+                "tenant-burst",
+                &[rec],
+                cfg.behavior_ledger_budget,
+                0,
+                false,
+            );
+            store
+                .put(
+                    &format!("{deltas_prefix}g0_{seg_id}.bhd"),
+                    &encode_behavior_delta_zstd(&delta).unwrap(),
+                )
+                .unwrap();
+        }
+        let rep2 = compactor.run_cycle(day_start_ms + 600_000).await.unwrap();
+        assert!(rep2.behavior_ledger_error.is_none());
+        let cycle2_rows = rep2.behavior_deviations_emitted;
+        assert!(cycle2_rows >= 5);
+        assert_eq!(rep2.l1_segments_compacted, 2);
+        assert_eq!(rep2.l2_segments_written, 1);
+        assert_eq!(rep2.rows_compacted, (cycle1_rows + cycle2_rows) as u64);
+        assert_eq!(rep2.duplicates_removed, 0);
+
+        let dev_segs_2 = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(dev_segs_2.len(), 1);
+        assert_eq!(dev_segs_2[0].compaction_level, 2);
+        assert_eq!(dev_segs_2[0].row_count, (cycle1_rows + cycle2_rows) as u64);
+
+        // Zero feedback loop assertions:
+        // 1. PrevalenceBuilder stayed empty (2099 excluded from prevalence)
+        // 2. EntityDirectoryBuilder stayed empty (2099 excluded from entity directory)
+        // 3. No new `.bhd` deltas were generated by L1->L2 compaction of 2099!
+        assert!(
+            !compactor.prevalence_dirty.load(Ordering::Acquire),
+            "L1->L2 compaction of class_uid=2099 must NOT mark prevalence dirty"
+        );
+        assert!(
+            !compactor.entity_dir_dirty.load(Ordering::Acquire),
+            "L1->L2 compaction of class_uid=2099 must NOT mark entity_directory dirty"
+        );
+        let remaining_bhds: Vec<_> = store
+            .list_prefix(&deltas_prefix)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o.key.ends_with(".bhd"))
+            .collect();
+        assert!(
+            remaining_bhds.is_empty(),
+            "L1->L2 compaction of class_uid=2099 must NOT emit feedback .bhd deltas: {remaining_bhds:?}"
+        );
+
+        // Tight-cap scale-boundary test (CLAUDE.md invariant #2):
+        // With `max_rows_per_l2 = 50`, 120 deviations on one `(tenant, utc_day)` MUST split
+        // cleanly into 3 bounded L1 segments (50 + 50 + 20) so no single segment exceeds the L2 cap!
+        let tight_store = Arc::new(InMemoryObjectStore::new());
+        let tight_cat = Arc::new(InMemorySegmentCatalog::new());
+        let tight_scratch = tempfile::tempdir().unwrap();
+        let mut tight_cfg = CompactorGcConfig::new("comp-nan6220-tight", tight_scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        tight_cfg.behavior_ledger_enabled = true;
+        tight_cfg.behavior_ledger_publish_min_interval_secs = 0;
+        tight_cfg.max_rows_per_l2 = 50;
+        tight_cfg.min_segments_to_compact = 10; // keep emitted L1 chunks uncompacted to inspect exact split
+        tight_cfg.prevalence_enabled = false;
+        tight_cfg.otel_gc_enabled = false;
+        let tight_comp =
+            DistributedCompactorGc::new(tight_cfg.clone(), tight_cat.clone(), tight_store.clone());
+        let tight_prefix =
+            behavior_deltas_object_prefix(&tight_comp.behavior_ledger_root_prefix());
+        for i in 0..120usize {
+            let seg_id = format!("seg_tight_01mahqf00000000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 500;
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("tight-user-{i:03}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": "198.51.100.99"}
+                }),
+                wire_bytes: 140,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta = build_behavior_delta_from_records(
+                &seg_id,
+                "tenant-tight",
+                &[rec],
+                tight_cfg.behavior_ledger_budget,
+                0,
+                false,
+            );
+            tight_store
+                .put(
+                    &format!("{tight_prefix}g0_{seg_id}.bhd"),
+                    &encode_behavior_delta_zstd(&delta).unwrap(),
+                )
+                .unwrap();
+        }
+        let tight_rep = tight_comp.run_cycle(day_start_ms + 300_000).await.unwrap();
+        assert!(tight_rep.behavior_ledger_error.is_none());
+        let tight_total = tight_rep.behavior_deviations_emitted;
+        assert!(tight_total >= 120);
+        let expected_chunks = tight_total.div_ceil(50);
+        let mut tight_counts: Vec<u64> = tight_cat
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                assert_eq!(s.compaction_level, 1);
+                assert!(s.row_count <= 50);
+                s.row_count
+            })
+            .collect();
+        tight_counts.sort_unstable();
+        assert_eq!(
+            tight_counts.len(),
+            expected_chunks,
+            "{tight_total} deviations under max_rows_per_l2=50 must split cleanly into {expected_chunks} bounded L1 chunks, got {tight_counts:?}"
+        );
+        assert_eq!(tight_counts.iter().sum::<u64>(), tight_total as u64);
+    }
+
+    #[tokio::test]
+    async fn nan_6220_crash_replay_exact_and_partial_dedup_without_unbounded_2099_scan() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        /// Wrapper enforcing that Phase 1e NEVER runs an unbounded `list_active_segments(class_uid: 2099)`
+        /// or `all_known_object_keys()` scan, while counting targeted `filter_known_keys_or_uris` calls!
+        struct BoundedDevDedupCatalog {
+            inner: Arc<InMemorySegmentCatalog>,
+            forbid_2099_list: AtomicBool,
+            bounded_key_checks: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl SegmentCatalog for BoundedDevDedupCatalog {
+            async fn ensure_schema(&self) -> Result<()> {
+                self.inner.ensure_schema().await
+            }
+            async fn register_segment(&self, record: CatalogSegmentRecord) -> Result<()> {
+                self.inner.register_segment(record).await
+            }
+            async fn list_active_segments(
+                &self,
+                filter: &CatalogFilter,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                if self.forbid_2099_list.load(Ordering::Acquire)
+                    && filter.class_uid == Some(DEVIATION_CLASS_UID)
+                {
+                    panic!(
+                        "NAN-6220 violation: unbounded list_active_segments(class_uid=2099) called during crash dedup!"
+                    );
+                }
+                self.inner.list_active_segments(filter).await
+            }
+            async fn list_changes_since(&self, since_seq: u64) -> Result<CatalogChanges> {
+                self.inner.list_changes_since(since_seq).await
+            }
+            async fn active_segment_summary(&self) -> Result<(usize, i64)> {
+                self.inner.active_segment_summary().await
+            }
+            async fn commit_compaction(
+                &self,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction(old_ids, new_seg, tombstoned_at_ms)
+                    .await
+            }
+            async fn mark_expired_tombstones_at(
+                &self,
+                cutoff_ms: i64,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .mark_expired_tombstones_at(cutoff_ms, tombstoned_at_ms)
+                    .await
+            }
+            async fn list_reclaimable_tombstones(
+                &self,
+                gc_grace_cutoff_ms: i64,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner
+                    .list_reclaimable_tombstones(gc_grace_cutoff_ms)
+                    .await
+            }
+            async fn delete_tombstones(&self, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones(ids).await
+            }
+            async fn all_known_object_uris(&self) -> Result<HashSet<String>> {
+                if self.forbid_2099_list.load(Ordering::Acquire) {
+                    panic!("NAN-6220 violation: unbounded all_known_object_uris() called!");
+                }
+                self.inner.all_known_object_uris().await
+            }
+            async fn all_known_object_keys(&self) -> Result<HashSet<String>> {
+                if self.forbid_2099_list.load(Ordering::Acquire) {
+                    panic!("NAN-6220 violation: unbounded all_known_object_keys() called!");
+                }
+                self.inner.all_known_object_keys().await
+            }
+            async fn filter_known_keys_or_uris(
+                &self,
+                candidates: &[String],
+            ) -> Result<HashSet<String>> {
+                self.bounded_key_checks.fetch_add(1, Ordering::AcqRel);
+                self.inner.filter_known_keys_or_uris(candidates).await
+            }
+            async fn key_exists(&self, key_or_uri: &str) -> Result<bool> {
+                self.inner.key_exists(key_or_uri).await
+            }
+            async fn try_advisory_lock_fenced(&self, holder_id: &str) -> Result<Option<u64>> {
+                self.inner.try_advisory_lock_fenced(holder_id).await
+            }
+            async fn verify_fencing_epoch(&self, holder_id: &str, expected_epoch: u64) -> Result<bool> {
+                self.inner
+                    .verify_fencing_epoch(holder_id, expected_epoch)
+                    .await
+            }
+            async fn commit_compaction_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction_fenced(
+                        holder_id,
+                        fencing_epoch,
+                        old_ids,
+                        new_seg,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn mark_expired_tombstones_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                cutoff_ms: i64,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .mark_expired_tombstones_fenced(
+                        holder_id,
+                        fencing_epoch,
+                        cutoff_ms,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn delete_tombstones_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                ids: &[String],
+            ) -> Result<usize> {
+                self.inner
+                    .delete_tombstones_fenced(holder_id, fencing_epoch, ids)
+                    .await
+            }
+            async fn try_advisory_lock_for_key_fenced(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+            ) -> Result<Option<u64>> {
+                self.inner
+                    .try_advisory_lock_for_key_fenced(lock_key, holder_id)
+                    .await
+            }
+            async fn verify_fencing_epoch_for_key(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+                expected_epoch: u64,
+            ) -> Result<bool> {
+                self.inner
+                    .verify_fencing_epoch_for_key(lock_key, holder_id, expected_epoch)
+                    .await
+            }
+            async fn commit_compaction_fenced_for_key(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+                fencing_epoch: u64,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction_fenced_for_key(
+                        lock_key,
+                        holder_id,
+                        fencing_epoch,
+                        old_ids,
+                        new_seg,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn release_advisory_lock_for_key(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+            ) -> Result<bool> {
+                self.inner
+                    .release_advisory_lock_for_key(lock_key, holder_id)
+                    .await
+            }
+            async fn prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
+                self.inner.prevalence_erasure_generation(namespace).await
+            }
+            async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
+                self.inner.release_advisory_lock(holder_id).await
+            }
+            async fn try_claim_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<bool> {
+                self.inner
+                    .try_claim_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn release_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<()> {
+                self.inner
+                    .release_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+        }
+
+        let day_start_ms = (now_unix_ms().div_euclid(MS_PER_DAY)) * MS_PER_DAY + 7_200_000;
+        let put_priv_bhd = |store: &InMemoryObjectStore,
+                            deltas_prefix: &str,
+                            seg_id: &str,
+                            user: &str,
+                            ts: i64,
+                            seq: u64,
+                            budget: nano_budget::BehaviorLedgerBudget| {
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": user}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": "198.51.100.44"}
+                }),
+                wire_bytes: 140,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta = build_behavior_delta_from_records(seg_id, "acme", &[rec], budget, 0, false);
+            store
+                .put(
+                    &format!("{deltas_prefix}g0_{seg_id}.bhd"),
+                    &encode_behavior_delta_zstd(&delta).unwrap(),
+                )
+                .unwrap();
+        };
+
+        // --- Scenario A: Exact-set crash replay (both active AND already-tombstoned) ---
+        let store_a = Arc::new(InMemoryObjectStore::new());
+        let inner_cat_a = Arc::new(InMemorySegmentCatalog::new());
+        let guarded_cat_a = Arc::new(BoundedDevDedupCatalog {
+            inner: Arc::clone(&inner_cat_a),
+            forbid_2099_list: AtomicBool::new(true),
+            bounded_key_checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let scratch_a1 = tempfile::tempdir().unwrap();
+        let mut cfg_a1 = CompactorGcConfig::new("comp-replay-a1", scratch_a1.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_a1.behavior_ledger_enabled = true;
+        cfg_a1.behavior_ledger_publish_min_interval_secs = 3_600;
+        cfg_a1.min_segments_to_compact = 4;
+        cfg_a1.prevalence_enabled = false;
+        cfg_a1.otel_gc_enabled = false;
+        let comp_a1 = DistributedCompactorGc::new(cfg_a1.clone(), guarded_cat_a.clone(), store_a.clone());
+        // Simulate a prior checkpoint publish so cycle 1 registers the coalesced deviation `.seg`
+        // BEFORE checkpoint publish / `.bhd` deletion, mimicking a crash mid-window!
+        comp_a1
+            .last_behavior_publish_ms
+            .store(day_start_ms, Ordering::Release);
+        let deltas_prefix_a =
+            behavior_deltas_object_prefix(&comp_a1.behavior_ledger_root_prefix());
+        put_priv_bhd(
+            store_a.as_ref(),
+            &deltas_prefix_a,
+            "seg_crash_a",
+            "crash-user-a",
+            day_start_ms + 1_000,
+            1,
+            cfg_a1.behavior_ledger_budget,
+        );
+        put_priv_bhd(
+            store_a.as_ref(),
+            &deltas_prefix_a,
+            "seg_crash_b",
+            "crash-user-b",
+            day_start_ms + 2_000,
+            2,
+            cfg_a1.behavior_ledger_budget,
+        );
+
+        let r_a1 = comp_a1.run_cycle(day_start_ms + 5_000).await.unwrap();
+        assert!(r_a1.behavior_ledger_error.is_none());
+        let emitted_ab = r_a1.behavior_deviations_emitted;
+        assert!(emitted_ab >= 2);
+        assert_eq!(r_a1.behavior_ledger_checkpoints_uploaded, 0);
+        assert!(
+            guarded_cat_a.bounded_key_checks.load(Ordering::Acquire) >= 1,
+            "must use bounded filter_known_keys_or_uris lookup"
+        );
+        // `.bhd` files MUST still be in ObjectStore (uncheckpointed crash state).
+        assert_eq!(store_a.list_prefix(&deltas_prefix_a).unwrap().len(), 2);
+        comp_a1.release_leadership().await.unwrap();
+
+        // Brand-new compactor boots after crash and replays the EXACT same `[A, B]` deltas:
+        let scratch_a2 = tempfile::tempdir().unwrap();
+        let mut cfg_a2 = CompactorGcConfig::new("comp-replay-a2", scratch_a2.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_a2.behavior_ledger_enabled = true;
+        cfg_a2.behavior_ledger_publish_min_interval_secs = 3_600;
+        cfg_a2.min_segments_to_compact = 4;
+        cfg_a2.prevalence_enabled = false;
+        cfg_a2.otel_gc_enabled = false;
+        let comp_a2 = DistributedCompactorGc::new(cfg_a2.clone(), guarded_cat_a.clone(), store_a.clone());
+        comp_a2
+            .last_behavior_publish_ms
+            .store(day_start_ms, Ordering::Release);
+        let r_a2 = comp_a2.run_cycle(day_start_ms + 10_000).await.unwrap();
+        assert!(r_a2.behavior_ledger_error.is_none());
+        assert_eq!(
+            r_a2.behavior_deviations_emitted, 0,
+            "exact crash replay MUST skip uploading/registering duplicate coalesced segment"
+        );
+        let active_a = inner_cat_a
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(active_a.len(), 1);
+        assert_eq!(active_a[0].row_count, emitted_ab as u64);
+        comp_a2.release_leadership().await.unwrap();
+
+        // Even if that L1 batch was already tombstoned (e.g. compacted into L2 before crash),
+        // `filter_known_keys_or_uris` STILL matches the tombstoned key and skips re-emission!
+        inner_cat_a
+            .mark_expired_tombstones_at(day_start_ms + MS_PER_DAY, day_start_ms + 15_000)
+            .await
+            .unwrap();
+        let scratch_a3 = tempfile::tempdir().unwrap();
+        let mut cfg_a3 = CompactorGcConfig::new("comp-replay-a3", scratch_a3.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_a3.behavior_ledger_enabled = true;
+        cfg_a3.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_a3.min_segments_to_compact = 4;
+        cfg_a3.prevalence_enabled = false;
+        cfg_a3.otel_gc_enabled = false;
+        let comp_a3 = DistributedCompactorGc::new(cfg_a3, guarded_cat_a.clone(), store_a.clone());
+        let r_a3 = comp_a3.run_cycle(day_start_ms + 20_000).await.unwrap();
+        assert!(r_a3.behavior_ledger_error.is_none());
+        assert_eq!(
+            r_a3.behavior_deviations_emitted, 0,
+            "exact crash replay after L1->L2 tombstoning MUST still skip duplicate re-emission"
+        );
+
+        // --- Scenario B: Partial crash replay when new `.bhd` `C` arrives before restart ---
+        let store_b = Arc::new(InMemoryObjectStore::new());
+        let inner_cat_b = Arc::new(InMemorySegmentCatalog::new());
+        let guarded_cat_b = Arc::new(BoundedDevDedupCatalog {
+            inner: Arc::clone(&inner_cat_b),
+            forbid_2099_list: AtomicBool::new(true),
+            bounded_key_checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let scratch_b1 = tempfile::tempdir().unwrap();
+        let mut cfg_b1 = CompactorGcConfig::new("comp-replay-b1", scratch_b1.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_b1.behavior_ledger_enabled = true;
+        cfg_b1.behavior_ledger_publish_min_interval_secs = 3_600;
+        cfg_b1.min_segments_to_compact = 2;
+        cfg_b1.prevalence_enabled = false;
+        cfg_b1.otel_gc_enabled = false;
+        let comp_b1 = DistributedCompactorGc::new(cfg_b1.clone(), guarded_cat_b.clone(), store_b.clone());
+        comp_b1
+            .last_behavior_publish_ms
+            .store(day_start_ms, Ordering::Release);
+        let deltas_prefix_b =
+            behavior_deltas_object_prefix(&comp_b1.behavior_ledger_root_prefix());
+        put_priv_bhd(
+            store_b.as_ref(),
+            &deltas_prefix_b,
+            "seg_partial_a",
+            "partial-user-a",
+            day_start_ms + 1_000,
+            10,
+            cfg_b1.behavior_ledger_budget,
+        );
+        put_priv_bhd(
+            store_b.as_ref(),
+            &deltas_prefix_b,
+            "seg_partial_b",
+            "partial-user-b",
+            day_start_ms + 2_000,
+            11,
+            cfg_b1.behavior_ledger_budget,
+        );
+
+        // Cycle 1 registers coalesced L1 `[A, B]` and crashes before checkpoint/delete.
+        let r_b1 = comp_b1.run_cycle(day_start_ms + 5_000).await.unwrap();
+        assert!(r_b1.behavior_ledger_error.is_none());
+        let rows_ab = r_b1.behavior_deviations_emitted;
+        assert!(rows_ab >= 2);
+        comp_b1.release_leadership().await.unwrap();
+
+        // Before restart, a brand-new `.bhd` `C` arrives in ObjectStore!
+        put_priv_bhd(
+            store_b.as_ref(),
+            &deltas_prefix_b,
+            "seg_partial_c",
+            "partial-user-c",
+            day_start_ms + 3_000,
+            12,
+            cfg_b1.behavior_ledger_budget,
+        );
+
+        // Restarted leader folds `[A, B, C]`, registers coalesced L1 `[A, B, C]`, and Phase 1
+        // L1->L2 (`min_segments_to_compact = 2`) compacts BOTH L1s into 1 L2 segment!
+        // Deterministic UUIDv8 IDs MUST deduplicate ALL replayed rows `[A, B]` -> exact rows of `{A, B, C}`!
+        let scratch_b2 = tempfile::tempdir().unwrap();
+        let mut cfg_b2 = CompactorGcConfig::new("comp-replay-b2", scratch_b2.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_b2.behavior_ledger_enabled = true;
+        cfg_b2.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_b2.min_segments_to_compact = 2;
+        cfg_b2.prevalence_enabled = false;
+        cfg_b2.otel_gc_enabled = false;
+        let comp_b2 = DistributedCompactorGc::new(cfg_b2, guarded_cat_b.clone(), store_b.clone());
+        let r_b2 = comp_b2.run_cycle(day_start_ms + 15_000).await.unwrap();
+        assert!(r_b2.behavior_ledger_error.is_none());
+        let rows_abc = r_b2.behavior_deviations_emitted;
+        assert!(rows_abc > rows_ab);
+        assert_eq!(r_b2.l1_segments_compacted, 2);
+        assert_eq!(r_b2.l2_segments_written, 1);
+        assert_eq!(
+            r_b2.duplicates_removed, rows_ab as u64,
+            "L1->L2 compaction MUST deduplicate every replayed row from [A, B] by deterministic UUIDv8!"
+        );
+        assert_eq!(r_b2.rows_compacted, rows_abc as u64);
+
+        let final_b = inner_cat_b
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(final_b.len(), 1);
+        assert_eq!(final_b[0].compaction_level, 2);
+        assert_eq!(final_b[0].row_count, rows_abc as u64);
+        let raw_b = store_b.get_all(&final_b[0].object_key).unwrap();
+        let reader_b = SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw_b))).unwrap();
+        let rows_b = crate::storage::live_store::read_all_records_from_segment(&reader_b).unwrap();
+        let subjects_b: BTreeSet<String> = rows_b
+            .iter()
+            .filter_map(|r| r.payload["deviation"]["subject"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            subjects_b,
+            ["partial-user-a", "partial-user-b", "partial-user-c"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6220_phase1b_small_l2_never_starved_under_saturated_l1_and_drains_full_budget_when_l1_idle() {
+        // 1. Unit-check reservation math across all boundary inputs.
+        assert_eq!(DistributedCompactorGc::resolve_small_l2_reservation(0, 0, 1), (0, None));
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(0, 60, 1),
+            (0, Some(12_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(0, 5, 1),
+            (0, Some(1_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(0, 1, 1),
+            (0, Some(200))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(1, 60, 1),
+            (0, Some(12_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(1, 60, 5),
+            (1, Some(12_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(2, 60, 1),
+            (1, Some(12_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(5, 60, 1),
+            (1, Some(12_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(10, 60, 1),
+            (2, Some(12_000))
+        );
+        assert_eq!(
+            DistributedCompactorGc::resolve_small_l2_reservation(32, 60, 1),
+            (6, Some(12_000))
+        );
+
+        let now = now_unix_ms();
+        let day_base = (now.div_euclid(MS_PER_DAY)) * MS_PER_DAY + 3_600_000;
+
+        let seed_bucket_pair = |store: &InMemoryObjectStore,
+                                tenant: &str,
+                                class_uid: u32,
+                                compaction_level: u8,
+                                id_prefix: &str,
+                                seq_base: u64|
+         -> Vec<CatalogSegmentRecord> {
+            (0..2usize)
+                .map(|j| {
+                    let seg_id = format!("{id_prefix}_{j}");
+                    let key = if compaction_level == 2 {
+                        format!("segments/compacted/day=2026-12-26/{seg_id}.seg")
+                    } else {
+                        format!("segments/node=ing-1/day=2026-12-26/{seg_id}.seg")
+                    };
+                    let mut rec = upload_test_seg(
+                        store,
+                        "ing-1",
+                        &seg_id,
+                        &key,
+                        vec![sample_record(
+                            day_base + (seq_base as i64 + j as i64) * 100,
+                            class_uid,
+                            tenant,
+                            seq_base + j as u64,
+                        )],
+                        day_base,
+                    );
+                    rec.tenant_ids = vec![tenant.to_string()];
+                    rec.compaction_level = compaction_level;
+                    rec
+                })
+                .collect()
+        };
+
+        // --- Case A: Saturated L1 backlog (8 chunks) + small-L2 backlog (4 chunks) with max_chunks = 5 ---
+        // MUST make forward progress on BOTH small-L2 (1 chunk) AND L1 (4 chunks) in a SINGLE cycle!
+        let store_a = Arc::new(InMemoryObjectStore::new());
+        let cat_a = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_a = tempfile::tempdir().unwrap();
+        for b in 0..8usize {
+            for seg in seed_bucket_pair(
+                store_a.as_ref(),
+                &format!("t-l1-{b}"),
+                1007,
+                1,
+                &format!("l1_b{b}"),
+                100 + (b as u64) * 10,
+            ) {
+                cat_a.register_segment(seg).await.unwrap();
+            }
+        }
+        for b in 0..4usize {
+            for seg in seed_bucket_pair(
+                store_a.as_ref(),
+                &format!("t-l2-{b}"),
+                4001,
+                2,
+                &format!("l2_small_b{b}"),
+                1_000 + (b as u64) * 10,
+            ) {
+                cat_a.register_segment(seg).await.unwrap();
+            }
+        }
+        let mut cfg_a = CompactorGcConfig::new("comp-starve-a", scratch_a.path())
+            .with_orphan_sweep_interval_secs(86_400)
+            .with_compaction_cycle_budget_secs(60);
+        cfg_a.min_segments_to_compact = 2;
+        cfg_a.max_rows_per_l2 = 100; // small_l2_row_ceiling = 25 > 1 row
+        cfg_a.max_chunks_per_cycle = 5;
+        cfg_a.prevalence_enabled = false;
+        cfg_a.behavior_ledger_enabled = false;
+        cfg_a.otel_gc_enabled = false;
+        let comp_a = DistributedCompactorGc::new(cfg_a, cat_a.clone(), store_a.clone());
+
+        let rep_a = comp_a.run_cycle(day_base + 10_000).await.unwrap();
+        assert_eq!(
+            rep_a.l2_segments_compacted, 2,
+            "Phase 1b MUST NOT be starved under saturated L1 ingest (expected 1 small-L2 chunk = 2 segments)"
+        );
+        assert_eq!(
+            rep_a.l1_segments_compacted, 8,
+            "Phase 1a MUST receive the remaining 4/5 chunks (= 8 L1 segments)"
+        );
+        assert_eq!(rep_a.compaction_groups_merged, 5);
+        assert!(
+            !rep_a.compaction_budget_reached,
+            "compaction_budget_reached must stay false when total cycle deadline was not reached"
+        );
+
+        // --- Case B: Empty L1 backlog + large small-L2 backlog (7 chunks) with max_chunks = 5 ---
+        // MUST use ALL 5/5 chunks (Step 1 reserved 1 + Step 3 leftover drained 4)!
+        let store_b = Arc::new(InMemoryObjectStore::new());
+        let cat_b = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_b = tempfile::tempdir().unwrap();
+        for b in 0..7usize {
+            for seg in seed_bucket_pair(
+                store_b.as_ref(),
+                &format!("t-l2-idle-{b}"),
+                4001,
+                2,
+                &format!("l2_idle_b{b}"),
+                2_000 + (b as u64) * 10,
+            ) {
+                cat_b.register_segment(seg).await.unwrap();
+            }
+        }
+        let mut cfg_b = CompactorGcConfig::new("comp-starve-b", scratch_b.path())
+            .with_orphan_sweep_interval_secs(86_400)
+            .with_compaction_cycle_budget_secs(60);
+        cfg_b.min_segments_to_compact = 2;
+        cfg_b.max_rows_per_l2 = 100;
+        cfg_b.max_chunks_per_cycle = 5;
+        cfg_b.prevalence_enabled = false;
+        cfg_b.behavior_ledger_enabled = false;
+        cfg_b.otel_gc_enabled = false;
+        let comp_b = DistributedCompactorGc::new(cfg_b, cat_b.clone(), store_b.clone());
+
+        let rep_b = comp_b.run_cycle(day_base + 10_000).await.unwrap();
+        assert_eq!(
+            rep_b.l2_segments_compacted, 10,
+            "when L1 backlog is empty, small-L2 MUST drain full max_chunks=5 budget (10 segments)"
+        );
+        assert_eq!(rep_b.l1_segments_compacted, 0);
+        assert_eq!(rep_b.compaction_groups_merged, 5);
+        assert!(!rep_b.compaction_budget_reached);
+
+        // --- Case C: Empty small-L2 backlog + saturated L1 backlog (7 chunks) with max_chunks = 5 ---
+        // MUST give 100% (5/5 chunks) to Phase 1a with zero wasted budget!
+        let store_c = Arc::new(InMemoryObjectStore::new());
+        let cat_c = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_c = tempfile::tempdir().unwrap();
+        for b in 0..7usize {
+            for seg in seed_bucket_pair(
+                store_c.as_ref(),
+                &format!("t-l1-only-{b}"),
+                1007,
+                1,
+                &format!("l1_only_b{b}"),
+                3_000 + (b as u64) * 10,
+            ) {
+                cat_c.register_segment(seg).await.unwrap();
+            }
+        }
+        let mut cfg_c = CompactorGcConfig::new("comp-starve-c", scratch_c.path())
+            .with_orphan_sweep_interval_secs(86_400)
+            .with_compaction_cycle_budget_secs(60);
+        cfg_c.min_segments_to_compact = 2;
+        cfg_c.max_rows_per_l2 = 100;
+        cfg_c.max_chunks_per_cycle = 5;
+        cfg_c.prevalence_enabled = false;
+        cfg_c.behavior_ledger_enabled = false;
+        cfg_c.otel_gc_enabled = false;
+        let comp_c = DistributedCompactorGc::new(cfg_c, cat_c.clone(), store_c.clone());
+
+        let rep_c = comp_c.run_cycle(day_base + 10_000).await.unwrap();
+        assert_eq!(
+            rep_c.l1_segments_compacted, 10,
+            "when small-L2 backlog is empty, Phase 1a MUST receive 100% of max_chunks=5 (10 segments)"
+        );
+        assert_eq!(rep_c.l2_segments_compacted, 0);
+        assert_eq!(rep_c.compaction_groups_merged, 5);
+        assert!(!rep_c.compaction_budget_reached);
+    }
+
+    #[tokio::test]
+    async fn nan_6220_fable_p1_2_tight_raw_wire_cap_splits_coalesced_deviations_and_compacts_l1_to_l2() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, DEVIATION_CLASS_UID,
+        };
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let day_start_ms = (now_unix_ms().div_euclid(MS_PER_DAY)) * MS_PER_DAY + 3_600_000;
+
+        // Tight `max_batch_raw_wire_bytes = 12_288` (half-cap = 6_144 B/chunk) while row cap stays
+        // high (65_536), forcing byte-budget splitting across 20 distinct `.bhd` sources (~40 devs)!
+        let mut cfg = CompactorGcConfig::new("comp-p1-2-raw-cap", scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        cfg.max_batch_raw_wire_bytes = 12_288;
+        cfg.min_segments_to_compact = 100; // inspect emitted L1 chunks before compaction
+        cfg.prevalence_enabled = false;
+        cfg.otel_gc_enabled = false;
+        let comp1 = DistributedCompactorGc::new(cfg.clone(), catalog.clone(), store.clone());
+        let deltas_prefix =
+            behavior_deltas_object_prefix(&comp1.behavior_ledger_root_prefix());
+
+        for i in 0..20usize {
+            let seg_id = format!("seg_rawcap_01mahqf000000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 1_000;
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("rawcap-priv-user-{i:03}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": format!("198.51.100.{}", (i % 200) + 1)},
+                    "device": {"hostname": format!("host-rawcap-{i:03}.corp.internal")}
+                }),
+                wire_bytes: 200,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta = build_behavior_delta_from_records(
+                &seg_id,
+                "tenant-rawcap",
+                &[rec],
+                cfg.behavior_ledger_budget,
+                0,
+                false,
+            );
+            store
+                .put(
+                    &format!("{deltas_prefix}g0_{seg_id}.bhd"),
+                    &encode_behavior_delta_zstd(&delta).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let r1 = comp1.run_cycle(day_start_ms + 60_000).await.unwrap();
+        assert!(r1.behavior_ledger_error.is_none());
+        let total_emitted = r1.behavior_deviations_emitted as u64;
+        assert!(total_emitted >= 20);
+
+        let l1_devs = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            l1_devs.len() >= 3,
+            "P1-2: tight max_batch_raw_wire_bytes=12288 MUST split coalesced deviations into multiple bounded L1 chunks, got {}",
+            l1_devs.len()
+        );
+        for seg in &l1_devs {
+            assert_eq!(seg.compaction_level, 1);
+            assert!(
+                seg.effective_raw_wire_bytes() <= 12_288 / 2,
+                "P1-2: emitted dev_b_* segment {} raw_wire_bytes ({}) must stay <= planner half-cap (6144)",
+                seg.segment_id,
+                seg.effective_raw_wire_bytes()
+            );
+        }
+        comp1.release_leadership().await.unwrap();
+
+        // Cycle 2 with `min_segments_to_compact = 2` and the EXACT same tight `max_batch_raw_wire_bytes`
+        // MUST pair & compact ALL emitted L1 chunks into L2 segments without skipping ANY as oversized!
+        let mut cfg2 = cfg;
+        cfg2.holder_id = "comp-p1-2-raw-cap-2".into();
+        cfg2.min_segments_to_compact = 2;
+        let comp2 = DistributedCompactorGc::new(cfg2, catalog.clone(), store.clone());
+        let r2 = comp2.run_cycle(day_start_ms + 120_000).await.unwrap();
+        assert!(
+            r2.l1_segments_compacted >= 2,
+            "P1-2: byte-bounded L1 dev_b_* segments MUST compact into L2 under tight max_batch_raw_wire_bytes"
+        );
+        assert!(r2.l2_segments_written >= 1);
+
+        let remaining_active = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let active_l1_left = remaining_active
+            .iter()
+            .filter(|s| s.compaction_level == 1)
+            .count();
+        assert!(
+            active_l1_left <= 1,
+            "at most 1 unpaired trailing L1 chunk may remain after compaction, got {active_l1_left}"
+        );
+        assert_eq!(
+            remaining_active.iter().map(|s| s.row_count).sum::<u64>(),
+            total_emitted,
+            "zero deviation rows lost across byte-bounded splitting + L1->L2 compaction"
+        );
+    }
+
+    #[test]
+    fn nan_6223_segments_changed_notify_payload_is_compact_and_sanitized() {
+        assert_eq!(
+            NANOSTORE_SEGMENTS_CHANGED_CHANNEL,
+            "nanostore_segments_changed"
+        );
+        let reg = format_segments_changed_notify_payload(42, 3002, "reg");
+        assert_eq!(reg, "42:3002:reg");
+        assert!(reg.len() <= MAX_SEGMENTS_CHANGED_NOTIFY_PAYLOAD_BYTES);
+
+        let dev = format_segments_changed_notify_payload(99, 2099, "cmp");
+        assert_eq!(dev, "99:2099:cmp");
+
+        let gdpr = format_segments_changed_notify_payload(i64::MAX, u32::MAX, "gdpr");
+        assert!(gdpr.len() <= MAX_SEGMENTS_CHANGED_NOTIFY_PAYLOAD_BYTES);
+
+        let sanitized = format_segments_changed_notify_payload(7, 1007, "bad\n;op/with spaces");
+        assert_eq!(sanitized, "7:1007:badopwithspaces");
+        let empty = format_segments_changed_notify_payload(7, 1007, "!!!");
+        assert_eq!(empty, "7:1007:chg");
+    }
+
+    #[test]
+    fn nan_6246_take_next_behavior_delta_micro_batch_enforces_byte_and_file_caps_without_oversized_deadlock()
+    {
+        let mut remaining = VecDeque::from(vec![
+            ("d/g0_01.bhd".to_string(), 4_000u64),
+            ("d/g0_02.bhd".to_string(), 4_000u64),
+            ("d/g0_03.bhd".to_string(), 4_000u64),
+            // Oversized single `.bhd` larger than the 10 KiB cap MUST still be admitted alone!
+            ("d/g0_04_oversized.bhd".to_string(), 50_000u64),
+            ("d/g0_05.bhd".to_string(), 0u64),
+            ("d/g0_06.bhd".to_string(), 1_000u64),
+            ("d/g0_07.bhd".to_string(), 1_000u64),
+            ("d/g0_08.bhd".to_string(), 1_000u64),
+        ]);
+
+        // Batch 1: 4k + 4k = 8k <= 10k; adding 3rd (4k) would exceed 10k.
+        let b1 = take_next_behavior_delta_micro_batch(&mut remaining, 10_000, 3);
+        assert_eq!(
+            b1.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["d/g0_01.bhd", "d/g0_02.bhd"]
+        );
+
+        // Batch 2: 03 (4k) alone because 04 (50k) would push sum over 10k.
+        let b2 = take_next_behavior_delta_micro_batch(&mut remaining, 10_000, 3);
+        assert_eq!(
+            b2.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["d/g0_03.bhd"]
+        );
+
+        // Batch 3: oversized 04 (50k > 10k) MUST be admitted solo — never deadlocks!
+        let b3 = take_next_behavior_delta_micro_batch(&mut remaining, 10_000, 3);
+        assert_eq!(
+            b3.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["d/g0_04_oversized.bhd"]
+        );
+
+        // Batch 4: 05 (0->1 B) + 06 (1k) + 07 (1k) stops at `max_files = 3`.
+        let b4 = take_next_behavior_delta_micro_batch(&mut remaining, 10_000, 3);
+        assert_eq!(
+            b4.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["d/g0_05.bhd", "d/g0_06.bhd", "d/g0_07.bhd"]
+        );
+
+        // Batch 5: trailing 08.
+        let b5 = take_next_behavior_delta_micro_batch(&mut remaining, 10_000, 3);
+        assert_eq!(
+            b5.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["d/g0_08.bhd"]
+        );
+        assert!(remaining.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nan_6246_phase1e_multi_batch_backlog_drain_byte_capped_durable_and_matches_single_batch()
+    {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
+            behavior_ledger_manifest_object_key, build_behavior_delta_from_records,
+            decode_behavior_delta_zstd, encode_behavior_delta_zstd, BehaviorLedgerConfig,
+            BehaviorLedgerReducer, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        /// Auditing ObjectStore wrapper that enforces the P0-1 durability invariant:
+        /// NO valid current-generation `.bhd` delta may EVER be deleted before a checkpoint
+        /// containing its `segment_id` has been durably written via `put_if_match`!
+        struct DurabilityAuditStore {
+            inner: InMemoryObjectStore,
+            ckpt_key: String,
+            valid_key_to_seg_id: HashMap<String, String>,
+            checkpointed_seg_ids: Mutex<HashSet<String>>,
+            checkpoint_writes: AtomicUsize,
+            premature_deletes: Mutex<Vec<String>>,
+            valid_deletes: AtomicUsize,
+            bhd_gets: AtomicUsize,
+            shutdown_after_gets: Mutex<Option<(usize, Arc<AtomicBool>)>>,
+        }
+
+        impl ObjectStore for DurabilityAuditStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                if key.ends_with(".bhd") {
+                    let count = self.bhd_gets.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Ok(guard) = self.shutdown_after_gets.lock() {
+                        if let Some((limit, ref flag)) = *guard {
+                            if count >= limit {
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                let meta = self.inner.put_if_match(key, data, expected_etag)?;
+                if key == self.ckpt_key {
+                    let restored = BehaviorLedgerReducer::from_checkpoint_zstd(
+                        data,
+                        BehaviorLedgerConfig::default(),
+                    )
+                    .expect("published checkpoint must decode cleanly");
+                    let ids = restored.folded_segment_ids_snapshot();
+                    if let Ok(mut g) = self.checkpointed_seg_ids.lock() {
+                        g.extend(ids);
+                    }
+                    self.checkpoint_writes.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(meta)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                if let Some(seg_id) = self.valid_key_to_seg_id.get(key) {
+                    let durable = self
+                        .checkpointed_seg_ids
+                        .lock()
+                        .map(|g| g.contains(seg_id))
+                        .unwrap_or(false);
+                    if !durable {
+                        if let Ok(mut p) = self.premature_deletes.lock() {
+                            p.push(format!("{key} (seg_id={seg_id})"));
+                        }
+                    }
+                    self.valid_deletes.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let day_start_ms = 1_776_000_000_000i64;
+        let bhl_budget = crate::sizing::resolved_behavior_ledger_budget();
+
+        // Build 14 valid `.bhd` deltas across 2 ingest pods, including 1 deliberately OVERSIZED
+        // delta (#5) with 60 distinct users/operations so its compressed & decoded bytes BOTH
+        // exceed our tight micro-batch caps!
+        let mut valid_payloads: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for i in 0..14usize {
+            let pod = if i % 2 == 0 { "pod-a" } else { "pod-b" };
+            let seg_id = format!("{pod}_01mahqf00000000000000{i:04}");
+            let base_ts = day_start_ms + (i as i64) * 10_000;
+            let row_count = if i == 5 { 60usize } else { 2usize };
+            let mut recs = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                let ts = base_ts + (r as i64) * 50;
+                recs.push(OcsfRecord {
+                    id: crate::types::mint_uuidv8(ts, 6003, 1, ((i * 100) + r + 1) as u64),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 6003,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "aws_cloudtrail".into(),
+                    payload: serde_json::json!({
+                        "class_uid": 6003,
+                        "actor": {"user": {"name": format!("nan6246-user-{i:02}-{r:03}")}},
+                        "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                        "src_endpoint": {"ip": format!("198.51.100.{}", (r % 200) + 1)}
+                    }),
+                    wire_bytes: 160,
+                    matched_rule_ids: Vec::new(),
+                });
+            }
+            let delta = build_behavior_delta_from_records(
+                &seg_id,
+                "tenant-6246",
+                &recs,
+                bhl_budget,
+                1, // current_gen = 1
+                false,
+            );
+            let encoded = encode_behavior_delta_zstd(&delta).unwrap();
+            valid_payloads.push((seg_id, format!("g1_{pod}_01mahqf00000000000000{i:04}.bhd"), encoded));
+        }
+
+        let oversized_comp_len = valid_payloads[5].2.len();
+        let oversized_decoded_len =
+            decode_behavior_delta_zstd(&valid_payloads[5].2)
+                .unwrap()
+                .estimated_heap_bytes();
+        let normal_comp_len = valid_payloads[0].2.len();
+        let normal_decoded_len =
+            decode_behavior_delta_zstd(&valid_payloads[0].2)
+                .unwrap()
+                .estimated_heap_bytes();
+        assert!(
+            oversized_comp_len > normal_comp_len * 2,
+            "oversized delta ({oversized_comp_len} B) should be substantially larger than normal ({normal_comp_len} B)"
+        );
+
+        // Tight micro-batch budget: smaller than oversized delta #5 on BOTH compressed & decoded
+        // caps so #5 is guaranteed to exercise solo oversized admission while the 13 normal deltas
+        // split across multiple micro-batches!
+        let tight_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: (normal_comp_len * 2).min(oversized_comp_len.saturating_sub(1)).max(512),
+            max_decoded_bytes: (normal_decoded_len * 2).min(oversized_decoded_len.saturating_sub(1)).max(1024),
+            max_files_per_batch: 3,
+            io_concurrency: 4,
+        };
+
+        // ---- Run A: Tight-cap multi-batch backlog drain with intermediate checkpoints ----
+        let cat_tight = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_tight = tempfile::tempdir().unwrap();
+        let mut cfg_tight = CompactorGcConfig::new("comp-nan6246-tight", scratch_tight.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_tight.behavior_ledger_enabled = true;
+        cfg_tight.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_tight.behavior_delta_fold_budget = tight_fold_budget;
+        cfg_tight.behavior_delta_fold_cycle_budget_secs = 0;
+        cfg_tight.behavior_delta_intermediate_checkpoint_batches = 2;
+        cfg_tight.prevalence_enabled = false;
+        cfg_tight.otel_gc_enabled = false;
+        cfg_tight.min_segments_to_compact = 100; // keep L1 deviation segments intact for comparison
+
+        let root_prefix = {
+            let probe = DistributedCompactorGc::new(
+                cfg_tight.clone(),
+                cat_tight.clone(),
+                Arc::new(InMemoryObjectStore::new()),
+            );
+            probe.behavior_ledger_root_prefix()
+        };
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+        let ckpt_key = behavior_ledger_checkpoint_object_key(&root_prefix);
+        let bhl_ns = normalize_prevalence_namespace(&behavior_ledger_manifest_object_key(
+            &root_prefix,
+        ));
+        cat_tight
+            .bump_prevalence_erasure_generation(&bhl_ns)
+            .await
+            .unwrap(); // current_gen = 1
+
+        let inner_tight = InMemoryObjectStore::new();
+        let mut valid_key_map = HashMap::new();
+        for (seg_id, fname, bytes) in &valid_payloads {
+            let key = format!("{deltas_prefix}{fname}");
+            inner_tight.put(&key, bytes).unwrap();
+            valid_key_map.insert(key, seg_id.clone());
+        }
+        // Add 1 corrupt `.bhd` and 1 stale-generation (gen=0) `.bhd` -> both MUST be cleaned up!
+        let corrupt_key = format!("{deltas_prefix}g1_pod-c_01mahqf000000000000000098.bhd");
+        inner_tight.put(&corrupt_key, b"not-a-valid-zstd-bhd").unwrap();
+        let stale_delta = build_behavior_delta_from_records(
+            "stale-seg-gen0",
+            "tenant-6246",
+            &[],
+            bhl_budget,
+            0, // stale gen < 1
+            false,
+        );
+        let stale_key = format!("{deltas_prefix}g0_pod-c_01mahqf000000000000000099.bhd");
+        inner_tight
+            .put(&stale_key, &encode_behavior_delta_zstd(&stale_delta).unwrap())
+            .unwrap();
+
+        let audit_store = Arc::new(DurabilityAuditStore {
+            inner: inner_tight,
+            ckpt_key: ckpt_key.clone(),
+            valid_key_to_seg_id: valid_key_map,
+            checkpointed_seg_ids: Mutex::new(HashSet::new()),
+            checkpoint_writes: AtomicUsize::new(0),
+            premature_deletes: Mutex::new(Vec::new()),
+            valid_deletes: AtomicUsize::new(0),
+            bhd_gets: AtomicUsize::new(0),
+            shutdown_after_gets: Mutex::new(None),
+        });
+        let comp_tight = DistributedCompactorGc::new(
+            cfg_tight.clone(),
+            cat_tight.clone(),
+            audit_store.clone(),
+        );
+        let rep_tight = comp_tight.run_cycle(day_start_ms + 300_000).await.unwrap();
+        assert!(
+            rep_tight.behavior_ledger_error.is_none(),
+            "tight-cap backlog drain must succeed without error: {:?}",
+            rep_tight.behavior_ledger_error
+        );
+        assert_eq!(rep_tight.behavior_deltas_folded, 14);
+        assert!(
+            rep_tight.behavior_ledger_checkpoints_uploaded >= 2,
+            "multi-batch backlog drain with intermediate_checkpoint_batches=2 must publish intermediate checkpoints, got {}",
+            rep_tight.behavior_ledger_checkpoints_uploaded
+        );
+        assert!(
+            audit_store.premature_deletes.lock().unwrap().is_empty(),
+            "P0-1 durability violation: .bhd keys deleted BEFORE checkpoint publish: {:?}",
+            audit_store.premature_deletes.lock().unwrap()
+        );
+        assert_eq!(audit_store.valid_deletes.load(Ordering::Acquire), 14);
+        let remaining_bhds: Vec<String> = audit_store
+            .list_prefix(&deltas_prefix)
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.key.ends_with(".bhd"))
+            .map(|o| o.key)
+            .collect();
+        assert!(
+            remaining_bhds.is_empty(),
+            "all valid, corrupt, and stale .bhd deltas must be drained & cleaned up: {remaining_bhds:?}"
+        );
+
+        // ---- Run B: Single-batch baseline fold (huge caps, 0 intermediate checkpoints) ----
+        let store_single = Arc::new(InMemoryObjectStore::new());
+        let cat_single = Arc::new(InMemorySegmentCatalog::new());
+        cat_single
+            .bump_prevalence_erasure_generation(&bhl_ns)
+            .await
+            .unwrap();
+        for (_, fname, bytes) in &valid_payloads {
+            store_single
+                .put(&format!("{deltas_prefix}{fname}"), bytes)
+                .unwrap();
+        }
+        let scratch_single = tempfile::tempdir().unwrap();
+        let mut cfg_single = CompactorGcConfig::new("comp-nan6246-single", scratch_single.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_single.behavior_ledger_enabled = true;
+        cfg_single.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_single.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 512 * 1024 * 1024,
+            max_files_per_batch: 512,
+            io_concurrency: 4,
+        };
+        cfg_single.behavior_delta_intermediate_checkpoint_batches = 0;
+        cfg_single.prevalence_enabled = false;
+        cfg_single.otel_gc_enabled = false;
+        cfg_single.min_segments_to_compact = 100;
+
+        let comp_single = DistributedCompactorGc::new(
+            cfg_single,
+            cat_single.clone(),
+            store_single.clone(),
+        );
+        let rep_single = comp_single.run_cycle(day_start_ms + 300_000).await.unwrap();
+        assert!(rep_single.behavior_ledger_error.is_none());
+        assert_eq!(rep_single.behavior_deltas_folded, 14);
+        assert_eq!(rep_single.behavior_ledger_checkpoints_uploaded, 1);
+
+        // Compare folded reducer checkpoints + emitted deviation record IDs -> MUST match identically!
+        let ckpt_tight = BehaviorLedgerReducer::from_checkpoint_zstd(
+            &audit_store.get_all(&ckpt_key).unwrap(),
+            BehaviorLedgerConfig::default(),
+        )
+        .unwrap();
+        let ckpt_single = BehaviorLedgerReducer::from_checkpoint_zstd(
+            &store_single.get_all(&ckpt_key).unwrap(),
+            BehaviorLedgerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(ckpt_tight.edge_count(), ckpt_single.edge_count());
+        assert_eq!(
+            ckpt_tight.folded_segment_ids_snapshot(),
+            ckpt_single.folded_segment_ids_snapshot()
+        );
+        assert_eq!(
+            rep_tight.behavior_deviations_emitted,
+            rep_single.behavior_deviations_emitted
+        );
+
+        let collect_dev_ids = |cat: Arc<InMemorySegmentCatalog>, store: Arc<dyn ObjectStore>| async move {
+            let segs = cat
+                .list_active_segments(&CatalogFilter {
+                    class_uid: Some(DEVIATION_CLASS_UID),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let mut ids = BTreeSet::new();
+            for s in segs {
+                let raw = store.get_all(&s.object_key).unwrap();
+                let reader = SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw))).unwrap();
+                for stripe_idx in 0..reader.stripe_count() {
+                    let stripe_recs = crate::storage::live_store::read_stripe_records(&reader, stripe_idx).unwrap();
+                    for rec in stripe_recs {
+                        ids.insert(rec.id);
+                    }
+                }
+            }
+            ids
+        };
+        let tight_dev_ids = collect_dev_ids(cat_tight, audit_store.clone()).await;
+        let single_dev_ids = collect_dev_ids(cat_single, store_single.clone()).await;
+        assert_eq!(
+            tight_dev_ids, single_dev_ids,
+            "multi-batch byte-capped fold must emit the exact same deviation record IDs as single-batch fold"
+        );
+
+        // ---- Run C: Graceful shutdown mid-backlog stops cleanly with zero premature deletes ----
+        let cat_sd = Arc::new(InMemorySegmentCatalog::new());
+        cat_sd
+            .bump_prevalence_erasure_generation(&bhl_ns)
+            .await
+            .unwrap();
+        let inner_sd = InMemoryObjectStore::new();
+        let mut sd_key_map = HashMap::new();
+        for (seg_id, fname, bytes) in &valid_payloads {
+            let key = format!("{deltas_prefix}{fname}");
+            inner_sd.put(&key, bytes).unwrap();
+            sd_key_map.insert(key, seg_id.clone());
+        }
+        let sd_store = Arc::new(DurabilityAuditStore {
+            inner: inner_sd,
+            ckpt_key: ckpt_key.clone(),
+            valid_key_to_seg_id: sd_key_map,
+            checkpointed_seg_ids: Mutex::new(HashSet::new()),
+            checkpoint_writes: AtomicUsize::new(0),
+            premature_deletes: Mutex::new(Vec::new()),
+            valid_deletes: AtomicUsize::new(0),
+            bhd_gets: AtomicUsize::new(0),
+            shutdown_after_gets: Mutex::new(None),
+        });
+        let scratch_sd = tempfile::tempdir().unwrap();
+        let mut cfg_sd = CompactorGcConfig::new("comp-nan6246-sd", scratch_sd.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_sd.behavior_ledger_enabled = true;
+        cfg_sd.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_sd.behavior_delta_fold_budget = tight_fold_budget;
+        cfg_sd.behavior_delta_intermediate_checkpoint_batches = 8;
+        cfg_sd.prevalence_enabled = false;
+        cfg_sd.otel_gc_enabled = false;
+        let comp_sd = DistributedCompactorGc::new(cfg_sd, cat_sd, sd_store.clone());
+        *sd_store.shutdown_after_gets.lock().unwrap() = Some((2, comp_sd.shutdown_flag()));
+        let rep_sd = comp_sd.run_cycle(day_start_ms + 300_000).await.unwrap();
+        assert!(
+            rep_sd.aborted_for_shutdown,
+            "Phase 1e multi-batch drain must honor graceful shutdown between micro-batches"
+        );
+        assert!(
+            sd_store.premature_deletes.lock().unwrap().is_empty(),
+            "shutdown abort must NEVER delete uncheckpointed .bhd files"
+        );
+        assert_eq!(
+            sd_store
+                .list_prefix(&deltas_prefix)
+                .unwrap()
+                .into_iter()
+                .filter(|o| o.key.ends_with(".bhd"))
+                .count(),
+            14,
+            "all uncheckpointed .bhd files must remain intact in ObjectStore for the next leader"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6246_fable_r1_part_sort_key_mid_drain_rollback_and_transient_get_barrier() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, DEVIATION_CLASS_UID,
+        };
+
+        // 1. P2-2: `behavior_delta_chrono_sort_key` strips `-partNNNN`, `_partNNNN`, `#partNNNN`,
+        //    AND truncated `-{8hex}` tags before `-partNNNN` so split deltas sort chronologically!
+        let mut keys = vec![
+            "b/deltas/g0_pod-a_01mahqf000000000000000003-part0001.bhd",
+            "b/deltas/g0_pod-b_01mahqf000000000000000001-deadbeef-part0000.bhd",
+            "b/deltas/g0_pod-a_01mahqf000000000000000002_part0000.bhd",
+            "b/deltas/g0_pod-a_01mahqf000000000000000003-part0000.bhd",
+            "b/deltas/g0_pod-b_01mahqf000000000000000001-deadbeef-part0001.bhd",
+        ];
+        keys.sort_unstable_by(|a, b| {
+            behavior_delta_chrono_sort_key(a).cmp(&behavior_delta_chrono_sort_key(b))
+        });
+        assert_eq!(
+            keys,
+            vec![
+                "b/deltas/g0_pod-b_01mahqf000000000000000001-deadbeef-part0000.bhd",
+                "b/deltas/g0_pod-b_01mahqf000000000000000001-deadbeef-part0001.bhd",
+                "b/deltas/g0_pod-a_01mahqf000000000000000002_part0000.bhd",
+                "b/deltas/g0_pod-a_01mahqf000000000000000003-part0000.bhd",
+                "b/deltas/g0_pod-a_01mahqf000000000000000003-part0001.bhd",
+            ]
+        );
+
+        let day_start_ms = 1_776_000_000_000i64;
+        let bhl_budget = crate::sizing::resolved_behavior_ledger_budget();
+        let mk_delta = |i: usize| {
+            let seg_id = format!("pod-a_01mahqf00000000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 5_000;
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("fable-r1-user-{i:02}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": "198.51.100.44"}
+                }),
+                wire_bytes: 160,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta =
+                build_behavior_delta_from_records(&seg_id, "t-r1", &[rec], bhl_budget, 0, false);
+            (
+                seg_id.clone(),
+                format!("g0_{seg_id}.bhd"),
+                encode_behavior_delta_zstd(&delta).unwrap(),
+            )
+        };
+
+        // 2. P0-1: Mid-drain error AFTER micro-batch 1 folds & buffers `pending_deviations` MUST
+        //    roll back `folded_segment_ids` so Cycle 2 re-folds batch 1 with ZERO lost deviations!
+        struct MidDrainFailStore {
+            inner: InMemoryObjectStore,
+            fail_key: Mutex<Option<String>>,
+            /// Optional one-shot fencing-drop callback invoked once after `trigger_after_gets` `.bhd` GETs.
+            fail_fencing_after_gets: Mutex<Option<(usize, Arc<AtomicBool>)>>,
+            bhd_gets: AtomicUsize,
+        }
+        impl ObjectStore for MidDrainFailStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                if key.ends_with(".bhd") {
+                    let n = self.bhd_gets.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Ok(mut g) = self.fail_fencing_after_gets.lock() {
+                        if let Some((lim, ref flag)) = *g {
+                            if n >= lim {
+                                flag.store(true, Ordering::Release);
+                                *g = None;
+                            }
+                        }
+                    }
+                    if self.fail_key.lock().unwrap().as_deref() == Some(key) {
+                        return Err(StorageError::Io(std::io::Error::other(
+                            "simulated transient GCS 503",
+                        )));
+                    }
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        // Fencing-failure catalog wrapper to trigger `assert_fencing_epoch` error between batch 1 & 2.
+        struct MidDrainFenceCatalog {
+            inner: Arc<InMemorySegmentCatalog>,
+            drop_fence: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl SegmentCatalog for MidDrainFenceCatalog {
+            async fn ensure_schema(&self) -> Result<()> {
+                self.inner.ensure_schema().await
+            }
+            async fn register_segment(&self, record: CatalogSegmentRecord) -> Result<()> {
+                self.inner.register_segment(record).await
+            }
+            async fn list_active_segments(
+                &self,
+                filter: &CatalogFilter,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner.list_active_segments(filter).await
+            }
+            async fn list_changes_since(&self, since_seq: u64) -> Result<CatalogChanges> {
+                self.inner.list_changes_since(since_seq).await
+            }
+            async fn active_segment_summary(&self) -> Result<(usize, i64)> {
+                self.inner.active_segment_summary().await
+            }
+            async fn commit_compaction(
+                &self,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction(old_ids, new_seg, tombstoned_at_ms)
+                    .await
+            }
+            async fn mark_expired_tombstones_at(
+                &self,
+                cutoff_ms: i64,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .mark_expired_tombstones_at(cutoff_ms, tombstoned_at_ms)
+                    .await
+            }
+            async fn list_reclaimable_tombstones(
+                &self,
+                gc_grace_cutoff_ms: i64,
+            ) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner
+                    .list_reclaimable_tombstones(gc_grace_cutoff_ms)
+                    .await
+            }
+            async fn delete_tombstones(&self, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones(ids).await
+            }
+            async fn all_known_object_uris(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_uris().await
+            }
+            async fn all_known_object_keys(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_keys().await
+            }
+            async fn filter_known_keys_or_uris(
+                &self,
+                candidates: &[String],
+            ) -> Result<HashSet<String>> {
+                self.inner.filter_known_keys_or_uris(candidates).await
+            }
+            async fn key_exists(&self, key_or_uri: &str) -> Result<bool> {
+                self.inner.key_exists(key_or_uri).await
+            }
+            async fn try_advisory_lock_fenced(&self, holder_id: &str) -> Result<Option<u64>> {
+                self.inner.try_advisory_lock_fenced(holder_id).await
+            }
+            async fn verify_fencing_epoch(&self, holder_id: &str, expected_epoch: u64) -> Result<bool> {
+                if self.drop_fence.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                self.inner
+                    .verify_fencing_epoch(holder_id, expected_epoch)
+                    .await
+            }
+            async fn commit_compaction_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                old_ids: &[String],
+                new_seg: CatalogSegmentRecord,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .commit_compaction_fenced(
+                        holder_id,
+                        fencing_epoch,
+                        old_ids,
+                        new_seg,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn mark_expired_tombstones_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                cutoff_ms: i64,
+                tombstoned_at_ms: i64,
+            ) -> Result<usize> {
+                self.inner
+                    .mark_expired_tombstones_fenced(
+                        holder_id,
+                        fencing_epoch,
+                        cutoff_ms,
+                        tombstoned_at_ms,
+                    )
+                    .await
+            }
+            async fn delete_tombstones_fenced(
+                &self,
+                holder_id: &str,
+                fencing_epoch: u64,
+                ids: &[String],
+            ) -> Result<usize> {
+                self.inner
+                    .delete_tombstones_fenced(holder_id, fencing_epoch, ids)
+                    .await
+            }
+            async fn try_advisory_lock_for_key_fenced(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+            ) -> Result<Option<u64>> {
+                self.inner
+                    .try_advisory_lock_for_key_fenced(lock_key, holder_id)
+                    .await
+            }
+            async fn verify_fencing_epoch_for_key(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+                expected_epoch: u64,
+            ) -> Result<bool> {
+                self.inner
+                    .verify_fencing_epoch_for_key(lock_key, holder_id, expected_epoch)
+                    .await
+            }
+            async fn release_advisory_lock_for_key(
+                &self,
+                lock_key: i64,
+                holder_id: &str,
+            ) -> Result<bool> {
+                self.inner
+                    .release_advisory_lock_for_key(lock_key, holder_id)
+                    .await
+            }
+            async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
+                self.inner.release_advisory_lock(holder_id).await
+            }
+            async fn try_claim_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<bool> {
+                self.inner
+                    .try_claim_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn release_compaction_segments(
+                &self,
+                holder_id: &str,
+                segment_ids: &[String],
+            ) -> Result<()> {
+                self.inner
+                    .release_compaction_segments(holder_id, segment_ids)
+                    .await
+            }
+            async fn load_retention_policy(&self) -> Result<Option<CatalogRetentionPolicy>> {
+                self.inner.load_retention_policy().await
+            }
+            async fn prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
+                self.inner.prevalence_erasure_generation(namespace).await
+            }
+            async fn bump_prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
+                self.inner
+                    .bump_prevalence_erasure_generation(namespace)
+                    .await
+            }
+            fn on_holder_dropped(&self, holder_id: &str) {
+                self.inner.on_holder_dropped(holder_id);
+            }
+        }
+
+        let scratch_p0 = tempfile::tempdir().unwrap();
+        let mut cfg_p0 = CompactorGcConfig::new("comp-r1-p01", scratch_p0.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_p0.behavior_ledger_enabled = true;
+        cfg_p0.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_p0.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 512 * 1024,
+            max_decoded_bytes: 4 * 1024 * 1024,
+            max_files_per_batch: 2, // 4 deltas => 2 micro-batches
+            io_concurrency: 2,
+        };
+        cfg_p0.behavior_delta_intermediate_checkpoint_batches = 8;
+        cfg_p0.prevalence_enabled = false;
+        cfg_p0.otel_gc_enabled = false;
+
+        let inner_cat_p0 = Arc::new(InMemorySegmentCatalog::new());
+        let drop_fence = Arc::new(AtomicBool::new(false));
+        let cat_p0 = Arc::new(MidDrainFenceCatalog {
+            inner: inner_cat_p0.clone(),
+            drop_fence: Arc::clone(&drop_fence),
+        });
+        let inner_store_p0 = InMemoryObjectStore::new();
+        let probe_p0 = DistributedCompactorGc::new(
+            cfg_p0.clone(),
+            cat_p0.clone(),
+            Arc::new(InMemoryObjectStore::new()),
+        );
+        let deltas_prefix = behavior_deltas_object_prefix(&probe_p0.behavior_ledger_root_prefix());
+        for i in 0..4usize {
+            let (_, fname, enc) = mk_delta(i);
+            inner_store_p0
+                .put(&format!("{deltas_prefix}{fname}"), &enc)
+                .unwrap();
+        }
+        let store_p0 = Arc::new(MidDrainFailStore {
+            inner: inner_store_p0,
+            fail_key: Mutex::new(None),
+            // After batch 1 reads its 2 `.bhd`s, drop fencing BEFORE batch 2's `assert_fencing_epoch`!
+            fail_fencing_after_gets: Mutex::new(Some((2, Arc::clone(&drop_fence)))),
+            bhd_gets: AtomicUsize::new(0),
+        });
+        let comp_p0 = DistributedCompactorGc::new(cfg_p0, cat_p0.clone(), store_p0.clone());
+        let err1 = comp_p0
+            .run_cycle(day_start_ms + 60_000)
+            .await
+            .expect_err("Cycle 1 must fail mid-drain when fencing drops between batch 1 and batch 2");
+        assert!(
+            format!("{err1:#}").contains("fencing epoch"),
+            "unexpected error: {err1:#}"
+        );
+        assert_eq!(
+            comp_p0.behavior_bootstrapped_epoch.load(Ordering::Acquire),
+            0,
+            "P0-1: mid-drain error after batch 1 folded MUST reset behavior_bootstrapped_epoch = 0"
+        );
+        assert!(
+            !comp_p0.behavior_dirty.load(Ordering::Acquire),
+            "P0-1: mid-drain error MUST clear behavior_dirty"
+        );
+        assert!(
+            comp_p0.behavior_pending_delete_deltas.lock().unwrap().is_empty(),
+            "P0-1: mid-drain error MUST clear behavior_pending_delete_deltas"
+        );
+        // Restore fencing and run Cycle 2 on the SAME `comp_p0` instance: P0-1 rollback MUST
+        // cause clean re-bootstrap so batch 1's deltas re-fold and ALL 4 deltas emit deviations!
+        drop_fence.store(false, Ordering::Release);
+        let rep2 = comp_p0.run_cycle(day_start_ms + 120_000).await.unwrap();
+        assert!(
+            rep2.behavior_ledger_error.is_none(),
+            "Cycle 2 retry must succeed: {:?}",
+            rep2.behavior_ledger_error
+        );
+        assert_eq!(
+            rep2.behavior_deltas_folded, 4,
+            "P0-1: Cycle 2 MUST re-fold batch 1 AND fold batch 2 (all 4 deltas!)"
+        );
+        assert!(
+            rep2.behavior_deviations_emitted >= 4,
+            "P0-1: ZERO deviations lost after mid-drain rollback & retry, got {}",
+            rep2.behavior_deviations_emitted
+        );
+
+        // 3. P1-2: Transient GET failure on `.bhd` #3 MUST hold chronological barrier:
+        //    ONLY #0..#2 fold on Cycle 1; #3..#5 NEVER fold ahead of #3; Cycle 2 folds #3..#5!
+        let scratch_p12 = tempfile::tempdir().unwrap();
+        let mut cfg_p12 = CompactorGcConfig::new("comp-r1-p12", scratch_p12.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_p12.behavior_ledger_enabled = true;
+        cfg_p12.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_p12.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 4 * 1024 * 1024,
+            max_decoded_bytes: 16 * 1024 * 1024,
+            max_files_per_batch: 6, // all 6 packed into 1 batch so #3..#5 run concurrently with #3!
+            io_concurrency: 4,
+        };
+        cfg_p12.prevalence_enabled = false;
+        cfg_p12.otel_gc_enabled = false;
+
+        let cat_p12 = Arc::new(InMemorySegmentCatalog::new());
+        let inner_store_p12 = InMemoryObjectStore::new();
+        let mut keys_p12 = Vec::new();
+        let mut seg_ids_p12 = Vec::new();
+        for i in 0..6usize {
+            let (seg_id, fname, enc) = mk_delta(i);
+            let k = format!("{deltas_prefix}{fname}");
+            inner_store_p12.put(&k, &enc).unwrap();
+            keys_p12.push(k);
+            seg_ids_p12.push(seg_id);
+        }
+        let store_p12 = Arc::new(MidDrainFailStore {
+            inner: inner_store_p12,
+            fail_key: Mutex::new(Some(keys_p12[3].clone())),
+            fail_fencing_after_gets: Mutex::new(None),
+            bhd_gets: AtomicUsize::new(0),
+        });
+        let comp_p12 = DistributedCompactorGc::new(cfg_p12, cat_p12.clone(), store_p12.clone());
+        let r_p12_1 = comp_p12.run_cycle(day_start_ms + 60_000).await.unwrap();
+        assert!(r_p12_1.behavior_ledger_error.is_none());
+        assert_eq!(
+            r_p12_1.behavior_deltas_folded, 3,
+            "P1-2: ONLY deltas strictly before failed #3 (#0, #1, #2) may fold on Cycle 1"
+        );
+        {
+            let g = comp_p12.behavior_reducer.lock().unwrap();
+            for i in 0..3 {
+                assert!(g.has_folded_segment(&seg_ids_p12[i]), "delta #{i} must be folded");
+            }
+            for i in 3..6 {
+                assert!(
+                    !g.has_folded_segment(&seg_ids_p12[i]),
+                    "P1-2 violation: delta #{i} folded ahead of transiently failed delta #3!"
+                );
+            }
+        }
+        // Clear transient error on #3 -> Cycle 2 folds #3, #4, #5 cleanly in order!
+        *store_p12.fail_key.lock().unwrap() = None;
+        let r_p12_2 = comp_p12.run_cycle(day_start_ms + 120_000).await.unwrap();
+        assert!(r_p12_2.behavior_ledger_error.is_none());
+        assert_eq!(r_p12_2.behavior_deltas_folded, 3);
+        let dev_rows: u64 = cat_p12
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.row_count)
+            .sum();
+        assert!(dev_rows >= 6, "all 6 deltas must emit deviations after retry");
+    }
+
+    #[tokio::test]
+    async fn nan_6267_phase1e_pipelined_compact_drain_parity_and_budget() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
+            behavior_ledger_manifest_object_key, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, BehaviorLedgerConfig, BehaviorLedgerReducer,
+            BEHAVIOR_DELTA_MAGIC, BEHAVIOR_DELTA_VERSION, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        struct PipelineAuditStore {
+            inner: InMemoryObjectStore,
+            ckpt_key: String,
+            valid_key_to_seg_id: HashMap<String, String>,
+            checkpointed_seg_ids: Mutex<HashSet<String>>,
+            premature_deletes: Mutex<Vec<String>>,
+            fail_once_key: Mutex<Option<String>>,
+        }
+
+        impl ObjectStore for PipelineAuditStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                if let Ok(mut g) = self.fail_once_key.lock() {
+                    if g.as_deref() == Some(key) {
+                        *g = None;
+                        return Err(crate::storage::StorageError::Io(std::io::Error::other(
+                            "injected transient GET error during pipelined drain",
+                        )));
+                    }
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                let meta = self.inner.put_if_match(key, data, expected_etag)?;
+                if key == self.ckpt_key {
+                    let restored = BehaviorLedgerReducer::from_checkpoint_zstd(
+                        data,
+                        BehaviorLedgerConfig::default(),
+                    )
+                    .expect("checkpoint must decode");
+                    if let Ok(mut g) = self.checkpointed_seg_ids.lock() {
+                        g.extend(restored.folded_segment_ids_snapshot());
+                    }
+                }
+                Ok(meta)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                if let Some(seg_id) = self.valid_key_to_seg_id.get(key) {
+                    let durable = self
+                        .checkpointed_seg_ids
+                        .lock()
+                        .map(|g| g.contains(seg_id))
+                        .unwrap_or(false);
+                    if !durable {
+                        if let Ok(mut p) = self.premature_deletes.lock() {
+                            p.push(format!("{key} (seg_id={seg_id})"));
+                        }
+                    }
+                }
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let day_start_ms = 1_776_000_000_000i64;
+        let bhl_budget = crate::sizing::resolved_behavior_ledger_budget();
+        let mut valid_payloads: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for i in 0..16usize {
+            let pod = if i % 2 == 0 { "pod-a" } else { "pod-b" };
+            let seg_id = format!("{pod}_01mahqf62670000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 15_000;
+            let recs = vec![
+                OcsfRecord {
+                    id: crate::types::mint_uuidv8(ts, 6003, 1, (i * 10 + 1) as u64),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 10,
+                    class_uid: 6003,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "aws_cloudtrail".into(),
+                    payload: serde_json::json!({
+                        "class_uid": 6003,
+                        "actor": {"user": {"name": format!("pipe-user-{i:02}")}},
+                        "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                        "src_endpoint": {"ip": format!("198.51.100.{}", i + 10)}
+                    }),
+                    wire_bytes: 160,
+                    matched_rule_ids: Vec::new(),
+                },
+            ];
+            let delta = build_behavior_delta_from_records(&seg_id, "t-6267", &recs, bhl_budget, 1, false);
+            valid_payloads.push((
+                seg_id,
+                format!("g1_{pod}_01mahqf62670000000000{i:04}.bhd"),
+                encode_behavior_delta_zstd(&delta).unwrap(),
+            ));
+        }
+
+        // Production-sized budget (>= 8 MiB decoded & >= 1 MiB compressed) activates double-buffered
+        // pipelining across 4 micro-batches (`max_files_per_batch = 4` across 16 deltas)!
+        let pipelined_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 4 * 1024 * 1024,
+            max_decoded_bytes: 16 * 1024 * 1024,
+            max_files_per_batch: 4,
+            io_concurrency: 4,
+        };
+
+        let scratch_pipe = tempfile::tempdir().unwrap();
+        let mut cfg_pipe = CompactorGcConfig::new("comp-nan6267-pipe", scratch_pipe.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_pipe.behavior_ledger_enabled = true;
+        cfg_pipe.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_pipe.behavior_delta_fold_budget = pipelined_budget;
+        cfg_pipe.behavior_delta_fold_cycle_budget_secs = 0;
+        cfg_pipe.behavior_delta_intermediate_checkpoint_batches = 2;
+        cfg_pipe.prevalence_enabled = false;
+        cfg_pipe.otel_gc_enabled = false;
+        cfg_pipe.min_segments_to_compact = 100;
+
+        let cat_pipe = Arc::new(InMemorySegmentCatalog::new());
+        let root_prefix = {
+            let probe = DistributedCompactorGc::new(
+                cfg_pipe.clone(),
+                cat_pipe.clone(),
+                Arc::new(InMemoryObjectStore::new()),
+            );
+            probe.behavior_ledger_root_prefix()
+        };
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+        let ckpt_key = behavior_ledger_checkpoint_object_key(&root_prefix);
+        let bhl_ns = normalize_prevalence_namespace(&behavior_ledger_manifest_object_key(&root_prefix));
+        cat_pipe
+            .bump_prevalence_erasure_generation(&bhl_ns)
+            .await
+            .unwrap();
+
+        let inner_pipe = InMemoryObjectStore::new();
+        let mut valid_map = HashMap::new();
+        for (seg_id, fname, bytes) in &valid_payloads {
+            let k = format!("{deltas_prefix}{fname}");
+            inner_pipe.put(&k, bytes).unwrap();
+            valid_map.insert(k, seg_id.clone());
+        }
+        // Add 1 corrupt, 1 future-version (must be preserved, NOT deleted!), and 1 stale-gen delta
+        let corrupt_key = format!("{deltas_prefix}g1_pod-a_01mahqf626700000000000007_corrupt.bhd");
+        inner_pipe.put(&corrupt_key, b"corrupt-zstd-payload").unwrap();
+        let mut future_raw = Vec::new();
+        future_raw.extend_from_slice(&BEHAVIOR_DELTA_MAGIC);
+        future_raw.extend_from_slice(&(BEHAVIOR_DELTA_VERSION + 1).to_le_bytes());
+        let future_key = format!("{deltas_prefix}g1_pod-a_01mahqf626700000000000008_future.bhd");
+        inner_pipe
+            .put(&future_key, &zstd::bulk::compress(&future_raw, 1).unwrap())
+            .unwrap();
+        let stale_key = format!("{deltas_prefix}g0_pod-a_01mahqf626700000000000001_stale.bhd");
+        inner_pipe.put(&stale_key, &valid_payloads[0].2).unwrap();
+
+        // Inject a transient GET failure on delta #9 (batch 3) to verify pipelined prefetch respects
+        // the chronological barrier and does NOT lose/reorder #10..#15!
+        let fail_target_key = format!("{deltas_prefix}{}", valid_payloads[9].1);
+        let store_pipe = Arc::new(PipelineAuditStore {
+            inner: inner_pipe,
+            ckpt_key: ckpt_key.clone(),
+            valid_key_to_seg_id: valid_map,
+            checkpointed_seg_ids: Mutex::new(HashSet::new()),
+            premature_deletes: Mutex::new(Vec::new()),
+            fail_once_key: Mutex::new(Some(fail_target_key)),
+        });
+
+        let comp_pipe = DistributedCompactorGc::new(cfg_pipe, cat_pipe.clone(), store_pipe.clone());
+        // Cycle 1 drains #0..#8 cleanly (stopping at transient barrier #9), then Cycle 2 drains #9..#15!
+        let r1 = comp_pipe.run_cycle(day_start_ms + 600_000).await.unwrap();
+        assert!(r1.behavior_ledger_error.is_none());
+        assert_eq!(r1.behavior_deltas_folded, 9, "Cycle 1 must fold #0..#8 before transient barrier #9");
+        let r2 = comp_pipe.run_cycle(day_start_ms + 660_000).await.unwrap();
+        assert!(r2.behavior_ledger_error.is_none());
+        assert_eq!(r2.behavior_deltas_folded, 7, "Cycle 2 must fold remaining #9..#15");
+        assert!(
+            store_pipe.premature_deletes.lock().unwrap().is_empty(),
+            "zero premature deletes permitted during pipelined drain: {:?}",
+            store_pipe.premature_deletes.lock().unwrap()
+        );
+        // Future-version delta MUST be preserved; corrupt & stale & valid folded deltas deleted!
+        let remaining_objs = store_pipe.list_prefix(&deltas_prefix).unwrap();
+        assert_eq!(remaining_objs.len(), 1);
+        assert_eq!(remaining_objs[0].key, future_key);
+
+        // Run B: Single-batch reference fold (all 16 deltas in one batch, no pipelining)
+        let scratch_ref = tempfile::tempdir().unwrap();
+        let mut cfg_ref = CompactorGcConfig::new("comp-nan6267-ref", scratch_ref.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_ref.behavior_ledger_enabled = true;
+        cfg_ref.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_ref.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 256 * 1024 * 1024,
+            max_files_per_batch: 64,
+            io_concurrency: 4,
+        };
+        cfg_ref.behavior_delta_fold_cycle_budget_secs = 0;
+        cfg_ref.prevalence_enabled = false;
+        cfg_ref.otel_gc_enabled = false;
+        cfg_ref.min_segments_to_compact = 100;
+        let cat_ref = Arc::new(InMemorySegmentCatalog::new());
+        cat_ref
+            .bump_prevalence_erasure_generation(&bhl_ns)
+            .await
+            .unwrap();
+        let store_ref = Arc::new(InMemoryObjectStore::new());
+        for (_, fname, bytes) in &valid_payloads {
+            store_ref.put(&format!("{deltas_prefix}{fname}"), bytes).unwrap();
+        }
+        let comp_ref = DistributedCompactorGc::new(cfg_ref, cat_ref.clone(), store_ref.clone());
+        let r_ref = comp_ref.run_cycle(day_start_ms + 660_000).await.unwrap();
+        assert_eq!(r_ref.behavior_deltas_folded, 16);
+
+        // Compare emitted deviation `(subject, object, relation)` multisets for exact parity!
+        let collect_dev_sigs = |cat: Arc<InMemorySegmentCatalog>, store: Arc<dyn ObjectStore>| async move {
+            let segs = cat
+                .list_active_segments(&CatalogFilter {
+                    class_uid: Some(DEVIATION_CLASS_UID),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let mut sigs: Vec<(String, String, String)> = Vec::new();
+            for s in segs {
+                let raw = store.get_all(&s.object_key).unwrap();
+                let reader = SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw))).unwrap();
+                for stripe_idx in 0..reader.stripe_count() {
+                    let rows = crate::storage::live_store::read_stripe_records(&reader, stripe_idx).unwrap();
+                    for row in rows {
+                        let sub = row.payload.pointer("/unmapped/subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let obj = row.payload.pointer("/unmapped/object").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let rel = row.payload.pointer("/unmapped/relation").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        sigs.push((sub, obj, rel));
+                    }
+                }
+            }
+            sigs.sort();
+            sigs
+        };
+        let sigs_pipe = collect_dev_sigs(cat_pipe, store_pipe.clone()).await;
+        let sigs_ref = collect_dev_sigs(cat_ref, store_ref.clone()).await;
+        assert!(sigs_pipe.len() >= 16, "expected deviations from all 16 deltas, got {}", sigs_pipe.len());
+        assert_eq!(sigs_pipe, sigs_ref, "pipelined compact Phase 1e drain must match single-batch deviations 1:1");
+    }
+
+    #[tokio::test]
+    async fn nan_6267_fable_r1_p1_3_oversized_next_delta_skips_prefetch_and_runs_solo() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, behavior_ledger_manifest_object_key,
+            build_behavior_delta_from_records, encode_behavior_delta_zstd,
+        };
+
+        let day_start_ms = 1_776_000_000_000i64;
+        let bhl_budget = crate::sizing::resolved_behavior_ledger_budget();
+
+        // Build 2 small deltas (~500 bytes compressed) + 1 large delta (~600 KiB+ compressed? No,
+        // easier: set `max_decoded_bytes = 8 * 1024 * 1024` (minimum for split-slot) and make delta #2
+        // have ~300 KiB compressed so `18 * 300 KiB = 5.4 MiB > max_decoded_bytes / 2 (4 MiB)`!).
+        let make_delta = |seg_id: &str, count: usize, ts_base: i64| {
+            let recs: Vec<OcsfRecord> = (0..count)
+                .map(|j| OcsfRecord {
+                    id: crate::types::mint_uuidv8(ts_base + j as i64, 6003, 1, j as u64 + 1),
+                    event_time_ms: ts_base + j as i64,
+                    ingest_time_ms: ts_base + j as i64 + 10,
+                    class_uid: 6003,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "aws_cloudtrail".into(),
+                    payload: serde_json::json!({
+                        "class_uid": 6003,
+                        "actor": {"user": {"name": format!("p13-user-{seg_id}-{j:05}")}},
+                        "api": {"service": {"name": "iam"}, "operation": format!("Op{j:05}")},
+                        "src_endpoint": {"ip": format!("198.51.{}.{}", (j >> 8) & 0xff, j & 0xff)}
+                    }),
+                    wire_bytes: 160,
+                    matched_rule_ids: Vec::new(),
+                })
+                .collect();
+            let d = build_behavior_delta_from_records(seg_id, "t-p13", &recs, bhl_budget, 1, false);
+            encode_behavior_delta_zstd(&d).unwrap()
+        };
+
+        let small0 = make_delta("pod-a_01mahqf6267p130000000000", 2, day_start_ms);
+        let small1 = make_delta("pod-a_01mahqf6267p130000000001", 2, day_start_ms + 10_000);
+        // ~7,000 unique users/ops -> ~310 KiB compressed -> 18× estimate > 5.5 MiB (> max_decoded/2 = 4 MiB!)
+        let large2 = make_delta("pod-a_01mahqf6267p130000000002", 7_000, day_start_ms + 20_000);
+        let small3 = make_delta("pod-a_01mahqf6267p130000000003", 2, day_start_ms + 30_000);
+        assert!(
+            large2.len().saturating_mul(18) > 4 * 1024 * 1024,
+            "large2 compressed size ({} bytes) * 18 must exceed half of 8 MiB decoded budget",
+            large2.len()
+        );
+
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-nan6267-p13", scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        cfg.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 2 * 1024 * 1024,
+            max_decoded_bytes: 8 * 1024 * 1024,
+            max_files_per_batch: 2,
+            io_concurrency: 2,
+        };
+        cfg.behavior_delta_fold_cycle_budget_secs = 0;
+        cfg.prevalence_enabled = false;
+        cfg.otel_gc_enabled = false;
+        cfg.min_segments_to_compact = 100;
+
+        let cat = Arc::new(InMemorySegmentCatalog::new());
+        let store = Arc::new(InMemoryObjectStore::new());
+        let probe = DistributedCompactorGc::new(cfg.clone(), cat.clone(), store.clone());
+        let root_prefix = probe.behavior_ledger_root_prefix();
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+        let bhl_ns = normalize_prevalence_namespace(&behavior_ledger_manifest_object_key(&root_prefix));
+        cat.bump_prevalence_erasure_generation(&bhl_ns).await.unwrap();
+
+        for (i, payload) in [small0, small1, large2, small3].into_iter().enumerate() {
+            store
+                .put(
+                    &format!("{deltas_prefix}g1_pod-a_01mahqf6267p13000000000{i}.bhd"),
+                    &payload,
+                )
+                .unwrap();
+        }
+
+        let comp = DistributedCompactorGc::new(cfg, cat, store.clone());
+        let r = comp.run_cycle(day_start_ms + 600_000).await.unwrap();
+        assert!(r.behavior_ledger_error.is_none(), "error={:?}", r.behavior_ledger_error);
+        assert_eq!(
+            r.behavior_deltas_folded, 4,
+            "all 4 deltas (including oversized delta #2 running solo after skipping prefetch) must fold cleanly!"
+        );
+        assert!(
+            store.list_prefix(&deltas_prefix).unwrap().is_empty(),
+            "all 4 folded deltas must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn nan_6275_compactor_segment_lock_key_disjoint_and_deterministic() {
+        const PG_CATALOG_SCHEMA_LOCK_KEY: i64 = 0x6e61_6e6f_6361_7461;
+        let bucket = (
+            vec!["default".to_string()],
+            4001u32,
+            OcsfVersion::V1_10,
+            20_400i64,
+        );
+        let k_a = compactor_segment_lock_key("seg-alpha-001");
+        let k_b = compactor_segment_lock_key("seg-beta-002");
+        assert_eq!(k_a, compactor_segment_lock_key("seg-alpha-001"));
+        assert_ne!(k_a, k_b);
+        assert_eq!((k_a as u64) >> 56, 0x54);
+
+        let prev_key = prevalence_namespace_lock_key("prevalence/prevalence.snap");
+        let bhl_ns_key = prevalence_namespace_lock_key("segments/behavior/ledger.bhl.manifest.json");
+        let shard_key = compactor_chunk_shard_lock_key(true, &bucket, "seg-alpha-001");
+        assert_eq!((prev_key as u64) >> 56, 0x50);
+        assert_eq!((shard_key as u64) >> 56, 0x53);
+
+        for i in 0..2_000usize {
+            let sid = format!("seg_ing_{i:06}");
+            let k = compactor_segment_lock_key(&sid);
+            let top = (k as u64) >> 56;
+            assert_eq!(top, 0x54, "top byte must be pinned to 0x54 ('T')");
+            assert_ne!(top, 0x4E);
+            assert_ne!(top, 0x50);
+            assert_ne!(top, 0x53);
+            assert_ne!(top, 0x42);
+            assert_ne!(top, 0x6E);
+            assert_ne!(k, NANO_COMPACTOR_LOCK_KEY);
+            assert_ne!(k, NANO_COMPACTOR_SHARD_COORD_KEY);
+            assert_ne!(k, NANO_COMPACTOR_PREVALENCE_DELTA_KEY);
+            assert_ne!(k, PG_CATALOG_SCHEMA_LOCK_KEY);
+            assert_ne!(k, prev_key);
+            assert_ne!(k, bhl_ns_key);
+            assert_ne!(k, shard_key);
+        }
+    }
+
+    #[tokio::test]
+    async fn nan_6275_sharded_overlapping_chunks_claim_disjointly_zero_conflicts_and_release() {
+        let base_ts = 1_760_000_000_000i64;
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+
+        // Store that tracks L2 uploads/deletes, counts input segment GETs per key, and pauses
+        // Pod A mid-compaction on S0 so Pod B attempts an overlapping shifted chunk concurrently!
+        struct OverlapRaceStore {
+            inner: InMemoryObjectStore,
+            pause_on_key: String,
+            entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            l2_puts: AtomicUsize,
+            l2_deletes: AtomicUsize,
+            gets_by_key: Mutex<HashMap<String, usize>>,
+        }
+        impl ObjectStore for OverlapRaceStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                if let Ok(mut m) = self.gets_by_key.lock() {
+                    *m.entry(key.to_string()).or_insert(0) += 1;
+                }
+                if key == self.pause_on_key {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                if key.contains("/compacted/") {
+                    self.l2_puts.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                if key.contains("/compacted/") {
+                    self.l2_deletes.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause_key = "segments/node=ing/day=2025-10-14/seg_ov_0.seg".to_string();
+        let store = Arc::new(OverlapRaceStore {
+            inner: InMemoryObjectStore::new(),
+            pause_on_key: pause_key.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            l2_puts: AtomicUsize::new(0),
+            l2_deletes: AtomicUsize::new(0),
+            gets_by_key: Mutex::new(HashMap::new()),
+        });
+
+        // Register 8 active L1 segments S0..S7 + 1 tombstoned segment S_tomb.
+        let mut recs = Vec::new();
+        for i in 0..8usize {
+            let sid = format!("seg_ov_{i}");
+            let key = format!("segments/node=ing/day=2025-10-14/{sid}.seg");
+            let rec = upload_test_seg(
+                store.as_ref(),
+                "ing",
+                &sid,
+                &key,
+                vec![sample_record(base_ts + (i as i64) * 1_000, 1007, &format!("h-{i}"), (i + 1) as u64)],
+                base_ts + (i as i64) * 1_000,
+            );
+            catalog.register_segment(rec.clone()).await.unwrap();
+            recs.push(rec);
+        }
+        let mut tomb_rec = upload_test_seg(
+            store.as_ref(),
+            "ing",
+            "seg_ov_tomb",
+            "segments/node=ing/day=2025-10-14/seg_ov_tomb.seg",
+            vec![sample_record(base_ts - 10_000, 1007, "h-tomb", 99)],
+            base_ts - 10_000,
+        );
+        tomb_rec.tombstoned_at_ms = Some(base_ts);
+        catalog.register_segment(tomb_rec).await.unwrap();
+
+        // 1. Direct catalog contract tests: tombstoned rejection, zero partial locks, non-reentrancy,
+        //    and drop cleanup.
+        assert!(
+            !catalog
+                .try_claim_compaction_segments(
+                    "probe-holder",
+                    &["seg_ov_tomb".to_string(), "seg_ov_0".to_string()],
+                )
+                .await
+                .unwrap(),
+            "already-tombstoned segment MUST fail claim immediately without locking healthy peers"
+        );
+        assert!(
+            !catalog
+                .is_advisory_lock_held(compactor_segment_lock_key("seg_ov_0"))
+                .await
+                .unwrap(),
+            "rejected claim must NOT leak a partial lock on seg_ov_0"
+        );
+
+        assert!(
+            catalog
+                .try_claim_compaction_segments(
+                    "probe-a",
+                    &["seg_ov_0".to_string(), "seg_ov_1".to_string()],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            catalog
+                .is_advisory_lock_held(compactor_segment_lock_key("seg_ov_1"))
+                .await
+                .unwrap()
+        );
+        // Shifted overlapping claim from another holder MUST fail atomically without locking seg_ov_2!
+        assert!(
+            !catalog
+                .try_claim_compaction_segments(
+                    "probe-b",
+                    &["seg_ov_1".to_string(), "seg_ov_2".to_string()],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !catalog
+                .is_advisory_lock_held(compactor_segment_lock_key("seg_ov_2"))
+                .await
+                .unwrap(),
+            "contended claim must roll back seg_ov_2 lock cleanly"
+        );
+        // Same-holder non-reentrancy guard:
+        assert!(
+            !catalog
+                .try_claim_compaction_segments(
+                    "probe-a",
+                    &["seg_ov_1".to_string(), "seg_ov_2".to_string()],
+                )
+                .await
+                .unwrap()
+        );
+        // `on_holder_dropped` releases all claimed segments immediately:
+        catalog.on_holder_dropped("probe-a");
+        assert!(
+            !catalog
+                .is_advisory_lock_held(compactor_segment_lock_key("seg_ov_0"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !catalog
+                .is_advisory_lock_held(compactor_segment_lock_key("seg_ov_1"))
+                .await
+                .unwrap()
+        );
+
+        // 2. Concurrent multi-pod shifted-chunk race:
+        //    - Leader A compacts `[S0, S1, S2, S3]` (shard key based on `S0`) and pauses mid-GET.
+        //    - Standby B attempts shifted overlapping chunk `[S2, S3, S4, S5]` (shard key based on
+        //      `S2` — DIFFERENT shard key!) PLUS disjoint chunk `[S6, S7]`!
+        //    - Standby B MUST skip `[S2, S3, S4, S5]` in <1ms with ZERO GETs on S2..S5 and ZERO
+        //      wasted L2 PUTs/DELETEs, while successfully compacting disjoint `[S6, S7]`!
+        let scratch_a = tempfile::tempdir().unwrap();
+        let scratch_b = tempfile::tempdir().unwrap();
+        let mut cfg_a = CompactorGcConfig::new("pod-a-leader", scratch_a.path())
+            .with_orphan_sweep_interval_secs(86_400)
+            .with_compaction_workers(2);
+        cfg_a.prevalence_enabled = false;
+        cfg_a.behavior_ledger_enabled = false;
+        cfg_a.otel_gc_enabled = false;
+        let mut cfg_b = CompactorGcConfig::new("pod-b-standby", scratch_b.path())
+            .with_orphan_sweep_interval_secs(86_400)
+            .with_compaction_workers(2);
+        cfg_b.prevalence_enabled = false;
+        cfg_b.behavior_ledger_enabled = false;
+        cfg_b.otel_gc_enabled = false;
+
+        let leader = Arc::new(DistributedCompactorGc::new(
+            cfg_a,
+            catalog.clone(),
+            store.clone(),
+        ));
+        let standby = Arc::new(DistributedCompactorGc::new(
+            cfg_b,
+            catalog.clone(),
+            store.clone(),
+        ));
+
+        let leader_epoch = leader
+            .try_acquire_leadership_fenced()
+            .await
+            .unwrap()
+            .expect("leader acquires primary lock");
+        catalog
+            .try_advisory_lock_for_key_fenced(NANO_COMPACTOR_SHARD_COORD_KEY, "pod-a-leader")
+            .await
+            .unwrap()
+            .expect("leader acquires SHARD_COORD_KEY");
+
+        let bucket = DistributedCompactorGc::compaction_bucket_key(&recs[0]);
+        let chunk_a = vec![(bucket.clone(), recs[0..4].to_vec())];
+        let chunks_b = vec![
+            (bucket.clone(), recs[2..6].to_vec()), // shifted overlap on S2, S3!
+            (bucket.clone(), recs[6..8].to_vec()), // disjoint chunk S6, S7!
+        ];
+
+        let leader_cl = Arc::clone(&leader);
+        let leader_task = tokio::spawn(async move {
+            let mut rep = CompactorCycleReport::default();
+            let res = leader_cl
+                .merge_compaction_chunks(
+                    chunk_a,
+                    true,
+                    base_ts + 60_000,
+                    Some(leader_epoch),
+                    true,
+                    0,
+                    None,
+                    &mut rep,
+                )
+                .await;
+            (res, rep)
+        });
+
+        // Wait until Leader A has claimed S0..S3 and is actively reading S0.
+        entered_rx.await.expect("leader entered S0 GET");
+
+        let mut standby_rep = CompactorCycleReport::default();
+        let (b_dispatched, _, _) = standby
+            .merge_compaction_chunks(
+                chunks_b,
+                true,
+                base_ts + 60_000,
+                None,
+                true,
+                0,
+                None,
+                &mut standby_rep,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            b_dispatched, 1,
+            "Standby B MUST skip overlapping shifted chunk [S2..S5] and only dispatch disjoint [S6..S7]"
+        );
+        assert_eq!(standby_rep.l1_segments_compacted, 2);
+        assert_eq!(standby_rep.l2_segments_written, 1);
+
+        // Verify Standby B did NOT download S4 or S5 (or S2/S3) before skipping!
+        {
+            let gets = store.gets_by_key.lock().unwrap();
+            assert_eq!(
+                gets.get("segments/node=ing/day=2025-10-14/seg_ov_4.seg")
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "overlapping chunk must be rejected BEFORE downloading a single byte of S4"
+            );
+            assert_eq!(
+                gets.get("segments/node=ing/day=2025-10-14/seg_ov_5.seg")
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "overlapping chunk must be rejected BEFORE downloading a single byte of S5"
+            );
+        }
+
+        // Unblock Leader A and confirm BOTH pods finish with 0 conflicts and 0 wasted L2 objects!
+        let _ = release_tx.send(());
+        let (a_res, leader_rep) = leader_task.await.unwrap();
+        let (a_dispatched, _, _) = a_res.unwrap();
+        assert_eq!(a_dispatched, 1);
+        assert_eq!(leader_rep.l1_segments_compacted, 4);
+        assert_eq!(leader_rep.l2_segments_written, 1);
+        assert_eq!(
+            store.l2_puts.load(Ordering::Acquire),
+            2,
+            "exactly 2 L2 objects uploaded across both pods (ZERO wasted speculative uploads!)"
+        );
+        assert_eq!(
+            store.l2_deletes.load(Ordering::Acquire),
+            0,
+            "ZERO compaction conflicts / ZERO deleted L2 objects!"
+        );
+
+        // Verify ALL per-segment locks were cleanly released after completion!
+        for i in 0..8usize {
+            assert!(
+                !catalog
+                    .is_advisory_lock_held(compactor_segment_lock_key(&format!("seg_ov_{i}")))
+                    .await
+                    .unwrap(),
+                "segment lock seg_ov_{i} leaked after worker completion!"
+            );
+        }
+
+        // 3. Error-path cleanup: delete S4's object from store so fetch fails mid-chunk, and verify
+        //    claimed segment locks on `[S4, S5]` are STILL released on FetchFailed!
+        store
+            .delete("segments/node=ing/day=2025-10-14/seg_ov_4.seg")
+            .unwrap();
+        let mut err_rep = CompactorCycleReport::default();
+        let _ = standby
+            .merge_compaction_chunks(
+                vec![(bucket, recs[4..6].to_vec())],
+                true,
+                base_ts + 70_000,
+                None,
+                true,
+                0,
+                None,
+                &mut err_rep,
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_rep.l2_segments_written, 0);
+        for sid in ["seg_ov_4", "seg_ov_5"] {
+            assert!(
+                !catalog
+                    .is_advisory_lock_held(compactor_segment_lock_key(sid))
+                    .await
+                    .unwrap(),
+                "segment lock {sid} MUST be released even when worker aborts with FetchFailed!"
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6275_planner_raw_wire_cap_accounts_for_ocsf_expansion_without_breaking_overrides() {
+        use nano_budget::{RuntimeResourceBudget, GIB, MIB};
+
+        // 1. 24 GiB dedicated compactor (`raw_cap = 384 MiB`, `active_mem = 4`, `decoded = 537.6 MiB`):
+        //    `.seg` aligns to 50% (`268.8 MiB`) to match ~2.2x post-VRL OCSF JSON + `raw_data`
+        //    expansion, packing 3 realistic 80 MiB raw L1 soak segments (240 MiB <= 268.8 MiB)
+        //    instead of 5 segments that chronically truncate at 3 and defer 2 tail segments!
+        let b24 = RuntimeResourceBudget::for_testing(24 * GIB, 8);
+        let active24 = compaction_active_mem_permits(b24.distributed_compactor_workers());
+        let raw24 = b24.compactor_max_batch_raw_bytes();
+        let dec24 = resolve_compaction_max_decoded_wire_bytes(raw24, active24, 24 * GIB);
+        let plan_seg_24 = resolve_compaction_planner_raw_wire_cap_for_format(
+            raw24,
+            dec24,
+            SegmentFormat::Seg,
+        );
+        let plan_pq_24 = resolve_compaction_planner_raw_wire_cap_for_format(
+            raw24,
+            dec24,
+            SegmentFormat::Parquet,
+        );
+        assert_eq!(plan_seg_24, dec24 / 2);
+        assert_eq!(plan_pq_24, (dec24 * 7) / 10);
+        assert!(plan_seg_24 < plan_pq_24);
+
+        let now_ms = 1_760_000_000_000i64;
+        let soak_l1s: Vec<CatalogSegmentRecord> = (0..9u64)
+            .map(|i| CatalogSegmentRecord {
+                segment_id: format!("seg_soak_{i:02}"),
+                node_id: "ingest-0".into(),
+                object_key: format!("segments/l1/seg_soak_{i:02}.seg"),
+                object_uri: format!("gs://b/segments/l1/seg_soak_{i:02}.seg"),
+                format: SegmentFormat::Seg,
+                sha256: "a".repeat(64),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms + (i as i64) * 10_000,
+                max_event_time_ms: now_ms + (i as i64) * 10_000 + 9_999,
+                row_count: 50_000,
+                bytes: 12 * MIB,
+                raw_wire_bytes: 80 * MIB, // ~80 MiB raw pre-VRL (~185 MiB post-VRL OCSF JSON!)
+                source_type_ids: vec![1],
+                source_type_names: BTreeMap::new(),
+                source_type_counts: BTreeMap::new(),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: now_ms + (i as i64) * 10_000,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .collect();
+        let (chunks, _) = DistributedCompactorGc::select_compaction_candidates_bounded_with_raw_cap(
+            soak_l1s,
+            b24.compactor_max_batch_rows().min(DEFAULT_L2_TARGET_ROWS),
+            4,
+            b24.compactor_max_batch_wire_bytes(),
+            plan_seg_24,
+        );
+        assert_eq!(chunks.len(), 3, "9 x 80 MiB soak segments must split into 3 clean chunks of 3");
+        for (_, ch) in &chunks {
+            assert_eq!(
+                ch.len(),
+                3,
+                "each chunk must pack 3 segments (240 MiB raw -> ~555 MiB decoded), never 5!"
+            );
+        }
+
+        // 2. Explicit overrides & single-segment oversize protection remain intact:
+        assert_eq!(
+            resolve_compaction_planner_raw_wire_cap_for_format(0, dec24, SegmentFormat::Seg),
+            0,
+            "explicit 0 disables raw-wire gating"
+        );
+        assert_eq!(
+            resolve_compaction_planner_raw_wire_cap_for_format(96 * MIB, dec24, SegmentFormat::Seg),
+            96 * MIB,
+            "smaller explicit raw cap must be respected verbatim"
+        );
+        assert_eq!(
+            resolve_compaction_planner_raw_wire_cap_for_format(256 * MIB, 32 * MIB, SegmentFormat::Seg),
+            32 * MIB,
+            "32 MiB floor preserves forward progress on tiny containers"
+        );
+
+        // 3. `DistributedCompactorGc::effective_planner_max_raw_wire_bytes` switches by output_format:
+        let scratch = tempfile::tempdir().unwrap();
+        let cat = Arc::new(InMemorySegmentCatalog::new());
+        let store = Arc::new(InMemoryObjectStore::new());
+        let mut cfg_seg = CompactorGcConfig::new("comp-fmt-seg", scratch.path());
+        cfg_seg.max_batch_raw_wire_bytes = 256 * MIB;
+        cfg_seg.output_format = SegmentFormat::Seg;
+        let mut cfg_pq = cfg_seg.clone();
+        cfg_pq.output_format = SegmentFormat::Parquet;
+        let comp_seg = DistributedCompactorGc::new(cfg_seg, cat.clone(), store.clone());
+        let comp_pq = DistributedCompactorGc::new(cfg_pq, cat, store);
+        assert!(
+            comp_seg.effective_planner_max_raw_wire_bytes()
+                <= comp_pq.effective_planner_max_raw_wire_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6275_concurrent_phase1e_merges_reports_extends_budget_and_preserves_isolation() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
+            build_behavior_delta_from_records, encode_behavior_delta_zstd,
+        };
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 1. Pure resource gate + budget extension helpers:
+        assert!(!should_run_phase1e_concurrent_with_compaction(false, 24 * GIB, 8));
+        assert!(!should_run_phase1e_concurrent_with_compaction(true, 4 * GIB, 4));
+        assert!(!should_run_phase1e_concurrent_with_compaction(true, 8 * GIB, 2));
+        assert!(should_run_phase1e_concurrent_with_compaction(true, 8 * GIB, 4));
+        assert!(should_run_phase1e_concurrent_with_compaction(true, 24 * GIB, 8));
+
+        assert_eq!(
+            resolve_phase1e_concurrent_cycle_budgets(30, false, 120, true),
+            (Some(Duration::from_secs(30)), Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            resolve_phase1e_concurrent_cycle_budgets(30, false, 600, true),
+            (Some(Duration::from_secs(30)), Some(Duration::from_secs(300)))
+        );
+        assert_eq!(
+            resolve_phase1e_concurrent_cycle_budgets(30, true, 120, true),
+            (Some(Duration::from_secs(30)), None),
+            "explicit NANO_BEHAVIOR_DELTA_FOLD_CYCLE_BUDGET_SECS must disable auto-extension"
+        );
+        assert_eq!(
+            resolve_phase1e_concurrent_cycle_budgets(30, false, 120, false),
+            (Some(Duration::from_secs(30)), None),
+            "sequential mode must not extend Phase 1e budget"
+        );
+        assert_eq!(
+            resolve_phase1e_concurrent_cycle_budgets(0, false, 120, true),
+            (None, None)
+        );
+        let done_flag = AtomicBool::new(false);
+        assert!(
+            !phase1e_budget_exceeded(
+                Duration::from_secs(45),
+                Some(Duration::from_secs(30)),
+                Some(Duration::from_secs(120)),
+                Some(&done_flag),
+            ),
+            "must stay within extended budget while Phase 1a is still running"
+        );
+        done_flag.store(true, Ordering::Release);
+        assert!(
+            phase1e_budget_exceeded(
+                Duration::from_secs(45),
+                Some(Duration::from_secs(30)),
+                Some(Duration::from_secs(120)),
+                Some(&done_flag),
+            ),
+            "must immediately revert to base 30s budget once phase1a_done flips true"
+        );
+
+        // Shared store helper that sleeps briefly on `.seg` and `.bhd` GETs so we can observe
+        // genuine concurrent overlap AND test `phase1a_done` budget extension deterministically!
+        struct OverlapTrackingStore {
+            inner: InMemoryObjectStore,
+            seg_delay: Duration,
+            bhd_delay: Duration,
+            in_flight_seg: AtomicUsize,
+            in_flight_bhd: AtomicUsize,
+            saw_concurrent_overlap: AtomicBool,
+            bhd_completed_before_first_seg: AtomicBool,
+            bhd_gets_done: AtomicUsize,
+        }
+        impl ObjectStore for OverlapTrackingStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                if key.ends_with(".seg") {
+                    if self.bhd_gets_done.load(Ordering::Acquire) > 0
+                        && self.in_flight_bhd.load(Ordering::Acquire) == 0
+                    {
+                        self.bhd_completed_before_first_seg
+                            .store(true, Ordering::Release);
+                    }
+                    self.in_flight_seg.fetch_add(1, Ordering::AcqRel);
+                    if self.in_flight_bhd.load(Ordering::Acquire) > 0 {
+                        self.saw_concurrent_overlap.store(true, Ordering::Release);
+                    }
+                    if !self.seg_delay.is_zero() {
+                        std::thread::sleep(self.seg_delay);
+                    }
+                    if self.in_flight_bhd.load(Ordering::Acquire) > 0 {
+                        self.saw_concurrent_overlap.store(true, Ordering::Release);
+                    }
+                    self.in_flight_seg.fetch_sub(1, Ordering::AcqRel);
+                } else if key.ends_with(".bhd") {
+                    self.in_flight_bhd.fetch_add(1, Ordering::AcqRel);
+                    if self.in_flight_seg.load(Ordering::Acquire) > 0 {
+                        self.saw_concurrent_overlap.store(true, Ordering::Release);
+                    }
+                    if !self.bhd_delay.is_zero() {
+                        std::thread::sleep(self.bhd_delay);
+                    }
+                    if self.in_flight_seg.load(Ordering::Acquire) > 0 {
+                        self.saw_concurrent_overlap.store(true, Ordering::Release);
+                    }
+                    self.in_flight_bhd.fetch_sub(1, Ordering::AcqRel);
+                    self.bhd_gets_done.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let day_start_ms = (now_unix_ms().div_euclid(MS_PER_DAY)) * MS_PER_DAY + 3_600_000;
+        let bhl_budget = crate::sizing::resolved_behavior_ledger_budget();
+        let mk_bhd = |i: usize| {
+            let sid = format!("pod-c_01mahqf6275000000000{i:04}");
+            let ts = day_start_ms + (i as i64) * 2_000;
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("nan6275-user-{i:02}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": "198.51.100.75"}
+                }),
+                wire_bytes: 160,
+                matched_rule_ids: Vec::new(),
+            };
+            let d = build_behavior_delta_from_records(&sid, "t-6275", &[rec], bhl_budget, 0, false);
+            (format!("g0_{sid}.bhd"), encode_behavior_delta_zstd(&d).unwrap())
+        };
+
+        // 2. Part A: Concurrent Phase 1e + Phase 1a overlaps genuinely, extends Phase 1e past its
+        //    base budget while Phase 1a runs, and merges `bhl_report` into `report` cleanly!
+        let store_a = Arc::new(OverlapTrackingStore {
+            inner: InMemoryObjectStore::new(),
+            seg_delay: Duration::from_millis(120),
+            bhd_delay: Duration::from_millis(35),
+            in_flight_seg: AtomicUsize::new(0),
+            in_flight_bhd: AtomicUsize::new(0),
+            saw_concurrent_overlap: AtomicBool::new(false),
+            bhd_completed_before_first_seg: AtomicBool::new(false),
+            bhd_gets_done: AtomicUsize::new(0),
+        });
+        let cat_a = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_a = tempfile::tempdir().unwrap();
+        let mut cfg_a = CompactorGcConfig::new("comp-6275-conc", scratch_a.path())
+            .with_orphan_sweep_interval_secs(86_400)
+            .with_compaction_workers(2);
+        cfg_a.behavior_ledger_enabled = true;
+        cfg_a.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_a.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 64 * 1024 * 1024,
+            max_files_per_batch: 1, // force 4 micro-batches (~35ms each = ~140ms > 50ms base!)
+            io_concurrency: 1,
+        };
+        cfg_a.prevalence_enabled = false;
+        cfg_a.otel_gc_enabled = false;
+        cfg_a.min_segments_to_compact = 2;
+
+        let mut comp_a = DistributedCompactorGc::new(cfg_a, cat_a.clone(), store_a.clone());
+        comp_a.concurrent_phase1e_override = Some(true);
+        // Base 50ms < 4 * 35ms (140ms), extended 2_000ms >= 140ms -> ONLY completes all 4 batches
+        // because `phase1a_done` stayed false while Phase 1a compacted 2 x 120ms L1 segments!
+        comp_a.phase1e_budget_override_ms = Some((Some(50), Some(2_000)));
+        let deltas_prefix_a = behavior_deltas_object_prefix(&comp_a.behavior_ledger_root_prefix());
+        for i in 0..4usize {
+            let (fname, bytes) = mk_bhd(i);
+            store_a.put(&format!("{deltas_prefix_a}{fname}"), &bytes).unwrap();
+        }
+        for i in 0..2usize {
+            let sid = format!("seg_6275_a_{i}");
+            let key = format!("segments/node=ing/day=2025-10-14/{sid}.seg");
+            let rec = upload_test_seg(
+                store_a.as_ref(),
+                "ing",
+                &sid,
+                &key,
+                vec![sample_record(day_start_ms + (i as i64) * 1_000, 1007, "h-conc", (i + 1) as u64)],
+                day_start_ms + (i as i64) * 1_000,
+            );
+            cat_a.register_segment(rec).await.unwrap();
+        }
+        let rep_a = comp_a.run_cycle(day_start_ms + 60_000).await.unwrap();
+        assert!(rep_a.behavior_ledger_error.is_none());
+        assert!(
+            store_a.saw_concurrent_overlap.load(Ordering::Acquire),
+            "Phase 1e and Phase 1a MUST overlap concurrently on >= 8 GiB / >= 4 vCPU pods"
+        );
+        assert_eq!(
+            rep_a.behavior_deltas_folded, 4,
+            "Phase 1e must extend past its 50ms base budget while Phase 1a is active to fold all 4 batches"
+        );
+        assert!(rep_a.behavior_deviations_emitted >= 4);
+        assert_eq!(rep_a.behavior_ledger_checkpoints_uploaded, 1);
+        assert_eq!(rep_a.l1_segments_compacted, 2);
+        assert_eq!(rep_a.l2_segments_written, 1);
+
+        // 3. Part B: D30-3 non-leadership Phase 1e error isolation in concurrent mode!
+        let store_b = Arc::new(InMemoryObjectStore::new());
+        let cat_b = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_b = tempfile::tempdir().unwrap();
+        let mut cfg_b = CompactorGcConfig::new("comp-6275-iso", scratch_b.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_b.behavior_ledger_enabled = true;
+        cfg_b.prevalence_enabled = false;
+        cfg_b.otel_gc_enabled = false;
+        cfg_b.min_segments_to_compact = 2;
+        let mut comp_b = DistributedCompactorGc::new(cfg_b, cat_b.clone(), store_b.clone());
+        comp_b.concurrent_phase1e_override = Some(true);
+        // Corrupt remote checkpoint with NO `.bhl` fallback -> Phase 1e returns non-leadership Err!
+        let corrupt_ckpt_key =
+            behavior_ledger_checkpoint_object_key(&comp_b.behavior_ledger_root_prefix());
+        store_b.put(&corrupt_ckpt_key, b"corrupt-checkpoint-payload").unwrap();
+        for i in 0..2usize {
+            let sid = format!("seg_6275_b_{i}");
+            let key = format!("segments/node=ing/day=2025-10-14/{sid}.seg");
+            let rec = upload_test_seg(
+                store_b.as_ref(),
+                "ing",
+                &sid,
+                &key,
+                vec![sample_record(day_start_ms + (i as i64) * 1_000, 1007, "h-iso", (i + 10) as u64)],
+                day_start_ms + (i as i64) * 1_000,
+            );
+            cat_b.register_segment(rec).await.unwrap();
+        }
+        let rep_b = comp_b.run_cycle(day_start_ms + 60_000).await.unwrap();
+        assert!(
+            rep_b.behavior_ledger_error.is_some(),
+            "non-leadership Phase 1e error must be recorded in report.behavior_ledger_error"
+        );
+        assert_eq!(
+            rep_b.l1_segments_compacted, 2,
+            "D30-3: non-leadership Phase 1e error MUST NOT abort concurrent Phase 1a compaction!"
+        );
+        assert_eq!(rep_b.l2_segments_written, 1);
+
+        // 4. Part C: Sequential fallback on constrained pods (< 8 GiB / < 4 vCPU):
+        let store_c = Arc::new(OverlapTrackingStore {
+            inner: InMemoryObjectStore::new(),
+            seg_delay: Duration::from_millis(25),
+            bhd_delay: Duration::from_millis(25),
+            in_flight_seg: AtomicUsize::new(0),
+            in_flight_bhd: AtomicUsize::new(0),
+            saw_concurrent_overlap: AtomicBool::new(false),
+            bhd_completed_before_first_seg: AtomicBool::new(false),
+            bhd_gets_done: AtomicUsize::new(0),
+        });
+        let cat_c = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_c = tempfile::tempdir().unwrap();
+        let mut cfg_c = CompactorGcConfig::new("comp-6275-seq", scratch_c.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_c.behavior_ledger_enabled = true;
+        cfg_c.behavior_ledger_publish_min_interval_secs = 0;
+        cfg_c.prevalence_enabled = false;
+        cfg_c.otel_gc_enabled = false;
+        cfg_c.min_segments_to_compact = 2;
+        let mut comp_c = DistributedCompactorGc::new(cfg_c, cat_c.clone(), store_c.clone());
+        comp_c.concurrent_phase1e_override = Some(false);
+        let deltas_prefix_c = behavior_deltas_object_prefix(&comp_c.behavior_ledger_root_prefix());
+        let (fname_c, bytes_c) = mk_bhd(20);
+        store_c
+            .put(&format!("{deltas_prefix_c}{fname_c}"), &bytes_c)
+            .unwrap();
+        for i in 0..2usize {
+            let sid = format!("seg_6275_c_{i}");
+            let key = format!("segments/node=ing/day=2025-10-14/{sid}.seg");
+            let rec = upload_test_seg(
+                store_c.as_ref(),
+                "ing",
+                &sid,
+                &key,
+                vec![sample_record(day_start_ms + (i as i64) * 1_000, 1007, "h-seq", (i + 20) as u64)],
+                day_start_ms + (i as i64) * 1_000,
+            );
+            cat_c.register_segment(rec).await.unwrap();
+        }
+        let rep_c = comp_c.run_cycle(day_start_ms + 60_000).await.unwrap();
+        assert!(
+            !store_c.saw_concurrent_overlap.load(Ordering::Acquire),
+            "sequential fallback MUST NOT overlap Phase 1e and Phase 1a!"
+        );
+        assert!(
+            store_c.bhd_completed_before_first_seg.load(Ordering::Acquire),
+            "sequential fallback must finish Phase 1e before starting Phase 1a"
+        );
+        assert_eq!(rep_c.behavior_deltas_folded, 1);
+        assert_eq!(rep_c.l1_segments_compacted, 2);
+
+        // 5. Part D: `backlog_yield_checkpoint` double-tax fix — yielding on `cycle_budget` after
+        //    only 1 batch (< `intermediate_ckpt_batches = 8`) while `min_interval` has NOT elapsed
+        //    MUST NOT force a redundant 25–30s checkpoint upload (and MUST keep `.bhd` intact!).
+        let store_d = Arc::new(OverlapTrackingStore {
+            inner: InMemoryObjectStore::new(),
+            seg_delay: Duration::ZERO,
+            bhd_delay: Duration::from_millis(15),
+            in_flight_seg: AtomicUsize::new(0),
+            in_flight_bhd: AtomicUsize::new(0),
+            saw_concurrent_overlap: AtomicBool::new(false),
+            bhd_completed_before_first_seg: AtomicBool::new(false),
+            bhd_gets_done: AtomicUsize::new(0),
+        });
+        let cat_d = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_d = tempfile::tempdir().unwrap();
+        let mut cfg_d = CompactorGcConfig::new("comp-6275-yield", scratch_d.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_d.behavior_ledger_enabled = true;
+        cfg_d.behavior_ledger_publish_min_interval_secs = 3_600;
+        cfg_d.behavior_delta_intermediate_checkpoint_batches = 8;
+        cfg_d.behavior_delta_fold_budget = nano_budget::BehaviorDeltaFoldBudget {
+            max_compressed_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 64 * 1024 * 1024,
+            max_files_per_batch: 1,
+            io_concurrency: 1,
+        };
+        cfg_d.prevalence_enabled = false;
+        cfg_d.otel_gc_enabled = false;
+        let mut comp_d = DistributedCompactorGc::new(cfg_d, cat_d, store_d.clone());
+        comp_d.concurrent_phase1e_override = Some(false);
+        comp_d.phase1e_budget_override_ms = Some((Some(1), None)); // yield after batch 1 (< 8)
+        comp_d
+            .last_behavior_publish_ms
+            .store(day_start_ms + 50_000, Ordering::Release); // published 10s ago -> due == false!
+        let deltas_prefix_d = behavior_deltas_object_prefix(&comp_d.behavior_ledger_root_prefix());
+        for i in 0..3usize {
+            let (fname, bytes) = mk_bhd(30 + i);
+            store_d.put(&format!("{deltas_prefix_d}{fname}"), &bytes).unwrap();
+        }
+        let rep_d = comp_d.run_cycle(day_start_ms + 60_000).await.unwrap();
+        assert!(rep_d.behavior_ledger_error.is_none());
+        assert_eq!(rep_d.behavior_deltas_folded, 1, "should fold 1 batch then yield on cycle budget");
+        assert_eq!(
+            rep_d.behavior_ledger_checkpoints_uploaded, 0,
+            "yielding after 1 batch (< 8) while min_interval has NOT elapsed must NOT force a redundant checkpoint upload!"
+        );
+        assert_eq!(
+            store_d.list_prefix(&deltas_prefix_d).unwrap().len(),
+            3,
+            "all uncheckpointed .bhd files must remain untouched in ObjectStore until checkpoint succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6275_fable_r1_fencing_clock_decoupled_oversize_and_release_err_propagation() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, DEVIATION_CLASS_UID,
+        };
+        use nano_budget::{RuntimeResourceBudget, GIB, MIB};
+
+        // 1. P3 #2 + P2 #2: `FLOOR.min(max_decoded_wire_bytes)` clamps small decoded ceilings, and
+        //    decoupled single-segment oversize allows an 8 GiB compactor (`packing = 89.6 MiB`,
+        //    `single_oversize = 125.4 MiB`) to pair 90 MiB L1 segments from larger ingest pods!
+        assert_eq!(
+            resolve_compaction_planner_raw_wire_cap_for_format(
+                256 * MIB,
+                16 * MIB,
+                SegmentFormat::Seg,
+            ),
+            16 * MIB,
+            "FLOOR must clamp to max_decoded_wire_bytes when decoded cap < 32 MiB"
+        );
+        let b8 = RuntimeResourceBudget::for_testing(8 * GIB, 4);
+        let active8 = compaction_active_mem_permits(b8.distributed_compactor_workers());
+        let raw8 = b8.compactor_max_batch_raw_bytes(); // 128 MiB
+        let dec8 = resolve_compaction_max_decoded_wire_bytes(raw8, active8, 8 * GIB); // 179.2 MiB
+        let pack8 = resolve_compaction_planner_raw_wire_cap_for_format(raw8, dec8, SegmentFormat::Seg);
+        let single8 = resolve_compaction_planner_raw_wire_cap_for_format(raw8, dec8, SegmentFormat::Parquet);
+        assert!(pack8 < 90 * MIB && single8 > 90 * MIB);
+
+        let base_ts = (now_unix_ms().div_euclid(MS_PER_DAY)) * MS_PER_DAY + 3_600_000;
+        let het_l1s: Vec<CatalogSegmentRecord> = (0..4u64)
+            .map(|i| CatalogSegmentRecord {
+                segment_id: format!("seg_het90_{i}"),
+                node_id: "ingest-large".into(),
+                object_key: format!("segments/l1/seg_het90_{i}.seg"),
+                object_uri: format!("gs://b/segments/l1/seg_het90_{i}.seg"),
+                format: SegmentFormat::Seg,
+                sha256: "b".repeat(64),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: base_ts + (i as i64) * 5_000,
+                max_event_time_ms: base_ts + (i as i64) * 5_000 + 4_999,
+                row_count: 50_000,
+                bytes: 12 * MIB,
+                raw_wire_bytes: 90 * MIB, // > 89.6 MiB packing cap, <= 125.4 MiB single-oversize cap!
+                source_type_ids: vec![1],
+                source_type_names: BTreeMap::new(),
+                source_type_counts: BTreeMap::new(),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: base_ts + (i as i64) * 5_000,
+                tombstoned_at_ms: None,
+                flush_id: None,
+            })
+            .collect();
+        let (het_chunks, _) = DistributedCompactorGc::select_compaction_candidates_bounded_with_raw_caps(
+            het_l1s,
+            b8.compactor_max_batch_rows().min(DEFAULT_L2_TARGET_ROWS),
+            2,
+            b8.compactor_max_batch_wire_bytes(),
+            pack8,
+            single8,
+        );
+        assert_eq!(
+            het_chunks.len(),
+            2,
+            "heterogeneous 8 GiB compactor must pair 4 x 90 MiB L1s into 2 chunks of 2 instead of skipping all 4 as oversized"
+        );
+        assert!(het_chunks.iter().all(|(_, ch)| ch.len() == 2));
+
+        // 2. P1 #1: Deposed leader before `persist_behavior_deviations` / `publish_behavior_ledger_checkpoint`
+        //    MUST abort with ZERO `dev_b_*.seg` uploads, ZERO `register_segment` calls, and ZERO `bhl_ns` locks!
+        struct DeposeBeforePersistStore {
+            inner: InMemoryObjectStore,
+            on_bhd_get: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            dev_puts: AtomicUsize,
+        }
+        impl ObjectStore for DeposeBeforePersistStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                let res = self.inner.get_all(key);
+                if key.ends_with(".bhd") {
+                    if let Some(cb) = self.on_bhd_get.lock().unwrap().take() {
+                        cb();
+                    }
+                }
+                res
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                if key.contains("/dev_b_") {
+                    self.dev_puts.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                if key.contains("/dev_b_") {
+                    self.dev_puts.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        struct CountingBhlLockCatalog {
+            inner: Arc<InMemorySegmentCatalog>,
+            bhl_ns_lock_attempts: AtomicUsize,
+            register_dev_calls: AtomicUsize,
+            fail_shard_release: AtomicBool,
+        }
+        #[async_trait]
+        impl SegmentCatalog for CountingBhlLockCatalog {
+            async fn ensure_schema(&self) -> Result<()> { self.inner.ensure_schema().await }
+            async fn register_segment(&self, record: CatalogSegmentRecord) -> Result<()> {
+                if record.class_uid == DEVIATION_CLASS_UID {
+                    self.register_dev_calls.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.register_segment(record).await
+            }
+            async fn list_active_segments(&self, filter: &CatalogFilter) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner.list_active_segments(filter).await
+            }
+            async fn list_changes_since(&self, since_seq: u64) -> Result<CatalogChanges> {
+                self.inner.list_changes_since(since_seq).await
+            }
+            async fn commit_compaction(&self, old_ids: &[String], new_seg: CatalogSegmentRecord, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.commit_compaction(old_ids, new_seg, tombstoned_at_ms).await
+            }
+            async fn mark_expired_tombstones_at(&self, cutoff_ms: i64, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.mark_expired_tombstones_at(cutoff_ms, tombstoned_at_ms).await
+            }
+            async fn list_reclaimable_tombstones(&self, gc_grace_cutoff_ms: i64) -> Result<Vec<CatalogSegmentRecord>> {
+                self.inner.list_reclaimable_tombstones(gc_grace_cutoff_ms).await
+            }
+            async fn delete_tombstones(&self, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones(ids).await
+            }
+            async fn all_known_object_uris(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_uris().await
+            }
+            async fn all_known_object_keys(&self) -> Result<HashSet<String>> {
+                self.inner.all_known_object_keys().await
+            }
+            async fn key_exists(&self, key_or_uri: &str) -> Result<bool> {
+                self.inner.key_exists(key_or_uri).await
+            }
+            async fn try_advisory_lock_fenced(&self, holder_id: &str) -> Result<Option<u64>> {
+                self.inner.try_advisory_lock_fenced(holder_id).await
+            }
+            async fn verify_fencing_epoch(&self, holder_id: &str, expected_epoch: u64) -> Result<bool> {
+                self.inner.verify_fencing_epoch(holder_id, expected_epoch).await
+            }
+            async fn commit_compaction_fenced(&self, holder_id: &str, fencing_epoch: u64, old_ids: &[String], new_seg: CatalogSegmentRecord, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.commit_compaction_fenced(holder_id, fencing_epoch, old_ids, new_seg, tombstoned_at_ms).await
+            }
+            async fn mark_expired_tombstones_fenced(&self, holder_id: &str, fencing_epoch: u64, cutoff_ms: i64, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.mark_expired_tombstones_fenced(holder_id, fencing_epoch, cutoff_ms, tombstoned_at_ms).await
+            }
+            async fn delete_tombstones_fenced(&self, holder_id: &str, fencing_epoch: u64, ids: &[String]) -> Result<usize> {
+                self.inner.delete_tombstones_fenced(holder_id, fencing_epoch, ids).await
+            }
+            async fn release_advisory_lock(&self, holder_id: &str) -> Result<bool> {
+                self.inner.release_advisory_lock(holder_id).await
+            }
+            async fn try_advisory_lock_for_key_fenced(&self, lock_key: i64, holder_id: &str) -> Result<Option<u64>> {
+                if ((lock_key as u64) >> 56) == 0x50 {
+                    self.bhl_ns_lock_attempts.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.try_advisory_lock_for_key_fenced(lock_key, holder_id).await
+            }
+            async fn verify_fencing_epoch_for_key(&self, lock_key: i64, holder_id: &str, expected_epoch: u64) -> Result<bool> {
+                self.inner.verify_fencing_epoch_for_key(lock_key, holder_id, expected_epoch).await
+            }
+            async fn commit_compaction_fenced_for_key(&self, lock_key: i64, holder_id: &str, fencing_epoch: u64, old_ids: &[String], new_seg: CatalogSegmentRecord, tombstoned_at_ms: i64) -> Result<usize> {
+                self.inner.commit_compaction_fenced_for_key(lock_key, holder_id, fencing_epoch, old_ids, new_seg, tombstoned_at_ms).await
+            }
+            async fn release_advisory_lock_for_key(&self, lock_key: i64, holder_id: &str) -> Result<bool> {
+                if self.fail_shard_release.load(Ordering::Acquire) && ((lock_key as u64) >> 56) == 0x53 {
+                    bail!("injected PG session drop releasing shard_key");
+                }
+                self.inner.release_advisory_lock_for_key(lock_key, holder_id).await
+            }
+            async fn try_claim_compaction_segments(&self, holder_id: &str, segment_ids: &[String]) -> Result<bool> {
+                self.inner.try_claim_compaction_segments(holder_id, segment_ids).await
+            }
+            async fn release_compaction_segments(&self, holder_id: &str, segment_ids: &[String]) -> Result<()> {
+                self.inner.release_compaction_segments(holder_id, segment_ids).await
+            }
+            async fn prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
+                self.inner.prevalence_erasure_generation(namespace).await
+            }
+            fn on_holder_dropped(&self, holder_id: &str) {
+                self.inner.on_holder_dropped(holder_id);
+            }
+        }
+
+        let inner_cat = Arc::new(InMemorySegmentCatalog::new());
+        let cat = Arc::new(CountingBhlLockCatalog {
+            inner: Arc::clone(&inner_cat),
+            bhl_ns_lock_attempts: AtomicUsize::new(0),
+            register_dev_calls: AtomicUsize::new(0),
+            fail_shard_release: AtomicBool::new(false),
+        });
+        let inner_for_cb = Arc::clone(&inner_cat);
+        let store = Arc::new(DeposeBeforePersistStore {
+            inner: InMemoryObjectStore::new(),
+            on_bhd_get: Mutex::new(Some(Box::new(move || {
+                // Depose leader RIGHT AFTER `.bhd` GET and BEFORE `persist_behavior_deviations`!
+                inner_for_cb.simulate_lock_loss("comp-depose-p1");
+            }))),
+            dev_puts: AtomicUsize::new(0),
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-depose-p1", scratch.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        cfg.prevalence_enabled = true;
+        cfg.otel_gc_enabled = false;
+        let mut comp = DistributedCompactorGc::new(cfg, cat.clone(), store.clone());
+        comp.concurrent_phase1e_override = Some(true);
+        // Simulate dirty prevalence builder even with epoch==0 (P1 #2 guard check!)
+        comp.prevalence_dirty.store(true, Ordering::Release);
+
+        let deltas_prefix = behavior_deltas_object_prefix(&comp.behavior_ledger_root_prefix());
+        let rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts + 1_000, 6003, 1, 77),
+            event_time_ms: base_ts + 1_000,
+            ingest_time_ms: base_ts + 1_000,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "aws_cloudtrail".into(),
+            payload: serde_json::json!({
+                "class_uid": 6003,
+                "actor": {"user": {"name": "depose-user-1"}},
+                "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                "src_endpoint": {"ip": "198.51.100.99"}
+            }),
+            wire_bytes: 160,
+            matched_rule_ids: Vec::new(),
+        };
+        let delta = build_behavior_delta_from_records(
+            "pod-d_01mahqf6275r100000000001",
+            "t-r1",
+            &[rec],
+            crate::sizing::resolved_behavior_ledger_budget(),
+            0,
+            false,
+        );
+        store
+            .put(
+                &format!("{deltas_prefix}g0_pod-d_01mahqf6275r100000000001.bhd"),
+                &encode_behavior_delta_zstd(&delta).unwrap(),
+            )
+            .unwrap();
+
+        let err = comp
+            .run_cycle(base_ts + 60_000)
+            .await
+            .expect_err("deposed leader MUST fail fenced before persisting deviations");
+        assert!(
+            err.to_string().contains("fencing epoch") || err.to_string().contains("leadership"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            store.dev_puts.load(Ordering::Acquire),
+            0,
+            "P1 #1: deposed leader MUST upload ZERO dev_b_*.seg objects"
+        );
+        assert_eq!(
+            cat.register_dev_calls.load(Ordering::Acquire),
+            0,
+            "P1 #1: deposed leader MUST execute ZERO unfenced register_segment calls"
+        );
+        assert_eq!(
+            cat.bhl_ns_lock_attempts.load(Ordering::Acquire),
+            0,
+            "P1 #1: deposed leader MUST NOT acquire bhl_ns advisory lock"
+        );
+        assert!(
+            !comp.prevalence_dirty.load(Ordering::Acquire),
+            "P1 #2: leadership loss MUST clear dirty prevalence builder even if epoch was 0"
+        );
+        assert!(!comp.behavior_dirty.load(Ordering::Acquire));
+
+        // 3. P1 #3: `last_behavior_publish_ms` records post-publish effective timestamp (start +
+        //    elapsed), so a publish after an elapsed drain advances past `cycle_start_now_ms`!
+        let store_clk = Arc::new(InMemoryObjectStore::new());
+        let cat_clk = Arc::new(InMemorySegmentCatalog::new());
+        let scratch_clk = tempfile::tempdir().unwrap();
+        let mut cfg_clk = CompactorGcConfig::new("comp-clk-p13", scratch_clk.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_clk.behavior_ledger_enabled = true;
+        cfg_clk.behavior_ledger_publish_min_interval_secs = 60;
+        cfg_clk.prevalence_enabled = false;
+        cfg_clk.otel_gc_enabled = false;
+        let comp_clk = DistributedCompactorGc::new(cfg_clk, cat_clk, store_clk.clone());
+        let dp_clk = behavior_deltas_object_prefix(&comp_clk.behavior_ledger_root_prefix());
+        store_clk
+            .put(
+                &format!("{dp_clk}g0_pod-d_01mahqf6275r100000000001.bhd"),
+                &encode_behavior_delta_zstd(&delta).unwrap(),
+            )
+            .unwrap();
+        let cycle1_start_ms = base_ts + 120_000;
+        let r_clk = comp_clk.run_cycle(cycle1_start_ms).await.unwrap();
+        assert_eq!(r_clk.behavior_ledger_checkpoints_uploaded, 1);
+        let stored_pub_ms = comp_clk.last_behavior_publish_ms.load(Ordering::Acquire);
+        assert!(
+            stored_pub_ms >= cycle1_start_ms,
+            "stored last_behavior_publish_ms ({stored_pub_ms}) must be >= cycle1_start_ms ({cycle1_start_ms})"
+        );
+
+        // 4. P2 #1: Error releasing `shard_key` after `try_claim_compaction_segments == Ok(false)`
+        //    MUST propagate as Err and clear leadership (never swallowed!).
+        let inner_rel = Arc::new(InMemorySegmentCatalog::new());
+        let cat_rel = Arc::new(CountingBhlLockCatalog {
+            inner: Arc::clone(&inner_rel),
+            bhl_ns_lock_attempts: AtomicUsize::new(0),
+            register_dev_calls: AtomicUsize::new(0),
+            fail_shard_release: AtomicBool::new(true),
+        });
+        let store_rel = Arc::new(InMemoryObjectStore::new());
+        let mut recs_rel = Vec::new();
+        for i in 0..2usize {
+            let sid = format!("seg_rel_err_{i}");
+            let key = format!("segments/node=ing/day=2025-10-14/{sid}.seg");
+            let r = upload_test_seg(
+                store_rel.as_ref(),
+                "ing",
+                &sid,
+                &key,
+                vec![sample_record(base_ts + (i as i64) * 1_000, 1007, "h-rel", (i + 1) as u64)],
+                base_ts + (i as i64) * 1_000,
+            );
+            inner_rel.register_segment(r.clone()).await.unwrap();
+            recs_rel.push(r);
+        }
+        // Contend on `seg_rel_err_1` from another holder so `try_claim_compaction_segments` returns Ok(false).
+        assert!(
+            inner_rel
+                .try_claim_compaction_segments("other-pod", &["seg_rel_err_1".to_string()])
+                .await
+                .unwrap()
+        );
+        let scratch_rel = tempfile::tempdir().unwrap();
+        let mut cfg_rel = CompactorGcConfig::new("comp-rel-err", scratch_rel.path())
+            .with_orphan_sweep_interval_secs(86_400);
+        cfg_rel.behavior_ledger_enabled = false;
+        cfg_rel.prevalence_enabled = false;
+        cfg_rel.otel_gc_enabled = false;
+        let comp_rel = DistributedCompactorGc::new(cfg_rel, cat_rel.clone(), store_rel);
+        let ep_rel = comp_rel
+            .try_acquire_leadership_fenced()
+            .await
+            .unwrap()
+            .expect("leader lock");
+        inner_rel
+            .try_advisory_lock_for_key_fenced(NANO_COMPACTOR_SHARD_COORD_KEY, "comp-rel-err")
+            .await
+            .unwrap()
+            .expect("shard coord");
+        let bucket_rel = DistributedCompactorGc::compaction_bucket_key(&recs_rel[0]);
+        let mut rep_rel = CompactorCycleReport::default();
+        let rel_err = comp_rel
+            .merge_compaction_chunks(
+                vec![(bucket_rel, recs_rel)],
+                true,
+                base_ts + 60_000,
+                Some(ep_rel),
+                true,
+                0,
+                None,
+                &mut rep_rel,
+            )
+            .await
+            .expect_err("P2 #1: shard_key release Err after Ok(false) claim MUST propagate");
+        assert!(
+            rel_err.to_string().contains("injected PG session drop"),
+            "unexpected error: {rel_err:#}"
+        );
+        assert!(
+            !comp_rel.is_leader(),
+            "P2 #1: shard_key release Err in leader mode MUST clear leadership"
+        );
+    }
+
+    /// Live PostgreSQL integration test for `PgSegmentCatalog::try_claim_compaction_segments` and
+    /// `release_compaction_segments` (`NAN-6275` Fable P2 #3): verifies sorted lock acquisition,
+    /// same-RTT partial-lock rollback on contention, fresh-snapshot tombstoned-segment rollback,
+    /// same-holder non-reentrancy, pinned session retention while a `0x53` shard lock is held,
+    /// and clean pool return once `lease.is_empty()`!
+    ///
+    /// Runs when `NANOSTORE_TEST_PG_URL` (or `NANO_TEST_PG_URL`) is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nan_6275_live_pg_compaction_segment_claims_and_pinned_session() {
+        let Ok(pg_url) = std::env::var("NANOSTORE_TEST_PG_URL")
+            .or_else(|_| std::env::var("NANO_TEST_PG_URL"))
+        else {
+            return;
+        };
+
+        // Separate `PgSegmentCatalog` instances simulate two independent compactor pods (Pod A on
+        // a 1-slot pool to prove pinned-session multiplexing + clean return when `lease.is_empty()`,
+        // and Pod B on its own pool so cross-pod contention executes PostgreSQL's `rollback_locks`
+        // CTE instead of short-circuiting on same-process `active_key_owners`!).
+        let pool_a = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect(&pg_url)
+            .await
+            .unwrap();
+        let pool_b = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect(&pg_url)
+            .await
+            .unwrap();
+        let suffix = generate_ulid(now_unix_ms());
+        let cat_a = Arc::new(PgSegmentCatalog::from_pool(pool_a));
+        let cat_b = Arc::new(PgSegmentCatalog::from_pool(pool_b));
+        cat_b.ensure_schema().await.unwrap();
+
+        let now = now_unix_ms();
+        let mk_seg = |tag: &str, tombstoned: Option<i64>| CatalogSegmentRecord {
+            segment_id: format!("pg6275_{suffix}_{tag}"),
+            node_id: "ing-pg".into(),
+            object_key: format!("segments/pg6275/{suffix}/{tag}.seg"),
+            object_uri: format!("gs://pg6275/{suffix}/{tag}.seg"),
+            format: SegmentFormat::Seg,
+            sha256: "c".repeat(64),
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: now,
+            max_event_time_ms: now + 1_000,
+            row_count: 10,
+            bytes: 1_024,
+            raw_wire_bytes: 4_096,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::new(),
+            source_type_counts: BTreeMap::new(),
+            tenant_ids: vec!["default".into()],
+            tier: CatalogTier::Hot,
+            compaction_level: 1,
+            created_at_ms: now,
+            tombstoned_at_ms: tombstoned,
+            flush_id: None,
+        };
+        let s0 = mk_seg("s0", None);
+        let s1 = mk_seg("s1", None);
+        let s2 = mk_seg("s2", None);
+        let s3 = mk_seg("s3", None);
+        let s_tomb = mk_seg("tomb", Some(now));
+        for s in [&s0, &s1, &s2, &s3, &s_tomb] {
+            cat_b.register_segment(s.clone()).await.unwrap();
+        }
+
+        let holder_a = format!("pg6275-a-{suffix}");
+        let holder_b = format!("pg6275-b-{suffix}");
+        let holder_c = format!("pg6275-c-{suffix}");
+        let bucket = DistributedCompactorGc::compaction_bucket_key(&s0);
+        let shard_key = compactor_chunk_shard_lock_key(true, &bucket, &s0.segment_id);
+
+        // 1. Pod A acquires 0x53 shard lock, then multiplexes 0x54 segment claims on its single
+        //    pinned PostgreSQL session (1-slot pool proves ZERO extra connections!).
+        let shard_ep = cat_a
+            .try_advisory_lock_for_key_fenced(shard_key, &holder_a)
+            .await
+            .unwrap()
+            .expect("holder A acquires 0x53 shard lock");
+        assert!(
+            cat_a
+                .try_claim_compaction_segments(
+                    &holder_a,
+                    &[s0.segment_id.clone(), s1.segment_id.clone()],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(cat_b.is_advisory_lock_held(compactor_segment_lock_key(&s0.segment_id)).await.unwrap());
+        assert!(cat_b.is_advisory_lock_held(compactor_segment_lock_key(&s1.segment_id)).await.unwrap());
+
+        // 2. Cross-pod contention: Pod B with shifted overlapping `[s1, s2]` executes PG SQL
+        //    `pg_try_advisory_lock` + `rollback_locks`, returns Ok(false), AND unlocks `s2` cleanly!
+        assert!(
+            !cat_b
+                .try_claim_compaction_segments(
+                    &holder_b,
+                    &[s1.segment_id.clone(), s2.segment_id.clone()],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cat_b
+                .is_advisory_lock_held(compactor_segment_lock_key(&s2.segment_id))
+                .await
+                .unwrap(),
+            "contended PG claim MUST roll back partial lock on s2"
+        );
+        // Holder C on Pod B proves `s2` is truly unlocked in PostgreSQL by claiming & releasing it!
+        assert!(
+            cat_b
+                .try_claim_compaction_segments(&holder_c, &[s2.segment_id.clone()])
+                .await
+                .unwrap()
+        );
+        cat_b
+            .release_compaction_segments(&holder_c, &[s2.segment_id.clone()])
+            .await
+            .unwrap();
+        assert!(
+            !cat_b
+                .is_advisory_lock_held(compactor_segment_lock_key(&s2.segment_id))
+                .await
+                .unwrap()
+        );
+
+        // 3. Same-pod non-reentrancy: Pod A trying `[s1, s3]` returns Ok(false) without locking
+        //    `s3` or double-counting PG's re-entrant advisory lock!
+        assert!(
+            !cat_a
+                .try_claim_compaction_segments(
+                    &holder_a,
+                    &[s1.segment_id.clone(), s3.segment_id.clone()],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cat_b
+                .is_advisory_lock_held(compactor_segment_lock_key(&s3.segment_id))
+                .await
+                .unwrap()
+        );
+
+        // 4. Tombstoned-segment rollback: `[s_tomb, s3]` locks both then fails fresh-snapshot
+        //    active check and atomically rolls back `s3` in PG!
+        assert!(
+            !cat_b
+                .try_claim_compaction_segments(
+                    &holder_b,
+                    &[s_tomb.segment_id.clone(), s3.segment_id.clone()],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cat_b
+                .is_advisory_lock_held(compactor_segment_lock_key(&s3.segment_id))
+                .await
+                .unwrap(),
+            "tombstoned PG claim MUST roll back acquired lock on healthy sibling s3"
+        );
+
+        // 5. Releasing `0x54` segment locks on Pod A preserves its pinned `0x53` shard lock;
+        //    releasing the `0x53` shard lock afterward empties `lease` and returns the clean
+        //    unlocked session back to Pod A's 1-slot `PgPool` so another holder can use it!
+        cat_a
+            .release_compaction_segments(
+                &holder_a,
+                &[s0.segment_id.clone(), s1.segment_id.clone()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !cat_b
+                .is_advisory_lock_held(compactor_segment_lock_key(&s0.segment_id))
+                .await
+                .unwrap()
+        );
+        assert!(
+            cat_a
+                .verify_fencing_epoch_for_key(shard_key, &holder_a, shard_ep)
+                .await
+                .unwrap(),
+            "releasing 0x54 segment locks must NOT drop pinned 0x53 shard lock"
+        );
+        assert!(
+            cat_a
+                .release_advisory_lock_for_key(shard_key, &holder_a)
+                .await
+                .unwrap()
+        );
+        assert!(!cat_b.is_advisory_lock_held(shard_key).await.unwrap());
+        // Prove 1-slot `pool_a` received the unlocked connection back cleanly:
+        assert!(
+            cat_a
+                .try_claim_compaction_segments(&holder_c, &[s3.segment_id.clone()])
+                .await
+                .unwrap()
+        );
+        cat_a
+            .release_compaction_segments(&holder_c, &[s3.segment_id.clone()])
+            .await
+            .unwrap();
     }
 }

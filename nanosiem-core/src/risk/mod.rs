@@ -14,18 +14,20 @@
 //! render without risk badges.
 //!
 //! `clickhouse_sql` is the shared builder for the decayed accumulated-risk
-//! ClickHouse SQL (NAN-1803). It lives in core — not enterprise — so the nPL
-//! `dataset=risk` generator (NAN-1798 P2) can compose the same statement the
-//! enterprise `RiskRepository` executes.
+//! ClickHouse SQL (NAN-1803). It lives in open-core `nanosiem-query::risk_sql`
+//! (re-exported here) — not enterprise — so the nPL `dataset=risk` generator
+//! (NAN-1798 P2) can compose the same statement the enterprise `RiskRepository`
+//! executes.
 
 //! `config_provider` resolves the decay factors + cleared boundaries the
 //! `dataset=risk` base source inlines, cached per the design's 60s window
 //! (NAN-1798 P2) — the same values the enterprise repository binds.
 
-pub mod clickhouse_sql;
+pub use nanosiem_query::risk_sql::clickhouse_sql;
 pub mod config_provider;
-pub mod score_weights;
-pub mod signal_emit;
-pub mod types;
+#[cfg(feature = "enterprise")]
+mod config_provider_enterprise;
+pub use nanosiem_query::risk_sql::score_weights;
+pub use nanosiem_query::risk_sql::types;
 
 pub use types::*;

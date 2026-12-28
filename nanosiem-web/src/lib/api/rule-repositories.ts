@@ -102,6 +102,8 @@ export interface RepositoryRuleFilter {
   coverage_status?: string;
   search?: string;
   has_npl?: boolean;
+  /** NAN-6182: 'summary' omits rule YAML/nPL bodies on list views. */
+  view?: 'full' | 'summary';
   limit?: number;
   offset?: number;
 }
@@ -358,6 +360,7 @@ export class RuleRepositoriesApi {
     if (filter?.coverage_status) params.set('coverage_status', filter.coverage_status);
     if (filter?.search) params.set('search', filter.search);
     if (filter?.has_npl !== undefined) params.set('has_npl', String(filter.has_npl));
+    if (filter?.view === 'summary') params.set('view', 'summary');
     if (filter?.limit) params.set('limit', String(filter.limit));
     if (filter?.offset) params.set('offset', String(filter.offset));
 

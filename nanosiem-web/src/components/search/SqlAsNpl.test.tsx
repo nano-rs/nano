@@ -82,8 +82,8 @@ it('says why it cannot convert and shows the SQL, with no Search link', async ()
   expect(screen.getByTestId('sql-as-npl-sql').textContent).toBe(SQL);
   expect(screen.queryByText('Open in Search')).toBeNull();
   expect(screen.getByText('Copy SQL')).toBeTruthy();
-  // No capability provider: the AI path is not offered, and never runs on its own.
-  expect(screen.queryByText('Try AI conversion')).toBeNull();
+  // No capability provider: the pivt path is not offered, and never runs on its own.
+  expect(screen.queryByText('Try pivt conversion')).toBeNull();
   expect(calls.sqlToNplAi).not.toHaveBeenCalled();
 });
 
@@ -101,10 +101,10 @@ it('runs the AI conversion only on an explicit click, and says when AI is not co
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
   );
-  await waitFor(() => expect(screen.getByText('Try AI conversion')).toBeTruthy());
+  await waitFor(() => expect(screen.getByText('Try pivt conversion')).toBeTruthy());
   expect(calls.sqlToNplAi).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText('Try AI conversion'));
-  await waitFor(() => expect(screen.getByText('AI is not configured on this install')).toBeTruthy());
+  fireEvent.click(screen.getByText('Try pivt conversion'));
+  await waitFor(() => expect(screen.getByText('pivt is not configured on this install')).toBeTruthy());
   expect(calls.sqlToNplAi).toHaveBeenCalledTimes(1);
 });
 

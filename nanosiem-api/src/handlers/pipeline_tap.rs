@@ -31,8 +31,8 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, PIPE_TAP_READ, PIPE_TAP_STARTED,
 };
 use nanosiem_core::auth::permissions::SEARCH_EXECUTE;
-use nanosiem_core::log_sources::pipe_tap_component;
-use nanosiem_core::parsers::pipe::tap::{
+use nanosiem_parsers::log_sources::pipe_tap_component;
+use nanosiem_parsers::parsers::pipe::tap::{
     self, DEFAULT_EVENTS, DEFAULT_SECONDS, MAX_CAPTURE_BYTES, RELAY_TOKEN_ENV, RELAY_URL_ENV,
     RELAY_URLS_ENV, TapCapture, TapEvent, TapRequest,
 };
@@ -208,7 +208,7 @@ pub async fn pipe_tap(
     );
     let (mut capture, relay_failures, response_component) = if let Some(ref nano) = state.nano_ocsf
     {
-        let route_keys = nanosiem_core::log_sources::pipe_route_keys(&source);
+        let route_keys = nanosiem_parsers::log_sources::pipe_route_keys(&source);
         let scope = auth.effective_viewer_scope();
         // Carbon-34 P0-1: scope live NanoStore tap to caller's tenant.
         let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());

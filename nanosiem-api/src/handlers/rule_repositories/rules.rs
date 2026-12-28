@@ -9,7 +9,7 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::typeid::TypeIdParam;
-use nanosiem_core::{
+use nanosiem_rules::{
     ImportOutcome, ImportPreview, ImportRequest, RepositoryRule, RepositoryRuleFilter,
 };
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use super::{
     get_rule_repo_service,
     types::{
         ImportRuleRequest, ImportRuleResponse, ListFoldersResponse, ListRulesQuery,
-        RepositoryRuleResponse,
+        RepositoryRuleResponse, RepositoryRulesView,
     },
     AuditExt,
 };
@@ -87,6 +87,7 @@ pub async fn list_repository_rules(
         coverage_status: query.coverage_status,
         search: query.search,
         has_npl: query.has_npl,
+        without_bodies: query.view == Some(RepositoryRulesView::Summary),
         limit: query.limit,
         offset: query.offset,
     };
@@ -184,11 +185,47 @@ pub async fn preview_import(
     if let Some(ref nano) = state.nano_ocsf {
         if access.permits_live_data() {
             let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
-            match super::load_nanostore_coverage_inventory(&scoped_nano, false).await {
+            let inventory_res = if let Some(cached) =
+                super::try_get_cached_nanostore_coverage_inventory(&scoped_nano)
+            {
+                Ok((*cached).clone())
+            } else {
+                // Fable R1 P3-2: reject missing or legacy Sigma repositories before triggering
+                // any cold NanoStore scan; `service.preview_import` returns the canonical 404/400.
+                let repo_supported = service
+                    .get_repository(*id)
+                    .await
+                    .is_ok_and(|repo| repo.rule_format == "nanosiem");
+                if !repo_supported {
+                    Ok(std::collections::HashMap::new())
+                } else {
+                    match service.get_rule(*id, &path).await {
+                        Ok(rule) => {
+                            let (required_sources, required_classes) =
+                                super::extract_preview_rule_hints(&rule);
+                            super::load_nanostore_coverage_inventory_for_preview(
+                                &scoped_nano,
+                                &rule,
+                                &required_sources,
+                                required_classes.as_ref(),
+                                &access,
+                            )
+                            .await
+                        }
+                        Err(_) => {
+                            // Missing rule: let `service.preview_import` return canonical 404.
+                            Ok(std::collections::HashMap::new())
+                        }
+                    }
+                }
+            };
+            match inventory_res {
                 Ok(inventory) => service.set_coverage_inventory(inventory).await,
                 Err(e) => {
                     tracing::warn!(error = %e, "Failed to load nanostore coverage inventory for preview");
-                    service.set_coverage_inventory(std::collections::HashMap::new()).await;
+                    service
+                        .set_coverage_inventory(std::collections::HashMap::new())
+                        .await;
                 }
             }
         }
@@ -215,11 +252,11 @@ pub async fn preview_import(
 pub(crate) fn live_inventory_access<'a>(
     auth: &AuthContext,
     scope: &'a nanosiem_core::auth::ScopeSet,
-) -> nanosiem_core::rule_repository::LiveInventoryAccess<'a> {
+) -> nanosiem_rules::rule_repository::LiveInventoryAccess<'a> {
     if nanosiem_api_lib::permits_source_inventory(auth) {
-        nanosiem_core::rule_repository::LiveInventoryAccess::Scoped(scope)
+        nanosiem_rules::rule_repository::LiveInventoryAccess::Scoped(scope)
     } else {
-        nanosiem_core::rule_repository::LiveInventoryAccess::Denied
+        nanosiem_rules::rule_repository::LiveInventoryAccess::Denied
     }
 }
 
@@ -253,8 +290,8 @@ pub async fn import_rule(
     let service = get_rule_repo_service(&state)?;
 
     let import_type = match req.import_type.as_str() {
-        "forked" => nanosiem_core::ImportType::Forked,
-        _ => nanosiem_core::ImportType::Linked,
+        "forked" => nanosiem_rules::ImportType::Forked,
+        _ => nanosiem_rules::ImportType::Linked,
     };
 
     // NAN-2118: `rule_repositories:import` authorizes reading the catalog — it is

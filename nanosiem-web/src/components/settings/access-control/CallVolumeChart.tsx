@@ -48,16 +48,16 @@ export function CallVolumeChart({ apiKeyId }: { apiKeyId: string }) {
 
   return (
     <div>
-      <div className="flex items-center justify-between mb-2">
-        <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">Call volume</div>
+      <div className="flex items-baseline gap-3 mb-2">
+        <div className="text-[12.5px] font-semibold text-foreground">Call volume</div>
         {data && (
-          <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          <div className="text-[11px] text-muted-foreground tabular-nums">
             {data.total.toLocaleString()} in {WINDOW_DAYS}d
           </div>
         )}
       </div>
 
-      <div className="rounded-md border border-border bg-card/40 px-4 py-3">
+      <div>
         {loading ? (
           <div className="h-[64px] flex items-center justify-center">
             <LoadingIcon className="w-3.5 h-3.5 text-muted-foreground" />
@@ -78,7 +78,7 @@ export function CallVolumeChart({ apiKeyId }: { apiKeyId: string }) {
                 <div
                   key={p.date}
                   className="flex-1 min-w-0 flex items-end h-full"
-                  title={`${p.date} · ${p.count} action${p.count === 1 ? '' : 's'}`}
+                  title={`${p.date}: ${p.count} action${p.count === 1 ? '' : 's'}`}
                 >
                   <div
                     className={cn(
@@ -94,7 +94,7 @@ export function CallVolumeChart({ apiKeyId }: { apiKeyId: string }) {
         )}
       </div>
 
-      <div className="text-[10.5px] text-muted-foreground/70 mt-1.5">
+      <div className="text-[11px] text-muted-foreground/70 mt-1.5">
         Audited actions per day (mutations and denied requests). Reads are not counted.
       </div>
     </div>

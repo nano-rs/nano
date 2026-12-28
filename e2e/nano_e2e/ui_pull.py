@@ -86,7 +86,12 @@ def _create_credential_in(page: UiPage, sheet: dict[str, Any], cred_name: str, f
     page.fill(field({"role": "textbox", "name": rx("^Name"), "within": sheet}, cred_name))
     env = {"role": "combobox", "name": "Environment", "within": sheet}
     if page.count(env):
-        page.select_native(env, "dev")
+        # A native <select> before v2.7.4, the shared Radix Select (which carries
+        # aria-expanded) since.
+        if page.attr(env, "aria-expanded") is None:
+            page.select_native(env, "dev")
+        else:
+            page.choose(env, "dev", exact=True)
     page.fill(*_scoped(sheet, fields))
     page.click({"role": "button", "name": "Create credential", "within": sheet})
     page.wait_for(sheet, gone=True, timeout_ms=30_000)

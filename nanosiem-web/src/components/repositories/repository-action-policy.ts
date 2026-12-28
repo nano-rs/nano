@@ -13,6 +13,12 @@ export interface RuleImportIntent {
   mode?: 'staging' | 'live' | 'alerting';
   rawContent?: string;
   /**
+   * True when the rule came from `?view=summary` (body stripped). Without
+   * frontmatter, default-mode creates cannot prove a rule is `staging`+`scheduled`,
+   * so policy fails closed by requiring `detections:promote`.
+   */
+  summaryWithoutBody?: boolean;
+  /**
    * Update promotion depends on the current detection's lifecycle fields,
    * which repository list responses do not expose. Callers may set this when
    * they have a definitive preflight result.
@@ -64,6 +70,12 @@ function frontmatterValue(rawContent: string | undefined, key: string): string |
 // Mirrors the backend `ImportLifecycle::resolve` for native nPL rules (the
 // only repository format since NAN-5272).
 function ruleCreateRequiresPromote(intent: RuleImportIntent): boolean {
+  if (intent.mode === 'live' || intent.mode === 'alerting') return true;
+  if (intent.summaryWithoutBody && !intent.rawContent?.trim()) {
+    // Summary responses strip frontmatter (`mode` and `detection_mode`); even an
+    // explicit `staging` mode still needs `detections:promote` if `detection_mode: realtime`.
+    return true;
+  }
   const mode = intent.mode ?? frontmatterValue(intent.rawContent, 'mode') ?? 'staging';
   const detectionMode = frontmatterValue(intent.rawContent, 'detection_mode') ?? 'scheduled';
   return mode === 'live' || mode === 'alerting' || detectionMode === 'realtime';

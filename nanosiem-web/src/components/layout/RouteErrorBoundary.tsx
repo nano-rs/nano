@@ -86,7 +86,7 @@ export class RouteErrorBoundary extends Component<Props, State> {
         </p>
         <details className="mt-2">
           <summary className="cursor-pointer select-none text-[11px] text-muted-foreground">Error details</summary>
-          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded border border-border bg-muted/40 p-2 font-mono text-[10.5px] text-muted-foreground">{details}</pre>
+          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded border border-border bg-muted/40 p-2 font-mono text-[11px] text-muted-foreground">{details}</pre>
         </details>
       </div>
     );

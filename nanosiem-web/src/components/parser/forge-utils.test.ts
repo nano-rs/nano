@@ -125,6 +125,48 @@ describe('parseSampleLines (NAN-6098 multiline paste support)', () => {
     ].join('\n');
     expect(parseSampleLines(pasted)).toHaveLength(2);
   });
+
+  test('splits truncated quarantine JSON lines ending mid-string instead of gluing them into one oversized blob (NAN-6185)', () => {
+    const pad = 'a'.repeat(16_000);
+    const truncatedMidString1 = `{"action":"completed","pad":"${pad}","releases_url":"https`;
+    const truncatedMidString2 = `{"action":"requested","pad":"${pad}","releases_url":"https`;
+    const truncatedMidString3 = `{"action":"in_progress","pad":"${pad}","releases_url":"https`;
+    const joined = [truncatedMidString1, truncatedMidString2, truncatedMidString3].join('\n');
+
+    const result = parseSampleLines(joined);
+    expect(result).toHaveLength(3);
+    expect(result[0]).toBe(truncatedMidString1);
+    expect(result[1]).toBe(truncatedMidString2);
+    expect(result[2]).toBe(truncatedMidString3);
+  });
+
+  test('splits truncated JSON lines ending mid-object (depth > 0) when next line starts at column 0 with {', () => {
+    const truncatedMidObj1 = '{"action":"completed","workflow_run":{"id":1,"name":"CI"';
+    const truncatedMidObj2 = '{"action":"requested","workflow_run":{"id":2,"name":"Deploy"';
+    const validObj3 = '{"action":"completed","workflow_run":{"id":3}}';
+    const joined = [truncatedMidObj1, truncatedMidObj2, validObj3].join('\n');
+
+    const result = parseSampleLines(joined);
+    expect(result).toHaveLength(3);
+    expect(result[0]).toBe(truncatedMidObj1);
+    expect(result[1]).toBe(truncatedMidObj2);
+    expect(result[2]).toBe(validObj3);
+  });
+
+  test('preserves unindented pretty-printed JSON objects nested inside arrays or keys (Fable P3)', () => {
+    const unindentedPretty = [
+      '{',
+      '"events": [',
+      '{',
+      '"id": 1',
+      '}',
+      ']',
+      '}',
+    ].join('\n');
+    const result = parseSampleLines(unindentedPretty);
+    expect(result).toHaveLength(1);
+    expect(JSON.parse(result[0])).toEqual({ events: [{ id: 1 }] });
+  });
 });
 
 describe('isDrifted (DriftPolicy-aware classification)', () => {

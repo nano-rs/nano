@@ -54,15 +54,15 @@ export function TestResultRow({ input, newParse, currentParse, expanded, onToggl
   const allKeys = [...new Set([...Object.keys(newFields), ...Object.keys(currentFields)])].sort();
 
   return (
-    <div className={`rounded-md border ${newParse.success ? 'border-border' : 'border-red-500/30'} bg-card`}>
+    <div className="border-b border-border/60 last:border-b-0">
       <button
-        className="w-full flex items-center gap-2 px-3 py-2 text-left text-[11.5px] hover:bg-muted/30 rounded-md transition-colors"
+        className="w-full flex items-center gap-2 py-2 text-left text-[11.5px] hover:bg-card/50 transition-colors"
         onClick={onToggle}
       >
         {newParse.success ? (
-          <CircleCheck className="w-3.5 h-3.5 text-green-400 shrink-0" />
+          <CircleCheck className="w-3.5 h-3.5 text-success shrink-0" />
         ) : (
-          <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+          <XCircle className="w-3.5 h-3.5 text-destructive shrink-0" />
         )}
         <span className="font-mono text-[11px] text-muted-foreground truncate flex-1">
           {input.slice(0, 150)}{input.length > 150 ? '...' : ''}
@@ -86,10 +86,10 @@ export function TestResultRow({ input, newParse, currentParse, expanded, onToggl
                   <tr className="border-b border-border/50">
                     <th className="text-left px-3 py-1.5 text-muted-foreground font-medium w-1/4">Field</th>
                     {currentParse?.output && (
-                      <th className="text-left px-3 py-1.5 text-muted-foreground font-medium w-[37.5%]">Current Parse</th>
+                      <th className="text-left px-3 py-1.5 text-muted-foreground font-medium w-[37.5%]">Current parse</th>
                     )}
                     <th className="text-left px-3 py-1.5 text-muted-foreground font-medium w-[37.5%]">
-                      {currentParse?.output ? 'New Parse' : 'Parsed Value'}
+                      {currentParse?.output ? 'New parse' : 'Parsed value'}
                     </th>
                   </tr>
                 </thead>
@@ -102,15 +102,15 @@ export function TestResultRow({ input, newParse, currentParse, expanded, onToggl
                     const isChanged = curr && next && curr !== next;
 
                     return (
-                      <tr key={key} className={`border-b border-border/20 ${isNew ? 'bg-green-500/5' : isRemoved ? 'bg-red-500/5' : isChanged ? 'bg-yellow-500/5' : ''}`}>
+                      <tr key={key} className={`border-b border-border/20 ${isNew ? 'bg-success/5' : isRemoved ? 'bg-destructive/5' : isChanged ? 'bg-warning/5' : ''}`}>
                         <td className="px-3 py-1 font-mono text-muted-foreground">{key}</td>
                         {currentParse?.output && (
-                          <td className={`px-3 py-1 font-mono ${isRemoved ? 'text-red-400' : 'text-foreground'}`}>
-                            {curr || <span className="text-muted-foreground/30">—</span>}
+                          <td className={`px-3 py-1 font-mono ${isRemoved ? 'text-destructive' : 'text-foreground'}`}>
+                            {curr || <span className="text-muted-foreground/30">-</span>}
                           </td>
                         )}
-                        <td className={`px-3 py-1 font-mono ${isNew ? 'text-green-400' : isChanged ? 'text-yellow-400' : 'text-foreground'}`}>
-                          {next || <span className="text-muted-foreground/30">—</span>}
+                        <td className={`px-3 py-1 font-mono ${isNew ? 'text-success' : isChanged ? 'text-warning' : 'text-foreground'}`}>
+                          {next || <span className="text-muted-foreground/30">-</span>}
                         </td>
                       </tr>
                     );

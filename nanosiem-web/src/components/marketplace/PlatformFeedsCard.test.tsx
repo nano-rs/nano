@@ -71,8 +71,8 @@ it('renders every feed row with state, revision, formatted records and a compact
   expect(getByTestId('platform-feed-threatfox').textContent).toContain('169');
   const meta = getByTestId('platform-feeds-meta').textContent!;
   expect(meta).toMatch(/nano open feed/);
-  expect(meta).toMatch(/installed /);
-  expect(meta).toMatch(/checked .* · current/);
+  expect(meta).toMatch(/Installed /);
+  expect(meta).toMatch(/Checked .* \(current\)/);
   // UI-031: raw sequence number and hash are tucked inside the Details popover, not dumped inline.
   expect(meta).not.toMatch(/seq 1793728874855/);
   expect(meta).not.toContain('ab'.repeat(6));
@@ -139,7 +139,7 @@ it('check and import call back; checking disables them; air-gap hides check', ()
   expect((getByTestId('platform-feeds-import') as HTMLButtonElement).disabled).toBe(true);
   rerender(<PlatformFeedsCard status={{ ...base, auto_update: false }} onCheck={onCheck} onImport={onImport} />);
   expect(queryByTestId('platform-feeds-check')).toBeNull();
-  expect(getByTestId('platform-feeds-manual').textContent).toMatch(/online updates off/);
+  expect(getByTestId('platform-feeds-manual').textContent).toMatch(/Online updates off/);
   expect(tooltipText(screen.getByLabelText('Online updates are off'))).toMatch(/import a bundle file/);
 });
 

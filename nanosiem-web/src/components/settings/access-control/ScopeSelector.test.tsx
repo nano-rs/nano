@@ -55,7 +55,7 @@ describe('ScopeSelector (NAN-5901)', () => {
     render(<ScopeSelector permissions={CATALOGUE} initialScopes={[]} onChange={onChange} />);
 
     expect(boxes()).toHaveLength(150);
-    expect(screen.getByTestId('scope-count').textContent).toBe('150 of 150 shown · 0 selected');
+    expect(screen.getByTestId('scope-count').textContent).toBe('150 of 150 shown, 0 selected');
 
     // The last one alphabetically, which the old slice(0, 100) dropped.
     fireEvent.click(box('res29:view'));
@@ -65,7 +65,7 @@ describe('ScopeSelector (NAN-5901)', () => {
     // Toggle all 150 one by one.
     for (const b of boxes()) if (b.getAttribute('aria-checked') !== 'true') fireEvent.click(b);
     expect(lastOnChange(onChange)).toEqual([...ALL_IDS].sort());
-    expect(screen.getByTestId('scope-count').textContent).toBe('150 of 150 shown · 150 selected');
+    expect(screen.getByTestId('scope-count').textContent).toBe('150 of 150 shown, 150 selected');
   });
 
   it('groups scopes under their resource prefix', () => {
@@ -92,7 +92,7 @@ describe('ScopeSelector (NAN-5901)', () => {
     expect(lastOnChange(onChange)).toEqual([...grantable].sort());
     expect(box('res00:edit').getAttribute('aria-checked')).toBe('false');
     expect(box('res29:edit').getAttribute('aria-checked')).toBe('true');
-    expect(screen.getByTestId('scope-count').textContent).toBe(`150 of 150 shown · ${grantable.size} selected`);
+    expect(screen.getByTestId('scope-count').textContent).toBe(`150 of 150 shown, ${grantable.size} selected`);
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
     expect(lastOnChange(onChange)).toEqual([]);
@@ -112,7 +112,7 @@ describe('ScopeSelector (NAN-5901)', () => {
 
     fireEvent.change(screen.getByPlaceholderText('Filter scopes…'), { target: { value: ':delete' } });
     expect(boxes()).toHaveLength(30);
-    expect(screen.getByTestId('scope-count').textContent).toBe('30 of 150 shown · 1 selected');
+    expect(screen.getByTestId('scope-count').textContent).toBe('30 of 150 shown, 1 selected');
 
     fireEvent.click(screen.getByRole('button', { name: 'Select matches I can grant' }));
     const deletes = ALL_IDS.filter(id => id.endsWith(':delete') && id !== 'res03:delete');
@@ -155,7 +155,7 @@ describe('unknown or retired scopes on a key (NAN-5901 review P1-1)', () => {
     const group = screen.getByRole('group', { name: 'Unknown or retired' });
     expect(within(group).getAllByRole('checkbox')).toHaveLength(2);
     expect(within(group).getByText(/no longer exist in nano/)).toBeTruthy();
-    expect(screen.getByTestId('scope-count').textContent).toBe('152 of 152 shown · 3 selected');
+    expect(screen.getByTestId('scope-count').textContent).toBe('152 of 152 shown, 3 selected');
 
     fireEvent.click(box('feeds:view'));
     expect(lastOnChange(onChange)).toEqual(['alerts:triage', 'res00:view']);
@@ -256,7 +256,7 @@ describe('EditApiKeyDialog with more than 100 existing scopes (NAN-5901)', () =>
       />,
     );
 
-    expect(screen.getByTestId('scope-count').textContent).toBe('150 of 150 shown · 120 selected');
+    expect(screen.getByTestId('scope-count').textContent).toBe('150 of 150 shown, 120 selected');
     expect(boxes()).toHaveLength(150);
     const checked = boxes().filter(b => b.getAttribute('aria-checked') === 'true');
     expect(checked).toHaveLength(120);

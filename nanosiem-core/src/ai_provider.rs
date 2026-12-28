@@ -29,6 +29,14 @@
 /// Provider key for Anthropic in the `ai_provider_credentials` table.
 pub const ANTHROPIC_PROVIDER: &str = "anthropic";
 
+/// Machine-readable 403 code returned when a hosted tenant in included-only AI mode
+/// attempts to use an AI feature outside Search query building and `nano/etch`.
+pub const BYO_AI_REQUIRED: &str = "byo_ai_required";
+
+/// User-facing 403 message returned for [`BYO_AI_REQUIRED`].
+pub const BYO_AI_REQUIRED_MESSAGE: &str =
+    "This AI feature requires your own AI provider key. Add a provider in Settings -> AI Providers. Included Nano AI covers Search query building and nano/etch.";
+
 /// Provider key for the internal CLI-harness enclave bridge (`nano-agent-worker`).
 ///
 /// Speaks OpenAI-compatible `/v1/chat/completions` and `/v1/models` over an

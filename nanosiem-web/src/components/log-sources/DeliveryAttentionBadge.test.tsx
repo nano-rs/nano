@@ -38,7 +38,7 @@ describe('deliveryAttentionBySource', () => {
     expect(map.get('ls_okta')?.map((a) => a.level)).toEqual(['failed', 'paused']);
     expect(map.has('ls_ok')).toBe(false);
     expect(worstAttention(map.get('ls_okta')!)).toBe('failed');
-    expect(attentionSummary(map.get('ls_pull')!)).toEqual(['pull · CloudTrail queue: blocked (not deployed)']);
+    expect(attentionSummary(map.get('ls_pull')!)).toEqual(['pull, CloudTrail queue: blocked (not deployed)']);
   });
 
   it('raises no pull flag while the configs list is unreadable (no source_configs:view)', () => {
@@ -53,7 +53,7 @@ describe('DeliveryAttentionBadge', () => {
     render(<TooltipProvider><DeliveryAttentionBadge items={items} /></TooltipProvider>);
     const badge = screen.getByTestId('delivery-attention-badge');
     expect(badge.textContent).toContain('connector failed');
-    expect(badge.getAttribute('aria-label')).toContain('connector · Okta paused: paused');
+    expect(badge.getAttribute('aria-label')).toContain('connector, Okta paused: paused');
   });
 
   it('renders nothing without attention', () => {

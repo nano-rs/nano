@@ -9,8 +9,9 @@
  * with 3 or fewer fields stay centered Dialogs (`ConfirmDialog` / `Dialog`).
  *
  * Chrome (CLAUDE.md UI conventions):
- *   header  breadcrumb (mono 10.5px) → title (14px) + actions + 24px close → meta row (mono 10.5px)
- *   body    scroll region, px-4 py-3
+ *   header  breadcrumb (mono 11px) → title (16px) + actions + 28px close → description → meta row
+ *   sub     optional `subheader` slot under the header (tabs, filters)
+ *   body    scroll region, px-6 py-4
  *   footer  sticky border-t bar, right-aligned
  *   sizes   sm 420 | md 560 | lg 760 | xl 960, clamped to calc(100vw-24px);
  *           bottom sheet below the mobile breakpoint
@@ -69,6 +70,10 @@ export interface DetailSheetProps {
   description?: React.ReactNode;
   /** Mono meta row under the title (IDs, counts, timestamps). */
   meta?: React.ReactNode;
+  /** Set `sans` when the meta row is words rather than machine values. */
+  metaFont?: 'mono' | 'sans';
+  /** Fixed row between the header and the scroll body, e.g. tabs. */
+  subheader?: React.ReactNode;
   /** Header-right controls, left of the close button. */
   actions?: React.ReactNode;
   /** Sticky footer content (right-aligned). */
@@ -114,7 +119,7 @@ function CloseIcon() {
       strokeWidth={1.5}
       strokeLinecap="round"
       strokeLinejoin="round"
-      className="h-3.5 w-3.5"
+      className="h-4 w-4"
     >
       <path d="M6 6l12 12M18 6L6 18" />
     </svg>
@@ -130,6 +135,8 @@ export function DetailSheet({
   icon,
   description,
   meta,
+  metaFont = 'mono',
+  subheader,
   actions,
   footer,
   guardDirty = false,
@@ -193,11 +200,11 @@ export function DetailSheet({
           {...(description == null ? { 'aria-describedby': undefined } : {})}
         >
           <DetailSheetContext.Provider value={ctx}>
-            <header className="shrink-0 border-b border-border px-4 pb-2.5 pt-3">
+            <header className="shrink-0 border-b border-border px-6 pb-4 pt-5">
               {crumbs.length > 0 && (
                 <nav
                   aria-label="Breadcrumb"
-                  className="mb-1 flex min-w-0 items-center gap-1 font-mono text-[10.5px] text-muted-foreground"
+                  className="mb-1.5 flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground"
                 >
                   {crumbs.map((crumb, i) => (
                     <React.Fragment key={i}>
@@ -211,7 +218,7 @@ export function DetailSheet({
               )}
               <div className="flex min-w-0 items-center gap-2">
                 {icon && <span className="shrink-0 text-muted-foreground">{icon}</span>}
-                <SheetTitle className="min-w-0 flex-1 truncate text-[14px] font-semibold leading-6">
+                <SheetTitle className="min-w-0 flex-1 truncate text-[16px] font-semibold leading-7 tracking-[-0.015em]">
                   {title}
                 </SheetTitle>
                 {actions && <div className="flex shrink-0 items-center gap-1.5">{actions}</div>}
@@ -219,32 +226,41 @@ export function DetailSheet({
                   type="button"
                   onClick={requestClose}
                   aria-label="Close"
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
                   <CloseIcon />
                 </button>
               </div>
               {description != null && (
-                <SheetDescription className="mt-0.5 text-[11.5px] leading-relaxed text-muted-foreground">
+                <SheetDescription className="mt-1 text-[12.5px] leading-[1.45] text-muted-foreground">
                   {description}
                 </SheetDescription>
               )}
               {meta != null && (
                 <div
                   data-slot="meta"
-                  className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground"
+                  className={cn(
+                    'mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground',
+                    metaFont === 'mono' && 'font-mono',
+                  )}
                 >
                   {meta}
                 </div>
               )}
             </header>
 
-            <div className={cn('min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[12px]', bodyClassName)}>
+            {subheader != null && (
+              <div data-slot="subheader" className="shrink-0 border-b border-border px-6 py-1.5">
+                {subheader}
+              </div>
+            )}
+
+            <div className={cn('min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4 text-[12.5px]', bodyClassName)}>
               {children}
             </div>
 
             {footer != null && (
-              <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-4 py-2.5">
+              <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-6 py-3">
                 {footer}
               </footer>
             )}
@@ -278,6 +294,11 @@ export interface FormSheetProps extends Omit<DetailSheetProps, 'footer'> {
   submitVariant?: 'default' | 'destructive';
   /** Extra footer content, left-aligned before Cancel / Submit (e.g. a Delete button). */
   footerStart?: React.ReactNode;
+  /** Replaces the Cancel / Submit footer; `null` hides it (e.g. a one-time secret shown after submit). */
+  footer?: React.ReactNode;
+  /** When false, Enter in a field does not submit; only the button does. */
+  submitOnEnter?: boolean;
+  submitTestId?: string;
 }
 
 /**
@@ -293,33 +314,45 @@ export function FormSheet({
   submitDisabled = false,
   submitVariant = 'default',
   footerStart,
+  footer,
+  submitOnEnter = true,
+  submitTestId,
   children,
   ...sheet
 }: FormSheetProps) {
   const formId = React.useId();
+  const formRef = React.useRef<HTMLFormElement>(null);
   return (
     <DetailSheet
       {...sheet}
-      footer={
+      footer={footer !== undefined ? footer : (
         <>
           {footerStart != null && <div className="mr-auto flex items-center gap-2">{footerStart}</div>}
           <FormSheetCancel label={cancelLabel} disabled={pending} />
           <Button
-            type="submit"
+            type={submitOnEnter ? 'submit' : 'button'}
             form={formId}
+            onClick={submitOnEnter ? undefined : () => formRef.current?.requestSubmit()}
+            data-testid={submitTestId}
             size="sm"
             variant={submitVariant}
             disabled={pending || submitDisabled}
-            className="h-7 text-[11.5px]"
+            className="h-8 text-[12px]"
           >
             {pending && <LoadingIcon className="h-[11px] w-[11px]" />}
             {submitLabel}
           </Button>
         </>
-      }
+      )}
     >
       <form
         id={formId}
+        ref={formRef}
+        onKeyDown={(event) => {
+          if (!submitOnEnter && event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+            event.preventDefault();
+          }
+        }}
         onSubmit={(event) => {
           event.preventDefault();
           if (pending || submitDisabled) return;
@@ -342,7 +375,7 @@ function FormSheetCancel({ label, disabled }: { label: React.ReactNode; disabled
       variant="outline"
       onClick={requestClose}
       disabled={disabled}
-      className="h-7 text-[11.5px]"
+      className="h-8 text-[12px]"
     >
       {label}
     </Button>

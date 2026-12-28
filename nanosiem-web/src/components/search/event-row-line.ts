@@ -55,22 +55,37 @@ export function isRawRowDefault(value: unknown, key: string): boolean {
 
 /**
  * True when an OCSF row carries a typed default for a field that does not
- * apply to its class. `is_mfa` is a Bool column, so every non-Authentication
- * event stores `false` — rendering that as "is_mfa false" on a process event
- * reads as data.
+ * apply to its class or carries an unmapped `"Unknown"` sentinel when its
+ * companion `*_id` enum is unset or `0`.
+ *
+ * - `is_mfa` is a Bool column, so every non-Authentication event stores `false`.
+ * - `status` / `activity_name` / `activity` default to `"Unknown"` when
+ *   `status_id` / `activity_id` is absent or `0` (OCSF Unknown).
+ *
+ * Only hides values when `row.class_uid` is present so projected rows
+ * (`| table actor.user.name, is_mfa` or `| table status, activity_name`)
+ * still display those values honestly.
  */
 export function isOcsfInapplicableDefault(
   key: string,
   value: unknown,
   row: Record<string, unknown>,
 ): boolean {
+  if (row.class_uid == null || row.class_uid === '') return false;
+
   if (key === 'is_mfa' && (value === false || value === 0 || value === 'false')) {
-    // Only hide when the class is KNOWN to be non-Authentication: a projected
-    // row (`| table actor.user.name, is_mfa`) has no class_uid, and a no-MFA
-    // login there is exactly what the analyst is looking for.
-    if (row.class_uid == null || row.class_uid === '') return false;
     return Number(row.class_uid) !== OCSF_AUTHENTICATION_CLASS_UID;
   }
+
+  if (typeof value === 'string' && value.trim().toLowerCase() === 'unknown') {
+    if (key === 'status') {
+      return row.status_id == null || row.status_id === '' || Number(row.status_id) === 0;
+    }
+    if (key === 'activity_name' || key === 'activity') {
+      return row.activity_id == null || row.activity_id === '' || Number(row.activity_id) === 0;
+    }
+  }
+
   return false;
 }
 

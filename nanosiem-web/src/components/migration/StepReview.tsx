@@ -8,34 +8,20 @@ import type {
   PulledRuleItem,
   VendorKind,
 } from '@/lib/api';
-import { allProofGatesPassed, collectGate1Errors, summarizeFixtures } from './types';
+import {
+  allProofGatesPassed,
+  classifyReviewBucket,
+  collectGate1Errors,
+  summarizeFixtures,
+  type ReviewBucket,
+} from './types';
 import { getVendorUiMeta, pluralize } from './vendor-catalog';
+import { LiveCoverageStrip, type LiveCoverageSummary } from './LiveCoverageStrip';
 import { Button } from '@/components/ui/button';
 import { Term } from '@/components/ui/term';
 import { cn } from '@/lib/utils';
 
-export type ReviewBucket = 'check' | 'ready' | 'failed';
-
-export function classifyReviewBucket(
-  record: ConvertedRuleRecordResponse,
-  acceptedIds: ReadonlySet<string>,
-  nplOverrides: Readonly<Record<string, string>>,
-): ReviewBucket {
-  const { outcome } = record;
-  const g1Passed = outcome.proofBundle.gate1Compile.passed;
-  const hasOverride = Boolean(nplOverrides[record.conversionId]?.trim());
-
-  if (!g1Passed && !hasOverride) {
-    return 'failed';
-  }
-  if (outcome.classification === 'verified_exact' && allProofGatesPassed(record)) {
-    return 'ready';
-  }
-  if (acceptedIds.has(record.conversionId)) {
-    return 'ready';
-  }
-  return 'check';
-}
+export type { ReviewBucket };
 
 export interface StepReviewProps {
   vendor: VendorKind;
@@ -55,6 +41,8 @@ export interface StepReviewProps {
   onAcceptRule: (conversionId: string, nextOpenId: string | null) => void;
   onInspectRule: (conversionId: string) => void;
   onRetryConvert: (overrideUseAi?: boolean) => void;
+  liveCoverage?: LiveCoverageSummary;
+  onOpenCoveragePlanner?: () => void;
 }
 
 function buildPlainLanguageNote(record: ConvertedRuleRecordResponse): string {
@@ -125,6 +113,8 @@ export function StepReview({
   onAcceptRule,
   onInspectRule,
   onRetryConvert,
+  liveCoverage,
+  onOpenCoveragePlanner,
 }: StepReviewProps) {
   const vendorMeta = getVendorUiMeta(vendor);
 
@@ -257,7 +247,7 @@ export function StepReview({
         <div
           role="alert"
           data-testid="byo-ai-required-banner"
-          className="rounded-lg border border-warning/40 bg-warning/10 p-4 text-[13px] flex flex-wrap items-center justify-between gap-3"
+          className="rounded-md border border-warning/40 bg-warning/10 p-4 text-[13px] flex flex-wrap items-center justify-between gap-3"
         >
           <div className="space-y-1 max-w-[60ch]">
             <div className="font-medium text-foreground">
@@ -293,7 +283,7 @@ export function StepReview({
         <div
           role="alert"
           data-testid="convert-error-banner"
-          className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 flex flex-wrap items-center justify-between gap-3"
+          className="rounded-md border border-destructive/40 bg-destructive/5 p-4 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="text-[13px] text-destructive">{convertError}</div>
           <Button
@@ -318,6 +308,13 @@ export function StepReview({
         </div>
       )}
 
+      {!converting && converted && liveCoverage && onOpenCoveragePlanner && (
+        <LiveCoverageStrip
+          summary={liveCoverage}
+          onOpenPlanner={onOpenCoveragePlanner}
+        />
+      )}
+
       {!converting && converted && (
         <div className="space-y-8" data-testid="review-groups">
           {groups.map((group) => (
@@ -326,7 +323,7 @@ export function StepReview({
                 {group.title}
               </h2>
 
-              <div className="rounded-lg border border-border bg-card overflow-hidden divide-y divide-border">
+              <div className="rounded-md border border-border bg-card overflow-hidden divide-y divide-border">
                 {group.items.map((record) => {
                   const { outcome } = record;
                   const isOpen = openId === record.conversionId;

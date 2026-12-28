@@ -11,14 +11,8 @@
 
 import { useState, useCallback, useMemo, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -36,10 +30,7 @@ import {
   Table,
   Activity,
   Hash,
-  Plus,
   LayoutDashboard,
-  CircleCheck,
-  CircleAlert,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { 
@@ -55,6 +46,7 @@ import type {
   LayoutItem,
 } from '@/lib/api';
 import { api } from '@/lib/api';
+import { isDashboardConflictError } from '@/lib/api/dashboards';
 
 export interface AddToDashboardDialogProps {
   open: boolean;
@@ -182,20 +174,26 @@ export function AddToDashboardDialog({
         minH: 2,
       };
       
-      // Merge panels and layout items
+      // Merge panels and layout items, preserving existing layout metadata
+      // (variables, defaultTimeRange, autoRun, etc.) so Add-to-Dashboard never
+      // wipes dashboard configuration.
       const updatedPanels = [...existingPanels, newPanel];
       const updatedLayout: DashboardLayout = {
+        ...existingLayout,
         columns: existingLayout.columns || 12,
         rowHeight: existingLayout.rowHeight || 80,
         items: [...existingItems, newLayoutItem],
       };
 
-      // Update the dashboard with merged panels and layout
+      // Update the dashboard with merged panels, preserved layout, and
+      // optimistic-concurrency precondition so concurrent edits yield 409
+      // instead of silently clobbering.
       await updateDashboard({
         id: selectedDashboardId,
         data: {
           panels: updatedPanels,
           layout: updatedLayout,
+          expected_updated_at: fullDashboard.updated_at,
         },
       });
 
@@ -208,7 +206,13 @@ export function AddToDashboardDialog({
       }, 1000);
     } catch (err) {
       setStatus('error');
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to add panel to dashboard');
+      setErrorMessage(
+        isDashboardConflictError(err)
+          ? 'This dashboard changed while you had it open. Try adding again.'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to add panel to dashboard',
+      );
     }
   }, [selectedDashboardId, createPanelConfig, updateDashboard, navigate, onOpenChange]);
 
@@ -240,6 +244,7 @@ export function AddToDashboardDialog({
         description: `Created from search query`,
         layout,
         panels: [newPanel],
+        visibility: 'private',
       });
 
       setStatus('success');
@@ -266,51 +271,46 @@ export function AddToDashboardDialog({
   const isLoading = creating || updating || status === 'saving';
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-[560px] max-w-[min(560px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
-      >
-        <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-          <LayoutDashboard className="w-[13px] h-[13px] text-primary" />
-          <div className="flex-1 min-w-0">
-            <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-              Add to Dashboard
-            </div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              Save this search as a dashboard panel.
-            </div>
-          </div>
-        </div>
-        <SheetHeader className="hidden">
-          <SheetTitle>Add to Dashboard</SheetTitle>
-          <SheetDescription>Save this search query as a dashboard panel.</SheetDescription>
-        </SheetHeader>
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3.5">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title="Add to dashboard"
+      description="Save this search as a dashboard panel."
+      onSubmit={() => handleSave()}
+      submitOnEnter={false}
+      submitDisabled={!isValid || status === 'success'}
+      pending={isLoading}
+      submitLabel={
+        isLoading
+          ? mode === 'new' ? 'Creating…' : 'Adding…'
+          : mode === 'new' ? 'Create dashboard' : 'Add panel'
+      }
+    >
+        <div className="flex flex-col gap-3.5">
           <div className="flex flex-col gap-1.5">
-            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+            <Label className="text-[11px] text-muted-foreground font-medium">
               Panel title
             </Label>
             <Input
               value={panelTitle}
               onChange={e => setPanelTitle(e.target.value)}
               placeholder="Enter a title for this panel"
-              className="h-[30px] text-[12.5px]"
+              className="h-8 text-[12.5px]"
             />
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+            <Label className="text-[11px] text-muted-foreground font-medium">
               Visualization type
             </Label>
             <Select value={visualizationType} onValueChange={v => setVisualizationType(v as VisualizationType)}>
-              <SelectTrigger className="h-[30px] text-[12.5px]">
+              <SelectTrigger className="h-8 text-[12.5px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {VISUALIZATION_TYPES.map(type => (
-                  <SelectItem key={type.value} value={type.value} className="text-[12px]">
+                  <SelectItem key={type.value} value={type.value}>
                     <div className="flex items-center gap-2">
                       <span className="text-muted-foreground">{type.icon}</span>
                       <span>{type.label}</span>
@@ -322,7 +322,7 @@ export function AddToDashboardDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+            <Label className="text-[11px] text-muted-foreground font-medium">
               Destination
             </Label>
             <RadioGroup value={mode} onValueChange={v => setMode(v as 'existing' | 'new')} className="flex flex-col gap-1.5">
@@ -360,26 +360,26 @@ export function AddToDashboardDialog({
 
           {mode === 'existing' && (
             <div className="flex flex-col gap-1.5">
-              <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+              <Label className="text-[11px] text-muted-foreground font-medium">
                 Select dashboard
               </Label>
               {loadingDashboards ? (
                 <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
-                  <LoadingIcon className="w-[12px] h-[12px]" />
+                  <LoadingIcon variant="stripes" className="w-[12px] h-[12px]" />
                   Loading dashboards…
                 </div>
               ) : dashboards && dashboards.length > 0 ? (
                 <Select value={selectedDashboardId} onValueChange={setSelectedDashboardId}>
-                  <SelectTrigger className="h-[30px] text-[12.5px]">
+                  <SelectTrigger className="h-8 text-[12.5px]">
                     <SelectValue placeholder="Select a dashboard" />
                   </SelectTrigger>
                   <SelectContent>
                     {dashboards.map(dashboard => (
-                      <SelectItem key={dashboard.id} value={dashboard.id} className="text-[12px]">
+                      <SelectItem key={dashboard.id} value={dashboard.id}>
                         <div className="flex items-center gap-2">
                           <LayoutDashboard className="w-[12px] h-[12px] text-muted-foreground" />
                           <span>{dashboard.name}</span>
-                          <span className="font-mono text-[10.5px] text-muted-foreground/70">
+                          <span className="text-[11px] text-muted-foreground">
                             ({dashboard.panel_count} panels)
                           </span>
                         </div>
@@ -397,74 +397,33 @@ export function AddToDashboardDialog({
 
           {mode === 'new' && (
             <div className="flex flex-col gap-1.5">
-              <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+              <Label className="text-[11px] text-muted-foreground font-medium">
                 Dashboard name
               </Label>
               <Input
                 value={newDashboardName}
                 onChange={e => setNewDashboardName(e.target.value)}
                 placeholder="Enter dashboard name"
-                className="h-[30px] text-[12.5px]"
+                className="h-8 text-[12.5px]"
               />
             </div>
           )}
 
           <div className="flex flex-col gap-1.5">
-            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+            <Label className="text-[11px] text-muted-foreground font-medium">
               Query
             </Label>
             <div className="rounded-md border border-border bg-foreground/[0.03] px-3 py-2">
-              <code className="font-mono text-[11px] text-emerald-400 break-all leading-[1.5]">
+              <code className="font-mono text-[11.5px] text-foreground break-all leading-[1.5]">
                 {query.length > 200 ? `${query.substring(0, 200)}…` : query}
               </code>
             </div>
           </div>
 
-          {status === 'success' && (
-            <div className="flex items-center gap-2 text-[11.5px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 rounded-md">
-              <CircleCheck className="w-[13px] h-[13px]" />
-              <span>Panel added. Redirecting…</span>
-            </div>
-          )}
-          {status === 'error' && errorMessage && (
-            <div className="flex items-center gap-2 text-[11.5px] text-rose-400 bg-rose-500/10 border border-rose-500/30 px-3 py-2 rounded-md">
-              <CircleAlert className="w-[13px] h-[13px]" />
-              <span>{errorMessage}</span>
-            </div>
-          )}
+          {status === 'success' && <Notice tone="success" role="status">Panel added. Redirecting…</Notice>}
+          {status === 'error' && errorMessage && <Notice tone="danger" role="alert">{errorMessage}</Notice>}
         </div>
-
-        <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2 shrink-0">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-[28px]"
-            onClick={() => onOpenChange(false)}
-            disabled={isLoading}
-          >
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            className="h-[28px] gap-1.5"
-            onClick={handleSave}
-            disabled={!isValid || isLoading || status === 'success'}
-          >
-            {isLoading ? (
-              <>
-                <LoadingIcon className="w-[12px] h-[12px]" />
-                {mode === 'new' ? 'Creating…' : 'Adding…'}
-              </>
-            ) : (
-              <>
-                <Plus className="w-[12px] h-[12px]" />
-                {mode === 'new' ? 'Create dashboard' : 'Add panel'}
-              </>
-            )}
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 

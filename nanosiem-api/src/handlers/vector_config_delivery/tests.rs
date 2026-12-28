@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Auth-gate tests for the internal delivery endpoints. Path validation is
-//! covered in `nanosiem_core::parsers::vector_config::delivery::tests`.
+//! covered in `nanosiem_parsers::parsers::vector_config::delivery::tests`.
 
 use super::*;
 

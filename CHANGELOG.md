@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **Logs:** the detection engine moved to its own crate. Its log lines now have the target
+  `nanosiem_rules::...` instead of `nanosiem_core::...`. If you set `RUST_LOG` or a log search
+  with `nanosiem_core`, add `nanosiem_rules`. Sentry issues grouped by source file may appear
+  once more as new. Nothing else changes.
 - **Change in behavior — Full-lifecycle autonomous SOC defaults (AI-configured deployments):**
   Deployments with a configured AI provider now run the full autonomous SOC loop out of the box
   instead of requiring separate opt-ins across each subsystem:

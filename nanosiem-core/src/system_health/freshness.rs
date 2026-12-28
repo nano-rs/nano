@@ -37,7 +37,7 @@ pub const DEFAULT_MITRE_SLA_SECS: u64 = 7 * 24 * 3600;
 /// Consecutive valid-schema empty (`records: []`) upstream syncs required
 /// before a previously populated custom enrichment is allowed to withdraw its
 /// stale indicators cleanly (prevents single-tick 0-row anomalies from wiping
-/// feeds while still allowing intentionally emptied watchlists to clear).
+/// feeds while still allowing intentionally emptied custom lists to clear).
 pub const DEFAULT_EMPTY_WITHDRAWAL_THRESHOLD: u32 = 3;
 
 /// Minimum allowed SLA threshold when overridden via environment variables (60 seconds).
@@ -781,7 +781,7 @@ impl FeedFreshnessTracker {
 
     /// Record a valid-schema empty upstream collection (`records: []`) and return
     /// whether consecutive valid-empty runs have reached `threshold` (permitting
-    /// genuine empty withdrawal of an intentionally emptied watchlist).
+    /// genuine empty withdrawal of an intentionally emptied custom list).
     ///
     /// Never call this when `observed_raw_records > 0` or `schema_error.is_some()`
     /// — schema/column-rename regressions must stay blocked unconditionally.
@@ -1230,13 +1230,13 @@ mod tests {
     fn valid_empty_withdrawal_allows_clean_clear_after_threshold_while_blocking_schema_break() {
         let tracker = FeedFreshnessTracker::new(32);
         let t0 = Utc::now();
-        tracker.record_success("custom:watchlist", "Watchlist", FeedKind::CustomEnrichment, 50, t0);
+        tracker.record_success("custom:blocklist", "Blocklist", FeedKind::CustomEnrichment, 50, t0);
 
         // Runs 1 & 2 of valid empty `records: []`: guarded (allow == false).
         assert_eq!(
             tracker.observe_valid_empty_run(
-                "custom:watchlist",
-                "Watchlist",
+                "custom:blocklist",
+                "Blocklist",
                 FeedKind::CustomEnrichment,
                 DEFAULT_EMPTY_WITHDRAWAL_THRESHOLD,
                 t0 + Duration::minutes(10),
@@ -1245,8 +1245,8 @@ mod tests {
         );
         assert_eq!(
             tracker.observe_valid_empty_run(
-                "custom:watchlist",
-                "Watchlist",
+                "custom:blocklist",
+                "Blocklist",
                 FeedKind::CustomEnrichment,
                 DEFAULT_EMPTY_WITHDRAWAL_THRESHOLD,
                 t0 + Duration::minutes(20),
@@ -1256,8 +1256,8 @@ mod tests {
         // Run 3: reaches threshold -> allow_empty_withdrawal = true.
         assert_eq!(
             tracker.observe_valid_empty_run(
-                "custom:watchlist",
-                "Watchlist",
+                "custom:blocklist",
+                "Blocklist",
                 FeedKind::CustomEnrichment,
                 DEFAULT_EMPTY_WITHDRAWAL_THRESHOLD,
                 t0 + Duration::minutes(30),
@@ -1267,7 +1267,7 @@ mod tests {
         // Even with allow_empty_withdrawal = true, a schema/column rename (`raw > 0 && valid == 0`)
         // MUST STILL be refused unconditionally!
         let renamed_verdict = check_feed_format_regression(FormatGuardInput {
-            feed_id: "custom:watchlist",
+            feed_id: "custom:blocklist",
             previous_good_rows: 50,
             observed_raw_records: 50,
             observed_valid_rows: 0,
@@ -1279,7 +1279,7 @@ mod tests {
 
         // Genuine empty withdrawal (`raw == 0 && valid == 0 && allow_empty_withdrawal == true`) succeeds!
         let genuine_empty = check_feed_format_regression(FormatGuardInput {
-            feed_id: "custom:watchlist",
+            feed_id: "custom:blocklist",
             previous_good_rows: 50,
             observed_raw_records: 0,
             observed_valid_rows: 0,
@@ -1291,12 +1291,12 @@ mod tests {
 
         // Recording the accepted 0-row withdrawal clears `previous_good_rows` to 0.
         tracker.record_success(
-            "custom:watchlist",
-            "Watchlist",
+            "custom:blocklist",
+            "Blocklist",
             FeedKind::CustomEnrichment,
             0,
             t0 + Duration::minutes(30),
         );
-        assert_eq!(tracker.previous_good_rows("custom:watchlist"), 0);
+        assert_eq!(tracker.previous_good_rows("custom:blocklist"), 0);
     }
 }

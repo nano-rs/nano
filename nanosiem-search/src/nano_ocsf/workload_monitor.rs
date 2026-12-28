@@ -2910,6 +2910,7 @@ mod tests {
                     source_type_counts: BTreeMap::from([(1, hot_rows)]),
                     is_cold: false,
                     compaction_level: 1,
+                    created_at_ms: now_ms - 1_000,
                 }]
             } else {
                 Vec::new()
@@ -2952,6 +2953,7 @@ mod tests {
                     prevalence_index: None,
                     entity_directory: None,
                     total_rows: 0,
+                    committed_flush_ids: Arc::new(std::collections::HashSet::new()),
                 }),
             }
         };

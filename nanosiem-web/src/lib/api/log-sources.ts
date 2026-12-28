@@ -108,6 +108,54 @@ export interface TestVrlBatchResponse {
   results: LogSourceTestResult[];
 }
 
+/** NAN-6187: A detection rule or saved search referencing a log source's source_type. */
+export interface DependentItem {
+  id: string;
+  name: string;
+  kind: 'detection_rule' | 'saved_search';
+  status?: string;
+  severity?: string;
+  enabled?: boolean;
+}
+
+/** NAN-6187: `GET /api/log-sources/{id}/dependents` and `GET /api/log-sources/dependents-preview`. */
+export interface LogSourceDependentsResponse {
+  source_types: string[];
+  detections: DependentItem[];
+  saved_searches: DependentItem[];
+  detection_count: number;
+  saved_search_count: number;
+}
+
+/** NAN-6187: `GET /api/log-sources/{id}/health-alerts`. */
+export interface LogSourceHealthAlertConfig {
+  log_source_id: string;
+  silent_enabled: boolean;
+  silent_minutes: number;
+  volume_anomaly_enabled: boolean;
+  parse_failure_enabled: boolean;
+  parse_failure_pct: number;
+  notification_channel_id: string | null;
+  notification_channel_name: string | null;
+  last_silent_alert_at: string | null;
+  last_volume_alert_at: string | null;
+  last_parse_alert_at: string | null;
+  last_silent_delivered_at?: string | null;
+  last_volume_delivered_at?: string | null;
+  last_parse_delivered_at?: string | null;
+  updated_at: string | null;
+}
+
+/** NAN-6187: `PUT /api/log-sources/{id}/health-alerts`. */
+export interface UpdateLogSourceHealthAlertRequest {
+  silent_enabled: boolean;
+  silent_minutes: number;
+  volume_anomaly_enabled: boolean;
+  parse_failure_enabled: boolean;
+  parse_failure_pct: number;
+  notification_channel_id: string | null;
+}
+
 export class LogSourcesApi {
   constructor(
     private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>,
@@ -272,10 +320,22 @@ export class LogSourcesApi {
     });
   }
 
-  async testLogSourceVrlLive(vrlCode: string, sourceType: string, currentVrl?: string, limit: number = 10): Promise<LiveTestResult[]> {
+  async testLogSourceVrlLive(
+    vrlCode: string,
+    sourceType: string,
+    currentVrl?: string,
+    limit: number = 10,
+    unmatchedOnly: boolean = false,
+  ): Promise<LiveTestResult[]> {
     return this.request('/api/log-sources/test-live', {
       method: 'POST',
-      body: JSON.stringify({ vrl_code: vrlCode, source_type: sourceType, current_vrl: currentVrl, limit }),
+      body: JSON.stringify({
+        vrl_code: vrlCode,
+        source_type: sourceType,
+        current_vrl: currentVrl,
+        limit,
+        ...(unmatchedOnly ? { unmatched_only: true } : {}),
+      }),
     });
   }
 
@@ -383,6 +443,37 @@ export class LogSourcesApi {
     return this.request('/api/log-sources/validate-namespace', {
       method: 'POST',
       body: JSON.stringify({ namespace }),
+    });
+  }
+
+  /** NAN-6187: detections and saved searches referencing this log source. */
+  async getLogSourceDependents(id: string): Promise<LogSourceDependentsResponse> {
+    return this.request(`/api/log-sources/${encodeURIComponent(id)}/dependents`);
+  }
+
+  /** NAN-6187: preview detections and saved searches unlocked by one or more source_types. */
+  async previewLogSourceDependents(sourceTypes: string | string[]): Promise<LogSourceDependentsResponse> {
+    const joined = (Array.isArray(sourceTypes) ? sourceTypes : [sourceTypes])
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(',');
+    const query = joined ? `?source_type=${encodeURIComponent(joined)}` : '';
+    return this.request(`/api/log-sources/dependents-preview${query}`);
+  }
+
+  /** NAN-6187: per-source "Tell me when" health alert configuration. */
+  async getLogSourceHealthAlerts(id: string): Promise<LogSourceHealthAlertConfig> {
+    return this.request(`/api/log-sources/${encodeURIComponent(id)}/health-alerts`);
+  }
+
+  /** NAN-6187: update per-source "Tell me when" health alert configuration. */
+  async updateLogSourceHealthAlerts(
+    id: string,
+    payload: UpdateLogSourceHealthAlertRequest,
+  ): Promise<LogSourceHealthAlertConfig> {
+    return this.request(`/api/log-sources/${encodeURIComponent(id)}/health-alerts`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     });
   }
 }

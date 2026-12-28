@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * NAN-577 — Getting Started page. Ported to Wave 18+ aesthetic.
+ * Getting Started onboarding page, standardized on WizardShell.
  *
- * Source of truth: design-ref/onboarding.html.
- *
- * Behavior is unchanged from the previous shadcn implementation — same
- * hooks, same step list, same managed-mode AI override, same SSO
- * enterprise-license lock, same dismiss/finish flows. Only the visual
- * language is new (numbered rail, mono status pills, segmented progress
- * bar, brand-accent buttons, pulse-dot footer).
+ * Preserves all existing hooks, step status probes, managed-mode AI copy,
+ * SSO enterprise-license lock, sequential step completion, and dismiss/finish flows.
  */
 
-import { useMemo, useCallback, useState } from 'react';
+import { useMemo, useCallback, useRef, useState } from 'react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useNavigate, Navigate } from 'react-router-dom';
 import {
@@ -34,10 +29,14 @@ import {
 } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import { MetaRow, PageHeader } from '@/components/ui/page-header';
-import { SectionLabel } from '@/components/ui/section-label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import {
+  WizardFooterBar,
+  WizardShell,
+  type WizardMotionDirection,
+  type WizardStepItem,
+} from '@/components/ui/wizard-shell';
 import {
   useOnboardingProgress,
   useOnboardingStatus,
@@ -57,28 +56,57 @@ import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { INSTANCE_SETUP_PERMISSION } from '@/lib/onboarding-access';
 
+type OnboardingPhaseId = 'workspace' | 'ingestion' | 'search';
+
 interface SetupStep {
   key: OnboardingStep;
+  phase: OnboardingPhaseId;
   label: string;
   icon: typeof Cloud;
   description: string;
   href: string;
-  /** Destination when the step is already done — falls back to `href`. Used so
-   *  "Review" navigates to a list/detail page rather than the create-wizard. */
+  /** Destination when the step is already done; falls back to `href`. */
   doneHref?: string;
   statusKey: keyof OnboardingStatus;
   doneLabel: string;
   todoLabel: string;
-  /** Build-time capability gate — open-core builds drop enterprise steps. */
+  /** Build-time capability gate; open-core builds drop enterprise steps. */
   capability?: keyof Capabilities;
 }
+
+const PHASE_META: ReadonlyArray<{
+  id: OnboardingPhaseId;
+  label: string;
+  answeredLabel: string;
+  sectionTitle: string;
+}> = [
+  {
+    id: 'workspace',
+    label: 'Workspace',
+    answeredLabel: 'Workspace ready',
+    sectionTitle: 'Workspace and access',
+  },
+  {
+    id: 'ingestion',
+    label: 'Log sources',
+    answeredLabel: 'Logs connected',
+    sectionTitle: 'Log ingestion and parsing',
+  },
+  {
+    id: 'search',
+    label: 'Search',
+    answeredLabel: 'Search ready',
+    sectionTitle: 'First query',
+  },
+];
 
 const STEPS: SetupStep[] = [
   {
     key: 'ai_setup',
-    label: 'AI Setup',
+    phase: 'workspace',
+    label: 'AI & pivt Setup',
     icon: PivtIcon,
-    description: 'Configure an LLM provider to power AI-assisted parsing, detection, and investigations.',
+    description: 'Configure an LLM provider to power pivt parsing, detection, and investigations.',
     href: '/settings/ai?tab=providers',
     statusKey: 'has_ai_provider',
     doneLabel: 'Providers configured',
@@ -87,9 +115,10 @@ const STEPS: SetupStep[] = [
   },
   {
     key: 'org_context',
-    label: 'AI Guidance',
+    phase: 'workspace',
+    label: 'pivt Guidance',
     icon: Building2,
-    description: 'Org context for AI guidance and tuning.',
+    description: 'Org context for pivt guidance and tuning.',
     href: '/settings/ai?tab=guidance',
     statusKey: 'has_org_context',
     doneLabel: 'Guidance set',
@@ -98,6 +127,7 @@ const STEPS: SetupStep[] = [
   },
   {
     key: 'team_setup',
+    phase: 'workspace',
     label: 'Team Setup',
     icon: Users,
     description: 'Add users and assign roles.',
@@ -108,6 +138,7 @@ const STEPS: SetupStep[] = [
   },
   {
     key: 'sso_setup',
+    phase: 'workspace',
     label: 'Single Sign-On',
     icon: Shield,
     description: 'Connect your identity provider (Entra ID, Okta, Google).',
@@ -119,6 +150,7 @@ const STEPS: SetupStep[] = [
   },
   {
     key: 'first_feed',
+    phase: 'ingestion',
     label: 'Log Source',
     icon: Activity,
     description: 'Connect your first log source.',
@@ -130,6 +162,7 @@ const STEPS: SetupStep[] = [
   },
   {
     key: 'create_parser',
+    phase: 'ingestion',
     label: 'Log Parser',
     icon: Code,
     description: 'Map raw logs to OCSF.',
@@ -141,6 +174,7 @@ const STEPS: SetupStep[] = [
   },
   {
     key: 'first_searches',
+    phase: 'search',
     label: 'First Search',
     icon: Search,
     description: 'Run your first nPL query.',
@@ -167,6 +201,11 @@ function InstanceSetupWizard() {
   const { toast } = useToast();
   const [busyAction, setBusyAction] = useState<'dismiss' | 'finish' | null>(null);
   const [skippingStep, setSkippingStep] = useState<OnboardingStep | null>(null);
+  const [selectedPhaseId, setSelectedPhaseId] = useState<OnboardingPhaseId | null>(null);
+  const [motionDirection, setMotionDirection] = useState<WizardMotionDirection>('');
+  const [motionNonce, setMotionNonce] = useState(0);
+  const phaseSectionRefs = useRef<Partial<Record<OnboardingPhaseId, HTMLElement | null>>>({});
+
   const { data: progress, loading: progressLoading, refetch: refetchProgress } = useOnboardingProgress();
   const {
     data: status,
@@ -174,12 +213,14 @@ function InstanceSetupWizard() {
     error: statusError,
     refetch: refetchStatus,
   } = useOnboardingStatus();
-  // NAN-4779: steps are completed on other pages and often in another tab
-  // (Add data, Ingest tokens, Settings); re-probe whenever the user comes back.
+
+  // NAN-4779: steps are completed on other pages and often in another tab;
+  // re-probe whenever the user comes back.
   useRefetchOnFocus(() => {
     void refetchStatus();
     void refetchProgress();
   });
+
   const { data: systemConfig } = useSystemConfig();
   const {
     status: tierStatus,
@@ -190,14 +231,14 @@ function InstanceSetupWizard() {
   const { capabilities } = useCapabilities();
   const isManaged = systemConfig?.deployment_mode === 'managed';
   // Hold the step list on a skeleton until both status and tier have either
-  // loaded or failed (initial load only — focus refetches keep existing rows).
+  // loaded or failed (initial load only; focus refetches keep existing rows).
   const statusPending = Boolean(statusLoading) && !status && !statusError;
   const tierPending = Boolean(tierLoading) && !tierStatus && !tierError;
   const stepsLoading = statusPending || tierPending;
   const ssoConfirmedUnavailable = !tierLoading && !tierError && tierStatus != null && !hasSso;
 
   const steps = useMemo(() => {
-    // Build-time capability gate — open-core builds drop enterprise-only steps
+    // Build-time capability gate: open-core builds drop enterprise-only steps
     // (AI setup, org context, SSO) so we don't route users to upsell paywalls.
     const enabled = STEPS.filter((step) => !step.capability || capabilities[step.capability]);
     if (!isManaged) return enabled;
@@ -205,7 +246,7 @@ function InstanceSetupWizard() {
       step.key === 'ai_setup'
         ? {
             ...step,
-            description: 'AI is provisioned automatically for your managed deployment.',
+            description: 'pivt is provisioned automatically for your managed deployment.',
             doneLabel: 'Managed by nano',
             todoLabel: 'Pending provisioning',
           }
@@ -225,12 +266,56 @@ function InstanceSetupWizard() {
         const isLocked = s.key === 'sso_setup' && ssoConfirmedUnavailable;
         const isDone = (status?.[s.statusKey] ?? false) || completedSteps.includes(s.key);
         const isSkipped = skippedSteps.includes(s.key);
-        // A locked step counts as "satisfied" for progress purposes so the bar
+        // A locked step counts as satisfied for progress purposes so the bar
         // can fill to 100% without forcing the user onto an unavailable tier.
         const counted = isDone || isSkipped || isLocked;
         return { step: s, isDone, isSkipped, isLocked, counted };
       }),
     [steps, status, completedSteps, skippedSteps, ssoConfirmedUnavailable],
+  );
+
+  const phases = useMemo(
+    () =>
+      PHASE_META.map((meta) => {
+        const items = stepStates.filter((item) => item.step.phase === meta.id);
+        const completed = !stepsLoading && items.length > 0 && items.every((item) => item.counted);
+        return { ...meta, items, completed };
+      }).filter((phase) => phase.items.length > 0),
+    [stepStates, stepsLoading],
+  );
+
+  const inferredPhaseId: OnboardingPhaseId = useMemo(() => {
+    const firstOpen = phases.find((p) => !p.completed);
+    return firstOpen?.id ?? phases[phases.length - 1]?.id ?? 'workspace';
+  }, [phases]);
+
+  const activePhaseId = selectedPhaseId ?? inferredPhaseId;
+
+  const wizardSteps = useMemo<WizardStepItem[]>(
+    () =>
+      phases.map((phase) => ({
+        id: phase.id,
+        label: phase.label,
+        answeredLabel: phase.answeredLabel,
+        completed: phase.completed,
+        disabled: stepsLoading || phase.id === activePhaseId,
+      })),
+    [activePhaseId, phases, stepsLoading],
+  );
+
+  const handlePhaseSelect = useCallback(
+    (nextId: string) => {
+      const targetId = nextId as OnboardingPhaseId;
+      const curIdx = phases.findIndex((p) => p.id === activePhaseId);
+      const nextIdx = phases.findIndex((p) => p.id === targetId);
+      setMotionDirection(nextIdx >= curIdx ? 'fwd' : 'bak');
+      setSelectedPhaseId(targetId);
+      setMotionNonce((n) => n + 1);
+      requestAnimationFrame(() => {
+        phaseSectionRefs.current[targetId]?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      });
+    },
+    [activePhaseId, phases],
   );
 
   const doneCount = stepStates.filter((s) => s.counted).length;
@@ -328,16 +413,22 @@ function InstanceSetupWizard() {
   // Spinner only on first load; a focus refetch must not blank the page.
   if (progressLoading && !progress) {
     return (
-      <div className="flex h-[60vh] items-center justify-center">
-        <LoadingIcon className="h-6 w-6 text-muted-foreground" />
-      </div>
+      <WizardShell
+        title="Welcome to nano"
+        steps={wizardSteps}
+        activeStepId={activePhaseId}
+        hideSteps
+        dataTestId="onboarding-wizard-page"
+      >
+        <div className="flex flex-1 items-center justify-center py-16">
+          <LoadingIcon variant="nano" className="h-6 w-6 text-muted-foreground" />
+        </div>
+      </WizardShell>
     );
   }
 
-  // Page is for users actively working through setup. Dismissed (Skip /
-  // Finish Early / Dismiss) and completed users redirect home; the
-  // recovery path for both is User Settings → Reopen Getting Started,
-  // which calls /api/onboarding/reset before navigating back.
+  // Page is for users actively working through setup. Dismissed and completed
+  // users redirect home; recovery is User Settings -> Reopen Getting Started.
   if (progress?.dismissed || progress?.completed_at) {
     return <Navigate to="/" replace />;
   }
@@ -345,258 +436,265 @@ function InstanceSetupWizard() {
   const allDone = doneCount === steps.length;
 
   return (
-    <div className="mx-auto w-full max-w-[820px] space-y-3">
-      {/* HEADER */}
-      <PageHeader
-        className="rounded-md border border-border bg-card p-4"
-        breadcrumb="Getting started"
-        title="Get nano running."
-        description="Complete initial setup for team access, log sources, parsers, and AI assistance."
-        actions={
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={handleDismiss}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/70 px-2.5 text-[11.5px] text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
-          >
-            <X className="h-[11px] w-[11px]" strokeWidth={1.5} />
-            {busyAction === 'dismiss' ? 'Dismissing…' : 'Dismiss'}
-          </button>
-        }
-      />
-
-      {/* PROGRESS CARD */}
-      <div className="rounded-md border border-border bg-card p-4">
-        <div className="mb-2.5 flex items-center gap-2">
-          <SectionLabel>Setup progress</SectionLabel>
-          <div className="flex-1" />
-          <span className="font-mono text-[18px] leading-none tabular-nums text-foreground">
-            {stepsLoading ? '—' : doneCount}
-            <span className="text-muted-foreground/70">/{steps.length}</span>
-          </span>
-        </div>
-        <div className="flex gap-[3px]" role="progressbar" aria-valuenow={stepsLoading ? 0 : progressPercent} aria-valuemin={0} aria-valuemax={100}>
-          {stepStates.map(({ step, counted }) =>
-            stepsLoading ? (
-              <Skeleton key={step.key} className="h-2 flex-1 rounded-[1px]" />
-            ) : (
-              <div
-                key={step.key}
-                className={cn(
-                  'h-2 flex-1 rounded-[1px]',
-                  counted ? 'bg-primary' : 'bg-foreground/[0.06]',
-                )}
-              />
-            ),
-          )}
-        </div>
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-          {stepsLoading ? (
-            <span className="text-[11px] text-muted-foreground">
-              Checking setup status…
-            </span>
-          ) : (
-            <>
-              <MetaRow className="gap-x-3 text-[11px]">
-                <span>
-                  <span className="font-mono tabular-nums text-foreground">{progressPercent}%</span> complete
-                </span>
-                <span>
-                  <span className="font-mono tabular-nums text-foreground">{remaining}</span> remaining
-                </span>
-              </MetaRow>
-              <span className="text-[11px] text-muted-foreground">
-                Est. <span className="font-mono tabular-nums text-foreground">~{estMinutes} min</span> to finish
-              </span>
-            </>
-          )}
-        </div>
-      </div>
-
-      {statusError && (
-        <div
-          role="alert"
-          data-testid="onboarding-status-error"
-          className="flex items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-4 py-2.5 text-[12px] text-warning"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
-            <span>
-              Could not verify live setup status ({statusError instanceof Error ? statusError.message : String(statusError)}).
-              Checklist statuses below may be incomplete.
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void refetchStatus()}
-            className="inline-flex h-7 shrink-0 items-center rounded-md border border-warning/40 px-2.5 text-[11.5px] font-medium hover:bg-warning/15"
-          >
-            Retry
-          </button>
-        </div>
-      )}
-
-      {/* STEP ROWS */}
-      {stepsLoading ? (
-        <div
-          className="space-y-1.5"
-          role="status"
-          aria-label="Loading setup steps"
-          data-testid="onboarding-steps-skeleton"
-        >
-          {steps.map((step) => (
-            <div
-              key={step.key}
-              className="flex items-center gap-3 rounded-md border border-border bg-card px-3.5 py-2.5"
-            >
-              <Skeleton className="h-7 w-7 shrink-0 rounded-md" />
-              <div className="min-w-0 flex-1 space-y-1.5">
-                <div className="flex items-center gap-2">
-                  <span className="text-[13px] font-semibold text-foreground">{step.label}</span>
-                  <Skeleton className="h-4 w-24" />
-                </div>
-                <Skeleton className="h-3 w-2/3" />
-              </div>
-              <Skeleton className="h-7 w-20 shrink-0 rounded-md" />
-            </div>
-          ))}
-        </div>
-      ) : (
-      <div className="space-y-1.5">
-        {stepStates.map(({ step, isDone, isSkipped, isLocked }) => {
-          const Icon = step.icon;
-          return (
-            <div
-              key={step.key}
-              className={cn(
-                'group relative flex items-center gap-3 rounded-md border bg-card px-3.5 py-2.5 transition-colors',
-                isLocked
-                  ? 'border-border/60 opacity-70'
-                  : isDone
-                  ? 'border-success/25 hover:border-success/40'
-                  : isSkipped
-                  ? 'border-border/60 opacity-70'
-                  : 'border-border hover:border-border/70 hover:bg-muted/30',
-              )}
-            >
-              {/* leading icon */}
-              <div
-                className={cn(
-                  'flex h-7 w-7 shrink-0 items-center justify-center rounded-md border',
-                  isLocked
-                    ? 'border-border/70 bg-muted/30 text-muted-foreground/70'
-                    : isDone
-                    ? 'border-success/35 bg-success/10 text-success'
-                    : 'border-border/70 bg-foreground/[0.025] text-muted-foreground',
-                )}
-              >
-                {isLocked ? (
-                  <Lock className="h-[14px] w-[14px]" strokeWidth={1.5} />
-                ) : isDone ? (
-                  <Check className="h-[14px] w-[14px]" strokeWidth={1.5} />
-                ) : (
-                  <Icon className="h-[14px] w-[14px]" strokeWidth={1.5} />
-                )}
-              </div>
-
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-[13px] font-semibold text-foreground">{step.label}</span>
-                  <StepStatus isDone={isDone} isSkipped={isSkipped} isLocked={isLocked} unknown={!status} step={step} />
-                </div>
-                <p
-                  className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground/80"
-                  style={{ textWrap: 'pretty' }}
-                >
-                  {isLocked
-                    ? 'Single sign-on needs an enterprise license.'
-                    : step.description}
-                </p>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                {isLocked ? (
-                  // No self-serve billing page exists yet (NAN-912 F-14); previously
-                  // routed to /settings/billing which 404'd. Send to marketing instead.
-                  <a
-                    href="https://nano.rs"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2.5 text-[11.5px] font-medium text-warning hover:bg-warning/15"
-                  >
-                    Learn more
-                    <ArrowUpRight className="h-[11px] w-[11px]" strokeWidth={1.5} />
-                  </a>
-                ) : (
-                  <>
-                    {!isDone && !isSkipped && (
-                      <button
-                        type="button"
-                        disabled={skippingStep !== null || busyAction !== null}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleSkip(step.key);
-                        }}
-                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground/70 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
-                      >
-                        <SkipForward className="h-3 w-3" strokeWidth={1.5} />
-                        {skippingStep === step.key ? 'Skipping…' : 'Skip'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => navigate(isDone ? (step.doneHref ?? step.href) : step.href)}
-                      className={cn(
-                        'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] font-medium',
-                        isDone
-                          ? 'text-muted-foreground hover:bg-muted/40 hover:text-foreground'
-                          : 'border border-primary/40 bg-primary/10 text-primary hover:bg-primary/15',
-                      )}
-                    >
-                      {isDone ? (
-                        <>
-                          <ExternalLink className="h-[11px] w-[11px]" strokeWidth={1.5} />
-                          Review
-                        </>
-                      ) : (
-                        <>
-                          Configure
-                          <ArrowRight className="h-[11px] w-[11px]" strokeWidth={1.5} />
-                        </>
-                      )}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      )}
-
-      {/* FOOTER ACTION ROW */}
-      <div className="flex items-center gap-3 rounded-md border border-border bg-card px-4 py-2.5">
-        <span className="text-[12px] text-muted-foreground">
-          Finish early any time.
-        </span>
-        <div className="flex-1" />
+    <WizardShell
+      title="Welcome to nano"
+      steps={wizardSteps}
+      activeStepId={activePhaseId}
+      onStepSelect={handlePhaseSelect}
+      motionDirection={motionDirection}
+      motionKey={motionNonce}
+      dataTestId="onboarding-wizard-page"
+      headerRight={
         <button
           type="button"
           disabled={busyAction !== null}
-          onClick={handleFinish}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          onClick={handleDismiss}
+          className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <Check className="h-[12px] w-[12px]" strokeWidth={1.5} />
-          {busyAction === 'finish' ? 'Finishing…' : allDone ? 'Finish setup' : 'Finish early'}
+          <X className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+          {busyAction === 'dismiss' ? 'Dismissing…' : 'Dismiss'}
         </button>
-      </div>
+      }
+      footer={
+        <WizardFooterBar
+          note="Finish early any time."
+          nextTestId="onboarding-finish-btn"
+          nextDisabled={busyAction !== null}
+          onNext={() => void handleFinish()}
+          nextLabel={
+            <>
+              <Check className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+              {busyAction === 'finish' ? 'Finishing…' : allDone ? 'Finish setup' : 'Finish early'}
+            </>
+          }
+        />
+      }
+    >
+      <div className="w-full px-6 pt-5 pb-6 space-y-5">
+        <div>
+          <h1 className="text-[20px] font-semibold tracking-tight leading-tight text-foreground">
+            Get nano running.
+          </h1>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">
+            Complete initial setup for team access, log sources, parsers, and pivt assistance.
+          </p>
+        </div>
 
-      {/* NAN-936 F-3: full sub-footer row removed. NAN-911 removed the
-          legacy breadcrumb half but left the orphan
-          "talk to support" link; NAN-911's spec was no body-rendered
-          chrome, so the whole row goes. Support is reachable from the
-          user menu (Docs entry) and from the global TopBar. */}
-    </div>
+        {/* PROGRESS */}
+        <div>
+          <div className="mb-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[11.5px] text-muted-foreground">
+            <h2 className="text-[12.5px] font-semibold text-foreground">Setup progress</h2>
+            {stepsLoading ? (
+              <span>Checking setup status…</span>
+            ) : (
+              <>
+                <span className="tabular-nums">
+                  {doneCount} of {steps.length} steps complete
+                </span>
+                <span className="tabular-nums">Est. ~{estMinutes} min to finish</span>
+              </>
+            )}
+          </div>
+          <div
+            className="flex gap-[3px]"
+            role="progressbar"
+            aria-valuenow={stepsLoading ? 0 : progressPercent}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            {stepStates.map(({ step, counted }) =>
+              stepsLoading ? (
+                <Skeleton key={step.key} className="h-2 flex-1 rounded-[1px]" />
+              ) : (
+                <div
+                  key={step.key}
+                  className={cn(
+                    'h-2 flex-1 rounded-[1px]',
+                    counted ? 'bg-primary' : 'bg-foreground/[0.06]',
+                  )}
+                />
+              ),
+            )}
+          </div>
+        </div>
+
+        {statusError && (
+          <div
+            role="alert"
+            data-testid="onboarding-status-error"
+            className="flex items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-4 py-2.5 text-[12px] text-warning"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+              <span>
+                Could not verify live setup status ({statusError instanceof Error ? statusError.message : String(statusError)}).
+                Checklist statuses below may be incomplete.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refetchStatus()}
+              className="inline-flex h-7 shrink-0 items-center rounded-md border border-warning/40 px-2.5 text-[11.5px] font-medium hover:bg-warning/15"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* STEP ROWS */}
+        {stepsLoading ? (
+          <div
+            className="divide-y divide-border/60"
+            role="status"
+            aria-label="Loading setup steps"
+            data-testid="onboarding-steps-skeleton"
+          >
+            {steps.map((step) => (
+              <div
+                key={step.key}
+                className="flex items-center gap-3 py-2.5"
+              >
+                <Skeleton className="h-7 w-7 shrink-0 rounded-md" />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12.5px] font-medium text-foreground">{step.label}</span>
+                    <Skeleton className="h-4 w-24" />
+                  </div>
+                  <Skeleton className="h-3 w-2/3" />
+                </div>
+                <Skeleton className="h-7 w-20 shrink-0 rounded-md" />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {phases.map((phase) => (
+              <section
+                key={phase.id}
+                ref={(el) => {
+                  phaseSectionRefs.current[phase.id] = el;
+                }}
+                aria-label={phase.sectionTitle}
+              >
+                <div className="flex items-baseline gap-2 border-b border-border pb-1.5">
+                  <h2 className="text-[12.5px] font-semibold text-foreground">{phase.sectionTitle}</h2>
+                  <span className="text-[11px] text-muted-foreground tabular-nums">
+                    {phase.items.filter((i) => i.counted).length}/{phase.items.length}
+                  </span>
+                </div>
+                <div className="divide-y divide-border/60">
+                  {phase.items.map(({ step, isDone, isSkipped, isLocked }) => {
+                    const Icon = step.icon;
+                    return (
+                      <div
+                        key={step.key}
+                        className={cn(
+                          'group relative flex items-center gap-3 py-2.5 transition-colors hover:bg-card/50',
+                          (isLocked || isSkipped) && 'opacity-70',
+                        )}
+                      >
+                        <div
+                          className={cn(
+                            'flex h-7 w-7 shrink-0 items-center justify-center',
+                            isLocked
+                              ? 'text-muted-foreground/70'
+                              : isDone
+                              ? 'text-success'
+                              : 'text-muted-foreground',
+                          )}
+                        >
+                          {isLocked ? (
+                            <Lock className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                          ) : isDone ? (
+                            <Check className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                          ) : (
+                            <Icon className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[12.5px] font-medium text-foreground">{step.label}</span>
+                            <StepStatus
+                              isDone={isDone}
+                              isSkipped={isSkipped}
+                              isLocked={isLocked}
+                              unknown={!status}
+                              step={step}
+                            />
+                          </div>
+                          <p
+                            className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground"
+                            style={{ textWrap: 'pretty' }}
+                          >
+                            {isLocked
+                              ? 'Single sign-on needs an enterprise license.'
+                              : step.description}
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {isLocked ? (
+                            <a
+                              href="https://nano.rs"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2.5 text-[11.5px] font-medium text-warning hover:bg-warning/15"
+                            >
+                              Learn more
+                              <ArrowUpRight className="h-[11px] w-[11px]" strokeWidth={1.5} />
+                            </a>
+                          ) : (
+                            <>
+                              {!isDone && !isSkipped && (
+                                <button
+                                  type="button"
+                                  disabled={skippingStep !== null || busyAction !== null}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleSkip(step.key);
+                                  }}
+                                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground/70 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
+                                >
+                                  <SkipForward className="h-3 w-3" strokeWidth={1.5} />
+                                  {skippingStep === step.key ? 'Skipping…' : 'Skip'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => navigate(isDone ? (step.doneHref ?? step.href) : step.href)}
+                                className={cn(
+                                  'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] font-medium',
+                                  isDone
+                                    ? 'text-muted-foreground hover:bg-muted/40 hover:text-foreground'
+                                    : 'border border-primary/40 bg-primary/10 text-primary hover:bg-primary/15',
+                                )}
+                              >
+                                {isDone ? (
+                                  <>
+                                    <ExternalLink className="h-[11px] w-[11px]" strokeWidth={1.5} />
+                                    Review
+                                  </>
+                                ) : (
+                                  <>
+                                    Configure
+                                    <ArrowRight className="h-[11px] w-[11px]" strokeWidth={1.5} />
+                                  </>
+                                )}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    </WizardShell>
   );
 }
 

@@ -52,7 +52,7 @@ RAIL = {"testid": "app-rail"}
 USER_MENU = {"testid": "user-menu", "within": RAIL}
 SETTINGS_RAIL = {"testid": "settings-rail"}
 HELP = {"role": "button", "name": "Help", "exact": True}
-DRAWER = {"css": 'aside[aria-label="Recent configuration changes"]'}
+DRAWER = {"testid": "recent-changes-drawer"}
 BELL = {"testid": "notification-bell"}
 PALETTE = {"role": "dialog", "name": "Command palette", "exact": True}
 MOBILE = {"role": "dialog", "name": "Navigation", "exact": True}
@@ -158,7 +158,7 @@ def test_v2036_settings_topbar_breadcrumb_and_recent_changes(page: uilib.UiPage,
     # A click on the dimmed page closes it.
     page.click(recent)
     page.wait_for(DRAWER, timeout_ms=10_000)
-    page.click({"css": ".absolute.inset-0.bg-black\\/30"})
+    page.click({"css": '[data-state="open"].fixed.inset-0'})
     page.wait_for(DRAWER, gone=True, timeout_ms=10_000)
     # A user change opens Access control > Users and closes the drawer.
     page.click(recent)
@@ -452,12 +452,11 @@ PALETTE_COMMANDS: dict[str, tuple[str | None, str | None]] = {
     "Go to Alerts": (r"/alerts", None),
     "Go to Observability": (r"/observability", None),
     "Go to Cases": (r"/inbox", "cases"),
-    "Go to Playbooks": (r"/playbooks$", "playbooks"),
     "Go to Rules": (r"/rules$", None),
     "Go to MITRE Coverage": (r"/rules/coverage$", None),
     "Go to Lookup Tables": (r"/rules/lookup-tables$", None),
     "Go to IOC Lists": (r"/rules/ioc-lists$", "iocLists"),
-    "Go to AI Tuning": (r"/rules/tuning$", "aiTuning"),
+    "Go to pivt Tuning": (r"/rules/tuning$", "aiTuning"),
     "Go to Hunts": (r"/hunts$", "hunts"),
     "Go to Notebooks": (r"/notebooks$", "notebooks"),
     "Go to Baselines": (r"/baselines", None),

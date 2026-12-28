@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { extractRawLogSample } from './raw-log-sample.ts';
+
 const RAW_PASSTHROUGH_VRL = '. = .';
 const MAX_SAMPLE_COUNT = 5;
 const MAX_SAMPLE_CHARS = 16_000;
@@ -9,8 +11,10 @@ export function isRawPassThroughVrl(vrl: string): boolean {
 }
 
 /**
- * Prefer the original message retained by ingestion. If it is unavailable,
- * the complete search result is still a useful representative event shape.
+ * Prefer the original `raw_data` retained by ingestion (top-level or nested
+ * `event.raw_data`), then `message`/`raw_content`/`raw_log`. Never stringifies
+ * an already-indexed NanoStore OCSF row (`class_uid` including `0`) back into
+ * the parser assistant as a raw wire sample (NAN-6201).
  */
 export function extractRecentParserSamples(
   results: Record<string, unknown>[],
@@ -20,10 +24,7 @@ export function extractRecentParserSamples(
   const seen = new Set<string>();
 
   for (const event of results) {
-    const message = event.message;
-    const raw = typeof message === 'string' && message.trim()
-      ? message.trim()
-      : JSON.stringify(event);
+    const raw = extractRawLogSample(event);
     if (!raw) continue;
 
     const bounded = raw.slice(0, MAX_SAMPLE_CHARS);

@@ -1,0 +1,62 @@
+plain text: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 09b54bdb3a42cdb6
+plain text, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 6c6704ae049afd30
+JSON: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 46d8a7b3586f8236
+JSON, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events ecb419f60ad89125
+JSON array: 200 {"accepted":3,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":3} 3 events 0bc35f5fd624548b
+JSON array, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 9a9e1f392a7c914b
+broken JSON: 200 {"accepted":1,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 46a85cae6f454edc
+broken JSON, second line: 200 {"accepted":2,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events f5bc69af7de717d1
+broken JSON array: 200 {"accepted":1,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 103b28e895996be1
+broken JSON array, second line: 200 {"accepted":2,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 80fd1fe6f3d34b65
+trailing text: 200 {"accepted":1,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 991271e2372842db
+trailing text, second line: 200 {"accepted":2,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 0ba06d289e50c9f9
+NUL byte: 400 {"accepted":0,"code":19,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":0} 0 events 2d06800538d394c2
+NUL byte, second line: 200 {"accepted":2,"code":0,"malformed_events":1,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events f3ba0f30ee558fe9
+lone surrogate: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 84a89b7d85b705b2
+lone surrogate, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 4511ad349d816514
+single message: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events cf41f5f50fda4627
+single message, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 0c139620be3a5f10
+transport envelope: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events f193377ac901c44b
+transport envelope, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 080208e3b476f33d
+envelope around JSON: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events dc45368cc7e54b42
+envelope around JSON, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events afeb2f4c41704242
+event with a message field: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events c749c0ed54f44a50
+event with a message field, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 2ae6ce1cc1721d72
+idempotency key: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 203d818aee5523ac
+idempotency key, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events c04ed79fcdbf4aba
+message and key: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 8e99629b47f2bf6e
+message and key, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 855d06a8e033a20c
+records batch: 200 {"accepted":3,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":3} 3 events 4430d81280a23eb6
+records batch, second line: 200 {"accepted":4,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":4} 4 events a670f3d6fbddab60
+Records batch: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 972d84033611e167
+Records batch, second line: 200 {"accepted":3,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":3} 3 events ae711dfcae41d72f
+nested batch: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 972d84033611e167
+nested batch, second line: 200 {"accepted":3,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":3} 3 events ae711dfcae41d72f
+empty batch: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 4e33b1b906597bd2
+empty batch, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 851a6d5613376d8f
+records that is no list: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events d30b404add043a03
+records that is no list, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 450c9b3cf5c7a7a3
+docker: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 83f70555c2da17d3
+docker, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 0e1d7a89375b2727
+docker in docker: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 0d3d43fc6d81f256
+docker in docker, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 7597f3129df67666
+message in docker: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 0c401dc674f88025
+message in docker, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 6c3922fb71b72817
+filebeat: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events b0e47ef3245489ac
+filebeat, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events e839a4510a815db9
+cribl: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 9960b12787599abc
+cribl, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 08d34beaff68e528
+CRI: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events e2016e3f655f3997
+CRI, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events d61eec5a8a0c899e
+cloudtrail: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 64909e55da94097c
+cloudtrail, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 98b3af5ea49faf79
+oversize text: 413 {"accepted":0,"code":15,"malformed_events":0,"oversize_rejected_events":1,"unknown_quarantined":0} 0 events 2d06800538d394c2
+oversize text, second line: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":1,"unknown_quarantined":1} 1 events 1a60329f52aa203d
+oversize message: 413 {"accepted":0,"code":15,"malformed_events":0,"oversize_rejected_events":1,"unknown_quarantined":0} 0 events 2d06800538d394c2
+oversize message, second line: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":1,"unknown_quarantined":1} 1 events 1a60329f52aa203d
+oversize batch of small events: 200 {"accepted":120,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":120} 120 events e1cb5cbbab4b811f
+oversize batch of small events, second line: 200 {"accepted":121,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":121} 121 events d7b39f445071643b
+duplicate keys: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events 000cd25781dc9dac
+duplicate keys, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events d73d62fad7df3a13
+huge number: 200 {"accepted":1,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":1} 1 events ae834139f3914c62
+huge number, second line: 200 {"accepted":2,"code":0,"malformed_events":0,"oversize_rejected_events":0,"unknown_quarantined":2} 2 events 123f1ee4a74bafde

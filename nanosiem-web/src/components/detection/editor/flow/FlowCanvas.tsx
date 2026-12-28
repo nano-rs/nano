@@ -61,7 +61,7 @@ function FlowCanvasInner({ nodes: initialNodes, edges }: FlowCanvasProps) {
         <FitViewOnChange nodes={initialNodes} />
         <Controls
           showInteractive={false}
-          className="!bg-card !border-border !shadow-sm [&>button]:!bg-card [&>button]:!border-border [&>button]:!text-card-foreground [&>button:hover]:!bg-muted"
+          className="!bg-card !border-border  !shadow-none [&>button]:!bg-card [&>button]:!border-border [&>button]:!text-card-foreground [&>button:hover]:!bg-muted"
         />
         <Background variant={BackgroundVariant.Dots} gap={16} size={1} color="var(--border)" />
       </ReactFlow>

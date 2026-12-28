@@ -49,7 +49,10 @@ pub(crate) fn row_to_log_source(row: &sqlx::postgres::PgRow) -> LogSource {
         validation_error: row.get("validation_error"),
         deployed: row.get("deployed"),
         deployed_at: row.get("deployed_at"),
+        first_deployed_at: row.try_get("first_deployed_at").unwrap_or(None),
         enabled: row.get("enabled"),
+        // NAN-6208: try_get keeps reads working against partial SELECTs / pre-449 test schemas.
+        auto_heal_enabled: row.try_get("auto_heal_enabled").unwrap_or(true),
         // NAN-1920: try_get so read paths whose SELECT omits the column (or
         // tenants pre-migration 258) default to "active" rather than panicking.
         lifecycle_status: row
@@ -75,6 +78,8 @@ pub(crate) fn row_to_log_source(row: &sqlx::postgres::PgRow) -> LogSource {
         source_parser_linked: row.try_get("source_parser_linked").unwrap_or(false),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+        // NAN-6239: try_get keeps reads working against partial SELECTs / pre-451 test schemas.
+        pipeline_updated_at: row.try_get("pipeline_updated_at").unwrap_or(None),
     }
 }
 

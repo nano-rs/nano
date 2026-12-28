@@ -27,6 +27,7 @@ import { planJson, stepPreviewStatus } from '@/lib/pipeline-model';
 import { previewOnlyInUse } from '@/hooks/use-pipeline-workspace-core';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
+import { copyText } from '@/lib/clipboard';
 
 /** Editor-surface operations; publish and rollback report in their own sheets. */
 const EDITOR_ERROR_TITLES: Partial<Record<PipelineOperation, string>> = {
@@ -64,18 +65,13 @@ function PipelineConflictNotice({
   const [confirm, setConfirm] = useState<'reload' | 'discard' | null>(null);
   const [copied, setCopied] = useState<'copied' | 'failed' | null>(null);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(planJson(draft));
-      setCopied('copied');
-    } catch {
-      setCopied('failed');
-    }
+    setCopied((await copyText(planJson(draft))) ? 'copied' : 'failed');
   };
   return (
     <PipelineNotice title="This pipeline changed on the server" tone="warning">
       <p>{conflict.message}</p>
       {detail && (
-        <p className="font-mono text-[10.5px] text-muted-foreground">
+        <p className="text-[11.5px] text-muted-foreground">
           {detail}
         </p>
       )}
@@ -380,23 +376,23 @@ export function PipelineEditor(props: PipelineEditorProps) {
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden text-foreground"
     >
       <PipelinePageHeader
+        className="px-6 pb-3 pt-5"
         title={pipeline.name}
         meta={
           <>
             <span>
               {pipeline.activeRevision === null
-                ? 'no active version'
-                : `active v${pipeline.activeRevision}`}
+                ? 'No active version'
+                : `Active v${pipeline.activeRevision}`}
             </span>
             <span>
-              Draft edit {draft.revision} ·{' '}
+              Draft edit {draft.revision},{' '}
               {dirty
                 ? 'unsaved changes'
                 : pipeline.hasDraft
                   ? 'saved'
                   : 'no changes'}
             </span>
-            <span>{pipeline.sourceType}</span>
             <span>{draft.steps.length}/{capabilities.maxSteps} steps</span>
             <span>Saving does not <Term id="publish">publish</Term></span>
           </>
@@ -475,17 +471,17 @@ export function PipelineEditor(props: PipelineEditorProps) {
           </>
         }
       />
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-1.5 font-mono text-[10.5px]">
-        <span className="rounded-sm border border-border px-2 py-0.5">Source router · {pipeline.sourceType}</span>
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-6 pb-3 text-[11.5px]">
+        <span>Source router <span className="font-mono">{pipeline.sourceType}</span></span>
         <span className="text-muted-foreground">→</span>
-        <span className="rounded-sm border border-primary/30 bg-primary/5 px-2 py-0.5">Steps · {draft.steps.length}</span>
+        <span>Steps</span>
         <span className="text-muted-foreground">→</span>
-        <span className="rounded-sm border border-border px-2 py-0.5 text-muted-foreground"><Term id="parser-extension">Extension</Term> · if enabled</span>
+        <span className="text-muted-foreground"><Term id="parser-extension">Extension</Term> (if enabled)</span>
         <span className="text-muted-foreground">→</span>
-        <span>nano/spool</span>
+        <span className="font-mono">nano/spool</span>
       </div>
       {banners && (
-        <div className="max-h-[35%] shrink-0 space-y-2 overflow-y-auto border-b border-border px-4 py-2">
+        <div className="max-h-[35%] shrink-0 space-y-2 overflow-y-auto border-b border-border px-6 py-3">
           {imported && (
             <PipelineNotice title="Imported from plain VRL">
               This source&apos;s parser is plain <Term id="vrl">VRL</Term>, shown as one Advanced VRL
@@ -585,7 +581,7 @@ export function PipelineEditor(props: PipelineEditorProps) {
                 aria-pressed={selected?.id === step.id}
                 onClick={() => setSelectedId(step.id)}
                 className={cn(
-                  'flex h-6 w-6 shrink-0 items-center justify-center rounded-sm font-mono text-[10px]',
+                  'flex h-6 w-6 shrink-0 items-center justify-center rounded-sm font-mono text-[11px]',
                   selected?.id === step.id
                     ? 'bg-primary/10 text-foreground'
                     : 'text-muted-foreground hover:bg-accent',
@@ -631,7 +627,7 @@ export function PipelineEditor(props: PipelineEditorProps) {
           <>
             <div
               style={{ width: settingsShown }}
-              className="min-h-0 shrink-0 overflow-auto border-r border-border bg-panel/40"
+              className="min-h-0 shrink-0 overflow-auto border-r border-border"
             >
               {settings}
             </div>
@@ -679,7 +675,7 @@ export function PipelineEditor(props: PipelineEditorProps) {
                   )}
                 >
                   {value === 'capture' ? 'Live tap' : 'Draft preview'}
-                  <span className="hidden font-mono text-[9.5px] text-muted-foreground xl:inline">
+                  <span className="hidden text-[11px] text-muted-foreground xl:inline">
                     {value === 'capture' ? 'observed' : 'computed'}
                   </span>
                 </button>

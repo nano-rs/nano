@@ -49,6 +49,7 @@ import {
   ruleEditPath,
   type RuleView,
 } from './helpers';
+import { copyText } from '@/lib/clipboard';
 
 interface ChkProps {
   checked: boolean;
@@ -188,7 +189,7 @@ function RuleStatusCell({ detectionStatus }: { detectionStatus: string }) {
   }
   const label = detectionStatus
     ? detectionStatus.charAt(0).toUpperCase() + detectionStatus.slice(1)
-    : '—';
+    : '-';
   return <span className="text-[11px] text-muted-foreground">{label}</span>;
 }
 
@@ -257,7 +258,7 @@ function RuleRowExpanded({ rule, canEdit }: { rule: RuleView; canEdit: boolean }
             className="h-6 px-2 rounded-md text-[11px] flex items-center gap-1.5 text-foreground hover:bg-foreground/5"
             onClick={(e) => {
               e.stopPropagation();
-              void navigator.clipboard?.writeText(rule.query || '');
+              void copyText(rule.query || '');
             }}
             title="Copy query"
           >
@@ -433,7 +434,7 @@ export function RuleRow({
               {rule.today.toLocaleString()}
             </Link>
           ) : (
-            <span className="text-muted-foreground/60">—</span>
+            <span className="text-muted-foreground/60">-</span>
           )}
         </td>
 
@@ -509,12 +510,12 @@ export function RuleRow({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-[180px]" onClick={(e) => e.stopPropagation()}>
-              <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(`/rules/${rule.id}/matches`)}>
+              <DropdownMenuItem className="gap-2" onSelect={() => navigate(`/rules/${rule.id}/matches`)}>
                 <ListFilter className="w-3.5 h-3.5" strokeWidth={1.5} />
                 View matches
               </DropdownMenuItem>
               {canEdit && (
-                <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(ruleEditPath(rule))}>
+                <DropdownMenuItem className="gap-2" onSelect={() => navigate(ruleEditPath(rule))}>
                   <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
                   Edit rule
                 </DropdownMenuItem>
@@ -522,7 +523,7 @@ export function RuleRow({
               {/* Duplicate creates a rule (detections:create). A retro-hunt
                   rule has no nPL body for the query editor to copy. */}
               {canCreate && rule.kind !== 'retro_hunt' && (
-                <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(`/rules/editor/new?duplicate=${rule.id}`)}>
+                <DropdownMenuItem className="gap-2" onSelect={() => navigate(`/rules/editor/new?duplicate=${rule.id}`)}>
                   <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
                   Duplicate
                 </DropdownMenuItem>
@@ -531,7 +532,7 @@ export function RuleRow({
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuSub>
-                    <DropdownMenuSubTrigger className="text-[11.5px] py-1 gap-2">
+                    <DropdownMenuSubTrigger className="gap-2">
                       <Power className="w-3.5 h-3.5" strokeWidth={1.5} />
                       Set mode
                     </DropdownMenuSubTrigger>
@@ -554,8 +555,7 @@ export function RuleRow({
               {canDelete && (
                 <>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    className="text-[11.5px] py-1 gap-2 text-destructive focus:text-destructive focus:bg-destructive/10"
+                  <DropdownMenuItem className="gap-2 text-destructive focus:text-destructive focus:bg-destructive/10"
                     onSelect={() => onDelete(rule.id)}
                   >
                     <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -595,7 +595,6 @@ function ModeItem({
   const blocked = !active && Boolean(disabledReason);
   return (
     <DropdownMenuItem
-      className="text-[11.5px] py-1"
       onSelect={active || blocked ? undefined : onSelect}
       disabled={active || blocked}
       title={blocked ? disabledReason : undefined}

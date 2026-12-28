@@ -74,6 +74,26 @@ use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
+fn resolve_hostname_with(get: &impl Fn(&str) -> Option<String>) -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Some(val) = get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return tag_value(trimmed);
+            }
+        }
+    }
+    for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() {
+                return tag_value(trimmed);
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
 /// The only variable that turns error tracking on.
 pub const DSN_VAR: &str = "NANO_SENTRY_DSN";
 
@@ -104,6 +124,11 @@ pub struct Settings {
     pub service: String,
     pub environment: String,
     pub release: String,
+    pub hostname: String,
+    pub storage_engine: String,
+    pub enclave_slug: Option<String>,
+    pub plan_tier: Option<String>,
+    pub cell_id: Option<String>,
     pub run_id: Option<String>,
     pub test_name: Option<String>,
     pub test_name_file: Option<PathBuf>,
@@ -126,6 +151,7 @@ impl Settings {
         let non_empty = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let dsn = non_empty(DSN_VAR)?;
         let environment = non_empty("NANO_SENTRY_ENVIRONMENT")
+            .or_else(|| non_empty("SENTRY_ENVIRONMENT"))
             .map(|v| sanitize_name(&v, 64))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_string());
@@ -133,6 +159,15 @@ impl Settings {
             .map(|v| sanitize_name(&v, MAX_TAG_LEN))
             .filter(|v| !v.is_empty() && v != "." && v != "..")
             .unwrap_or_else(|| format!("nano@{}", env!("CARGO_PKG_VERSION")));
+        let hostname = resolve_hostname_with(&get);
+        let storage_engine = non_empty("NANO_STORAGE_ENGINE")
+            .or_else(|| non_empty("STORAGE_ENGINE"))
+            .map(|v| tag_value(&v))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| crate::sentry_telemetry::STORAGE_ENGINE_TAG.to_string());
+        let enclave_slug = non_empty("NANO_ENCLAVE_SLUG").map(|v| tag_value(&v));
+        let plan_tier = non_empty("NANO_PLAN_TIER").map(|v| tag_value(&v));
+        let cell_id = non_empty("NANO_CELL_ID").map(|v| tag_value(&v));
         let default_rate = if FULL_TRACE_ENVIRONMENTS.contains(&environment.as_str()) {
             1.0
         } else {
@@ -160,6 +195,11 @@ impl Settings {
             service: service.to_string(),
             environment,
             release,
+            hostname,
+            storage_engine,
+            enclave_slug,
+            plan_tier,
+            cell_id,
             run_id: non_empty("NANO_E2E_RUN_ID").map(|v| tag_value(&v)),
             test_name: non_empty("NANO_E2E_TEST_NAME").map(|v| tag_value(&v)),
             test_name_file: non_empty("NANO_E2E_CURRENT_TEST_FILE").map(PathBuf::from),
@@ -185,10 +225,27 @@ impl Settings {
 
 /// Keeps the Sentry client alive; dropping it flushes pending events.
 pub struct ErrorTracking {
-    _guard: sentry::ClientInitGuard,
+    _guard: Option<sentry::ClientInitGuard>,
     traces: bool,
     log_level: Option<tracing::Level>,
     test_trigger: bool,
+}
+
+#[cfg(test)]
+impl ErrorTracking {
+    /// Construct an `ErrorTracking` handle for subscriber-stack tests without mutating
+    /// `sentry::Hub::main()` (callers run inside a scoped `sentry::Hub::run`).
+    pub(crate) fn test_stub_without_global_hub(
+        traces: bool,
+        log_level: Option<tracing::Level>,
+    ) -> Self {
+        Self {
+            _guard: None,
+            traces,
+            log_level,
+            test_trigger: false,
+        }
+    }
 }
 
 impl ErrorTracking {
@@ -343,7 +400,7 @@ pub fn init(settings: Settings) -> Option<ErrorTracking> {
         return None;
     }
     Some(ErrorTracking {
-        _guard: guard,
+        _guard: Some(guard),
         traces: settings.traces_sample_rate > 0.0,
         log_level: settings.log_level,
         test_trigger: settings.test_trigger,
@@ -419,6 +476,11 @@ pub struct EventGate {
     service: String,
     environment: String,
     release: String,
+    hostname: String,
+    storage_engine: String,
+    enclave_slug: Option<String>,
+    plan_tier: Option<String>,
+    cell_id: Option<String>,
     run_id: Option<String>,
     test_name: Option<String>,
     test_name_file: Option<PathBuf>,
@@ -448,6 +510,11 @@ impl EventGate {
             environment: settings.environment.clone(),
             release: settings.release.clone(),
             service: settings.service.clone(),
+            hostname: settings.hostname.clone(),
+            storage_engine: settings.storage_engine.clone(),
+            enclave_slug: settings.enclave_slug.clone(),
+            plan_tier: settings.plan_tier.clone(),
+            cell_id: settings.cell_id.clone(),
             run_id: settings.run_id.clone(),
             test_name: settings.test_name.clone(),
             test_name_file: settings.test_name_file.clone(),
@@ -521,6 +588,20 @@ impl EventGate {
 
     fn tag(&self, tags: &mut BTreeMap<String, String>) {
         tags.insert("service".into(), tag_value(&self.service));
+        tags.insert("hostname".into(), tag_value(&self.hostname));
+        tags.insert("storage_engine".into(), tag_value(&self.storage_engine));
+        if self.enclave_slug.is_some() || self.cell_id.is_some() {
+            tags.insert("deployment_model".into(), "hosted".into());
+        }
+        if let Some(slug) = &self.enclave_slug {
+            tags.insert("enclave_slug".into(), slug.clone());
+        }
+        if let Some(tier) = &self.plan_tier {
+            tags.insert("plan_tier".into(), tier.clone());
+        }
+        if let Some(cell) = &self.cell_id {
+            tags.insert("cell_id".into(), cell.clone());
+        }
         if let Some(run_id) = &self.run_id {
             tags.insert("run_id".into(), run_id.clone());
         }

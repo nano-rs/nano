@@ -44,14 +44,18 @@ fn stream_safety_lag_secs_defaults_when_env_unset() {
 }
 
 #[test]
-fn map_status_counts_maps_known_and_drops_unknown() {
+fn alert_totals_fold_both_ways_and_drop_an_unknown_status() {
     let rows = vec![
-        ("new".to_string(), 3i64),
-        ("acknowledged".to_string(), 2),
-        ("closed".to_string(), 7),
-        ("bogus".to_string(), 99), // unknown status is dropped
+        ("new", "high", 1i64),
+        ("new", "low", 2),
+        ("acknowledged", "high", 2),
+        ("closed", "low", 7),
+        ("bogus", "low", 99), // unknown status is dropped
     ];
-    let mapped = map_status_counts(rows);
+    let rows = rows.into_iter().map(|(st, sev, n)| (st.to_string(), sev.to_string(), n)).collect();
+    let totals = AlertTotals::from_rows(rows);
+    assert_eq!(totals.by_severity, [("high".to_string(), 3), ("low".to_string(), 108)]);
+    let mapped = totals.by_status;
     assert_eq!(mapped.len(), 3, "unknown status must be dropped");
     assert!(mapped.contains(&(AlertStatus::New, 3)));
     assert!(mapped.contains(&(AlertStatus::Acknowledged, 2)));

@@ -36,6 +36,8 @@ pub const DEFAULT_MIX: SourceMix = SourceMix {
     aws_s3_access: 0.0,
     microsoft_365: 0.0,
     linux_auditd: 0.0,
+    crowdstrike_falcon: 0.0,
+    fortinet: 0.0,
 };
 
 /// 16-source enterprise telemetry mix for `--realistic-baselines` (2.7.3
@@ -61,6 +63,35 @@ pub const REALISTIC_BASELINES_MIX: SourceMix = SourceMix {
     apache: 0.02,
     microsoft_365: 0.02,
     linux_auditd: 0.02,
+    crowdstrike_falcon: 0.0,
+    fortinet: 0.0,
+};
+
+/// 10-source enterprise-weight telemetry mix for `--payload-profile enterprise`
+/// (NAN-6236). Targets a realistic, varied 1,200–2,000 B/event weighted mean
+/// (~1.5–1.7 KB/event) spanning perimeter firewalls (~700–1,000 B FortiGate),
+/// edge WAF/HTTP (~1.2–1.6 KB Cloudflare), Windows/Linux/Falcon EDR (~1.2–2.4 KB),
+/// Active Directory / IdP SSO (~1.4–2.6 KB Windows Security, Okta, Entra ID),
+/// and cloud/container audit (~1.0–2.8 KB AWS CloudTrail, Kubernetes Audit).
+pub const ENTERPRISE_HEAVY_MIX: SourceMix = SourceMix {
+    crowdstrike_falcon: 0.16,
+    sysmon: 0.15,
+    fortinet: 0.15,
+    cloudflare: 0.13,
+    cloudtrail: 0.10,
+    winevt: 0.08,
+    okta: 0.06,
+    azure_signin: 0.06,
+    kubernetes_audit: 0.06,
+    linux_sysmon: 0.05,
+    proxy: 0.0,
+    apache: 0.0,
+    github_audit: 0.0,
+    cisco_umbrella: 0.0,
+    aws_vpc_flow: 0.0,
+    aws_s3_access: 0.0,
+    microsoft_365: 0.0,
+    linux_auditd: 0.0,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -97,6 +128,10 @@ pub struct SourceMix {
     pub microsoft_365: f64,
     #[serde(default)]
     pub linux_auditd: f64,
+    #[serde(default)]
+    pub crowdstrike_falcon: f64,
+    #[serde(default)]
+    pub fortinet: f64,
 }
 
 impl SourceMix {
@@ -113,6 +148,36 @@ impl SourceMix {
             || self.aws_s3_access > 0.0
             || self.microsoft_365 > 0.0
             || self.linux_auditd > 0.0
+            || self.crowdstrike_falcon > 0.0
+            || self.fortinet > 0.0
+    }
+
+    /// Number of sources with positive weight in this mix (always at least 1).
+    pub fn active_source_count(&self) -> usize {
+        [
+            self.sysmon,
+            self.winevt,
+            self.proxy,
+            self.apache,
+            self.cloudtrail,
+            self.cloudflare,
+            self.okta,
+            self.linux_sysmon,
+            self.aws_vpc_flow,
+            self.cisco_umbrella,
+            self.kubernetes_audit,
+            self.github_audit,
+            self.azure_signin,
+            self.aws_s3_access,
+            self.microsoft_365,
+            self.linux_auditd,
+            self.crowdstrike_falcon,
+            self.fortinet,
+        ]
+        .into_iter()
+        .filter(|&w| w > 0.0)
+        .count()
+        .max(1)
     }
 
     fn total(&self) -> f64 {
@@ -132,6 +197,8 @@ impl SourceMix {
             + self.aws_s3_access
             + self.microsoft_365
             + self.linux_auditd
+            + self.crowdstrike_falcon
+            + self.fortinet
     }
 
     /// Renormalize to sum to 1.0. Returns `DEFAULT_MIX` if the input has no
@@ -158,6 +225,8 @@ impl SourceMix {
             aws_s3_access: self.aws_s3_access / t,
             microsoft_365: self.microsoft_365 / t,
             linux_auditd: self.linux_auditd / t,
+            crowdstrike_falcon: self.crowdstrike_falcon / t,
+            fortinet: self.fortinet / t,
         }
     }
 
@@ -180,6 +249,8 @@ impl SourceMix {
         self.aws_s3_access += other.aws_s3_access * scale;
         self.microsoft_365 += other.microsoft_365 * scale;
         self.linux_auditd += other.linux_auditd * scale;
+        self.crowdstrike_falcon += other.crowdstrike_falcon * scale;
+        self.fortinet += other.fortinet * scale;
     }
 }
 

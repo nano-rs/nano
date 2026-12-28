@@ -12,11 +12,10 @@
 //! - **Linked vs Forked**: Track imported parsers with optional auto-updates
 //! - **Upstream Diff**: Detect and review upstream parser changes
 
-mod error;
-mod models;
-mod repository;
-mod service;
-mod yaml_parser;
+pub mod error;
+pub mod models;
+pub mod repository;
+pub mod yaml_parser;
 
 pub use error::ParserRepositoryError;
 pub use models::{
@@ -28,8 +27,5 @@ pub use models::{
 pub use repository::{
     ParserImportsRepository, ParserImportsRepositoryError, ParserRepositoryRepository,
     ParserRepositoryRepositoryError, RepositoryParsersRepository, RepositoryParsersRepositoryError,
-};
-pub use service::{
-    ParserImportPlan, ParserImportResult, ParserRepositoryService, ParserRepositoryServiceConfig,
 };
 pub use yaml_parser::{parse_parser_yaml, ParserSample, ParserYaml, ParserYamlError};

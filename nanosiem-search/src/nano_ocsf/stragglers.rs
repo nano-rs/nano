@@ -9580,10 +9580,12 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![1],
                 source_type_names: st_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "a".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -9605,10 +9607,12 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![1],
                 source_type_names: st_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "b".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -9790,10 +9794,12 @@ mod tests {
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: vec![1],
             source_type_names: st_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".to_string()],
             sha256: nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes)),
             created_at_ms: now_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         catalog.register_segment(hot_rec.clone()).await.unwrap();
 
@@ -9879,10 +9885,12 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![1],
                 source_type_names: st_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "d".repeat(64),
                 created_at_ms: now_ms + 1_000,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -10018,10 +10026,12 @@ mod tests {
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: vec![nginx_st_id],
             source_type_names: nginx_st_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["default".to_string()],
             sha256: seg_sha,
             created_at_ms: now_ms,
             tombstoned_at_ms: None,
+            flush_id: None,
         };
         catalog.register_segment(hot_rec.clone()).await.unwrap();
 
@@ -10065,10 +10075,12 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![nginx_st_id],
                 source_type_names: nginx_st_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: pq_sha,
                 created_at_ms: now_ms + 1_000,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11134,10 +11146,12 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![st_okta],
                 source_type_names: BTreeMap::from([(st_okta, "okta".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: sha,
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11369,10 +11383,12 @@ mod tests {
                 raw_wire_bytes: good_meta.raw_wire_bytes,
                 source_type_ids: vec![st_id],
                 source_type_names: BTreeMap::from([(st_id, "windows_security".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: good_sha,
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11439,10 +11455,12 @@ mod tests {
                 raw_wire_bytes: 4096,
                 source_type_ids: vec![st_id],
                 source_type_names: BTreeMap::from([(st_id, "windows_security".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "0".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11565,10 +11583,12 @@ mod tests {
                 raw_wire_bytes: dns_meta.raw_wire_bytes,
                 source_type_ids: vec![st_routeros],
                 source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: dns_sha.clone(),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11592,10 +11612,12 @@ mod tests {
                 raw_wire_bytes: 8192,
                 source_type_ids: vec![st_routeros],
                 source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "a".repeat(64),
                 created_at_ms: old_14d_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11619,10 +11641,12 @@ mod tests {
                 raw_wire_bytes: 12000,
                 source_type_ids: vec![st_custom],
                 source_type_names: BTreeMap::from([(st_custom, "custom_homelab_edge".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "b".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11703,10 +11727,12 @@ mod tests {
                 raw_wire_bytes: dns_meta.raw_wire_bytes,
                 source_type_ids: vec![st_routeros],
                 source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: dns_sha.clone(),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11761,10 +11787,12 @@ mod tests {
                 raw_wire_bytes: 4096,
                 source_type_ids: vec![st_routeros],
                 source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "c".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11823,10 +11851,12 @@ mod tests {
                     (st_a, "src_alpha".to_string()),
                     (st_b, "src_beta".to_string()),
                 ]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["tenant-a".to_string()],
                 sha256: "d".repeat(64),
                 created_at_ms: old_20d_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11849,10 +11879,12 @@ mod tests {
                 raw_wire_bytes: 4096,
                 source_type_ids: vec![st_a],
                 source_type_names: BTreeMap::from([(st_a, "src_alpha".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["tenant-b".to_string(), "tenant-c".to_string()],
                 sha256: "e".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11875,10 +11907,12 @@ mod tests {
                 raw_wire_bytes: 4096,
                 source_type_ids: vec![st_a],
                 source_type_names: BTreeMap::from([(st_a, "src_alpha".to_string())]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["tenant-a".to_string(), "tenant-b".to_string()],
                 sha256: "f".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: Some(now_ms),
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -11927,10 +11961,12 @@ mod tests {
                     (st_a, "src_alpha".to_string()),
                     (st_b, "src_beta".to_string()),
                 ]),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["tenant-a".to_string()],
                 sha256: "1".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();

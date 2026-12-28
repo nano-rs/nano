@@ -2,6 +2,8 @@
 // @vitest-environment jsdom
 
 import { renderHook, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useState, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const apiMocks = vi.hoisted(() => ({
@@ -17,7 +19,7 @@ const apiMocks = vi.hoisted(() => ({
   soarRunVolume: vi.fn(),
   soarFlows: vi.fn(),
   authFetch: vi.fn(),
-  getServiceUrl: vi.fn((_path: string) => '/t/globex'),
+  getServiceUrl: vi.fn<(path: string) => string>(() => '/t/globex'),
 }));
 
 vi.mock('@/lib/api', () => ({
@@ -48,6 +50,11 @@ vi.mock('@/lib/authenticated-fetch', () => ({
 
 import { useNavReadouts } from './use-nav-readouts';
 import type { Capabilities } from '@/hooks/use-capabilities';
+
+function Wrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(() => new QueryClient());
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
 
 const ALL_CAPS = new Proxy({} as Capabilities, { get: () => true });
 
@@ -102,6 +109,7 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
         isDemoUser: false,
         enabled: true,
       }),
+      { wrapper: Wrapper },
     );
 
     await waitFor(() => {
@@ -131,6 +139,7 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
         isDemoUser: false,
         enabled: true,
       }),
+      { wrapper: Wrapper },
     );
 
     await waitFor(() => {
@@ -143,8 +152,8 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
     });
 
     expect(apiMocks.authFetch).toHaveBeenCalledWith(
-      '/api/mitre/coverage',
-      '/t/globex/api/mitre/coverage',
+      '/api/mitre/coverage?view=summary',
+      '/t/globex/api/mitre/coverage?view=summary',
       expect.objectContaining({ headers: { Accept: 'application/json' } }),
     );
   });
@@ -161,6 +170,7 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
         isDemoUser: false,
         enabled: true,
       }),
+      { wrapper: Wrapper },
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(apiMocks.soarRunVolume).not.toHaveBeenCalled();
@@ -178,6 +188,7 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
         isDemoUser: false,
         enabled: true,
       }),
+      { wrapper: Wrapper },
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(apiMocks.soarRunVolume).not.toHaveBeenCalled();
@@ -195,6 +206,7 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
         isDemoUser: false,
         enabled: true,
       }),
+      { wrapper: Wrapper },
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(apiMocks.soarRunVolume).not.toHaveBeenCalled();
@@ -211,10 +223,63 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
         isDemoUser: false,
         enabled: true,
       }),
+      { wrapper: Wrapper },
     );
     await waitFor(() => {
       expect(result.current.automationFlowsCount).toBe(2);
       expect(result.current.automationRuns12h).toHaveLength(12);
     });
+  });
+
+  test('a late soar/settings answer does not load the open Rules group again', async () => {
+    const perms = new Set(['alerts:view', 'detections:view', 'mitre:view', 'lookup:view', 'enrichments:view', 'soar:view']);
+    const { result, rerender } = renderHook(
+      ({ automationEnabled }) =>
+        useNavReadouts({
+          hasPermission: (p) => perms.has(p),
+          capabilities: ALL_CAPS,
+          openSection: 'detections',
+          automationEnabled,
+          isDemoUser: false,
+        }),
+      { wrapper: Wrapper, initialProps: { automationEnabled: false } },
+    );
+    await waitFor(() => expect(result.current.mitreCoverage?.coveredCount).toBe(1));
+    rerender({ automationEnabled: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    for (const call of [apiMocks.getAlertVelocity, apiMocks.listLookupTables, apiMocks.iocList, apiMocks.authFetch]) {
+      expect(call).toHaveBeenCalledTimes(1);
+    }
+    expect(apiMocks.soarFlows).not.toHaveBeenCalled();
+  });
+
+  test('a shell remount (leaving Settings) reuses the readouts; a failed read is tried again', async () => {
+    const perms = new Set(['alerts:view', 'settings:system']);
+    const client = new QueryClient();
+    const shared = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const mount = () =>
+      renderHook(
+        () =>
+          useNavReadouts({
+            hasPermission: (p) => perms.has(p),
+            capabilities: ALL_CAPS,
+            openSection: null,
+            automationEnabled: false,
+            isDemoUser: false,
+          }),
+        { wrapper: shared },
+      );
+    apiMocks.getSiemHealthLatest.mockRejectedValueOnce(new Error('503'));
+    const first = mount();
+    await waitFor(() => expect(first.result.current.alertsChip).toBe('14'));
+    first.unmount();
+
+    const second = mount();
+    await waitFor(() => expect(second.result.current.platformProblemStatus).toBe('warning'));
+    expect(second.result.current.alertsChip).toBe('14');
+    expect(apiMocks.getAlertCounts).toHaveBeenCalledTimes(1);
+    expect(apiMocks.getSiemHealthLatest).toHaveBeenCalledTimes(2);
   });
 });

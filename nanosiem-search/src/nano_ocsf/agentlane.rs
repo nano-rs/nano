@@ -6770,10 +6770,12 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![1],
                 source_type_names: st_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "a".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -6922,10 +6924,12 @@ mod tests {
                 raw_wire_bytes: meta.raw_wire_bytes,
                 source_type_ids: vec![1],
                 source_type_names: st_names.clone(),
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "a".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -6947,10 +6951,12 @@ mod tests {
                 raw_wire_bytes: 0,
                 source_type_ids: vec![1],
                 source_type_names: st_names,
+                source_type_counts: std::collections::BTreeMap::new(),
                 tenant_ids: vec!["default".to_string()],
                 sha256: "b".repeat(64),
                 created_at_ms: now_ms,
                 tombstoned_at_ms: None,
+                flush_id: None,
             })
             .await
             .unwrap();
@@ -7058,7 +7064,7 @@ mod hunt_entity_column_tests {
     fn every_hunt_entity_column_is_a_canonical_promoted_column() {
         let canonical: BTreeSet<&str> = CANONICAL_PROMOTED_COLUMNS.iter().map(|c| c.name).collect();
         for entity_type in ["ip", "host", "user", "domain", "hash", "process", "file", "url", "email"] {
-            for col in nanosiem_core::hunts::evidence::nanostore_entity_columns(entity_type) {
+            for col in nanosiem_hunts::evidence::nanostore_entity_columns(entity_type) {
                 assert!(canonical.contains(col), "{entity_type}: `{col}` is not a canonical ocsf_events column");
             }
         }

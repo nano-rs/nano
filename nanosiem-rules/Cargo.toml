@@ -1,0 +1,56 @@
+[package]
+name = "nanosiem-rules"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Rule and detection engine for NanoSIEM: rule repositories, scheduling, execution, tuning and detection-as-code"
+
+[lib]
+name = "nanosiem_rules"
+path = "src/lib.rs"
+
+[dependencies]
+nanosiem-core = { path = "../nanosiem-core" }
+nanosiem-behavior = { path = "../nanosiem-behavior" }
+anyhow.workspace = true
+async-trait = "0.1"
+base64 = "0.22"
+chrono.workspace = true
+clickhouse.workspace = true
+cron = "0.16"
+dashmap = "6.1"
+flate2 = "1.0"
+futures = "0.3.32"
+hex = "0.4"
+metrics.workspace = true
+redis = { version = "1.2", features = ["tokio-comp", "connection-manager"] }
+regex = "1.12"
+reqwest = { version = "0.13", features = ["json", "form", "gzip", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha1 = "0.11"
+sha2 = "0.11"
+sqlx.workspace = true
+tempfile = "3.25"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+urlencoding = "2.1"
+utoipa.workspace = true
+uuid.workspace = true
+
+[features]
+default = []
+
+[dev-dependencies]
+# NAN-5789: test-only constructors. Dev-dependency only, so no service build
+# compiles them.
+nanosiem-core = { path = "../nanosiem-core", features = ["test-support"] }
+# NAN-5967: the only way DB-backed tests get a database URL or pool.
+nanosiem-test-db = { path = "../nanosiem-test-db" }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("enterprise"))'] }

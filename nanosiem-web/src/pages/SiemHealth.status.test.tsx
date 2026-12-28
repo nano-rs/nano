@@ -9,12 +9,13 @@
  * - UI-033: Health cards use rounded-md instead of rounded-xl.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { SIEM_HEALTH_LATEST_KEY } from '@/hooks/use-api';
 import type { SiemHealthReport } from '@/lib/api/siem-health';
 
-const reportRef = vi.hoisted(() => ({ current: null as SiemHealthReport | null }));
+const reportRef = vi.hoisted(() => ({ current: null as SiemHealthReport | null, error: null as unknown }));
 
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({
@@ -40,7 +41,10 @@ vi.mock('@/components/system-health/SystemHealthEventsPanel', () => ({ SystemHea
 vi.mock('@/components/log-sources/LogSourceHealthChart', () => ({ LogSourceHealthList: () => null }));
 vi.mock('@/lib/api', () => ({
   api: {
-    getSiemHealthLatest: async () => reportRef.current,
+    getSiemHealthLatest: async () => {
+      if (reportRef.error) throw reportRef.error;
+      return reportRef.current;
+    },
     triggerSiemHealthCheck: vi.fn(),
     siemHealth: {
       listSuppressions: async () => ({ suppressions: [] }),
@@ -91,19 +95,47 @@ function sampleReport(overrides: Partial<SiemHealthReport> = {}): SiemHealthRepo
 
 function renderHealth() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const view = render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
         <SiemHealth />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...view, qc };
 }
 
 beforeEach(() => {
   reportRef.current = sampleReport();
+  reportRef.error = null;
 });
 afterEach(cleanup);
+
+// The left rail refreshes the same query in the background (NAN-6183).
+describe('SIEM Health when loading the report fails', () => {
+  it('keeps the loaded report on screen when a later refresh fails, and recovers', async () => {
+    const { qc } = renderHealth();
+    await screen.findByTestId('siem-health-overall-score');
+
+    reportRef.error = { status: 503, message: 'unavailable' };
+    await act(() => qc.refetchQueries({ queryKey: SIEM_HEALTH_LATEST_KEY }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Could not load the latest health report');
+    expect(screen.getByTestId('siem-health-overall-score')).toBeTruthy();
+    expect(screen.queryByText('Health report unavailable')).toBeNull();
+
+    reportRef.error = null;
+    await act(() => qc.refetchQueries({ queryKey: SIEM_HEALTH_LATEST_KEY }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(screen.getByTestId('siem-health-overall-score')).toBeTruthy();
+  });
+
+  it('shows the full error page when no report has loaded', async () => {
+    reportRef.error = { status: 503, message: 'unavailable' };
+    renderHealth();
+    expect(await screen.findByText('Health report unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('siem-health-overall-score')).toBeNull();
+  });
+});
 
 describe('SIEM Health status mapping (UI-012)', () => {
   it('maps 50-79 to attention by default, idle only for zero-traffic stages, and <25 to down', () => {

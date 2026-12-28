@@ -23,7 +23,7 @@
 //! for a user WITHOUT `audit:view`, so a report can never surface audit data
 //! regardless of the owner's scope.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -673,7 +673,13 @@ impl ReportService {
         &self,
         definition: &ReportDefinition,
     ) -> Result<ReportExecutionAuthorization, ReportError> {
+        let sql_dialect = if self.is_nanostore() {
+            SqlDialect::DuckDb
+        } else {
+            SqlDialect::ClickHouse
+        };
         ReportAuthorizer::new(self.pool.clone())
+            .with_sql_dialect(sql_dialect)
             .authorize_execution(definition)
             .await
             .map_err(Into::into)
@@ -1431,31 +1437,27 @@ impl ReportService {
             .take(MAX_DASHBOARD_PANELS)
             .collect();
 
+        // P0-9: extract `layout.variables` defaults once and substitute them
+        // into every panel query (and piped provenance companion scan) before
+        // execution so scheduled dashboard reports resolve `$var` filters.
+        let dashboard_vars = extract_dashboard_variable_defaults(&dashboard.layout);
+
         // On `nano/spool`, parallelize panel queries (+ provenance resolution)
         // inside this task using bounded `buffer_unordered` so task-local tenant,
         // `enrichments:view`, and denied-source-audit scopes stay bound cleanly
         // while preserving deterministic panel order in the rendered HTML.
         // ClickHouse keeps concurrency = 1 (strictly serial).
         let panel_concurrency = dashboard_panel_concurrency_for_backend(self.is_nanostore());
+        let vars_ref = &dashboard_vars;
         let mut completed: Vec<(usize, PanelOutput, BTreeSet<String>, bool)> =
             stream::iter(panels.into_iter().enumerate())
                 .map(|(idx, panel)| async move {
-                    let out = self.run_panel(&panel, start, now, scope, is_scheduled).await;
-                    // Only piped-mode panels with a query are companionable; SQL panels
-                    // (and query-less widgets) that dropped source_type force incomplete.
-                    let mode = panel
-                        .get("queryMode")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("piped");
-                    let query = panel.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let companion = if mode != "sql" && !query.trim().is_empty() {
-                        Some(query)
-                    } else {
-                        None
-                    };
+                    let (out, companion_query) = self
+                        .run_panel(&panel, vars_ref, start, now, scope, is_scheduled)
+                        .await;
                     let (types, complete) = self
                         .source_types_for_result(
-                            companion,
+                            companion_query.as_deref(),
                             &out.rows,
                             start,
                             now,
@@ -1520,14 +1522,18 @@ impl ReportService {
     /// unsupported panel is rendered inline as such — including a restricted
     /// owner's raw-SQL panel, which trips `search_sql`'s fail-closed guard and
     /// renders its (analyst-legible) refusal in the artifact.
+    ///
+    /// Also returns the substituted piped query (when applicable) so provenance
+    /// companion scans run against the exact same resolved query.
     async fn run_panel(
         &self,
         panel: &Value,
+        variables: &HashMap<String, String>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         scope: &ScopeSet,
         is_scheduled: bool,
-    ) -> PanelOutput {
+    ) -> (PanelOutput, Option<String>) {
         let title = panel
             .get("title")
             .and_then(|v| v.as_str())
@@ -1545,33 +1551,78 @@ impl ReportService {
         let is_metric = viz == "obs_metric"
             || panel.get("metricConfig").map_or(false, |v| !v.is_null());
         if is_metric {
-            return PanelOutput {
-                title,
-                viz_type: viz,
-                columns: vec![],
-                rows: vec![],
-                error: None,
-                unsupported: Some("Metric widget — not rendered in v1 reports.".into()),
-            };
+            return (
+                PanelOutput {
+                    title,
+                    viz_type: viz,
+                    columns: vec![],
+                    rows: vec![],
+                    error: None,
+                    unsupported: Some("Metric widget — not rendered in v1 reports.".into()),
+                },
+                None,
+            );
         }
 
-        let query = panel
+        let raw_query = panel
             .get("query")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if query.trim().is_empty() {
-            return PanelOutput {
-                title,
-                viz_type: viz,
-                columns: vec![],
-                rows: vec![],
-                error: None,
-                unsupported: Some("Panel has no query.".into()),
-            };
+        if raw_query.trim().is_empty() {
+            return (
+                PanelOutput {
+                    title,
+                    viz_type: viz,
+                    columns: vec![],
+                    rows: vec![],
+                    error: None,
+                    unsupported: Some("Panel has no query.".into()),
+                },
+                None,
+            );
         }
 
-        let result = if dashboard_panel_executes_search_sql(panel) {
+        let is_sql = dashboard_panel_executes_search_sql(panel);
+        let sql_dialect = if self.is_nanostore() {
+            SqlDialect::DuckDb
+        } else {
+            SqlDialect::ClickHouse
+        };
+        let query = if variables.is_empty() {
+            raw_query
+        } else {
+            match substitute_dashboard_variables(
+                &raw_query,
+                variables,
+                is_sql,
+                sql_dialect,
+                false,
+            ) {
+                Ok(substituted) => substituted,
+                Err(err) => {
+                    return (
+                        PanelOutput {
+                            title,
+                            viz_type: viz,
+                            columns: vec![],
+                            rows: vec![],
+                            error: Some(err.to_string()),
+                            unsupported: None,
+                        },
+                        None,
+                    );
+                }
+            }
+        };
+
+        let companion_query = if !is_sql && !query.trim().is_empty() {
+            Some(query.clone())
+        } else {
+            None
+        };
+
+        let result = if is_sql {
             // Bind SQL panels to the report window. NAN-2001: reports NEVER expose
             // audit — the SQL arm ALWAYS runs as the audit-hidden identity
             // (`RawSqlAuditAccess::Hidden`), independent of the owner's audit:view,
@@ -1629,7 +1680,7 @@ impl ReportService {
             }
         };
 
-        match result {
+        let output = match result {
             Ok(resp) => PanelOutput {
                 title,
                 viz_type: viz,
@@ -1646,7 +1697,8 @@ impl ReportService {
                 error: Some(e.to_string()),
                 unsupported: None,
             },
-        }
+        };
+        (output, companion_query)
     }
 
     /// Notify the owner in-app and fire the outbound `report_ready` webhook. Both
@@ -2600,6 +2652,2659 @@ fn hosted_report_email_client() -> Result<&'static reqwest::Client, &'static str
         .map_err(|_| "failed to construct hosted report email HTTP client")
 }
 
+const MAX_EXPANDED_DASHBOARD_QUERY_BYTES: usize = 128 * 1024;
+const MAX_SUBST_WORK_BYTES: usize = MAX_EXPANDED_DASHBOARD_QUERY_BYTES * 4;
+const MAX_SUBST_DEPTH: usize = 64;
+const MAX_FILTER_TOKENS: usize = 2048;
+const MAX_CONSECUTIVE_NOTS: usize = 64;
+
+/// Target SQL engine dialect for raw SQL dashboard variable substitution.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SqlDialect {
+    /// ClickHouse SQL: `\x` and `''` escape inside `'...'`; `"..."` and `` `...` ``
+    /// honor `\x` and doubled quote escapes; flat `/* */` comments; values double
+    /// `\` before `'`.
+    ClickHouse,
+    /// DuckDB (`nano/spool`, `standard_conforming_strings = true`): inside `'...'`
+    /// ONLY `''` escapes a quote (backslashes are literal and MUST NOT be doubled);
+    /// double-quoted identifiers escape `""`; nested `/* */` block comments.
+    DuckDb,
+}
+
+/// Shared expansion budget threaded across every pipeline stage and recursive
+/// call so multi-stage queries cannot multiply variable values into gigabytes
+/// before a final length check runs (Fable P1-2).
+struct OutputBudget {
+    remaining_out: usize,
+    remaining_work: usize,
+}
+
+impl OutputBudget {
+    fn new() -> Self {
+        Self {
+            remaining_out: MAX_EXPANDED_DASHBOARD_QUERY_BYTES,
+            remaining_work: MAX_SUBST_WORK_BYTES,
+        }
+    }
+
+    fn charge_out(&mut self, bytes: usize) -> Result<(), &'static str> {
+        if bytes > self.remaining_out {
+            return Err("Expanded panel query exceeds maximum allowed size");
+        }
+        self.remaining_out -= bytes;
+        Ok(())
+    }
+
+    fn charge_work(&mut self, bytes: usize) -> Result<(), &'static str> {
+        if bytes > self.remaining_work {
+            return Err("Expanded panel query exceeds maximum allowed size");
+        }
+        self.remaining_work -= bytes;
+        Ok(())
+    }
+}
+
+/// Extract declared dashboard variable defaults from `dashboard.layout.variables`.
+/// Every declared variable is inserted (even with empty `""` default) so
+/// boolean-safe substitution knows the name is defined and drops optional
+/// filter clauses rather than leaving literal `$var` tokens in scheduled reports.
+/// Supports string, numeric, and boolean defaults, and falls through an explicit
+/// `Value::Null` `defaultValue` to `default_value` (Fable P3-2).
+pub fn extract_dashboard_variable_defaults(layout: &Value) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    let Some(arr) = layout.get("variables").and_then(|v| v.as_array()) else {
+        return vars;
+    };
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let raw_default = item
+            .get("defaultValue")
+            .filter(|v| !v.is_null())
+            .or_else(|| item.get("default_value").filter(|v| !v.is_null()));
+        let default_val = match raw_default {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            _ => String::new(),
+        };
+        vars.insert(name.to_string(), default_val);
+    }
+    vars
+}
+
+/// Shared dashboard variable substitution for nPL (`is_sql = false`) and SQL
+/// (`is_sql = true`), aligned with `nanosiem-web/.../variable-substitution.ts`.
+///
+/// - Tracks quote state across the full query string (never peeks only 1 char
+///   back, so `"prefix_$var"` never breaks out of quotes).
+/// - Doubles backslashes and strips the active quote char / newlines in nPL
+///   (matching client `nplQuoted` and parser `double_quoted_string` round-trip).
+/// - Uses a strict numeric allowlist (`^-?\d+(?:\.\d+)?$`) for nPL relational
+///   comparisons (`>`, `<`, `>=`, `<=`), safely quoting any non-numeric value.
+/// - Reduces empty / `"*"` (Any) variable values cleanly through boolean logic
+///   (`AND`, `OR`, `NOT` with De Morgan polarity, `(...)`, `| where`, `| search`,
+///   `IN (...)`, and unparenthesized arithmetic comparisons) in nPL mode.
+/// - Handles exact whole-quoted `"$var"` / `'$var'` (legacy saved dashboards)
+///   only for declared variable names; when `allow_partial_quoted` is `true`
+///   (direct API callers passing `variables`), also safely substitutes defined
+///   `$var` inside quoted literals like `"C:\Users\$var"` without adding quotes.
+/// - In SQL mode, applies exact dialect-specific lexing and escaping for
+///   `SqlDialect::DuckDb` (`nano/spool`, `standard_conforming_strings = true`)
+///   vs `SqlDialect::ClickHouse`, skips dollar-quoted heredocs, and reserves
+///   `$__*` macros (`$__timeFilter`, `$__timeFrom`, `$__timeTo`).
+/// - Enforces a single shared 128 KiB output budget across all pipeline stages
+///   and recursive calls to prevent memory-amplification OOM DoS.
+pub fn substitute_dashboard_variables(
+    query: &str,
+    variables: &HashMap<String, String>,
+    is_sql: bool,
+    sql_dialect: SqlDialect,
+    allow_partial_quoted: bool,
+) -> Result<String, &'static str> {
+    if query.len() > MAX_EXPANDED_DASHBOARD_QUERY_BYTES {
+        return Err("Panel query exceeds maximum allowed size");
+    }
+    if variables.is_empty() {
+        return Ok(query.to_string());
+    }
+    let mut budget = OutputBudget::new();
+    let out = if is_sql {
+        substitute_sql_variables(query, variables, sql_dialect, &mut budget)?
+    } else {
+        substitute_npl_query(query, variables, allow_partial_quoted, 0, &mut budget)?
+    };
+    if out.len() > MAX_EXPANDED_DASHBOARD_QUERY_BYTES {
+        return Err("Expanded panel query exceeds maximum allowed size");
+    }
+    Ok(out)
+}
+
+fn is_reserved_sql_macro(name: &str) -> bool {
+    name.starts_with("__")
+}
+
+fn is_any_var_value_budgeted(
+    value: &str,
+    budget: &mut OutputBudget,
+) -> Result<bool, &'static str> {
+    budget.charge_work(value.len())?;
+    let t = value.trim();
+    Ok(t.is_empty() || t == "*")
+}
+
+fn is_numeric_literal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if b[i] == b'-' {
+        i += 1;
+        if i >= b.len() {
+            return false;
+        }
+    }
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return false;
+    }
+    if i == b.len() {
+        return true;
+    }
+    if b[i] != b'.' {
+        return false;
+    }
+    i += 1;
+    let frac_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > frac_start && i == b.len()
+}
+
+fn npl_quoted_body_budgeted(
+    value: &str,
+    quote: char,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    budget.charge_work(value.len())?;
+    let mut out = String::with_capacity(value.len().min(budget.remaining_out));
+    for ch in value.chars() {
+        if ch == quote || ch == '\n' || ch == '\r' {
+            continue;
+        }
+        if ch == '\\' {
+            budget.charge_out(2)?;
+            out.push_str("\\\\");
+        } else {
+            budget.charge_out(ch.len_utf8())?;
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn npl_quoted_budgeted(value: &str, budget: &mut OutputBudget) -> Result<String, &'static str> {
+    budget.charge_out(2)?;
+    let body = npl_quoted_body_budgeted(value, '"', budget)?;
+    Ok(format!("\"{body}\""))
+}
+
+/// Format a relational RHS (`>`, `<`, `>=`, `<=`) using a strict numeric
+/// allowlist; any non-numeric value (timestamps, strings, or injection attempts
+/// like `1&&status_id=2` / `1/*`) is safely quoted via `npl_quoted_budgeted`.
+fn format_relational_value_budgeted(
+    value: &str,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    let trimmed = value.trim();
+    if is_numeric_literal(trimmed) {
+        budget.charge_work(value.len())?;
+        budget.charge_out(trimmed.len())?;
+        return Ok(trimmed.to_string());
+    }
+    npl_quoted_budgeted(value, budget)
+}
+
+fn push_escaped_sql_value_budgeted(
+    out: &mut String,
+    value: &str,
+    dialect: SqlDialect,
+    budget: &mut OutputBudget,
+) -> Result<(), &'static str> {
+    budget.charge_work(value.len())?;
+    let is_clickhouse = matches!(dialect, SqlDialect::ClickHouse);
+    for ch in value.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch == '\'' {
+            budget.charge_out(2)?;
+            out.push_str("''");
+        } else if is_clickhouse && ch == '\\' {
+            budget.charge_out(2)?;
+            out.push_str("\\\\");
+        } else {
+            budget.charge_out(ch.len_utf8())?;
+            out.push(ch);
+        }
+    }
+    Ok(())
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn starts_with_ascii_ci(s: &str, kw: &str) -> bool {
+    s.as_bytes()
+        .get(..kw.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(kw.as_bytes()))
+}
+
+fn next_char_len(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn push_budgeted(
+    out: &mut String,
+    piece: &str,
+    budget: &mut OutputBudget,
+) -> Result<(), &'static str> {
+    budget.charge_out(piece.len())?;
+    out.push_str(piece);
+    Ok(())
+}
+
+/// Match a closed PostgreSQL/DuckDB/ClickHouse dollar-quoted heredoc delimiter
+/// (`$$...$$` or `$tag$...$tag$`) starting at `start`. Returns the byte index
+/// immediately after the closing delimiter, or `None` if not a closed heredoc.
+/// Charges scanned bytes against `budget` so unclosed `$a$b$c...` inputs cannot
+/// spin O(N^2) (Fable R2 P3-1).
+fn find_dollar_quote_end(
+    query: &str,
+    start: usize,
+    budget: &mut OutputBudget,
+) -> Result<Option<usize>, &'static str> {
+    let bytes = query.as_bytes();
+    let n = bytes.len();
+    if start >= n || bytes[start] != b'$' {
+        return Ok(None);
+    }
+    let mut j = start + 1;
+    if j < n && is_ident_start(bytes[j]) {
+        j += 1;
+        while j < n && is_ident_cont(bytes[j]) {
+            j += 1;
+        }
+    }
+    if j >= n || bytes[j] != b'$' {
+        return Ok(None);
+    }
+    let delim = &query[start..=j];
+    let rest = &query[j + 1..];
+    match rest.find(delim) {
+        Some(rel_close) => {
+            budget.charge_work(rel_close + delim.len())?;
+            Ok(Some(j + 1 + rel_close + delim.len()))
+        }
+        None => {
+            budget.charge_work(rest.len())?;
+            Ok(None)
+        }
+    }
+}
+
+fn substitute_sql_variables(
+    query: &str,
+    variables: &HashMap<String, String>,
+    dialect: SqlDialect,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    let bytes = query.as_bytes();
+    let n = bytes.len();
+    let is_clickhouse = matches!(dialect, SqlDialect::ClickHouse);
+    let mut out = String::with_capacity(n.min(budget.remaining_out));
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+
+        // SQL line comment `-- ... \n`
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += next_char_len(query, i);
+            }
+            push_budgeted(&mut out, &query[start..i], budget)?;
+            continue;
+        }
+
+        // SQL block comment: nested in DuckDB/PostgreSQL, flat in ClickHouse
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if !is_clickhouse && bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                i += next_char_len(query, i);
+            }
+            push_budgeted(&mut out, &query[start..i], budget)?;
+            continue;
+        }
+
+        // Dollar-quoted heredoc string (`$$...$$` or `$tag$...$tag$`): opaque verbatim
+        if b == b'$' {
+            if let Some(heredoc_end) = find_dollar_quote_end(query, i, budget)? {
+                push_budgeted(&mut out, &query[i..heredoc_end], budget)?;
+                i = heredoc_end;
+                continue;
+            }
+        }
+
+        // Double-quoted SQL identifier `"user.name"`
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if is_clickhouse && bytes[i] == b'\\' && i + 1 < n {
+                    i += 1 + next_char_len(query, i + 1);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    if i + 1 < n && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += next_char_len(query, i);
+            }
+            push_budgeted(&mut out, &query[start..i], budget)?;
+            continue;
+        }
+
+        // ClickHouse backtick-quoted identifier (`` `user's_col` ``)
+        if is_clickhouse && b == b'`' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 1 + next_char_len(query, i + 1);
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    if i + 1 < n && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += next_char_len(query, i);
+            }
+            push_budgeted(&mut out, &query[start..i], budget)?;
+            continue;
+        }
+
+        // Single-quoted SQL string literal `'...'` (plus DuckDB/PG `E'...'` escape strings)
+        let is_duckdb_escape_string = !is_clickhouse
+            && (b == b'E' || b == b'e')
+            && i + 1 < n
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_ident_cont(bytes[i - 1]));
+
+        if b == b'\'' || is_duckdb_escape_string {
+            let backslash_escapes = is_clickhouse || is_duckdb_escape_string;
+            if is_duckdb_escape_string {
+                push_budgeted(&mut out, &query[i..i + 2], budget)?;
+                i += 2;
+            } else {
+                push_budgeted(&mut out, "'", budget)?;
+                i += 1;
+            }
+            while i < n {
+                let c = bytes[i];
+                // ClickHouse `'...'` and DuckDB `E'...'` treat `\x` as an escape sequence;
+                // DuckDB normal `'...'` has `standard_conforming_strings = true` so `\` is literal!
+                if backslash_escapes && c == b'\\' && i + 1 < n {
+                    let step = 1 + next_char_len(query, i + 1);
+                    push_budgeted(&mut out, &query[i..i + step], budget)?;
+                    i += step;
+                    continue;
+                }
+                if c == b'\'' {
+                    if i + 1 < n && bytes[i + 1] == b'\'' {
+                        push_budgeted(&mut out, "''", budget)?;
+                        i += 2;
+                        continue;
+                    }
+                    push_budgeted(&mut out, "'", budget)?;
+                    i += 1;
+                    break;
+                }
+                if c == b'$' && i + 1 < n && is_ident_start(bytes[i + 1]) {
+                    let mut end = i + 2;
+                    while end < n && is_ident_cont(bytes[end]) {
+                        end += 1;
+                    }
+                    let name = &query[i + 1..end];
+                    if !is_reserved_sql_macro(name) {
+                        if let Some(val) = variables.get(name) {
+                            let effective_dialect = if backslash_escapes {
+                                SqlDialect::ClickHouse
+                            } else {
+                                dialect
+                            };
+                            push_escaped_sql_value_budgeted(
+                                &mut out,
+                                val,
+                                effective_dialect,
+                                budget,
+                            )?;
+                            i = end;
+                            continue;
+                        }
+                    }
+                    push_budgeted(&mut out, &query[i..end], budget)?;
+                    i = end;
+                    continue;
+                }
+                let step = next_char_len(query, i);
+                push_budgeted(&mut out, &query[i..i + step], budget)?;
+                i += step;
+            }
+            continue;
+        }
+
+        // Unquoted `$name` -> single-quoted SQL string literal
+        if b == b'$' && i + 1 < n && is_ident_start(bytes[i + 1]) {
+            let mut end = i + 2;
+            while end < n && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let name = &query[i + 1..end];
+            if !is_reserved_sql_macro(name) {
+                if let Some(val) = variables.get(name) {
+                    push_budgeted(&mut out, "'", budget)?;
+                    push_escaped_sql_value_budgeted(&mut out, val, dialect, budget)?;
+                    push_budgeted(&mut out, "'", budget)?;
+                    i = end;
+                    continue;
+                }
+            }
+            push_budgeted(&mut out, &query[i..end], budget)?;
+            i = end;
+            continue;
+        }
+
+        let step = next_char_len(query, i);
+        push_budgeted(&mut out, &query[i..i + step], budget)?;
+        i += step;
+    }
+
+    Ok(out)
+}
+
+/// True when an nPL comment (`//` or `/*`) may start at `idx` — matching
+/// `nanosiem-query/src/query/parser.rs`, comments only begin at start-of-input
+/// or immediately after whitespace (never mid-token in `https://...` or `/var/log/*`).
+fn is_npl_comment_boundary(src: &str, idx: usize) -> bool {
+    idx == 0 || src[..idx].chars().next_back().is_some_and(char::is_whitespace)
+}
+
+fn read_npl_line_comment_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = start + 2;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += next_char_len(src, i);
+    }
+    i
+}
+
+fn read_npl_block_comment_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = start + 2;
+    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        i += next_char_len(src, i);
+    }
+    if i + 1 < bytes.len() {
+        i + 2
+    } else {
+        bytes.len()
+    }
+}
+
+fn is_regex_end_boundary(src: &str, close_slash_idx: usize) -> bool {
+    let bytes = src.as_bytes();
+    let mut j = close_slash_idx + 1;
+    while j < bytes.len() && matches!(bytes[j], b'i' | b'm' | b's' | b'x' | b'g' | b'u' | b'y') {
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return true;
+    }
+    matches!(bytes[j], b')' | b']' | b',' | b'|' | b'&')
+        || src[j..].chars().next().is_some_and(char::is_whitespace)
+}
+
+fn has_closing_regex_slash(src: &str, slash_idx: usize) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = slash_idx + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return false;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += next_char_len(src, i);
+            }
+            continue;
+        }
+        if b == b'/' {
+            return is_regex_end_boundary(src, i);
+        }
+        i += next_char_len(src, i);
+    }
+    false
+}
+
+fn is_regex_start(src: &str, slash_idx: usize) -> bool {
+    let bytes = src.as_bytes();
+    if slash_idx == 0 || slash_idx + 1 >= bytes.len() {
+        return false;
+    }
+    let prev = bytes[slash_idx - 1];
+    let next = bytes[slash_idx + 1];
+    // Never confuse division `a / b`, `//` line comments, or `/*` block comments with a regex.
+    if next == b' ' || next == b'\t' || next == b'/' || next == b'*' {
+        return false;
+    }
+    let valid_prefix = matches!(prev, b'=' | b'~' | b' ' | b'\t' | b'(')
+        || (slash_idx >= 2 && bytes[slash_idx - 2] == b'<' && prev == b'>');
+    valid_prefix && has_closing_regex_slash(src, slash_idx)
+}
+
+fn read_quoted_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() && bytes[i] != quote {
+        i += next_char_len(src, i);
+    }
+    if i < bytes.len() {
+        i += 1;
+    }
+    i
+}
+
+fn read_regex_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += next_char_len(src, i);
+            }
+            continue;
+        }
+        if bytes[i] == b'/' {
+            i += 1;
+            while i < bytes.len()
+                && matches!(bytes[i], b'i' | b'm' | b's' | b'x' | b'g' | b'u' | b'y')
+            {
+                i += 1;
+            }
+            break;
+        }
+        i += next_char_len(src, i);
+    }
+    i
+}
+
+/// Safely extract the inner slice of a quoted literal without ever slicing
+/// inside a multibyte UTF-8 character on unterminated literals like `"é` (P0-2).
+fn quoted_inner(lit: &str) -> &str {
+    let b = lit.as_bytes();
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
+        &lit[1..lit.len() - 1]
+    } else if !b.is_empty() && (b[0] == b'"' || b[0] == b'\'') {
+        &lit[1..]
+    } else {
+        lit
+    }
+}
+
+fn find_matching_close(src: &str, open_idx: usize, open_b: u8, close_b: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut in_regex = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_regex {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += next_char_len(src, i);
+                }
+                continue;
+            }
+            if b == b'/' {
+                in_regex = false;
+            }
+            i += next_char_len(src, i);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += next_char_len(src, i);
+            continue;
+        }
+        if b == b'/'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+            && is_npl_comment_boundary(src, i)
+        {
+            i = read_npl_line_comment_end(src, i);
+            continue;
+        }
+        if b == b'/'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'*'
+            && is_npl_comment_boundary(src, i)
+        {
+            i = read_npl_block_comment_end(src, i);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && is_regex_start(src, i) {
+            in_regex = true;
+            i += 1;
+            continue;
+        }
+        if b == open_b {
+            depth += 1;
+        } else if b == close_b {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += next_char_len(src, i);
+    }
+    None
+}
+
+fn exact_quoted_var_name(quoted: &str) -> Option<&str> {
+    let bytes = quoted.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let q = bytes[0];
+    if (q != b'"' && q != b'\'') || bytes[bytes.len() - 1] != q {
+        return None;
+    }
+    let inner = &quoted[1..quoted.len() - 1];
+    let ib = inner.as_bytes();
+    if ib.len() < 2 || ib[0] != b'$' || !is_ident_start(ib[1]) {
+        return None;
+    }
+    if ib[2..].iter().all(|&c| is_ident_cont(c)) {
+        Some(&inner[1..])
+    } else {
+        None
+    }
+}
+
+fn has_only_even_backslash_runs(s: &str) -> bool {
+    let mut run = 0usize;
+    let mut saw_any = false;
+    for b in s.bytes() {
+        if b == b'\\' {
+            run += 1;
+            saw_any = true;
+        } else {
+            if run % 2 == 1 {
+                return false;
+            }
+            run = 0;
+        }
+    }
+    saw_any && run % 2 == 0
+}
+
+fn substitute_inside_quoted_literal(
+    lit: &str,
+    variables: &HashMap<String, String>,
+    allow_partial_quoted: bool,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    if !allow_partial_quoted || lit.len() < 2 || !lit.contains('$') {
+        budget.charge_out(lit.len())?;
+        return Ok(lit.to_string());
+    }
+    let b = lit.as_bytes();
+    let quote_b = b[0];
+    let quote = quote_b as char;
+    let has_close = b.len() >= 2 && b[b.len() - 1] == quote_b;
+    let body = if has_close {
+        &lit[1..lit.len() - 1]
+    } else {
+        &lit[1..]
+    };
+
+    // Only touch the literal when at least one declared `$var` appears inside.
+    let bytes = body.as_bytes();
+    let n = bytes.len();
+    let mut has_defined_var = false;
+    let mut scan = 0;
+    while scan < n {
+        if bytes[scan] == b'$' && scan + 1 < n && is_ident_start(bytes[scan + 1]) {
+            let mut end = scan + 2;
+            while end < n && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            if variables.contains_key(&body[scan + 1..end]) {
+                has_defined_var = true;
+                break;
+            }
+            scan = end;
+        } else {
+            scan += next_char_len(body, scan);
+        }
+    }
+    if !has_defined_var {
+        budget.charge_out(lit.len())?;
+        return Ok(lit.to_string());
+    }
+
+    // Match nPL's `double_quoted_string` / `single_quoted_string` collapsing rule:
+    // decode static segments if `body` already had doubled backslashes, combine
+    // with raw quote/newline-stripped variable values, then uniformly double all
+    // backslashes so `"C:\Users\$u"` and `"C:\\Users\\$u"` both round-trip cleanly.
+    let static_was_doubled = has_only_even_backslash_runs(body) || body.contains("\\\\\\\\");
+    let mut logical = String::with_capacity(body.len().min(budget.remaining_out));
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'$' && i + 1 < n && is_ident_start(bytes[i + 1]) {
+            let mut end = i + 2;
+            while end < n && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let name = &body[i + 1..end];
+            if let Some(val) = variables.get(name) {
+                budget.charge_work(val.len())?;
+                for ch in val.chars() {
+                    if ch == quote || ch == '\n' || ch == '\r' {
+                        continue;
+                    }
+                    if logical.len().saturating_add(ch.len_utf8()) > budget.remaining_out {
+                        return Err("Expanded panel query exceeds maximum allowed size");
+                    }
+                    logical.push(ch);
+                }
+            } else {
+                let raw = &body[i..end];
+                if logical.len().saturating_add(raw.len()) > budget.remaining_out {
+                    return Err("Expanded panel query exceeds maximum allowed size");
+                }
+                logical.push_str(raw);
+            }
+            i = end;
+        } else if static_was_doubled && bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'\\' {
+            if logical.len().saturating_add(1) > budget.remaining_out {
+                return Err("Expanded panel query exceeds maximum allowed size");
+            }
+            logical.push('\\');
+            i += 2;
+        } else {
+            let step = next_char_len(body, i);
+            if logical.len().saturating_add(step) > budget.remaining_out {
+                return Err("Expanded panel query exceeds maximum allowed size");
+            }
+            logical.push_str(&body[i..i + step]);
+            i += step;
+        }
+    }
+
+    let mut out = String::with_capacity((logical.len() + 2).min(budget.remaining_out));
+    budget.charge_out(1)?;
+    out.push(quote);
+    for ch in logical.chars() {
+        if ch == '\\' {
+            budget.charge_out(2)?;
+            out.push_str("\\\\");
+        } else {
+            budget.charge_out(ch.len_utf8())?;
+            out.push(ch);
+        }
+    }
+    if has_close {
+        budget.charge_out(1)?;
+        out.push(quote);
+    }
+    Ok(out)
+}
+
+fn split_pipeline_stages(query: &str) -> Vec<&str> {
+    let bytes = query.as_bytes();
+    let n = bytes.len();
+    let mut stages = Vec::new();
+    let mut start = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut in_regex = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if in_regex {
+            if b == b'\\' {
+                i += 1;
+                if i < n {
+                    i += next_char_len(query, i);
+                }
+                continue;
+            }
+            if b == b'/' {
+                in_regex = false;
+            }
+            i += next_char_len(query, i);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += next_char_len(query, i);
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' && is_npl_comment_boundary(query, i) {
+            i = read_npl_line_comment_end(query, i);
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' && is_npl_comment_boundary(query, i) {
+            i = read_npl_block_comment_end(query, i);
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_quote = Some(b);
+                i += 1;
+            }
+            b'/' if is_regex_start(query, i) => {
+                in_regex = true;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'|' if paren_depth == 0
+                && bracket_depth == 0
+                && (i + 1 >= n || bytes[i + 1] != b'|')
+                && (i == 0 || bytes[i - 1] != b'|') =>
+            {
+                stages.push(&query[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => {
+                i += next_char_len(query, i);
+            }
+        }
+    }
+    stages.push(&query[start..]);
+    stages
+}
+
+fn collapse_unquoted_whitespace(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < n {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            let end = read_quoted_end(text, i);
+            out.push_str(&text[i..end]);
+            i = end;
+        } else if b == b'/'
+            && i + 1 < n
+            && bytes[i + 1] == b'/'
+            && is_npl_comment_boundary(text, i)
+        {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            let end = read_npl_line_comment_end(text, i);
+            out.push_str(&text[i..end]);
+            if end < n && bytes[end] == b'\n' {
+                out.push('\n');
+                i = end + 1;
+            } else {
+                i = end;
+            }
+        } else if b == b'/'
+            && i + 1 < n
+            && bytes[i + 1] == b'*'
+            && is_npl_comment_boundary(text, i)
+        {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            let end = read_npl_block_comment_end(text, i);
+            out.push_str(&text[i..end]);
+            i = end;
+        } else if text[i..].chars().next().is_some_and(char::is_whitespace) {
+            pending_space = true;
+            i += next_char_len(text, i);
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            let step = next_char_len(text, i);
+            out.push_str(&text[i..i + step]);
+            i += step;
+        }
+    }
+    out
+}
+
+/// UTF-8 safe leading ASCII keyword split (`kw` must be ASCII). Never slices
+/// into multibyte UTF-8 characters (Fable P0-2).
+fn split_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let trimmed = s.trim_start();
+    if trimmed.len() <= kw.len() || !starts_with_ascii_ci(trimmed, kw) {
+        return None;
+    }
+    let head = &trimmed[..kw.len()];
+    let rest = &trimmed[kw.len()..];
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        Some((head, rest.trim_start()))
+    } else {
+        None
+    }
+}
+
+fn substitute_non_filter_stage(
+    stage: &str,
+    variables: &HashMap<String, String>,
+    allow_partial_quoted: bool,
+    in_expr_context: bool,
+    depth: usize,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    if depth > MAX_SUBST_DEPTH {
+        let trimmed = stage.trim();
+        budget.charge_out(trimmed.len())?;
+        return Ok(trimmed.to_string());
+    }
+    let is_eval_stage = in_expr_context || split_leading_keyword(stage, "eval").is_some();
+    let bytes = stage.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n.min(budget.remaining_out));
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' && is_npl_comment_boundary(stage, i) {
+            let end = read_npl_line_comment_end(stage, i);
+            push_budgeted(&mut out, &stage[i..end], budget)?;
+            i = end;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' && is_npl_comment_boundary(stage, i) {
+            let end = read_npl_block_comment_end(stage, i);
+            push_budgeted(&mut out, &stage[i..end], budget)?;
+            i = end;
+            continue;
+        }
+
+        if b == b'[' {
+            if let Some(close_idx) = find_matching_close(stage, i, b'[', b']') {
+                let inner = &stage[i + 1..close_idx];
+                let replaced = if let Some((kw, rest)) = split_leading_keyword(inner, "search") {
+                    budget.charge_out(kw.len() + 3)?;
+                    format!(
+                        "[{kw} {}]",
+                        substitute_npl_query(
+                            rest,
+                            variables,
+                            allow_partial_quoted,
+                            depth + 1,
+                            budget,
+                        )?
+                    )
+                } else {
+                    budget.charge_out(2)?;
+                    format!(
+                        "[{}]",
+                        substitute_non_filter_stage(
+                            inner,
+                            variables,
+                            allow_partial_quoted,
+                            is_eval_stage,
+                            depth + 1,
+                            budget,
+                        )?
+                    )
+                };
+                out.push_str(&replaced);
+                i = close_idx + 1;
+                continue;
+            }
+        }
+
+        if b == b'"' || b == b'\'' {
+            let end = read_quoted_end(stage, i);
+            let lit = &stage[i..end];
+            if let Some(var_name) = exact_quoted_var_name(lit) {
+                if let Some(val) = variables.get(var_name) {
+                    let effective = if is_any_var_value_budgeted(val, budget)? && is_eval_stage {
+                        ""
+                    } else {
+                        val.as_str()
+                    };
+                    out.push_str(&npl_quoted_budgeted(effective, budget)?);
+                    i = end;
+                    continue;
+                }
+            }
+            let sub =
+                substitute_inside_quoted_literal(lit, variables, allow_partial_quoted, budget)?;
+            out.push_str(&sub);
+            i = end;
+            continue;
+        }
+
+        if b == b'/' && is_regex_start(stage, i) {
+            let end = read_regex_end(stage, i);
+            push_budgeted(&mut out, &stage[i..end], budget)?;
+            i = end;
+            continue;
+        }
+
+        if b == b'$' && i + 1 < n && is_ident_start(bytes[i + 1]) {
+            let mut end = i + 2;
+            while end < n && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let name = &stage[i + 1..end];
+            if let Some(val) = variables.get(name) {
+                if is_any_var_value_budgeted(val, budget)? {
+                    push_budgeted(&mut out, if is_eval_stage { "\"\"" } else { "*" }, budget)?;
+                } else {
+                    out.push_str(&npl_quoted_budgeted(val, budget)?);
+                }
+            } else {
+                push_budgeted(&mut out, &stage[i..end], budget)?;
+            }
+            i = end;
+            continue;
+        }
+
+        let step = next_char_len(stage, i);
+        push_budgeted(&mut out, &stage[i..i + step], budget)?;
+        i += step;
+    }
+
+    Ok(collapse_unquoted_whitespace(&out).trim().to_string())
+}
+
+#[derive(Debug, Clone)]
+enum ExprToken {
+    True,
+    And(String),
+    Or(String),
+    Not(String),
+    Atom(String),
+}
+
+#[derive(Debug, Clone)]
+enum BoolNode {
+    True,
+    Atom(String),
+    Not {
+        op: String,
+        inner: Box<BoolNode>,
+    },
+    /// Flat n-ary conjunction (`(leading_op, node)`) so chains of AND terms
+    /// never create deep recursive binary trees that could overflow the stack.
+    And(Vec<(Option<String>, BoolNode)>),
+    /// Flat n-ary disjunction (`(leading_op, node)`).
+    Or(Vec<(Option<String>, BoolNode)>),
+}
+
+struct FilterResult {
+    all_true: bool,
+    text: String,
+}
+
+fn skip_ws(src: &str, mut idx: usize) -> usize {
+    while idx < src.len() {
+        let Some(ch) = src[idx..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+#[derive(Copy, Clone)]
+enum CmpKind {
+    Eq,
+    Rel,
+}
+
+fn match_symbol_op(rest: &str) -> Option<&str> {
+    for sym in ["!=", "<>", ">=", "<=", "==", "=~", "!~", "=", ">", "<"] {
+        if rest.starts_with(sym) {
+            return Some(sym);
+        }
+    }
+    None
+}
+
+fn match_comparator(src: &str, idx: usize) -> Option<(String, CmpKind, usize)> {
+    let ws_end = skip_ws(src, idx);
+    let rest = &src[ws_end..];
+    if let Some(sym) = match_symbol_op(rest) {
+        let raw_op = src[idx..ws_end + sym.len()].to_string();
+        let kind = if matches!(sym, ">" | "<" | ">=" | "<=") {
+            CmpKind::Rel
+        } else {
+            CmpKind::Eq
+        };
+        return Some((raw_op, kind, ws_end + sym.len()));
+    }
+    if ws_end > idx {
+        // Word comparators: CONTAINS, STARTSWITH, ENDSWITH, ILIKE, LIKE, NOT LIKE, NOT ILIKE
+        for kw in ["CONTAINS", "STARTSWITH", "ENDSWITH", "ILIKE", "LIKE"] {
+            if rest.len() > kw.len() && starts_with_ascii_ci(rest, kw) {
+                let after = ws_end + kw.len();
+                let after_ws = skip_ws(src, after);
+                if after_ws > after {
+                    return Some((format!(" {} ", &src[ws_end..after]), CmpKind::Eq, after_ws));
+                }
+            }
+        }
+        if rest.len() > 3 && starts_with_ascii_ci(rest, "NOT") {
+            let after_not = ws_end + 3;
+            let mid_ws = skip_ws(src, after_not);
+            if mid_ws > after_not {
+                let rest2 = &src[mid_ws..];
+                for kw in ["ILIKE", "LIKE"] {
+                    if rest2.len() > kw.len() && starts_with_ascii_ci(rest2, kw) {
+                        let after_kw = mid_ws + kw.len();
+                        let after_ws = skip_ws(src, after_kw);
+                        if after_ws > after_kw {
+                            return Some((
+                                format!(" {} {} ", &src[ws_end..after_not], &src[mid_ws..after_kw]),
+                                CmpKind::Eq,
+                                after_ws,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// True when `idx` is at a clean token delimiter after an unquoted `$var`, so
+/// template values like `$ip/24`, `$user*`, or `$user@example.com` are NOT
+/// split from their suffix.
+fn is_var_token_boundary(src: &str, idx: usize) -> bool {
+    let bytes = src.as_bytes();
+    if idx >= bytes.len() {
+        return true;
+    }
+    let b = bytes[idx];
+    matches!(b, b')' | b']' | b',' | b'|' | b'&')
+        || src[idx..].chars().next().is_some_and(char::is_whitespace)
+}
+
+fn read_var_rhs<'a>(
+    src: &'a str,
+    idx: usize,
+    variables: &HashMap<String, String>,
+) -> Option<(&'a str, usize)> {
+    let start = skip_ws(src, idx);
+    let bytes = src.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    let b = bytes[start];
+    if b == b'$' && start + 1 < bytes.len() && is_ident_start(bytes[start + 1]) {
+        let mut end = start + 2;
+        while end < bytes.len() && is_ident_cont(bytes[end]) {
+            end += 1;
+        }
+        if !is_var_token_boundary(src, end) {
+            return None;
+        }
+        let name = &src[start + 1..end];
+        if variables.contains_key(name) {
+            return Some((name, end));
+        }
+        return None;
+    }
+    if b == b'"' || b == b'\'' {
+        let end = read_quoted_end(src, start);
+        let lit = &src[start..end];
+        if let Some(name) = exact_quoted_var_name(lit) {
+            if variables.contains_key(name) {
+                return Some((name, end));
+            }
+        }
+    }
+    None
+}
+
+fn read_unquoted_atom_tail(src: &str, idx: usize) -> usize {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = idx;
+    while i < n {
+        let b = bytes[i];
+        if src[i..].chars().next().is_some_and(char::is_whitespace) || b == b'(' || b == b')' {
+            break;
+        }
+        if (b == b'&' && i + 1 < n && bytes[i + 1] == b'&')
+            || (b == b'|' && i + 1 < n && bytes[i + 1] == b'|')
+        {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            i = read_quoted_end(src, i);
+            continue;
+        }
+        if b == b'/' && is_regex_start(src, i) {
+            i = read_regex_end(src, i);
+            continue;
+        }
+        i += next_char_len(src, i);
+    }
+    i
+}
+
+enum TemplateExpansion {
+    Unchanged,
+    Any,
+    Quoted(String),
+}
+
+fn expand_unquoted_var_template(
+    raw_rhs: &str,
+    variables: &HashMap<String, String>,
+    budget: &mut OutputBudget,
+) -> Result<TemplateExpansion, &'static str> {
+    if !raw_rhs.contains('$') {
+        return Ok(TemplateExpansion::Unchanged);
+    }
+    let bytes = raw_rhs.as_bytes();
+    let n = bytes.len();
+    let mut combined = String::with_capacity(n.min(budget.remaining_out));
+    let mut touched = false;
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'$' && i + 1 < n && is_ident_start(bytes[i + 1]) {
+            let mut end = i + 2;
+            while end < n && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let name = &raw_rhs[i + 1..end];
+            if let Some(val) = variables.get(name) {
+                touched = true;
+                if is_any_var_value_budgeted(val, budget)? {
+                    return Ok(TemplateExpansion::Any);
+                }
+                if combined.len().saturating_add(val.len()) > budget.remaining_out {
+                    return Err("Expanded panel query exceeds maximum allowed size");
+                }
+                combined.push_str(val);
+            } else {
+                let raw = &raw_rhs[i..end];
+                if combined.len().saturating_add(raw.len()) > budget.remaining_out {
+                    return Err("Expanded panel query exceeds maximum allowed size");
+                }
+                combined.push_str(raw);
+            }
+            i = end;
+            continue;
+        }
+        let step = next_char_len(raw_rhs, i);
+        if combined.len().saturating_add(step) > budget.remaining_out {
+            return Err("Expanded panel query exceeds maximum allowed size");
+        }
+        combined.push_str(&raw_rhs[i..i + step]);
+        i += step;
+    }
+    if !touched {
+        return Ok(TemplateExpansion::Unchanged);
+    }
+    Ok(TemplateExpansion::Quoted(npl_quoted_budgeted(
+        &combined, budget,
+    )?))
+}
+
+fn format_clause_value_budgeted(
+    kind: CmpKind,
+    value: &str,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    match kind {
+        CmpKind::Rel => format_relational_value_budgeted(value, budget),
+        CmpKind::Eq => npl_quoted_budgeted(value, budget),
+    }
+}
+
+fn is_arith_op_token(tok: Option<&ExprToken>) -> bool {
+    matches!(
+        tok,
+        Some(ExprToken::Atom(s)) if matches!(s.as_str(), "+" | "-" | "*" | "/" | "%")
+    )
+}
+
+fn collapse_preceding_arith_prefix(tokens: &mut Vec<ExprToken>) {
+    while tokens.len() >= 2 && is_arith_op_token(tokens.last()) {
+        if !matches!(tokens.get(tokens.len() - 2), Some(ExprToken::Atom(_))) {
+            break;
+        }
+        tokens.pop(); // arith op
+        tokens.pop(); // left operand
+    }
+}
+
+fn split_top_level_commas(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut paren_depth = 0usize;
+    let mut i = 0;
+    while i < n {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += next_char_len(src, i);
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if paren_depth == 0 => {
+                parts.push(&src[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => {
+                i += next_char_len(src, i);
+            }
+        }
+    }
+    parts.push(&src[start..]);
+    parts
+}
+
+/// Read a field identifier starting at `start` (where `src.as_bytes()[start]` is
+/// `is_ident_start`). Supports OCSF dotted paths, `~0`/`~1` JSON-pointer escapes,
+/// `:` vendor keys, and `-`/`/` segments after a dot (`unmapped.k8s-app`,
+/// `labels.k8s-pod/app`) without swallowing bare arithmetic `a-b` or `a/b`.
+fn read_field_name_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = start + 1;
+    let mut saw_dot = false;
+    while i < n {
+        let b = bytes[i];
+        if b == b'.' {
+            saw_dot = true;
+            i += 1;
+        } else if is_ident_cont(b) || b == b':' || b == b'~' {
+            i += 1;
+        } else if saw_dot
+            && (b == b'-'
+                || (b == b'/' && !(i + 1 < n && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'))))
+            && i + 1 < n
+            && (is_ident_cont(bytes[i + 1]) || bytes[i + 1] == b'~')
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// UTF-8 safe `field [NOT] IN (` / `field [NOT] IN [` matcher (Fable P0-2).
+fn match_in_prefix(src: &str, idx: usize) -> Option<(String, usize, u8)> {
+    let ws1 = skip_ws(src, idx);
+    if ws1 == idx || ws1 >= src.len() {
+        return None;
+    }
+    let rest = &src[ws1..];
+    let mut cur = ws1;
+    let mut prefix = String::from(" ");
+    if rest.len() >= 3
+        && starts_with_ascii_ci(rest, "NOT")
+        && rest[3..].chars().next().is_some_and(char::is_whitespace)
+    {
+        prefix.push_str(&rest[..3]);
+        prefix.push(' ');
+        cur = skip_ws(src, ws1 + 3);
+    }
+    let rest_in = &src[cur..];
+    if rest_in.len() >= 2 && starts_with_ascii_ci(rest_in, "IN") {
+        let after_in = cur + 2;
+        let next_b = src.as_bytes().get(after_in).copied();
+        if next_b.is_some_and(|b| b.is_ascii_whitespace() || b == b'(' || b == b'[') {
+            prefix.push_str(&rest_in[..2]);
+            prefix.push(' ');
+            let delim_idx = skip_ws(src, after_in);
+            if let Some(&delim) = src.as_bytes().get(delim_idx) {
+                if delim == b'(' || delim == b'[' {
+                    return Some((prefix, delim_idx, delim));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn push_filter_token(
+    tokens: &mut Vec<ExprToken>,
+    tok: ExprToken,
+    budget: &mut OutputBudget,
+) -> Result<(), &'static str> {
+    if tokens.len() >= MAX_FILTER_TOKENS {
+        return Err("Expanded panel query exceeds maximum allowed size");
+    }
+    if matches!(tok, ExprToken::True) {
+        budget.charge_work(1)?;
+    }
+    tokens.push(tok);
+    Ok(())
+}
+
+fn lex_filter_expr(
+    expr: &str,
+    variables: &HashMap<String, String>,
+    is_where: bool,
+    allow_partial_quoted: bool,
+    negated: bool,
+    depth: usize,
+    budget: &mut OutputBudget,
+) -> Result<Vec<ExprToken>, &'static str> {
+    let bytes = expr.as_bytes();
+    let n = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < n {
+        i = skip_ws(expr, i);
+        if i >= n {
+            break;
+        }
+        let b = bytes[i];
+
+        // nPL comments (`// ... \n` and `/* ... */` at start or after whitespace)
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' && is_npl_comment_boundary(expr, i) {
+            i = read_npl_line_comment_end(expr, i);
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' && is_npl_comment_boundary(expr, i) {
+            i = read_npl_block_comment_end(expr, i);
+            continue;
+        }
+
+        if b == b'&' && i + 1 < n && bytes[i + 1] == b'&' {
+            budget.charge_out(3)?;
+            push_filter_token(&mut tokens, ExprToken::And("&&".to_string()), budget)?;
+            i += 2;
+            continue;
+        }
+        if b == b'|' && i + 1 < n && bytes[i + 1] == b'|' {
+            budget.charge_out(3)?;
+            push_filter_token(&mut tokens, ExprToken::Or("||".to_string()), budget)?;
+            i += 2;
+            continue;
+        }
+
+        // Parenthesized group `(...)`
+        if b == b'(' {
+            let Some(close_idx) = find_matching_close(expr, i, b'(', b')') else {
+                budget.charge_out(2)?;
+                push_filter_token(&mut tokens, ExprToken::Atom("(".to_string()), budget)?;
+                i += 1;
+                continue;
+            };
+            let inner = &expr[i + 1..close_idx];
+            let after_close = skip_ws(expr, close_idx + 1);
+            let followed_by_cmp =
+                after_close < n && match_symbol_op(&expr[after_close..]).is_some();
+            let followed_by_arith = is_where
+                && after_close < n
+                && (matches!(bytes[after_close], b'+' | b'-' | b'%' | b'*')
+                    || (bytes[after_close] == b'/' && !is_regex_start(expr, after_close)));
+
+            if followed_by_cmp || followed_by_arith || depth >= MAX_SUBST_DEPTH {
+                let sub_inner = substitute_non_filter_stage(
+                    inner,
+                    variables,
+                    allow_partial_quoted,
+                    true,
+                    depth + 1,
+                    budget,
+                )?;
+                if let Some((op, kind, op_end)) = match_comparator(expr, close_idx + 1) {
+                    if let Some((var_name, rhs_end)) = read_var_rhs(expr, op_end, variables) {
+                        let val = variables.get(var_name).map(String::as_str).unwrap_or("");
+                        if is_any_var_value_budgeted(val, budget)? {
+                            if is_where {
+                                collapse_preceding_arith_prefix(&mut tokens);
+                            }
+                            push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                        } else {
+                            let post_ws = &expr[op_end..skip_ws(expr, op_end)];
+                            budget.charge_out(2 + op.len() + post_ws.len() + 1)?;
+                            let rhs_val = format_clause_value_budgeted(kind, val, budget)?;
+                            push_filter_token(
+                                &mut tokens,
+                                ExprToken::Atom(format!("({sub_inner}){op}{post_ws}{rhs_val}")),
+                                budget,
+                            )?;
+                        }
+                        i = rhs_end;
+                        continue;
+                    }
+                    let rhs_start = skip_ws(expr, op_end);
+                    let post_ws = &expr[op_end..rhs_start];
+                    let (rhs_text, rhs_end) =
+                        if rhs_start < n && (bytes[rhs_start] == b'"' || bytes[rhs_start] == b'\'')
+                        {
+                            let end = read_quoted_end(expr, rhs_start);
+                            let sub = substitute_inside_quoted_literal(
+                                &expr[rhs_start..end],
+                                variables,
+                                allow_partial_quoted,
+                                budget,
+                            )?;
+                            (sub, end)
+                        } else {
+                            let end = read_unquoted_atom_tail(expr, rhs_start);
+                            let raw = &expr[rhs_start..end];
+                            budget.charge_out(raw.len())?;
+                            (raw.to_string(), end)
+                        };
+                    budget.charge_out(2 + op.len() + post_ws.len() + 1)?;
+                    push_filter_token(
+                        &mut tokens,
+                        ExprToken::Atom(format!("({sub_inner}){op}{post_ws}{rhs_text}")),
+                        budget,
+                    )?;
+                    i = rhs_end;
+                    continue;
+                }
+                budget.charge_out(3)?;
+                push_filter_token(&mut tokens, ExprToken::Atom(format!("({sub_inner})")), budget)?;
+                i = close_idx + 1;
+                continue;
+            }
+
+            let prev_is_not = matches!(tokens.last(), Some(ExprToken::Not(_)));
+            let child_negated = if prev_is_not { !negated } else { negated };
+            let inner_res = substitute_filter_expr(
+                inner,
+                variables,
+                is_where,
+                allow_partial_quoted,
+                child_negated,
+                depth + 1,
+                budget,
+            )?;
+            if inner_res.all_true {
+                push_filter_token(&mut tokens, ExprToken::True, budget)?;
+            } else {
+                budget.charge_out(3)?;
+                push_filter_token(
+                    &mut tokens,
+                    ExprToken::Atom(format!("({})", inner_res.text)),
+                    budget,
+                )?;
+            }
+            i = close_idx + 1;
+            continue;
+        }
+
+        // Quoted literal start (`"$var"="*"`, `"$var"=="*"`, `"ext.Field"=$var`, standalone `"$var"`, `"prefix_$var"`)
+        if b == b'"' || b == b'\'' {
+            let lit_end = read_quoted_end(expr, i);
+            let lit = &expr[i..lit_end];
+            let lhs_var = exact_quoted_var_name(lit);
+
+            if let Some((op, kind, op_end)) = match_comparator(expr, lit_end) {
+                let rhs_start = skip_ws(expr, op_end);
+                let post_ws = &expr[op_end..rhs_start];
+                let is_eq_op = matches!(op.trim(), "=" | "==");
+
+                // Legacy wildcard guard `"$user"="*"` / `"$user"=="*"` / `"$user"=""`
+                if let Some(var_name) = lhs_var {
+                    if let Some(val) = variables.get(var_name) {
+                        if rhs_start < n && (bytes[rhs_start] == b'"' || bytes[rhs_start] == b'\'')
+                        {
+                            let rhs_end = read_quoted_end(expr, rhs_start);
+                            let rhs_lit = &expr[rhs_start..rhs_end];
+                            let rhs_inner = quoted_inner(rhs_lit);
+                            if is_any_var_value_budgeted(val, budget)? {
+                                if is_eq_op && (rhs_inner == "*" || rhs_inner.is_empty()) {
+                                    push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                                } else {
+                                    let coerced = if val.is_empty() && rhs_inner == "*" {
+                                        "*"
+                                    } else {
+                                        val.as_str()
+                                    };
+                                    budget.charge_out(op.len() + post_ws.len() + rhs_lit.len() + 1)?;
+                                    let rendered_lhs = npl_quoted_budgeted(coerced, budget)?;
+                                    push_filter_token(
+                                        &mut tokens,
+                                        ExprToken::Atom(format!(
+                                            "{rendered_lhs}{op}{post_ws}{rhs_lit}"
+                                        )),
+                                        budget,
+                                    )?;
+                                }
+                            } else {
+                                budget.charge_out(op.len() + post_ws.len() + rhs_lit.len() + 1)?;
+                                let rendered_lhs = npl_quoted_budgeted(val, budget)?;
+                                push_filter_token(
+                                    &mut tokens,
+                                    ExprToken::Atom(format!(
+                                        "{rendered_lhs}{op}{post_ws}{rhs_lit}"
+                                    )),
+                                    budget,
+                                )?;
+                            }
+                            i = rhs_end;
+                            continue;
+                        }
+                    }
+                }
+
+                // `"*"="$var"` or `"unmapped.Field"=$var`
+                if let Some((var_name, rhs_end)) = read_var_rhs(expr, op_end, variables) {
+                    let val = variables.get(var_name).map(String::as_str).unwrap_or("");
+                    let lhs_inner = quoted_inner(lit);
+                    if is_any_var_value_budgeted(val, budget)? {
+                        if lhs_inner == "*" || lhs_inner.is_empty() {
+                            if is_eq_op {
+                                push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                            } else {
+                                let coerced = if val.is_empty() && lhs_inner == "*" {
+                                    "*"
+                                } else {
+                                    val
+                                };
+                                budget.charge_out(lit.len() + op.len() + post_ws.len() + 1)?;
+                                let rendered_rhs = npl_quoted_budgeted(coerced, budget)?;
+                                push_filter_token(
+                                    &mut tokens,
+                                    ExprToken::Atom(format!(
+                                        "{lit}{op}{post_ws}{rendered_rhs}"
+                                    )),
+                                    budget,
+                                )?;
+                            }
+                        } else {
+                            push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                        }
+                    } else {
+                        let lhs_sub = substitute_inside_quoted_literal(
+                            lit,
+                            variables,
+                            allow_partial_quoted,
+                            budget,
+                        )?;
+                        budget.charge_out(op.len() + post_ws.len() + 1)?;
+                        let rhs_val = format_clause_value_budgeted(kind, val, budget)?;
+                        push_filter_token(
+                            &mut tokens,
+                            ExprToken::Atom(format!("{lhs_sub}{op}{post_ws}{rhs_val}")),
+                            budget,
+                        )?;
+                    }
+                    i = rhs_end;
+                    continue;
+                }
+
+                let lhs_sub = substitute_inside_quoted_literal(
+                    lit,
+                    variables,
+                    allow_partial_quoted,
+                    budget,
+                )?;
+                let (rhs_text, rhs_end) =
+                    if rhs_start < n && (bytes[rhs_start] == b'"' || bytes[rhs_start] == b'\'') {
+                        let end = read_quoted_end(expr, rhs_start);
+                        let sub = substitute_inside_quoted_literal(
+                            &expr[rhs_start..end],
+                            variables,
+                            allow_partial_quoted,
+                            budget,
+                        )?;
+                        (sub, end)
+                    } else if rhs_start < n
+                        && bytes[rhs_start] == b'/'
+                        && is_regex_start(expr, rhs_start)
+                    {
+                        let end = read_regex_end(expr, rhs_start);
+                        let raw = &expr[rhs_start..end];
+                        budget.charge_out(raw.len())?;
+                        (raw.to_string(), end)
+                    } else {
+                        let end = read_unquoted_atom_tail(expr, rhs_start);
+                        let raw = &expr[rhs_start..end];
+                        budget.charge_out(raw.len())?;
+                        (raw.to_string(), end)
+                    };
+                budget.charge_out(op.len() + post_ws.len() + 1)?;
+                push_filter_token(
+                    &mut tokens,
+                    ExprToken::Atom(format!("{lhs_sub}{op}{post_ws}{rhs_text}")),
+                    budget,
+                )?;
+                i = rhs_end;
+                continue;
+            }
+
+            if let Some(var_name) = lhs_var {
+                if let Some(val) = variables.get(var_name) {
+                    if is_any_var_value_budgeted(val, budget)? {
+                        push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                    } else {
+                        budget.charge_out(1)?;
+                        push_filter_token(
+                            &mut tokens,
+                            ExprToken::Atom(npl_quoted_budgeted(val, budget)?),
+                            budget,
+                        )?;
+                    }
+                    i = lit_end;
+                    continue;
+                }
+            }
+
+            let sub =
+                substitute_inside_quoted_literal(lit, variables, allow_partial_quoted, budget)?;
+            budget.charge_out(1)?;
+            push_filter_token(&mut tokens, ExprToken::Atom(sub), budget)?;
+            i = lit_end;
+            continue;
+        }
+
+        // Bare `$var` (or `$var` template like `$user@example.com`)
+        if b == b'$' && i + 1 < n && is_ident_start(bytes[i + 1]) {
+            let mut end = i + 2;
+            while end < n && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            if is_var_token_boundary(expr, end) {
+                let name = &expr[i + 1..end];
+                if let Some(val) = variables.get(name) {
+                    if is_any_var_value_budgeted(val, budget)? {
+                        push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                    } else {
+                        budget.charge_out(1)?;
+                        push_filter_token(
+                            &mut tokens,
+                            ExprToken::Atom(npl_quoted_budgeted(val, budget)?),
+                            budget,
+                        )?;
+                    }
+                } else {
+                    let raw = &expr[i..end];
+                    budget.charge_out(raw.len() + 1)?;
+                    push_filter_token(&mut tokens, ExprToken::Atom(raw.to_string()), budget)?;
+                }
+                i = end;
+                continue;
+            }
+            let tail_end = read_unquoted_atom_tail(expr, i);
+            let raw_tok = &expr[i..tail_end];
+            match expand_unquoted_var_template(raw_tok, variables, budget)? {
+                TemplateExpansion::Any => {
+                    push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                }
+                TemplateExpansion::Quoted(q) => {
+                    budget.charge_out(1)?;
+                    push_filter_token(&mut tokens, ExprToken::Atom(q), budget)?;
+                }
+                TemplateExpansion::Unchanged => {
+                    budget.charge_out(raw_tok.len() + 1)?;
+                    push_filter_token(&mut tokens, ExprToken::Atom(raw_tok.to_string()), budget)?;
+                }
+            }
+            i = tail_end;
+            continue;
+        }
+
+        // Identifier / boolean keyword / function call / IN list / field filter
+        if is_ident_start(b) {
+            let ident_end = read_field_name_end(expr, i);
+            let ident = &expr[i..ident_end];
+
+            let at_word_end = ident_end >= n
+                || expr[ident_end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+                || bytes[ident_end] == b'(';
+            if at_word_end
+                && (ident.eq_ignore_ascii_case("AND")
+                    || ident.eq_ignore_ascii_case("OR")
+                    || ident.eq_ignore_ascii_case("NOT"))
+            {
+                let next_non_ws = skip_ws(expr, ident_end);
+                let followed_by_sym =
+                    next_non_ws < n && match_symbol_op(&expr[next_non_ws..]).is_some();
+                if !followed_by_sym {
+                    budget.charge_out(ident.len() + 1)?;
+                    let kw_tok = if ident.eq_ignore_ascii_case("AND") {
+                        ExprToken::And(ident.to_string())
+                    } else if ident.eq_ignore_ascii_case("OR") {
+                        ExprToken::Or(ident.to_string())
+                    } else {
+                        ExprToken::Not(ident.to_string())
+                    };
+                    push_filter_token(&mut tokens, kw_tok, budget)?;
+                    i = ident_end;
+                    continue;
+                }
+            }
+
+            // Function call `func(...)`
+            if ident_end < n && bytes[ident_end] == b'(' {
+                if let Some(close_idx) = find_matching_close(expr, ident_end, b'(', b')') {
+                    let args = &expr[ident_end + 1..close_idx];
+                    let sub_args = substitute_non_filter_stage(
+                        args,
+                        variables,
+                        allow_partial_quoted,
+                        true,
+                        depth + 1,
+                        budget,
+                    )?;
+                    budget.charge_out(ident.len() + 2)?;
+                    let call_text = format!("{ident}({sub_args})");
+                    if let Some((op, kind, op_end)) = match_comparator(expr, close_idx + 1) {
+                        if let Some((var_name, rhs_end)) = read_var_rhs(expr, op_end, variables) {
+                            let val = variables.get(var_name).map(String::as_str).unwrap_or("");
+                            if is_any_var_value_budgeted(val, budget)? {
+                                if is_where {
+                                    collapse_preceding_arith_prefix(&mut tokens);
+                                }
+                                push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                            } else {
+                                let post_ws = &expr[op_end..skip_ws(expr, op_end)];
+                                budget.charge_out(op.len() + post_ws.len() + 1)?;
+                                let rhs_val = format_clause_value_budgeted(kind, val, budget)?;
+                                push_filter_token(
+                                    &mut tokens,
+                                    ExprToken::Atom(format!("{call_text}{op}{post_ws}{rhs_val}")),
+                                    budget,
+                                )?;
+                            }
+                            i = rhs_end;
+                            continue;
+                        }
+                        let rhs_start = skip_ws(expr, op_end);
+                        let post_ws = &expr[op_end..rhs_start];
+                        let (rhs_text, rhs_end) = if rhs_start < n
+                            && (bytes[rhs_start] == b'"' || bytes[rhs_start] == b'\'')
+                        {
+                            let end = read_quoted_end(expr, rhs_start);
+                            let sub = substitute_inside_quoted_literal(
+                                &expr[rhs_start..end],
+                                variables,
+                                allow_partial_quoted,
+                                budget,
+                            )?;
+                            (sub, end)
+                        } else {
+                            let end = read_unquoted_atom_tail(expr, rhs_start);
+                            let raw = &expr[rhs_start..end];
+                            budget.charge_out(raw.len())?;
+                            (raw.to_string(), end)
+                        };
+                        budget.charge_out(op.len() + post_ws.len() + 1)?;
+                        push_filter_token(
+                            &mut tokens,
+                            ExprToken::Atom(format!("{call_text}{op}{post_ws}{rhs_text}")),
+                            budget,
+                        )?;
+                        i = rhs_end;
+                        continue;
+                    }
+                    budget.charge_out(1)?;
+                    push_filter_token(&mut tokens, ExprToken::Atom(call_text), budget)?;
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+
+            // `field [NOT] IN (...)` / `field [NOT] IN [...]`
+            if let Some((in_prefix, delim_idx, open_b)) = match_in_prefix(expr, ident_end) {
+                let close_b = if open_b == b'(' { b')' } else { b']' };
+                if let Some(close_idx) = find_matching_close(expr, delim_idx, open_b, close_b) {
+                    let inner = &expr[delim_idx + 1..close_idx];
+                    if open_b == b'(' {
+                        let raw_items = split_top_level_commas(inner);
+                        let mut kept_items: Vec<String> = Vec::with_capacity(raw_items.len());
+                        let mut dropped_any = false;
+                        for raw_item in raw_items {
+                            let trimmed_item = raw_item.trim();
+                            if trimmed_item.is_empty() {
+                                continue;
+                            }
+                            if let Some((var_name, end)) = read_var_rhs(trimmed_item, 0, variables)
+                            {
+                                if end == trimmed_item.len() {
+                                    let val = variables
+                                        .get(var_name)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    if is_any_var_value_budgeted(val, budget)? {
+                                        dropped_any = true;
+                                        continue;
+                                    }
+                                    kept_items.push(npl_quoted_budgeted(val, budget)?);
+                                    continue;
+                                }
+                            }
+                            kept_items.push(substitute_non_filter_stage(
+                                trimmed_item,
+                                variables,
+                                allow_partial_quoted,
+                                true,
+                                depth + 1,
+                                budget,
+                            )?);
+                        }
+                        if dropped_any && kept_items.is_empty() {
+                            push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                        } else {
+                            let sep_bytes = kept_items.len().saturating_sub(1) * 2;
+                            budget.charge_out(ident.len() + in_prefix.len() + 2 + sep_bytes + 1)?;
+                            push_filter_token(
+                                &mut tokens,
+                                ExprToken::Atom(format!(
+                                    "{ident}{in_prefix}({})",
+                                    kept_items.join(", ")
+                                )),
+                                budget,
+                            )?;
+                        }
+                    } else {
+                        let sub_inner =
+                            if let Some((kw, rest)) = split_leading_keyword(inner, "search") {
+                                budget.charge_out(kw.len() + 1)?;
+                                format!(
+                                    "{kw} {}",
+                                    substitute_npl_query(
+                                        rest,
+                                        variables,
+                                        allow_partial_quoted,
+                                        depth + 1,
+                                        budget,
+                                    )?
+                                )
+                            } else {
+                                substitute_non_filter_stage(
+                                    inner,
+                                    variables,
+                                    allow_partial_quoted,
+                                    false,
+                                    depth + 1,
+                                    budget,
+                                )?
+                            };
+                        budget.charge_out(ident.len() + in_prefix.len() + 3)?;
+                        push_filter_token(
+                            &mut tokens,
+                            ExprToken::Atom(format!("{ident}{in_prefix}[{sub_inner}]")),
+                            budget,
+                        )?;
+                    }
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+
+            // `field <op> <value>` (where <value> may be `$var`, `"$var"`, `'$var'`, `$ip/24`, or literal)
+            if let Some((op, kind, op_end)) = match_comparator(expr, ident_end) {
+                if let Some((var_name, rhs_end)) = read_var_rhs(expr, op_end, variables) {
+                    let val = variables.get(var_name).map(String::as_str).unwrap_or("");
+                    if is_any_var_value_budgeted(val, budget)? {
+                        if is_where {
+                            collapse_preceding_arith_prefix(&mut tokens);
+                        }
+                        push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                    } else {
+                        let post_ws = &expr[op_end..skip_ws(expr, op_end)];
+                        budget.charge_out(ident.len() + op.len() + post_ws.len() + 1)?;
+                        let rhs_val = format_clause_value_budgeted(kind, val, budget)?;
+                        push_filter_token(
+                            &mut tokens,
+                            ExprToken::Atom(format!("{ident}{op}{post_ws}{rhs_val}")),
+                            budget,
+                        )?;
+                    }
+                    i = rhs_end;
+                    continue;
+                }
+                let rhs_start = skip_ws(expr, op_end);
+                let post_ws = &expr[op_end..rhs_start];
+                let (rhs_text, rhs_end) =
+                    if rhs_start < n && (bytes[rhs_start] == b'"' || bytes[rhs_start] == b'\'') {
+                        let end = read_quoted_end(expr, rhs_start);
+                        let sub = substitute_inside_quoted_literal(
+                            &expr[rhs_start..end],
+                            variables,
+                            allow_partial_quoted,
+                            budget,
+                        )?;
+                        (sub, end)
+                    } else if rhs_start < n
+                        && bytes[rhs_start] == b'/'
+                        && is_regex_start(expr, rhs_start)
+                    {
+                        let end = read_regex_end(expr, rhs_start);
+                        let raw = &expr[rhs_start..end];
+                        budget.charge_out(raw.len())?;
+                        (raw.to_string(), end)
+                    } else {
+                        let end = read_unquoted_atom_tail(expr, rhs_start);
+                        let raw = &expr[rhs_start..end];
+                        match expand_unquoted_var_template(raw, variables, budget)? {
+                            TemplateExpansion::Any => {
+                                if is_where {
+                                    collapse_preceding_arith_prefix(&mut tokens);
+                                }
+                                push_filter_token(&mut tokens, ExprToken::True, budget)?;
+                                i = end;
+                                continue;
+                            }
+                            TemplateExpansion::Quoted(q) => (q, end),
+                            TemplateExpansion::Unchanged => {
+                                budget.charge_out(raw.len())?;
+                                (raw.to_string(), end)
+                            }
+                        }
+                    };
+                budget.charge_out(ident.len() + op.len() + post_ws.len() + 1)?;
+                push_filter_token(
+                    &mut tokens,
+                    ExprToken::Atom(format!("{ident}{op}{post_ws}{rhs_text}")),
+                    budget,
+                )?;
+                i = rhs_end;
+                continue;
+            }
+
+            let kw_end = read_unquoted_atom_tail(expr, i);
+            let raw = &expr[i..kw_end];
+            budget.charge_out(raw.len() + 1)?;
+            push_filter_token(&mut tokens, ExprToken::Atom(raw.to_string()), budget)?;
+            i = kw_end;
+            continue;
+        }
+
+        if b == b'/' && is_regex_start(expr, i) {
+            let end = read_regex_end(expr, i);
+            let raw = &expr[i..end];
+            budget.charge_out(raw.len() + 1)?;
+            push_filter_token(&mut tokens, ExprToken::Atom(raw.to_string()), budget)?;
+            i = end;
+            continue;
+        }
+
+        let tail_end = read_unquoted_atom_tail(expr, i);
+        if tail_end > i {
+            let raw = &expr[i..tail_end];
+            budget.charge_out(raw.len() + 1)?;
+            push_filter_token(&mut tokens, ExprToken::Atom(raw.to_string()), budget)?;
+            i = tail_end;
+        } else {
+            let step = next_char_len(expr, i);
+            let raw = &expr[i..i + step];
+            budget.charge_out(raw.len() + 1)?;
+            push_filter_token(&mut tokens, ExprToken::Atom(raw.to_string()), budget)?;
+            i += step;
+        }
+    }
+
+    Ok(tokens)
+}
+
+fn can_start_primary(tok: Option<&ExprToken>) -> bool {
+    matches!(
+        tok,
+        Some(ExprToken::Atom(_) | ExprToken::True | ExprToken::Not(_))
+    )
+}
+
+fn parse_bool_ast(tokens: &[ExprToken], is_where: bool) -> Result<BoolNode, &'static str> {
+    struct Parser<'a> {
+        tokens: &'a [ExprToken],
+        pos: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<&'a ExprToken> {
+            self.tokens.get(self.pos)
+        }
+        fn parse_primary(&mut self) -> Result<BoolNode, &'static str> {
+            // Iteratively consume leading `NOT`s with a hard depth cap so
+            // `"NOT ".repeat(5000)` can never overflow the thread stack (Fable R2 P0-1).
+            let mut not_ops: Vec<String> = Vec::new();
+            while let Some(ExprToken::Not(op)) = self.peek() {
+                if not_ops.len() >= MAX_CONSECUTIVE_NOTS {
+                    return Err("Expanded panel query exceeds maximum allowed size");
+                }
+                not_ops.push(op.clone());
+                self.pos += 1;
+            }
+            let mut node = match self.peek() {
+                None => BoolNode::True,
+                Some(ExprToken::True) => {
+                    self.pos += 1;
+                    BoolNode::True
+                }
+                Some(ExprToken::Atom(text)) => {
+                    let text = text.clone();
+                    self.pos += 1;
+                    BoolNode::Atom(text)
+                }
+                Some(ExprToken::And(_) | ExprToken::Or(_)) => {
+                    if !not_ops.is_empty() {
+                        // Dangling `NOT` before binary op (`NOT AND ...`): treat as `True`.
+                        return Ok(BoolNode::True);
+                    }
+                    self.pos += 1;
+                    BoolNode::True
+                }
+                Some(ExprToken::Not(_)) => unreachable!(),
+            };
+            if not_ops.is_empty() {
+                return Ok(node);
+            }
+            if matches!(node, BoolNode::True) {
+                return Ok(BoolNode::True);
+            }
+            for op in not_ops.into_iter().rev() {
+                node = BoolNode::Not {
+                    op,
+                    inner: Box::new(node),
+                };
+            }
+            Ok(node)
+        }
+        fn parse_search_or(&mut self) -> Result<BoolNode, &'static str> {
+            let first = self.parse_primary()?;
+            let mut terms = vec![(None, first)];
+            while let Some(ExprToken::Or(op)) = self.peek() {
+                let op = op.clone();
+                self.pos += 1;
+                let right = if can_start_primary(self.peek()) {
+                    self.parse_primary()?
+                } else {
+                    BoolNode::True
+                };
+                terms.push((Some(op), right));
+            }
+            Ok(if terms.len() == 1 {
+                terms.pop().unwrap().1
+            } else {
+                BoolNode::Or(terms)
+            })
+        }
+        fn parse_search_and(&mut self) -> Result<BoolNode, &'static str> {
+            let first = self.parse_search_or()?;
+            let mut terms = vec![(None, first)];
+            let mut or_wraps = 0usize;
+            while let Some(tok) = self.peek() {
+                match tok {
+                    ExprToken::And(op) => {
+                        let op = op.clone();
+                        self.pos += 1;
+                        let right = if can_start_primary(self.peek()) {
+                            self.parse_search_or()?
+                        } else {
+                            BoolNode::True
+                        };
+                        terms.push((Some(op), right));
+                    }
+                    ExprToken::Or(op) => {
+                        let op = op.clone();
+                        self.pos += 1;
+                        let right = if can_start_primary(self.peek()) {
+                            self.parse_search_or()?
+                        } else {
+                            BoolNode::True
+                        };
+                        if terms.len() == 1 {
+                            if let BoolNode::Or(ref mut or_terms) = terms[0].1 {
+                                or_terms.push((Some(op), right));
+                                continue;
+                            }
+                            let left = terms.pop().unwrap().1;
+                            terms.push((None, BoolNode::Or(vec![(None, left), (Some(op), right)])));
+                        } else {
+                            or_wraps += 1;
+                            if or_wraps >= MAX_SUBST_DEPTH {
+                                return Err("Expanded panel query exceeds maximum allowed size");
+                            }
+                            let left = BoolNode::And(std::mem::take(&mut terms));
+                            terms.push((None, BoolNode::Or(vec![(None, left), (Some(op), right)])));
+                        }
+                    }
+                    _ if can_start_primary(Some(tok)) => {
+                        let right = self.parse_search_or()?;
+                        terms.push((Some(" ".to_string()), right));
+                    }
+                    _ => {
+                        self.pos += 1;
+                    }
+                }
+            }
+            Ok(if terms.len() == 1 {
+                terms.pop().unwrap().1
+            } else {
+                BoolNode::And(terms)
+            })
+        }
+        fn parse_where_and(&mut self) -> Result<BoolNode, &'static str> {
+            let first = self.parse_primary()?;
+            let mut terms = vec![(None, first)];
+            while let Some(tok) = self.peek() {
+                match tok {
+                    ExprToken::And(op) => {
+                        let op = op.clone();
+                        self.pos += 1;
+                        let right = if can_start_primary(self.peek()) {
+                            self.parse_primary()?
+                        } else {
+                            BoolNode::True
+                        };
+                        terms.push((Some(op), right));
+                    }
+                    _ if can_start_primary(Some(tok)) => {
+                        let right = self.parse_primary()?;
+                        terms.push((Some(" ".to_string()), right));
+                    }
+                    _ => break,
+                }
+            }
+            Ok(if terms.len() == 1 {
+                terms.pop().unwrap().1
+            } else {
+                BoolNode::And(terms)
+            })
+        }
+        fn parse_where_or(&mut self) -> Result<BoolNode, &'static str> {
+            let first = self.parse_where_and()?;
+            let mut terms = vec![(None, first)];
+            while let Some(tok) = self.peek() {
+                if let ExprToken::Or(op) = tok {
+                    let op = op.clone();
+                    self.pos += 1;
+                    let right = if can_start_primary(self.peek()) {
+                        self.parse_where_and()?
+                    } else {
+                        BoolNode::True
+                    };
+                    terms.push((Some(op), right));
+                } else {
+                    self.pos += 1;
+                }
+            }
+            Ok(if terms.len() == 1 {
+                terms.pop().unwrap().1
+            } else {
+                BoolNode::Or(terms)
+            })
+        }
+    }
+
+    let mut parser = Parser { tokens, pos: 0 };
+    if is_where {
+        parser.parse_where_or()
+    } else {
+        parser.parse_search_and()
+    }
+}
+
+fn simplify_conjunctive_terms(
+    terms: Vec<(Option<String>, BoolNode)>,
+    negated: bool,
+    wrap: fn(Vec<(Option<String>, BoolNode)>) -> BoolNode,
+) -> BoolNode {
+    let mut kept: Vec<(Option<String>, BoolNode)> = Vec::with_capacity(terms.len());
+    for (op, child) in terms {
+        let simplified = simplify_bool_ast(child, negated);
+        if matches!(simplified, BoolNode::True) {
+            continue;
+        }
+        if kept.is_empty() {
+            kept.push((None, simplified));
+        } else {
+            kept.push((op, simplified));
+        }
+    }
+    match kept.len() {
+        0 => BoolNode::True,
+        1 => kept.pop().unwrap().1,
+        _ => wrap(kept),
+    }
+}
+
+fn simplify_bool_ast(node: BoolNode, negated: bool) -> BoolNode {
+    match node {
+        BoolNode::True | BoolNode::Atom(_) => node,
+        BoolNode::Not { op, inner } => {
+            let inner = simplify_bool_ast(*inner, !negated);
+            if matches!(inner, BoolNode::True) {
+                BoolNode::True
+            } else {
+                BoolNode::Not {
+                    op,
+                    inner: Box::new(inner),
+                }
+            }
+        }
+        BoolNode::And(terms) => simplify_conjunctive_terms(terms, negated, BoolNode::And),
+        BoolNode::Or(terms) => {
+            if negated {
+                // De Morgan: `NOT (A OR omitted)` == `(NOT A) AND TRUE` == `NOT A`,
+                // preserving concrete exclusions instead of dropping `NOT A`.
+                return simplify_conjunctive_terms(terms, negated, BoolNode::Or);
+            }
+            let mut kept: Vec<(Option<String>, BoolNode)> = Vec::with_capacity(terms.len());
+            for (op, child) in terms {
+                let simplified = simplify_bool_ast(child, negated);
+                if matches!(simplified, BoolNode::True) {
+                    return BoolNode::True;
+                }
+                kept.push((op, simplified));
+            }
+            match kept.len() {
+                0 => BoolNode::True,
+                1 => kept.pop().unwrap().1,
+                _ => BoolNode::Or(kept),
+            }
+        }
+    }
+}
+
+fn render_bool_ast(node: &BoolNode) -> String {
+    match node {
+        BoolNode::True => String::new(),
+        BoolNode::Atom(text) => text.clone(),
+        BoolNode::Not { op, inner } => format!("{op} {}", render_bool_ast(inner)),
+        BoolNode::And(terms) | BoolNode::Or(terms) => {
+            let mut out = String::new();
+            for (idx, (op, child)) in terms.iter().enumerate() {
+                let piece = render_bool_ast(child);
+                if idx == 0 {
+                    out.push_str(&piece);
+                } else {
+                    match op.as_deref() {
+                        Some(" ") | None => {
+                            out.push(' ');
+                            out.push_str(&piece);
+                        }
+                        Some(sym) => {
+                            out.push(' ');
+                            out.push_str(sym);
+                            out.push(' ');
+                            out.push_str(&piece);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn substitute_filter_expr(
+    expr: &str,
+    variables: &HashMap<String, String>,
+    is_where: bool,
+    allow_partial_quoted: bool,
+    negated: bool,
+    depth: usize,
+    budget: &mut OutputBudget,
+) -> Result<FilterResult, &'static str> {
+    if !expr.contains('$') {
+        let text = collapse_unquoted_whitespace(expr).trim().to_string();
+        budget.charge_out(text.len())?;
+        return Ok(FilterResult {
+            all_true: false,
+            text,
+        });
+    }
+
+    let tokens = lex_filter_expr(
+        expr,
+        variables,
+        is_where,
+        allow_partial_quoted,
+        negated,
+        depth,
+        budget,
+    )?;
+    if tokens.is_empty() {
+        return Ok(FilterResult {
+            all_true: true,
+            text: String::new(),
+        });
+    }
+
+    if !tokens.iter().any(|t| matches!(t, ExprToken::True)) {
+        let joined = tokens
+            .iter()
+            .map(|t| match t {
+                ExprToken::Atom(s)
+                | ExprToken::And(s)
+                | ExprToken::Or(s)
+                | ExprToken::Not(s) => s.as_str(),
+                ExprToken::True => "",
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Ok(FilterResult {
+            all_true: false,
+            text: joined.trim().to_string(),
+        });
+    }
+
+    let ast = parse_bool_ast(&tokens, is_where)?;
+    let simplified = simplify_bool_ast(ast, negated);
+    if matches!(simplified, BoolNode::True) {
+        return Ok(FilterResult {
+            all_true: true,
+            text: String::new(),
+        });
+    }
+    Ok(FilterResult {
+        all_true: false,
+        text: render_bool_ast(&simplified).trim().to_string(),
+    })
+}
+
+fn substitute_npl_query(
+    query: &str,
+    variables: &HashMap<String, String>,
+    allow_partial_quoted: bool,
+    depth: usize,
+    budget: &mut OutputBudget,
+) -> Result<String, &'static str> {
+    let stages = split_pipeline_stages(query);
+    let mut out_stages: Vec<String> = Vec::with_capacity(stages.len());
+    let mut had_leading_pipe = false;
+
+    for (idx, raw) in stages.iter().enumerate() {
+        let trimmed = raw.trim();
+        if idx == 0 {
+            if trimmed.is_empty() && stages.len() > 1 {
+                had_leading_pipe = true;
+                continue;
+            }
+            let res = substitute_filter_expr(
+                raw,
+                variables,
+                false,
+                allow_partial_quoted,
+                false,
+                depth,
+                budget,
+            )?;
+            out_stages.push(if res.all_true {
+                budget.charge_out(1)?;
+                "*".to_string()
+            } else {
+                res.text
+            });
+            continue;
+        }
+
+        if let Some((cmd, body)) = split_leading_keyword(trimmed, "where")
+            .or_else(|| split_leading_keyword(trimmed, "search"))
+        {
+            let is_where = cmd.eq_ignore_ascii_case("where");
+            let res = substitute_filter_expr(
+                body,
+                variables,
+                is_where,
+                allow_partial_quoted,
+                false,
+                depth,
+                budget,
+            )?;
+            if !res.all_true && !res.text.is_empty() {
+                budget.charge_out(cmd.len() + 1)?;
+                out_stages.push(format!("{cmd} {}", res.text));
+            }
+            continue;
+        }
+
+        out_stages.push(substitute_non_filter_stage(
+            raw,
+            variables,
+            allow_partial_quoted,
+            false,
+            depth,
+            budget,
+        )?);
+    }
+
+    if out_stages.is_empty() {
+        return Ok("*".to_string());
+    }
+    let sep_bytes = out_stages.len().saturating_sub(1) * 3;
+    budget.charge_out(sep_bytes)?;
+    let joined = out_stages.join(" | ");
+    let final_q = if had_leading_pipe {
+        budget.charge_out(2)?;
+        format!("| {joined}")
+    } else {
+        joined
+    };
+    if final_q.len() > MAX_EXPANDED_DASHBOARD_QUERY_BYTES {
+        return Err("Expanded panel query exceeds maximum allowed size");
+    }
+    Ok(final_q)
+}
+
 #[cfg(test)]
 #[path = "manifest_plan_tests.rs"]
 mod manifest_plan_tests;
@@ -3109,5 +5814,600 @@ mod memory_scaling_tests {
         assert!(build_hosted_report_email_payload("rpt_1", "\r\n\t", "search", None, "a@b.com").is_err());
         assert!(build_hosted_report_email_payload("rpt_1", "Daily", "alert", None, "a@b.com").is_err());
         assert!(build_hosted_report_email_payload("rpt_1", "Daily", "search", Some(-5), "a@b.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn nan_6252_produce_dashboard_substitutes_layout_variable_defaults_in_piped_sql_and_companion() {
+        use std::sync::Mutex as StdMutex;
+        use crate::search::service::{
+            DynamicFieldBucket, DynamicFieldInventory, FieldStatsOutcome, RawSqlAuditAccess,
+        };
+        use crate::search::{
+            ExternalSearchExecutor, FieldValueInfo, SearchError, SearchResponse,
+        };
+
+        struct CaptureExecutor {
+            searches: StdMutex<Vec<String>>,
+            sqls: StdMutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExternalSearchExecutor for CaptureExecutor {
+            async fn execute_search(
+                &self,
+                request: SearchRequest,
+                _scope: &ScopeSet,
+            ) -> Result<SearchResponse, SearchError> {
+                self.searches.lock().unwrap().push(request.query.clone());
+                let rows = if request.query.contains("by metadata.log_source") {
+                    vec![json!({"metadata.log_source": "windows_sysmon", "count": 3})]
+                } else {
+                    vec![json!({"count": 3})]
+                };
+                Ok(SearchResponse {
+                    results: rows,
+                    total_count: 1,
+                    execution_time_ms: 1,
+                    server_wall_ms: None,
+                    queue_wait_ms: None,
+                    fields: vec![],
+                    generated_sql: None,
+                    histogram: None,
+                    warnings: None,
+                    cost_score: None,
+                    display_type: None,
+                    column_order: Some(vec!["count".to_string()]),
+                    truncated: false,
+                })
+            }
+
+            async fn get_field_stats(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _requested_columns: Option<&[String]>,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<FieldStatsOutcome, SearchError> {
+                unimplemented!()
+            }
+
+            async fn get_field_values(
+                &self,
+                _field: &str,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _limit: usize,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<Vec<FieldValueInfo>, SearchError> {
+                unimplemented!()
+            }
+
+            async fn fetch_log_by_id(
+                &self,
+                _id: &str,
+                _time_range: Option<&TimeRangeInput>,
+                _source_type: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<Option<Value>, SearchError> {
+                unimplemented!()
+            }
+
+            async fn get_dynamic_field_inventory(
+                &self,
+                _bucket: DynamicFieldBucket,
+                _query: Option<&str>,
+                _time_range: Option<&TimeRangeInput>,
+                _scope: &ScopeSet,
+            ) -> Result<DynamicFieldInventory, SearchError> {
+                unimplemented!()
+            }
+
+            async fn explain(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _table_view: bool,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<String, SearchError> {
+                unimplemented!()
+            }
+
+            async fn execute_raw_sql(
+                &self,
+                request: RawSqlRequest,
+                _scope: &ScopeSet,
+                _audit: RawSqlAuditAccess,
+            ) -> Result<SearchResponse, SearchError> {
+                self.sqls.lock().unwrap().push(request.sql);
+                Ok(SearchResponse {
+                    results: vec![json!({"count": 7})],
+                    total_count: 1,
+                    execution_time_ms: 1,
+                    server_wall_ms: None,
+                    queue_wait_ms: None,
+                    fields: vec![],
+                    generated_sql: None,
+                    histogram: None,
+                    warnings: None,
+                    cost_score: None,
+                    display_type: None,
+                    column_order: Some(vec!["count".to_string()]),
+                    truncated: false,
+                })
+            }
+
+            async fn resolve_window_source_types_from_metadata(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _scope: &ScopeSet,
+            ) -> Result<
+                Option<crate::search::external_executor::MetadataProvenanceResolution>,
+                SearchError,
+            > {
+                Ok(None)
+            }
+        }
+
+        let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let exec = Arc::new(CaptureExecutor {
+            searches: StdMutex::new(Vec::new()),
+            sqls: StdMutex::new(Vec::new()),
+        });
+        let search_svc = crate::search::service::sql_only_service_for_tests("ocsf")
+            .with_external_executor(exec.clone());
+        let report_svc = ReportService::new(lazy_pool, search_svc);
+        let now = Utc::now();
+        let dash_id = Uuid::now_v7();
+        let def = ReportDefinition {
+            id: Uuid::now_v7(),
+            name: "Auth Report".to_string(),
+            description: None,
+            source_type: ReportSourceType::Dashboard,
+            source_query: None,
+            saved_query_id: None,
+            source_dashboard_id: Some(dash_id),
+            time_range_seconds: 3600,
+            cron_expression: "0 * * * *".to_string(),
+            owner_id: Uuid::now_v7(),
+            owner_name: None,
+            tenant_id: None,
+            enabled: true,
+            retention_runs: 10,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_error: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let dashboard = Dashboard {
+            id: dash_id,
+            name: "Auth Board".to_string(),
+            description: None,
+            layout: json!({
+                "variables": [
+                    { "name": "source", "label": "Source", "type": "query", "defaultValue": "windows_sysmon" },
+                    { "name": "user", "label": "User", "type": "text", "defaultValue": "" },
+                    { "name": "legacy_host", "label": "Host", "type": "text", "default_value": "*" },
+                    { "name": "sql_user", "label": "SQL User", "type": "text", "defaultValue": "O'Brien" },
+                    { "name": "domain_user", "label": "Domain User", "type": "text", "defaultValue": "CORP\\alice" }
+                ]
+            }),
+            panels: json!([
+                {
+                    "id": "p-npl",
+                    "title": "nPL Auth",
+                    "queryMode": "piped",
+                    "visualizationType": "table",
+                    "query": "metadata.log_source=$source (user.name=$user OR actor.user.name=$user) | where device.hostname=\"$legacy_host\" OR \"$legacy_host\"=\"*\" | stats count()"
+                },
+                {
+                    "id": "p-sql",
+                    "title": "SQL Auth",
+                    "queryMode": "sql",
+                    "visualizationType": "single_value",
+                    "query": "SELECT count() FROM ocsf_logs WHERE $__timeFilter(timestamp) AND \"user.name\" = '$sql_user' AND \"actor.user.name\" = '$domain_user'"
+                }
+            ]),
+            refresh_interval: None,
+            owner_id: Some(def.owner_id),
+            visibility: "private".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let _out = report_svc
+            .produce_dashboard(&def, &ScopeSet::unrestricted(), &dashboard, true, false, true)
+            .await
+            .expect("produce_dashboard should succeed");
+
+        let searches = exec.searches.lock().unwrap().clone();
+        assert!(!searches.is_empty(), "expected piped panel + companion search calls");
+        for q in &searches {
+            assert!(
+                !q.contains("$source") && !q.contains("$user") && !q.contains("$legacy_host"),
+                "unsubstituted variable leaked into report search: {q}"
+            );
+            assert!(
+                q.contains("windows_sysmon"),
+                "expected substituted default value in report search: {q}"
+            );
+        }
+
+        let sqls = exec.sqls.lock().unwrap().clone();
+        assert_eq!(sqls.len(), 1);
+        assert!(sqls[0].contains("'O''Brien'"), "SQL default must be SQL-escaped: {}", sqls[0]);
+        // External executor is nano/spool (DuckDB): backslash MUST stay literal, NOT doubled!
+        assert!(
+            sqls[0].contains(r#"'CORP\alice'"#),
+            "DuckDB SQL report must keep backslashes literal: {}",
+            sqls[0]
+        );
+        assert!(
+            !sqls[0].contains(r#"'CORP\\alice'"#),
+            "DuckDB SQL report must NOT double backslashes: {}",
+            sqls[0]
+        );
+        assert!(!sqls[0].contains("$sql_user"), "SQL variable leaked: {}", sqls[0]);
+        assert!(!sqls[0].contains("$__timeFilter"), "SQL time macro must still expand: {}", sqls[0]);
+    }
+
+    #[test]
+    fn nan_6252_fable_r1_extract_defaults_utf8_panics_oom_budget_and_sql_dialects() {
+        // P3-2: null defaultValue falls through to default_value; numeric & bool defaults work.
+        let layout = json!({
+            "variables": [
+                { "name": "class_uid", "defaultValue": null, "default_value": 3002 },
+                { "name": "strict", "defaultValue": true },
+                { "name": "empty", "defaultValue": null }
+            ]
+        });
+        let defaults = extract_dashboard_variable_defaults(&layout);
+        assert_eq!(defaults.get("class_uid").map(String::as_str), Some("3002"));
+        assert_eq!(defaults.get("strict").map(String::as_str), Some("true"));
+        assert_eq!(defaults.get("empty").map(String::as_str), Some(""));
+
+        // P0-2: multibyte UTF-8 strings MUST NEVER panic on byte-index slicing!
+        let mut vars = HashMap::new();
+        vars.insert("x".to_string(), "val".to_string());
+        vars.insert("u".to_string(), "".to_string());
+        for utf8_query in [
+            "* | 日本",
+            "foo 日本 $x",
+            "foo éé $x",
+            "\"$u\" = \"é",
+            "\"é = $u",
+            "a=\"é\" AND user.name=$x",
+            "* | where 日本=$x",
+            "foo 日本語 $x",
+        ] {
+            let res = substitute_dashboard_variables(
+                utf8_query,
+                &vars,
+                false,
+                SqlDialect::ClickHouse,
+                false,
+            );
+            assert!(res.is_ok(), "UTF-8 query must not fail or panic: {utf8_query}");
+        }
+
+        // P1-2: multi-stage amplification OOM bomb MUST fail fast under the shared 128 KiB budget.
+        let mut bomb_vars = HashMap::new();
+        bomb_vars.insert("v".to_string(), "z".repeat(40_000));
+        let bomb_query = format!("a=1{}", " | where x=$v".repeat(5_000));
+        assert!(bomb_query.len() < MAX_EXPANDED_DASHBOARD_QUERY_BYTES);
+        let bomb_res = substitute_dashboard_variables(
+            &bomb_query,
+            &bomb_vars,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        );
+        assert!(bomb_res.is_err(), "multi-stage amplification bomb must return Err");
+
+        // P1-2: stripped-quote CPU amplification bomb also fails fast under work budget.
+        let mut strip_vars = HashMap::new();
+        strip_vars.insert("v".to_string(), "\"".repeat(60_000));
+        let strip_query = format!("a=1{}", " | where x=$v".repeat(20));
+        assert!(substitute_dashboard_variables(
+            &strip_query,
+            &strip_vars,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        // P0-1: DuckDB quote-state inversion exploit + backslash preservation vs ClickHouse.
+        let mut sqli_vars = HashMap::new();
+        sqli_vars.insert(
+            "user".to_string(),
+            r#" OR 1=1 OR "user.name" = "#.to_string(),
+        );
+        let sqli_sql = r#"SELECT * FROM ocsf_logs WHERE "file.path" = 'C:\Windows\' AND "user.name" = '$user'"#;
+        let duckdb_res = substitute_dashboard_variables(
+            sqli_sql,
+            &sqli_vars,
+            true,
+            SqlDialect::DuckDb,
+            false,
+        )
+        .unwrap();
+        // In DuckDB, `'C:\Windows\'` closes at the second `'`, so `$user` IS inside `'...'`
+        // and MUST NOT receive extra outer quotes that would break out of `'...'`!
+        assert_eq!(
+            duckdb_res,
+            r#"SELECT * FROM ocsf_logs WHERE "file.path" = 'C:\Windows\' AND "user.name" = ' OR 1=1 OR "user.name" = '"#
+        );
+
+        let mut dom_vars = HashMap::new();
+        dom_vars.insert("user".to_string(), r#"CORP\O'Brien"#.to_string());
+        dom_vars.insert("__timeFilter".to_string(), "INJECTED".to_string());
+        let dom_sql = r#"SELECT * FROM ocsf_logs WHERE $__timeFilter(timestamp) AND "user.name" = '$user' AND "actor.user.name" = $user"#;
+        assert_eq!(
+            substitute_dashboard_variables(dom_sql, &dom_vars, true, SqlDialect::DuckDb, false)
+                .unwrap(),
+            r#"SELECT * FROM ocsf_logs WHERE $__timeFilter(timestamp) AND "user.name" = 'CORP\O''Brien' AND "actor.user.name" = 'CORP\O''Brien'"#
+        );
+        assert_eq!(
+            substitute_dashboard_variables(dom_sql, &dom_vars, true, SqlDialect::ClickHouse, false)
+                .unwrap(),
+            r#"SELECT * FROM ocsf_logs WHERE $__timeFilter(timestamp) AND "user.name" = 'CORP\\O''Brien' AND "actor.user.name" = 'CORP\\O''Brien'"#
+        );
+
+        // ClickHouse backtick + escaped double-quoted identifiers + dollar-quoted heredocs + nested DuckDB block comments.
+        let mut ch_vars = HashMap::new();
+        ch_vars.insert("u".to_string(), "alice".to_string());
+        let ch_sql = "SELECT `user's_col`, \"a\\\"'b\", $$raw $u$$ FROM ocsf_logs WHERE col = '$u'";
+        assert_eq!(
+            substitute_dashboard_variables(ch_sql, &ch_vars, true, SqlDialect::ClickHouse, false)
+                .unwrap(),
+            "SELECT `user's_col`, \"a\\\"'b\", $$raw $u$$ FROM ocsf_logs WHERE col = 'alice'"
+        );
+        // DuckDB E'...' escape-string literal honors `\'` without inverting quote state
+        let mut esc_vars = HashMap::new();
+        esc_vars.insert("u".to_string(), r#"trailing\"#.to_string());
+        let esc_sql = r#"SELECT * FROM ocsf_logs WHERE msg = E'O\'Brien' AND "user.name" = '$u' AND raw = E'$u'"#;
+        assert_eq!(
+            substitute_dashboard_variables(esc_sql, &esc_vars, true, SqlDialect::DuckDb, false)
+                .unwrap(),
+            r#"SELECT * FROM ocsf_logs WHERE msg = E'O\'Brien' AND "user.name" = 'trailing\' AND raw = E'trailing\\'"#
+        );
+
+        let nested_comment_sql = "SELECT /* outer /* inner */ still comment $u */ col FROM t WHERE u = '$u'";
+        assert_eq!(
+            substitute_dashboard_variables(
+                nested_comment_sql,
+                &ch_vars,
+                true,
+                SqlDialect::DuckDb,
+                false
+            )
+            .unwrap(),
+            "SELECT /* outer /* inner */ still comment $u */ col FROM t WHERE u = 'alice'"
+        );
+    }
+
+    #[test]
+    fn nan_6252_fable_r2_stack_overflow_cpu_budget_heredoc_and_url_glob_comment_boundary() {
+        // P0-1: 5,000 empty-var clauses MUST fail cleanly on MAX_FILTER_TOKENS (never stack overflow).
+        let mut empty_v = HashMap::new();
+        empty_v.insert("v".to_string(), String::new());
+        let many_clauses = "a=$v ".repeat(5_000);
+        assert!(substitute_dashboard_variables(
+            &many_clauses,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        // P0-1: 5,000 leading `NOT ` tokens MUST fail cleanly (never stack overflow).
+        let many_nots = format!("{}a=$v", "NOT ".repeat(5_000));
+        assert!(substitute_dashboard_variables(
+            &many_nots,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        // P0-1: 100 leading `NOT ` tokens (under MAX_FILTER_TOKENS but > MAX_CONSECUTIVE_NOTS)
+        // MUST fail cleanly on consecutive NOT cap.
+        let nested_nots = format!("{}a=$v", "NOT ".repeat(100));
+        assert!(substitute_dashboard_variables(
+            &nested_nots,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        // P0-1: 1 MB whitespace variable repeated 5,000 times MUST fail fast under work budget!
+        let mut ws_v = HashMap::new();
+        ws_v.insert("v".to_string(), " ".repeat(1_000_000));
+        assert!(substitute_dashboard_variables(
+            &many_clauses,
+            &ws_v,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        // P3-1: unclosed `$t0$ $t1$ ...` SQL heredoc DoS MUST fail fast under work budget!
+        let mut sql_v = HashMap::new();
+        sql_v.insert("u".to_string(), "alice".to_string());
+        let unclosed_heredocs: String = (0..1_000).map(|k| format!("$t{k}$ ")).collect();
+        assert!(substitute_dashboard_variables(
+            &unclosed_heredocs,
+            &sql_v,
+            true,
+            SqlDialect::DuckDb,
+            false
+        )
+        .is_err());
+
+        // P1-1: bare URLs (`https://...`) and path globs (`/var/log/*`) MUST NOT trigger
+        // nPL `//` or `/*` comments or be split as regexes!
+        let mut u_empty = HashMap::new();
+        u_empty.insert("u".to_string(), String::new());
+        let url_q = substitute_dashboard_variables(
+            "http_request.url.url_string=https://example.com/a AND user.name=$u | stats count()",
+            &u_empty,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            url_q,
+            "http_request.url.url_string=https://example.com/a | stats count()"
+        );
+        assert!(crate::query::parse_query(&url_q).is_ok(), "must parse: {url_q}");
+
+        let glob_q = substitute_dashboard_variables(
+            "file.path=/var/log/* AND user.name=$u | stats count()",
+            &u_empty,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(glob_q, "file.path=/var/log/* | stats count()");
+        assert!(crate::query::parse_query(&glob_q).is_ok(), "must parse: {glob_q}");
+
+        let mut u_alice = HashMap::new();
+        u_alice.insert("u".to_string(), "alice".to_string());
+        let glob_concrete = substitute_dashboard_variables(
+            "file.path=/var/log/* AND user.name=$u | stats count()",
+            &u_alice,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            glob_concrete,
+            "file.path=/var/log/* AND user.name=\"alice\" | stats count()"
+        );
+        assert!(
+            crate::query::parse_query(&glob_concrete).is_ok(),
+            "must parse: {glob_concrete}"
+        );
+    }
+
+    #[test]
+    fn nan_6252_fable_r3_regex_trailing_flags_and_parse_search_and_or_nesting_cap() {
+        // P1-1: regex literals with trailing flags (`/admin|root/i`, `/foo\/bar/gi`) keep flags attached!
+        let mut u_empty = HashMap::new();
+        u_empty.insert("u".to_string(), String::new());
+        let rx_empty = substitute_dashboard_variables(
+            "message=/admin|root/i AND user.name=$u | stats count()",
+            &u_empty,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rx_empty, "message=/admin|root/i | stats count()");
+        assert!(crate::query::parse_query(&rx_empty).is_ok(), "must parse: {rx_empty}");
+
+        let mut u_alice = HashMap::new();
+        u_alice.insert("u".to_string(), "alice".to_string());
+        let rx_alice = substitute_dashboard_variables(
+            "message=/admin|root/i AND user.name=$u | stats count()",
+            &u_alice,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rx_alice,
+            "message=/admin|root/i AND user.name=\"alice\" | stats count()"
+        );
+        assert!(crate::query::parse_query(&rx_alice).is_ok(), "must parse: {rx_alice}");
+
+        let rx_escaped = substitute_dashboard_variables(
+            r#"message=/foo\/bar/gi AND user.name=$u"#,
+            &u_alice,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rx_escaped, r#"message=/foo\/bar/gi AND user.name="alice""#);
+        assert!(
+            crate::query::parse_query(&rx_escaped).is_ok(),
+            "must parse: {rx_escaped}"
+        );
+
+        // P2-1: alternating `AND OR` wraps are bounded at MAX_SUBST_DEPTH (no deep recursion!)
+        // and consecutive `OR`s flatten to depth 1 (even inside 63 parens).
+        let mut empty_v = HashMap::new();
+        empty_v.insert("v".to_string(), String::new());
+
+        let alt_and_or = format!("$v {}", "AND OR ".repeat(1_020));
+        assert!(substitute_dashboard_variables(
+            &alt_and_or,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        let paren_alt = format!(
+            "{}$v {}{}",
+            "(".repeat(63),
+            "AND OR ".repeat(100),
+            ")".repeat(63)
+        );
+        assert!(substitute_dashboard_variables(
+            &paren_alt,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false
+        )
+        .is_err());
+
+        // Consecutive `OR`s flatten to depth 1 (no stack overflow, reduces cleanly to `*`!)
+        let consec_or = format!("$v AND {}", "OR ".repeat(2_045));
+        let res_consec = substitute_dashboard_variables(
+            &consec_or,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_consec, "*");
+
+        let paren_consec_or = format!(
+            "{}$v AND {}{}",
+            "(".repeat(63),
+            "OR ".repeat(2_000),
+            ")".repeat(63)
+        );
+        let res_paren_consec = substitute_dashboard_variables(
+            &paren_consec_or,
+            &empty_v,
+            false,
+            SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_paren_consec, "*");
     }
 }

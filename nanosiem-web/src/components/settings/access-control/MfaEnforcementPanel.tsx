@@ -18,15 +18,14 @@
  */
 
 import { useEffect, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Switch } from '@/components/ui/switch';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
-import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
+import { StatusText } from '@/components/ui/status-text';
 
 export function MfaEnforcementPanel() {
   const { hasPermission } = useAuth();
@@ -96,30 +95,15 @@ export function MfaEnforcementPanel() {
   const enabled = required === true;
 
   return (
-    <div className="mx-5 mt-4 mb-1">
-      <div
-        className={cn(
-          'rounded-md border px-4 py-3 flex items-center gap-3',
-          enabled
-            ? 'border-[color-mix(in_srgb,var(--success)_30%,transparent)] bg-[color-mix(in_srgb,var(--success)_6%,transparent)]'
-            : 'border-border bg-card',
-        )}
-      >
-        <ShieldCheck
-          className={cn(
-            'w-4 h-4 shrink-0',
-            enabled ? 'text-[var(--success)]' : 'text-muted-foreground',
-          )}
-        />
-        <div className="flex-1 min-w-0">
+    <div className="mx-6 mt-3">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-border pb-3">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <span className="text-[12.5px] font-semibold text-foreground">
+            <span className="text-[12.5px] font-medium text-foreground">
               Require <Term id="mfa">multi-factor authentication</Term>
             </span>
             {enabled && (
-              <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--success)] bg-[color-mix(in_srgb,var(--success)_15%,transparent)] px-1.5 py-px rounded-sm">
-                org-wide
-              </span>
+              <StatusText tone="success">Organization-wide</StatusText>
             )}
           </div>
           <div className="text-[11.5px] text-muted-foreground mt-0.5 leading-snug">
@@ -147,7 +131,7 @@ export function MfaEnforcementPanel() {
             <button
               type="button"
               onClick={fetchPolicy}
-              className="h-6 px-2 rounded border border-border text-[11px] text-foreground hover:bg-foreground/5"
+              className="h-8 px-2.5 rounded-md border border-border text-[12px] text-foreground hover:bg-foreground/5"
             >
               Retry
             </button>

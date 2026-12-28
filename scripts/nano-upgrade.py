@@ -162,7 +162,7 @@ APP_EDGE_SERVICES = ("nginx", "lb", "app-internal-edge")
 # sources listen (about 44 s for five OCSF sources on a 6-vCPU host), so
 # "container running" is not "accepting events". The wait for its API health
 # is sized like the deploy path's reload-ack window (NAN-5298, #9490 in
-# nanosiem-core/src/parsers/vector_config/deploy.rs): a 45 s base, stretched
+# nanosiem-parsers/src/parsers/vector_config/deploy.rs): a 45 s base, stretched
 # to the estimated compile cost of the loaded tree at 512 s per MiB, never
 # above 180 s. That estimate bounds a Vector whose container is down; one that
 # is running and still compiling may take the whole 180 s. Either way the wait

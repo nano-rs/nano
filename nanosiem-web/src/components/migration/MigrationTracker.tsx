@@ -10,6 +10,7 @@ import type {
 } from '@/lib/api';
 import { resolveRequiredSourceState } from './types';
 import { formatSourceDisplayName, getVendorUiMeta, pluralize } from './vendor-catalog';
+import { LiveCoverageStrip, type LiveCoverageSummary } from './LiveCoverageStrip';
 import { Button } from '@/components/ui/button';
 import { SeverityBadge } from '@/components/ui/status-text';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -24,6 +25,7 @@ export interface MigratedRuleTrackerItem {
   name: string;
   severity: string;
   requiredLogSources: string[];
+  mitreTechniques?: string[];
   /** Live rule record from GET /api/rules when available. */
   liveRule: DetectionRule | null;
 }
@@ -54,6 +56,8 @@ export interface MigrationTrackerProps {
   onBackToStaging: (ruleId: string, currentMode: DetectionRule['mode']) => void;
   onGoLiveAllReady: (targets: Array<{ ruleId: string; currentMode: DetectionRule['mode'] }>) => void;
   onDeleteMigration: (ruleIds: string[]) => void | Promise<void>;
+  liveCoverage?: LiveCoverageSummary;
+  onOpenCoveragePlanner?: () => void;
 }
 
 const STATE_RANK: Record<TrackerRuleState, number> = {
@@ -79,6 +83,8 @@ export function MigrationTracker({
   onBackToStaging,
   onGoLiveAllReady,
   onDeleteMigration,
+  liveCoverage,
+  onOpenCoveragePlanner,
 }: MigrationTrackerProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -188,7 +194,7 @@ export function MigrationTracker({
   return (
     <section
       className={cn(
-        'w-full max-w-[1088px] mx-auto px-4 sm:px-6 pt-8 sm:pt-12 pb-16',
+        'w-full px-6 pt-5 pb-6',
         motionClass,
       )}
       data-testid="migration-tracker"
@@ -199,11 +205,11 @@ export function MigrationTracker({
           <h1
             ref={headingRef}
             tabIndex={-1}
-            className="text-[26px] sm:text-[32px] font-semibold tracking-tight leading-[1.2] text-foreground focus:outline-none"
+            className="text-[20px] font-semibold tracking-tight leading-tight text-foreground focus:outline-none"
           >
             {trackTitle}
           </h1>
-          <p className="mt-2 text-[14px] text-muted-foreground max-w-[60ch]">
+          <p className="mt-0.5 text-[12px] text-muted-foreground">
             {trackSub}
           </p>
         </div>
@@ -213,7 +219,7 @@ export function MigrationTracker({
             <Button
               type="button"
               variant="ghost"
-              className="min-h-[40px] px-3.5 text-[13px]"
+              className="h-8 px-3 text-[12px]"
               onClick={onOpenSourceOnboarding}
               data-testid="open-source-onboarding-btn"
             >
@@ -224,7 +230,7 @@ export function MigrationTracker({
           <Button
             type="button"
             variant="outline"
-            className="min-h-[40px] px-4 text-[13px] font-medium"
+            className="h-8 px-3 text-[12px] font-medium"
             onClick={onMigrateMore}
             data-testid="migrate-more-rules-btn"
           >
@@ -234,12 +240,12 @@ export function MigrationTracker({
       </div>
 
       {/* 3-segment progress bar */}
-      <div className="mt-7 mb-10">
+      <div className="mt-5 mb-6">
         <div
           role="img"
           aria-label={`${nLive} live, ${nReady} ready, ${nWait} waiting for logs`}
           data-testid="tracker-progress-bar"
-          className="flex gap-0.5 h-3 rounded-full overflow-hidden bg-muted"
+          className="flex gap-0.5 h-2 rounded-full overflow-hidden bg-muted"
         >
           {nLive > 0 && (
             <div
@@ -261,7 +267,7 @@ export function MigrationTracker({
           )}
         </div>
 
-        <div className="flex flex-wrap gap-x-6 gap-y-2 mt-3 text-[13px] text-foreground tabular-nums">
+        <div className="flex flex-wrap gap-x-6 gap-y-2 mt-2.5 text-[12px] text-foreground tabular-nums">
           <span className="inline-flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-[3px] bg-success shrink-0" aria-hidden="true" />
             <span>{nLive} live</span>
@@ -277,30 +283,39 @@ export function MigrationTracker({
         </div>
       </div>
 
+      {/* Live MITRE coverage summary strip */}
+      {liveCoverage && onOpenCoveragePlanner && (
+        <LiveCoverageStrip
+          summary={liveCoverage}
+          onOpenPlanner={onOpenCoveragePlanner}
+          className="mb-6 flex flex-wrap items-center gap-x-4 gap-y-2"
+        />
+      )}
+
       {/* Missing log sources to connect next */}
       {missingSourceCards.length > 0 && (
-        <div className="mb-10" data-testid="tracker-missing-sources">
-          <h2 className="text-[16px] font-semibold text-foreground mb-3.5">
+        <div className="mb-6" data-testid="tracker-missing-sources">
+          <h2 className="text-[12.5px] font-semibold text-foreground border-b border-border pb-1.5">
             Connect these log sources next
           </h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div className="divide-y divide-border/60">
             {missingSourceCards.map((card) => (
               <div
                 key={card.sourceKey}
                 data-testid={`missing-source-card-${card.sourceKey}`}
-                className="rounded-lg border border-border bg-card px-5 py-4 flex items-center justify-between gap-4"
+                className="flex items-center gap-4 py-2 hover:bg-card/50"
               >
-                <div className="min-w-0">
-                  <div className="text-[14.5px] font-medium text-foreground truncate">
+                <div className="w-[320px] min-w-0">
+                  <div className="text-[12.5px] font-medium text-foreground truncate">
                     {card.displayName}
                   </div>
-                  <div className="text-[12.5px] text-muted-foreground mt-0.5 tabular-nums">
+                  <div className="text-[11.5px] text-muted-foreground mt-0.5 tabular-nums">
                     Unlocks {pluralize(card.unlockCount, 'rule')}
                   </div>
                 </div>
                 <Button
                   asChild
-                  className="min-h-[40px] px-4 text-[13px] font-medium shrink-0"
+                  className="h-8 px-3 text-[12px] font-medium shrink-0"
                 >
                   <Link
                     to={`/ingestion/log-sources/new?source=${encodeURIComponent(card.sourceKey)}`}
@@ -317,8 +332,8 @@ export function MigrationTracker({
 
       {/* Migrated rules table */}
       <div>
-        <div className="flex flex-wrap items-center justify-between gap-3 min-h-[40px] mb-3.5">
-          <h2 className="text-[16px] font-semibold text-foreground">Rules</h2>
+        <div className="flex flex-wrap items-center gap-3 min-h-8 mb-1.5">
+          <h2 className="text-[12.5px] font-semibold text-foreground">Rules</h2>
           {nReady > 0 && (
             <Button
               type="button"
@@ -327,33 +342,33 @@ export function MigrationTracker({
               title={!canPromote ? 'Requires detections:promote permission' : undefined}
               onClick={() => onGoLiveAllReady(readyTargets)}
               data-testid="go-live-all-ready-btn"
-              className="min-h-[40px] px-4 text-[13px] font-medium"
+              className="h-8 px-3 text-[12px] font-medium"
             >
-              {bulkPromoting && <LoadingIcon className="w-3.5 h-3.5" />}
+              {bulkPromoting && <LoadingIcon variant="parse" className="w-3.5 h-3.5" />}
               {nReady === 1 ? 'Go live with 1 ready rule' : `Go live with all ${nReady} ready`}
             </Button>
           )}
         </div>
 
-        <div className="overflow-x-auto rounded-lg border border-border bg-card">
+        <div className="overflow-x-auto">
           <table className="w-full min-w-[660px] text-left border-collapse">
             <thead>
-              <tr className="border-b border-border bg-muted/25 text-[12px] text-muted-foreground">
-                <th scope="col" className="w-[40%] py-3 px-5 font-medium">
+              <tr className="border-b border-border text-[11.5px] text-muted-foreground">
+                <th scope="col" className="w-[40%] py-1.5 pr-4 font-medium">
                   Rule
                 </th>
-                <th scope="col" className="w-[14%] py-3 px-4 font-medium">
+                <th scope="col" className="w-[14%] py-1.5 px-4 font-medium">
                   Severity
                 </th>
-                <th scope="col" className="w-[30%] py-3 px-4 font-medium">
+                <th scope="col" className="w-[30%] py-1.5 px-4 font-medium">
                   Status
                 </th>
-                <th scope="col" className="w-[16%] py-3 px-5 font-medium text-right">
+                <th scope="col" className="w-[16%] py-1.5 pl-4 font-medium text-right">
                   Action
                 </th>
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-border/60">
               {resolvedRows.map(({ item, state, missingSources, currentMode }) => {
                 const isMutating = mutatingRuleIds.has(item.nanoRuleId) || bulkPromoting;
                 const statusLabel =
@@ -375,9 +390,9 @@ export function MigrationTracker({
                   <tr
                     key={item.nanoRuleId}
                     data-testid={`tracker-rule-row-${item.vendorRuleId}`}
-                    className="border-b border-border last:border-b-0 hover:bg-muted/25 transition-colors"
+                    className="hover:bg-card/50 transition-colors"
                   >
-                    <th scope="row" className="py-3 px-5 font-medium text-[13px] text-foreground">
+                    <th scope="row" className="py-1.5 pr-4 font-medium text-[12.5px] text-foreground">
                       <Link
                         to={`/rules?rule=${encodeURIComponent(item.nanoRuleId)}`}
                         className="hover:text-primary hover:underline"
@@ -385,13 +400,13 @@ export function MigrationTracker({
                         {item.name}
                       </Link>
                     </th>
-                    <td className="py-3 px-4">
+                    <td className="py-1.5 px-4">
                       <SeverityBadge severity={item.severity} />
                     </td>
-                    <td className="py-3 px-4">
-                      <span className={cn('text-[12.5px]', statusColor)}>{statusLabel}</span>
+                    <td className="py-1.5 px-4">
+                      <span className={cn('text-[12px]', statusColor)}>{statusLabel}</span>
                     </td>
-                    <td className="py-2 px-5 text-right">
+                    <td className="py-1 pl-4 text-right">
                       {state === 'ready' && (
                         <button
                           type="button"
@@ -400,7 +415,7 @@ export function MigrationTracker({
                           aria-label={`Go live: ${item.name}`}
                           data-testid={`go-live-btn-${item.vendorRuleId}`}
                           onClick={() => onGoLive(item.nanoRuleId, currentMode)}
-                          className="min-h-[36px] text-[12.5px] font-medium text-primary hover:underline disabled:opacity-50 disabled:no-underline whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                          className="min-h-7 text-[12px] font-medium text-primary hover:underline disabled:opacity-50 disabled:no-underline whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                         >
                           {isMutating ? 'Updating…' : 'Go live'}
                         </button>
@@ -413,7 +428,7 @@ export function MigrationTracker({
                           aria-label={`Move back to staging: ${item.name}`}
                           data-testid={`back-to-staging-btn-${item.vendorRuleId}`}
                           onClick={() => onBackToStaging(item.nanoRuleId, currentMode)}
-                          className="min-h-[36px] text-[12.5px] font-medium text-primary hover:underline disabled:opacity-50 disabled:no-underline whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                          className="min-h-7 text-[12px] font-medium text-primary hover:underline disabled:opacity-50 disabled:no-underline whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                         >
                           {isMutating ? 'Updating…' : 'Back to staging'}
                         </button>
@@ -428,7 +443,7 @@ export function MigrationTracker({
       </div>
 
       {/* Inline delete migration confirmation */}
-      <div className="mt-7 min-h-[40px] flex flex-wrap items-center gap-3 text-[13px] text-muted-foreground">
+      <div className="mt-5 min-h-8 flex flex-wrap items-center gap-3 text-[12px] text-muted-foreground">
         {!confirmDelete ? (
           <button
             type="button"
@@ -436,7 +451,7 @@ export function MigrationTracker({
             title={!canDelete ? 'Requires detections:delete permission' : undefined}
             onClick={() => setConfirmDelete(true)}
             data-testid="ask-delete-migration-btn"
-            className="min-h-[38px] text-[13px] text-muted-foreground hover:text-foreground hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+            className="min-h-8 text-[12px] text-muted-foreground hover:text-foreground hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
           >
             {spansMultipleSessions ? 'Delete all migrated rules' : 'Delete this migration'}
           </button>
@@ -456,9 +471,9 @@ export function MigrationTracker({
                 ).finally(() => setConfirmDelete(false));
               }}
               data-testid="confirm-delete-migration-btn"
-              className="min-h-[38px] px-4 text-[12.5px] border-destructive text-destructive hover:bg-destructive/10 hover:text-destructive"
+              className="h-8 px-3 text-[12px] border-destructive text-destructive hover:bg-destructive/10 hover:text-destructive"
             >
-              {deletingAll && <LoadingIcon className="w-3.5 h-3.5" />}
+              {deletingAll && <LoadingIcon variant="parse" className="w-3.5 h-3.5" />}
               Delete
             </Button>
             <Button
@@ -467,7 +482,7 @@ export function MigrationTracker({
               disabled={deletingAll}
               onClick={() => setConfirmDelete(false)}
               data-testid="cancel-delete-migration-btn"
-              className="min-h-[38px] px-4 text-[12.5px]"
+              className="h-8 px-3 text-[12px]"
             >
               Keep it
             </Button>

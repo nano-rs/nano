@@ -38,6 +38,8 @@ export interface CodeMirrorEditorProps {
   onValidationChange?: (validation: ValidationState | null) => void;
   readOnly?: boolean;
   continuousBaselines?: boolean;
+  /** Wrap long YAML / nPL lines inside the editor viewport (default `true`). */
+  lineWrapping?: boolean;
   className?: string;
 }
 
@@ -50,6 +52,7 @@ export function CodeMirrorEditor({
   onValidationChange,
   readOnly = false,
   continuousBaselines = false,
+  lineWrapping = true,
   className = '',
   ref,
 }: CodeMirrorEditorProps & { ref?: React.Ref<CodeMirrorEditorRef> }) {
@@ -59,6 +62,7 @@ export function CodeMirrorEditor({
     const isInternalChange = useRef(false);
     const readOnlyCompartment = useRef(new Compartment());
     const continuousBaselinesCompartment = useRef(new Compartment());
+    const lineWrappingCompartment = useRef(new Compartment());
     const validationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastValidationRef = useRef<ValidationState | null>(null);
 
@@ -147,10 +151,13 @@ export function CodeMirrorEditor({
           'aria-label': 'Detection rule editor',
         }),
 
+        // Line wrapping (default on so long queries wrap cleanly instead of scrolling horizontally forever)
+        lineWrappingCompartment.current.of(lineWrapping ? EditorView.lineWrapping : []),
+
         // Read-only mode (using compartment for dynamic updates)
         readOnlyCompartment.current.of(EditorState.readOnly.of(readOnly)),
       ];
-    }, [readOnly, continuousBaselines, createUpdateListener]);
+    }, [readOnly, continuousBaselines, lineWrapping, createUpdateListener]);
 
     // Initialize editor
     useEffect(() => {
@@ -222,6 +229,18 @@ export function CodeMirrorEditor({
         ]),
       });
     }, [continuousBaselines]);
+
+    // Handle lineWrapping changes dynamically
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+
+      view.dispatch({
+        effects: lineWrappingCompartment.current.reconfigure(
+          lineWrapping ? EditorView.lineWrapping : [],
+        ),
+      });
+    }, [lineWrapping]);
 
     // Expose ref methods
     useImperativeHandle(ref, () => ({

@@ -20,7 +20,6 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-import { SectionLabel } from '@/components/ui/section-label';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { useToast } from '@/hooks/use-toast';
 import { api, ApiClientError } from '@/lib/api';
@@ -104,16 +103,14 @@ export function SourceWritersCard({
     : null;
 
   return (
-    <div id="source-credentials" className="rounded-md border border-border bg-card" data-testid="source-writers">
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-4 py-2 border-b border-border">
-        <SectionLabel as="div">Credentials</SectionLabel>
-        <span className="text-[12px] font-semibold text-foreground">Can write this source</span>
-        <span className="font-mono text-[11px] px-1.5 py-px rounded-[3px] bg-muted text-muted-foreground tabular-nums">
-          {detail ? writers.length : '—'}
+    <section id="source-credentials" className="min-w-0" data-testid="source-writers">
+      <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1 border-b border-border pb-1.5">
+        <span className="inline-flex items-baseline gap-1.5">
+          <h2 className="text-[12.5px] font-semibold leading-5 text-foreground">Credentials that can write this source</h2>
+          <span className="text-[11px] tabular-nums text-muted-foreground">{detail ? writers.length : '-'}</span>
         </span>
-        <span className="flex-1" />
         {slug && (
-          <span className="font-mono text-[10.5px] text-muted-foreground truncate">
+          <span className="font-mono text-[11px] text-muted-foreground truncate">
             source_type <span className="text-primary">{slug}</span>
           </span>
         )}
@@ -122,7 +119,7 @@ export function SourceWritersCard({
             type="button"
             onClick={() => setIssuing(true)}
             data-testid="source-writers-issue"
-            className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-border text-[11.5px] font-medium text-foreground hover:bg-muted"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[12px] font-medium text-foreground hover:bg-muted"
           >
             <Plus className="w-3.5 h-3.5" strokeWidth={1.5} /> Add credential / ingest path
           </button>
@@ -130,7 +127,7 @@ export function SourceWritersCard({
       </div>
 
       {issuing && source && (
-        <div className="border-b border-border px-4 py-3 space-y-2" data-testid="source-writers-issue-panel">
+        <div className="border-b border-border/60 py-3 space-y-2" data-testid="source-writers-issue-panel">
           <div className="flex items-center gap-2">
             <span className="text-[12px] font-medium text-foreground">Issue an <Term id="ingest-credential">ingest token</Term> for this source</span>
             <span className="flex-1" />
@@ -143,19 +140,19 @@ export function SourceWritersCard({
           ) : endpoint.error ? (
             <div className="text-[11.5px] text-destructive" role="alert">Could not load the <Term id="ingest-endpoint">ingest endpoint</Term>: {endpoint.error.message}</div>
           ) : (
-            <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground"><LoadingIcon className="w-3.5 h-3.5" /> Loading your ingest endpoint…</div>
+            <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground"><LoadingIcon variant="parse" className="w-3.5 h-3.5" /> Loading your ingest endpoint…</div>
           )}
         </div>
       )}
 
       {query.isLoading ? (
-        <div className="flex items-center gap-2 px-4 py-3 text-[11.5px] text-muted-foreground">
-          <LoadingIcon className="w-3.5 h-3.5" /> Loading credentials…
+        <div className="flex items-center gap-2 py-3 text-[11.5px] text-muted-foreground">
+          <LoadingIcon variant="parse" className="w-3.5 h-3.5" /> Loading credentials…
         </div>
       ) : query.error ? (
-        <div className="px-4 py-3 text-[11.5px] text-destructive" role="alert">Credentials unavailable: {query.error.message}</div>
+        <div className="py-3 text-[11.5px] text-destructive" role="alert">Credentials unavailable: {query.error.message}</div>
       ) : writers.length === 0 ? (
-        <div className="flex items-center gap-2 px-4 py-3 text-[11.5px] text-muted-foreground">
+        <div className="flex items-center gap-2 py-3 text-[11.5px] text-muted-foreground">
           <span>No active token can write this source.</span>
           {issuable && !issuing && (
             <button type="button" className="text-primary hover:underline" onClick={() => setIssuing(true)}>Issue one</button>
@@ -166,30 +163,30 @@ export function SourceWritersCard({
         <div className="overflow-x-auto">
           <table className="w-full text-left min-w-[720px]" data-testid="source-writers-table">
             <thead>
-              <tr className="text-[11px] font-medium text-muted-foreground">
-                <th className="px-4 py-2 font-medium">Name</th>
-                <th className="px-4 py-2 font-medium">Token</th>
-                <th className="px-4 py-2 font-medium">State</th>
-                <th className="px-4 py-2 font-medium">Last used</th>
-                <th className="px-4 py-2 font-medium">Requests</th>
-                <th className="px-4 py-2 font-medium text-right" />
+              <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
+                <th className="pr-4 py-2 font-medium">Name</th>
+                <th className="pr-4 py-2 font-medium">Token</th>
+                <th className="pr-4 py-2 font-medium">State</th>
+                <th className="pr-4 py-2 font-medium">Last used</th>
+                <th className="pr-4 py-2 font-medium">Requests</th>
+                <th className="pr-4 py-2 font-medium text-right" />
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-border/60">
               {writers.map((w) => (
-                <tr key={w.credential_id} className="border-t border-border text-[11.5px] hover:bg-muted/30">
-                  <td className="px-4 py-1.5 font-mono text-foreground truncate max-w-[260px]" title={w.name}>{w.name}</td>
-                  <td className="px-4 py-1.5 font-mono text-[11px] text-muted-foreground">{w.token_prefix}…</td>
-                  <td className="px-4 py-1.5">
+                <tr key={w.credential_id} className="text-[11.5px] hover:bg-card/50">
+                  <td className="pr-4 py-1.5 font-mono text-foreground truncate max-w-[260px]" title={w.name}>{w.name}</td>
+                  <td className="pr-4 py-1.5 font-mono text-[11px] text-muted-foreground">{w.token_prefix}…</td>
+                  <td className="pr-4 py-1.5">
                     <StatusText tone={STATE_TONE[w.state]} dot={w.state !== 'active'}>
                       {w.state}
                     </StatusText>
                   </td>
-                  <td className="px-4 py-1.5 font-mono text-[10.5px] text-muted-foreground" title={w.last_used_at ? formatUTC(w.last_used_at) : undefined}>
+                  <td className="pr-4 py-1.5 font-mono text-[11px] text-muted-foreground" title={w.last_used_at ? formatUTC(w.last_used_at) : undefined}>
                     {w.last_used_at ? formatRelativeCompact(w.last_used_at) : 'never'}
                   </td>
-                  <td className="px-4 py-1.5 font-mono text-[11px] tabular-nums text-foreground/80">{(w.request_count ?? 0).toLocaleString()}</td>
-                  <td className="px-4 py-1.5 text-right">
+                  <td className="pr-4 py-1.5 font-mono text-[11px] tabular-nums text-foreground/80">{(w.request_count ?? 0).toLocaleString()}</td>
+                  <td className="pr-4 py-1.5 text-right">
                     {canRevoke && w.revocable && (
                       <button
                         type="button"
@@ -215,6 +212,6 @@ export function SourceWritersCard({
         variant="danger"
         onConfirm={() => { if (revokeTarget) revoke.mutate(revokeTarget.credential_id); setRevokeTarget(null); }}
       />
-    </div>
+    </section>
   );
 }

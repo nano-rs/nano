@@ -86,6 +86,24 @@ describe('StatsView', () => {
     const order = screen.getAllByRole('row').slice(1).map((tr) => (tr.textContent ?? '').match(/Engineering|Ops|Sales/)?.[0]);
     expect(order).toEqual(['Engineering', 'Ops', 'Sales']);
   });
+
+  it('changes rows per page via the styled Radix select and resets to page 1 (NAN-6258)', async () => {
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    const results = Array.from({ length: 25 }, (_, i) => ({ fields: { user: `u${i}`, count: 100 - i } }));
+    render(<StatsView results={results} query="* | stats count by user" columnOrder={['user', 'count']} />);
+
+    // Default pageSize is 20 -> 2 pages. Go to page 2 first.
+    expect(screen.getByText('Page 1 of 2')).toBeTruthy();
+    fireEvent.click(screen.getByTitle('Next page'));
+    expect(screen.getByText('Page 2 of 2')).toBeTruthy();
+
+    const trigger = screen.getByRole('combobox', { name: 'Rows per page' });
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('option', { name: '50' }));
+
+    expect(screen.getByText('Page 1 of 1')).toBeTruthy();
+    expect(screen.getAllByRole('row').slice(1)).toHaveLength(25);
+  });
 });
 
 
@@ -106,5 +124,37 @@ describe('StatsView cell formatting (NAN-6140)', () => {
     expect(container.textContent).not.toContain('["alice","bob"]');
     // The epoch number is not shown as a locale number.
     expect(container.textContent).not.toContain(first.toLocaleString());
+  });
+
+  it('keeps count and duration columns (times_seen, hosts_seen, response_time, elapsed_time) numeric for sorting and charts (NAN-6251)', () => {
+    const results = [
+      { fields: { service: 'auth', times_seen: 2, hosts_seen: 1, response_time: 120, elapsed_time: 50 } },
+      { fields: { service: 'api', times_seen: 10, hosts_seen: 4, response_time: 450, elapsed_time: 90 } },
+      { fields: { service: 'edge', times_seen: 3, hosts_seen: 2, response_time: 80, elapsed_time: 20 } },
+    ];
+    render(
+      <StatsView
+        results={results}
+        query="* | stats count as times_seen, dc(device.hostname) as hosts_seen, avg(duration) as response_time, max(elapsed) as elapsed_time by service"
+        columnOrder={['service', 'times_seen', 'hosts_seen', 'response_time', 'elapsed_time']}
+      />,
+    );
+
+    // Numeric descending sort puts 10 before 3 before 2 (lexicographic sort would put "3" before "10").
+    const rowLabels = screen.getAllByRole('row').slice(1).map((tr) => (tr.textContent ?? '').match(/api|edge|auth/)?.[0]);
+    expect(rowLabels).toEqual(['api', 'edge', 'auth']);
+
+    // Chart view button is available because numericCols is non-empty.
+    expect(screen.getByRole('button', { name: /chart/i })).toBeTruthy();
+
+    // Clicking response_time header sorts numerically descending (450, 120, 80 — not lexicographic "80", "450", "120"),
+    // and clicking a second time sorts numerically ascending (80, 120, 450).
+    const responseTimeHeader = screen.getByRole('columnheader', { name: /response_time/i });
+    fireEvent.click(responseTimeHeader);
+    const descLabels = screen.getAllByRole('row').slice(1).map((tr) => (tr.textContent ?? '').match(/api|edge|auth/)?.[0]);
+    expect(descLabels).toEqual(['api', 'auth', 'edge']);
+    fireEvent.click(responseTimeHeader);
+    const ascLabels = screen.getAllByRole('row').slice(1).map((tr) => (tr.textContent ?? '').match(/api|edge|auth/)?.[0]);
+    expect(ascLabels).toEqual(['edge', 'auth', 'api']);
   });
 });

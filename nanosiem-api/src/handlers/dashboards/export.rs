@@ -45,6 +45,7 @@ pub async fn export_dashboard(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<DashboardExport>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_VIEW)?;
+    super::crud::ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
 
     let repo = DashboardRepository::new(state.pool.clone());
     // Use find_by_id_for_user to ensure user can only export dashboards they have access to
@@ -112,13 +113,14 @@ pub async fn import_dashboard(
 
     // Validate the export structure
     validate_dashboard_export(&export)?;
+    let description = normalize_dashboard_description(export.dashboard.description)?;
 
     let repo = DashboardRepository::new(state.pool.clone());
 
     // Create the dashboard from the export - imported dashboards are private by default
     let new_dashboard = NewDashboard {
         name: export.dashboard.name,
-        description: export.dashboard.description,
+        description,
         layout: export.dashboard.layout,
         panels: export.dashboard.panels,
         refresh_interval: export.dashboard.refresh_interval,
@@ -185,18 +187,10 @@ fn validate_dashboard_export(export: &DashboardExport) -> Result<(), ApiError> {
         }
     }
 
-    // Name + panels + layout share the create/update validators (DSH14).
+    // Name + description + panels + layout share the create/update validators (DSH14 / NAN-6253).
     validate_dashboard_name(&export.dashboard.name)?;
-
-    // Check description length
     if let Some(ref desc) = export.dashboard.description {
-        if desc.len() > MAX_DESCRIPTION_LENGTH {
-            return Err(ApiError::ValidationError(format!(
-                "Dashboard description too long: {} chars (max {})",
-                desc.len(),
-                MAX_DESCRIPTION_LENGTH
-            )));
-        }
+        validate_dashboard_description(desc)?;
     }
 
     validate_layout(&export.dashboard.layout)?;
@@ -224,6 +218,42 @@ pub(super) fn validate_dashboard_name(name: &str) -> Result<(), ApiError> {
         )));
     }
     Ok(())
+}
+
+/// Validate a dashboard description (within `MAX_DESCRIPTION_LENGTH` Unicode
+/// characters after trimming).
+///
+/// Shared by create / update / import so any created or updated dashboard
+/// always round-trips through export and re-import.
+pub(super) fn validate_dashboard_description(description: &str) -> Result<(), ApiError> {
+    let char_len = description.trim().chars().count();
+    if char_len > MAX_DESCRIPTION_LENGTH {
+        return Err(ApiError::ValidationError(format!(
+            "Dashboard description too long: {} chars (max {})",
+            char_len, MAX_DESCRIPTION_LENGTH
+        )));
+    }
+    Ok(())
+}
+
+/// Validate and normalize an optional dashboard description: trims surrounding
+/// whitespace, turns blank-only strings into `None`, and enforces
+/// `MAX_DESCRIPTION_LENGTH` in Unicode scalar values.
+pub(super) fn normalize_dashboard_description(
+    description: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    match description {
+        None => Ok(None),
+        Some(raw) => {
+            validate_dashboard_description(&raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
 }
 
 /// Validate the dashboard layout structurally (DSH14/DSH16).
@@ -441,6 +471,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("description too long"));
+    }
+
+    #[test]
+    fn test_validate_and_normalize_unicode_and_whitespace_descriptions() {
+        // Multi-byte Unicode characters count by scalar value (.chars().count()), not bytes.
+        let unicode_at_limit = "é".repeat(MAX_DESCRIPTION_LENGTH);
+        assert!(unicode_at_limit.len() > MAX_DESCRIPTION_LENGTH);
+        let mut export = make_valid_export("Test", vec![make_valid_panel("panel-1")]);
+        export.dashboard.description = Some(format!("  {unicode_at_limit}  "));
+        assert!(validate_dashboard_export(&export).is_ok());
+        assert_eq!(
+            normalize_dashboard_description(export.dashboard.description.clone()).unwrap(),
+            Some(unicode_at_limit)
+        );
+
+        let unicode_over_limit = "é".repeat(MAX_DESCRIPTION_LENGTH + 1);
+        let err = normalize_dashboard_description(Some(unicode_over_limit))
+            .expect_err("MAX_DESCRIPTION_LENGTH + 1 Unicode chars must be rejected");
+        assert!(
+            err.to_string()
+                .contains(&format!("{} chars", MAX_DESCRIPTION_LENGTH + 1)),
+            "expected char count in error message, got: {err}"
+        );
+
+        assert_eq!(
+            normalize_dashboard_description(Some("   \t\n  ".to_string())).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_dashboard_description(Some("  SOC triage  ".to_string())).unwrap(),
+            Some("SOC triage".to_string())
+        );
     }
 
     #[test]

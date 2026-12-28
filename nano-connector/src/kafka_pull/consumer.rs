@@ -30,7 +30,7 @@ use super::wire::{
 };
 
 /// Maximum records one Azure Event Hubs message fans out into (matches
-/// `nanosiem-core/src/source_configs/azure_event_hubs.rs`).
+/// `nanosiem-parsers/src/source_configs/azure_event_hubs.rs`).
 pub const AZURE_RECORDS_CAP: usize = 10_000;
 
 /// Public-cloud Event Hubs namespace DNS suffix.
@@ -256,7 +256,7 @@ impl fmt::Debug for KafkaPullConfig {
 
 impl KafkaPullConfig {
     /// Parse a standard `kafka` source configuration matching
-    /// `nanosiem-core/src/source_configs/service.rs::generate_kafka_source`.
+    /// `nanosiem-parsers/src/source_configs/service.rs::generate_kafka_source`.
     pub fn from_kafka_source(
         source_id: Uuid,
         conn: &Value,
@@ -401,7 +401,7 @@ impl KafkaPullConfig {
     }
 
     /// Parse an `azure_event_hubs` source configuration matching
-    /// `nanosiem-core/src/source_configs/azure_event_hubs.rs`, enforcing SSRF
+    /// `nanosiem-parsers/src/source_configs/azure_event_hubs.rs`, enforcing SSRF
     /// host validation against Azure Event Hubs suffixes + `NANO_AZURE_ENDPOINT_ALLOWLIST`.
     pub fn from_azure_event_hubs_source(
         source_id: Uuid,
@@ -606,7 +606,7 @@ pub fn normalize_azure_namespace_host(raw: &str) -> Option<String> {
     }
 }
 
-/// SSRF boundary matching `nanosiem-core/src/source_configs/azure_event_hubs.rs`.
+/// SSRF boundary matching `nanosiem-parsers/src/source_configs/azure_event_hubs.rs`.
 /// Only Azure Event Hubs cloud DNS suffixes or explicitly allowlisted hosts are permitted.
 pub fn azure_event_hubs_host_allowed(host: &str, allowlist: Option<&str>) -> bool {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -843,7 +843,7 @@ fn parse_and_validate_eh_connection_string(
 /// into individual event strings, capping at [`AZURE_RECORDS_CAP`] (`10_000`)
 /// and appending a truncation marker event when exceeded.
 ///
-/// Mirrors `nanosiem-core/src/source_configs/azure_event_hubs.rs::AZURE_RECORDS_SPLIT_VRL`:
+/// Mirrors `nanosiem-parsers/src/source_configs/azure_event_hubs.rs::AZURE_RECORDS_SPLIT_VRL`:
 /// - `{"records": [...]}` or `[...]` -> 1 event per record; empty array -> 0 events.
 /// - Single JSON object without a `records` array, JSON scalar, or non-JSON text -> 1 event verbatim.
 /// - Returns `(events, was_batch, was_truncated)`.

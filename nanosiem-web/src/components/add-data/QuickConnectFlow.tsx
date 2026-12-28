@@ -55,6 +55,7 @@ import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { useIsOcsfOptional } from '@/hooks/useSchemaFieldMap';
 import { useToast } from '@/hooks/use-toast';
 import {
   INGEST_CREDENTIALS_PATH,
@@ -70,6 +71,7 @@ import {
   connectDetailQueryKey,
 } from '@/lib/api/log-source-connect';
 import {
+  fetchForgeLiveSamples,
   formatForgeProviderSummary,
   selectBestForgeDraft,
   shouldSkipAutoPivtUpgrade,
@@ -78,6 +80,13 @@ import {
   type ForgeSynthResponse,
   type ForgeVerificationReport,
 } from '@/lib/api/parsers-forge';
+import {
+  FORGE_LIVE_SAMPLES_LIMIT,
+  MAX_ETCH_SAMPLE_BYTES,
+  MAX_ETCH_TOTAL_BYTES,
+  boundEtchSamples,
+  isAbortError,
+} from '@/lib/fetch-source-samples';
 import type { IngestEndpoint } from '@/lib/api/types';
 import { formatTimeUTC } from '@/lib/date-utils';
 import {
@@ -97,6 +106,7 @@ import {
   setRecentTokenHidden,
 } from '@/lib/recent-issued-tokens';
 import { nplFieldEquals } from '@/lib/npl-quote';
+import { extractRawLogSample } from '@/lib/raw-log-sample';
 import { systemSource } from '@/lib/source-catalog';
 import { isHostedHttpsOnlyIngest } from '@/lib/hosted-ingest';
 import { cn } from '@/lib/utils';
@@ -128,7 +138,7 @@ export interface QuickConnectFlowProps {
   onFinishInVrlEditor?: (handoff: QuickConnectVrlHandoff) => void;
 }
 
-const READABLE_COLUMN = 'w-full max-w-3xl mx-auto';
+const READABLE_COLUMN = 'w-full';
 const MAX_WAIT_MS = 30 * 60 * 1000;
 const AUTO_PARSE_FETCH_LIMIT = 200;
 const AUTO_PARSE_SAMPLE_LIMIT = 36;
@@ -148,22 +158,7 @@ const FORGE_SAMPLE_FIELDS =
   'raw_data, message, class_uid, class_name, metadata.log_source, metadata.product.name';
 
 function rawEventSample(event: Record<string, unknown>): string {
-  for (const key of ['raw_data', 'message', 'raw_content', 'raw_log']) {
-    const val = event[key];
-    if (typeof val === 'string' && val.trim()) return val;
-  }
-  const nested = event.event;
-  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-    for (const key of ['raw_data', 'message', 'raw_content', 'raw_log']) {
-      const val = (nested as Record<string, unknown>)[key];
-      if (typeof val === 'string' && val.trim()) return val;
-    }
-  }
-  // Never feed an already-parsed NanoStore OCSF row back into Forge as a raw wire log.
-  if (typeof event.class_uid === 'number' && event.class_uid > 0 && 'source_type' in event) {
-    return '';
-  }
-  return JSON.stringify(event);
+  return extractRawLogSample(event);
 }
 
 function pct(ratio: number): string {
@@ -194,7 +189,7 @@ function ChecklistIcon({ state }: { state: ChecklistRowState }) {
     );
   }
   if (state === 'active') {
-    return <LoadingIcon className="w-4 h-4 text-primary" strokeWidth={1.5} />;
+    return <LoadingIcon variant="parse" className="w-4 h-4 text-primary" strokeWidth={1.5} />;
   }
   return <Circle className="w-4 h-4 text-muted-foreground/40" strokeWidth={1.5} />;
 }
@@ -273,7 +268,7 @@ function CompactVerificationStrip({
               <li key={`${err.code}-${i}`} className="font-mono text-[10.5px] text-destructive leading-snug">
                 [{err.gate} / {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
                 {err.message}
-                {err.suggestion ? ` — ${err.suggestion}` : ''}
+                {err.suggestion ? ` (${err.suggestion})` : ''}
               </li>
             ))}
           </ul>
@@ -433,7 +428,7 @@ function QuickStepCard({
             <SectionLabel as="div">Step {n}</SectionLabel>
             {state === 'active' && <span className="w-1 h-1 rounded-full bg-primary" />}
           </div>
-          <div className="text-[13.5px] font-semibold tracking-[-0.005em] text-foreground leading-tight mt-0.5">
+          <div className="text-[13.5px] font-semibold text-foreground leading-tight mt-0.5">
             {title}
           </div>
         </div>
@@ -462,6 +457,8 @@ export function QuickConnectFlow({
   const canCreateSource = hasPermission('log_sources:create');
   const canIssueToken = hasPermission(ISSUE_TOKEN_PERMISSION);
   const canSearch = hasPermission('search:execute');
+  const canViewParsers = hasPermission('parsers:view');
+  const isOcsf = useIsOcsfOptional();
   const canUseParserAi = capabilities.melod && hasPermission('melod:parser');
 
   // Fallback endpoint query when QuickConnectFlow is rendered standalone.
@@ -666,10 +663,14 @@ export function QuickConnectFlow({
   const [agentSheetOpen, setAgentSheetOpen] = useState(false);
 
   const mountedRef = useRef(true);
+  const unmountAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
     mountedRef.current = true;
+    const ctrl = new AbortController();
+    unmountAbortRef.current = ctrl;
     return () => {
       mountedRef.current = false;
+      ctrl.abort();
     };
   }, []);
 
@@ -691,7 +692,9 @@ export function QuickConnectFlow({
 
   const runAutoParse = useCallback(async () => {
     if (!sourceId || !slug) return;
-    if (!canSearch) {
+    const canUseForgeSamples =
+      isOcsf && canViewParsers && typeof api.parsersForge?.samples === 'function';
+    if (!canUseForgeSamples && !canSearch) {
       setForgePhase('error');
       setForgeError('Missing search:execute permission to pull recent raw events for auto-parse.');
       return;
@@ -712,27 +715,68 @@ export function QuickConnectFlow({
     setNow(Date.now());
 
     try {
-      // 1. Fetch up to 15 recent raw events for this source (explicitly projecting `raw_data`
-      //    because Gear-1 omits bulk `raw_data` from default table scans unless requested).
-      const end = new Date();
-      const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
-      const searchRes = await api.search({
-        query: `${nplFieldEquals('metadata.log_source', slug)} | fields ${FORGE_SAMPLE_FIELDS}`,
-        time_range: { start: start.toISOString(), end: end.toISOString() },
-        limit: AUTO_PARSE_FETCH_LIMIT,
-        skip_field_stats: true,
-        skip_histogram: true,
-      });
-      if (!mountedRef.current || runIdRef.current !== myRun) return;
+      // 1. Prefer zero-scan stratified live shapes across all observed shapes (`NAN-6237`),
+      //    falling back cleanly to bounded `api.search` raw log projection when empty.
+      let samples: string[] = [];
+      if (canUseForgeSamples) {
+        try {
+          const liveShapes = await fetchForgeLiveSamples(
+            {
+              source_type: slug,
+              log_source_id: sourceId,
+              mode: 'all',
+              limit: FORGE_LIVE_SAMPLES_LIMIT,
+            },
+            { signal: unmountAbortRef.current?.signal },
+          );
+          if (!mountedRef.current || runIdRef.current !== myRun) return;
+          if (liveShapes && Array.isArray(liveShapes.samples) && liveShapes.samples.length > 0) {
+            samples = boundEtchSamples(liveShapes.samples, {
+              maxSamples: FORGE_LIVE_SAMPLES_LIMIT,
+              maxSampleBytes: MAX_ETCH_SAMPLE_BYTES,
+              maxTotalBytes: MAX_ETCH_TOTAL_BYTES,
+            });
+          }
+        } catch (err) {
+          if (!mountedRef.current || runIdRef.current !== myRun || isAbortError(err)) return;
+          if (!canSearch) {
+            throw err;
+          }
+          // Fall through gracefully to raw search below when permitted.
+        }
+      }
 
-      const rawPool = (searchRes.results ?? [])
-        .map((row) => rawEventSample(row as Record<string, unknown>))
-        .filter((s) => s.trim().length > 0);
-      const samples = selectDiverseSamples(rawPool, AUTO_PARSE_SAMPLE_LIMIT);
+      if (samples.length === 0) {
+        if (!canSearch) {
+          setForgePhase('error');
+          setForgeError('No raw events indexed yet. Wait a few seconds and click Auto-parse now.');
+          return;
+        }
+        const end = new Date();
+        const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+        const searchRes = await api.search({
+          query: `${nplFieldEquals('metadata.log_source', slug)} | fields ${FORGE_SAMPLE_FIELDS}`,
+          time_range: { start: start.toISOString(), end: end.toISOString() },
+          limit: AUTO_PARSE_FETCH_LIMIT,
+          skip_field_stats: true,
+          skip_histogram: true,
+        });
+        if (!mountedRef.current || runIdRef.current !== myRun) return;
+
+        const rawPool = (searchRes.results ?? [])
+          .map((row) => rawEventSample(row as Record<string, unknown>))
+          .filter((s) => s.trim().length > 0);
+        const boundedRaw = boundEtchSamples(rawPool, {
+          maxSamples: FORGE_LIVE_SAMPLES_LIMIT,
+          maxSampleBytes: MAX_ETCH_SAMPLE_BYTES,
+          maxTotalBytes: MAX_ETCH_TOTAL_BYTES,
+        });
+        samples = selectDiverseSamples(boundedRaw, AUTO_PARSE_SAMPLE_LIMIT);
+      }
 
       if (samples.length === 0) {
         setForgePhase('error');
-        setForgeError('No raw events indexed yet — wait a few seconds and click Auto-parse now.');
+        setForgeError('No raw events indexed yet. Wait a few seconds and click Auto-parse now.');
         return;
       }
       setCapturedSamples(samples);
@@ -763,13 +807,16 @@ export function QuickConnectFlow({
       if (aiActive) {
         let offlinePreview: ForgeSynthResponse | null = null;
         try {
-          offlinePreview = await api.parsersForge.synth({
-            samples,
-            source_hint: slug,
-            log_source_id: sourceId,
-            promote: false,
-            provider: 'offline',
-          });
+          offlinePreview = await api.parsersForge.synth(
+            {
+              samples,
+              source_hint: slug,
+              log_source_id: sourceId,
+              promote: false,
+              provider: 'offline',
+            },
+            { signal: unmountAbortRef.current?.signal },
+          );
           if (!mountedRef.current || runIdRef.current !== myRun) return;
           setSynthResult(offlinePreview);
         } catch {
@@ -784,17 +831,20 @@ export function QuickConnectFlow({
           const pct = `${(res.verification.entity_coverage_score * 100).toFixed(1)}%`;
           setUsedAiMode(false);
           setAiFallbackNotice(
-            `Deterministic offline parser hit ${pct} coverage (5/5 gates) — skipped automatic pivt LLM run. Click "Refine with pivt" if you want AI to inspect remaining fields.`,
+            `Deterministic offline parser hit ${pct} coverage (5/5 gates). Skipped automatic pivt run. Click "Refine with pivt" if you want pivt to inspect remaining fields.`,
           );
         } else {
           setAiUpgrading(true);
           try {
-            res = await api.parsersForge.synth({
-              samples,
-              source_hint: slug,
-              log_source_id: sourceId,
-              promote: false,
-            });
+            res = await api.parsersForge.synth(
+              {
+                samples,
+                source_hint: slug,
+                log_source_id: sourceId,
+                promote: false,
+              },
+              { signal: unmountAbortRef.current?.signal },
+            );
           } catch (aiErr) {
             if (!mountedRef.current || runIdRef.current !== myRun) return;
             setAiUpgrading(false);
@@ -805,23 +855,26 @@ export function QuickConnectFlow({
             if (offlinePreview) {
               setAiFallbackNotice(
                 isTimeout
-                  ? `pivt synthesis timed out (${detail}) — keeping deterministic offline draft.`
-                  : `pivt synthesis error (${detail}) — keeping deterministic offline draft.`,
+                  ? `pivt synthesis timed out (${detail}). Keeping deterministic offline draft.`
+                  : `pivt synthesis error (${detail}). Keeping deterministic offline draft.`,
               );
               res = offlinePreview;
             } else {
               setAiFallbackNotice(
                 isTimeout
-                  ? `pivt synthesis timed out (${detail}) — generated deterministic offline draft instead.`
-                  : `pivt synthesis error (${detail}) — generated deterministic offline draft instead.`,
+                  ? `pivt synthesis timed out (${detail}). Generated deterministic offline draft instead.`
+                  : `pivt synthesis error (${detail}). Generated deterministic offline draft instead.`,
               );
-              res = await api.parsersForge.synth({
-                samples,
-                source_hint: slug,
-                log_source_id: sourceId,
-                promote: false,
-                provider: 'offline',
-              });
+              res = await api.parsersForge.synth(
+                {
+                  samples,
+                  source_hint: slug,
+                  log_source_id: sourceId,
+                  promote: false,
+                  provider: 'offline',
+                },
+                { signal: unmountAbortRef.current?.signal },
+              );
             }
           }
           if (!mountedRef.current || runIdRef.current !== myRun) return;
@@ -846,13 +899,16 @@ export function QuickConnectFlow({
           }
         }
       } else {
-        res = await api.parsersForge.synth({
-          samples,
-          source_hint: slug,
-          log_source_id: sourceId,
-          promote: false,
-          provider: 'offline',
-        });
+        res = await api.parsersForge.synth(
+          {
+            samples,
+            source_hint: slug,
+            log_source_id: sourceId,
+            promote: false,
+            provider: 'offline',
+          },
+          { signal: unmountAbortRef.current?.signal },
+        );
       }
       if (!mountedRef.current || runIdRef.current !== myRun) return;
 
@@ -897,7 +953,7 @@ export function QuickConnectFlow({
           if (!mountedRef.current || runIdRef.current !== myRun) return;
           const msg = promoErr instanceof Error ? promoErr.message : 'Auto-promotion failed';
           toast({
-            title: 'Draft ready — auto-promote failed',
+            title: 'Draft ready, auto-promote failed',
             description: msg,
             variant: 'destructive',
           });
@@ -919,7 +975,7 @@ export function QuickConnectFlow({
         variant: 'destructive',
       });
     }
-  }, [canSearch, canUseParserAi, queryClient, slug, sourceId, toast]);
+  }, [canSearch, canUseParserAi, canViewParsers, isOcsf, queryClient, slug, sourceId, toast]);
 
   // Automatically trigger Auto-Parse once when first events become searchable.
   useEffect(() => {
@@ -982,12 +1038,15 @@ export function QuickConnectFlow({
     setAiFallbackNotice(null);
     setForgeError(null);
     try {
-      const aiRes = await api.parsersForge.synth({
-        samples: capturedSamples,
-        source_hint: slug,
-        log_source_id: sourceId,
-        promote: false,
-      });
+      const aiRes = await api.parsersForge.synth(
+        {
+          samples: capturedSamples,
+          source_hint: slug,
+          log_source_id: sourceId,
+          promote: false,
+        },
+        { signal: unmountAbortRef.current?.signal },
+      );
       if (!mountedRef.current || runIdRef.current !== myRun) return;
       const selection = selectBestForgeDraft(baseline, aiRes);
       if (selection.keptOffline) {
@@ -1029,7 +1088,7 @@ export function QuickConnectFlow({
       const detail = err instanceof Error ? err.message : 'request failed';
       setSynthResult(baseline);
       setUsedAiMode(false);
-      setAiFallbackNotice(`pivt refinement error (${detail}) — keeping deterministic offline parser.`);
+      setAiFallbackNotice(`pivt refinement error (${detail}). Keeping deterministic offline parser.`);
     } finally {
       if (mountedRef.current && runIdRef.current === myRun) setAiUpgrading(false);
     }
@@ -1098,7 +1157,7 @@ export function QuickConnectFlow({
   const livePanelTitle = isParserLive
     ? 'Parser live'
     : aiUpgrading && synthResult
-      ? 'Instant preview ready — upgrading with pivt'
+      ? 'Instant preview ready, upgrading with pivt'
       : forgeRunning
         ? 'Auto-parsing with etch'
         : forgePhase === 'done' && isDeterministicNoAi
@@ -1124,7 +1183,7 @@ export function QuickConnectFlow({
       usedAiMode === false &&
       capturedSamples.length > 0,
   );
-  const pivtBusyTip = 'pivt is still upgrading this parser — wait for it to finish';
+  const pivtBusyTip = 'pivt is still upgrading this parser. Wait for it to finish';
 
   return (
     <div className={cn(READABLE_COLUMN, 'space-y-3')} data-testid="quick-connect-flow">
@@ -1145,7 +1204,7 @@ export function QuickConnectFlow({
         }
       >
         {!step1Complete && (
-          <>
+          <div className="max-w-[820px] space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label
@@ -1258,7 +1317,7 @@ export function QuickConnectFlow({
                 onClick={() => void handleSaveAndIssue()}
               >
                 {saving ? (
-                  <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  <LoadingIcon variant="parse" className="w-3.5 h-3.5" strokeWidth={1.5} />
                 ) : (
                   <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />
                 )}
@@ -1282,7 +1341,7 @@ export function QuickConnectFlow({
                 </span>
               ) : null}
             </div>
-          </>
+          </div>
         )}
       </QuickStepCard>
 
@@ -1553,7 +1612,7 @@ export function QuickConnectFlow({
                   {forgeRunning && !aiUpgrading && !synthResult ? (
                     <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground truncate">
                       <span className="truncate">
-                        Deterministic offline — running 5-Gate check…
+                        Deterministic offline, running 5-Gate check…
                       </span>
                     </span>
                   ) : usedAiMode === false && !aiUpgrading ? (
@@ -1673,7 +1732,7 @@ export function QuickConnectFlow({
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded border bg-primary/10 text-primary border-primary/25">
-                      <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
+                      <LoadingIcon variant="parse" className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
                       5-Gate check
                     </span>
                     {(['G1', 'G2', 'G3', 'G4', 'G5'] as const).map((g) => (
@@ -1704,12 +1763,12 @@ export function QuickConnectFlow({
                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]"
                     >
                       <PivtIcon className="w-2.5 h-2.5 shrink-0 animate-spin" />
-                      Instant preview — upgrading with pivt…
+                      Instant preview, upgrading with pivt…
                     </span>
                   )}
                   {promoting && !isParserLive && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]">
-                      <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
+                      <LoadingIcon variant="parse" className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
                       Promoting live…
                     </span>
                   )}
@@ -1812,7 +1871,7 @@ export function QuickConnectFlow({
                           onClick={() => void handlePromoteDraft()}
                         >
                           {promoting ? (
-                            <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            <LoadingIcon variant="parse" className="w-3.5 h-3.5" strokeWidth={1.5} />
                           ) : (
                             <Rocket className="w-3.5 h-3.5" strokeWidth={1.5} />
                           )}
@@ -1861,7 +1920,7 @@ export function QuickConnectFlow({
                           title={
                             actionsLockedByAi
                               ? pivtBusyTip
-                              : 'Optionally run pivt AI to map remaining unmapped fields (only replaces the current parser if pivt scores higher)'
+                              : 'Optionally run pivt to map remaining unmapped fields (only replaces the current parser if pivt scores higher)'
                           }
                         >
                           <Button
@@ -1885,7 +1944,7 @@ export function QuickConnectFlow({
                         className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground"
                       >
                         <PivtIcon className="w-3 h-3 shrink-0 text-primary animate-spin" />
-                        <span>pivt is still running — actions unlock when it finishes.</span>
+                        <span>pivt is still running. Actions unlock when it finishes.</span>
                       </div>
                     )}
                   </div>
@@ -1940,7 +1999,7 @@ export function QuickConnectFlow({
                           title={
                             actionsLockedByAi
                               ? pivtBusyTip
-                              : 'Optionally run pivt AI to map remaining unmapped fields (only replaces the live parser if pivt scores higher)'
+                              : 'Optionally run pivt to map remaining unmapped fields (only replaces the live parser if pivt scores higher)'
                           }
                         >
                           <Button
@@ -1964,7 +2023,7 @@ export function QuickConnectFlow({
                         className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground"
                       >
                         <PivtIcon className="w-3 h-3 shrink-0 text-primary animate-spin" />
-                        <span>pivt is still running — actions unlock when it finishes.</span>
+                        <span>pivt is still running. Actions unlock when it finishes.</span>
                       </div>
                     )}
                   </div>

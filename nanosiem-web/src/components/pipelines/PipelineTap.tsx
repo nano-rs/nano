@@ -83,41 +83,41 @@ export function PipelineTapPanel({
   const progress = running && tap.seconds ? ((tap.seconds - (remaining ?? tap.seconds)) / tap.seconds) * 100 : 0;
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="shrink-0 space-y-2 border-b border-border p-3">
+      <div className="shrink-0 space-y-2 border-b border-border px-6 py-3">
         <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
           <span className="font-medium">{sourceName}</span>
-          <span className="font-mono text-[10px] text-muted-foreground" data-testid="tap-source-label">
+          <span className="text-[11.5px] text-muted-foreground" data-testid="tap-source-label">
             {isSpoolTap
-              ? `ingested events (${tap.component}) · redacted · not stored`
+              ? `Ingested events (${tap.component}), redacted, not stored`
               : tap.component
-                ? `tapped ${tap.component}`
-                : 'live events · redacted · not stored'}
+                ? `Tapped ${tap.component}`
+                : 'Live events, redacted, not stored'}
           </span>
         </div>
         <div className="flex flex-wrap items-end gap-2">
           <div className="w-28">
             <PipelineField label={`Window (1–${capabilities.tap.maxSeconds} s)`}>
-              <Input type="number" min={1} max={capabilities.tap.maxSeconds} className="h-7 font-mono text-[11.5px]" value={seconds} disabled={running} onChange={(event) => setSeconds(event.target.value)} />
+              <Input type="number" min={1} max={capabilities.tap.maxSeconds} className="h-8 font-mono text-[11.5px]" value={seconds} disabled={running} onChange={(event) => setSeconds(event.target.value)} />
             </PipelineField>
           </div>
           <div className="w-32">
             <PipelineField label={`Events (1–${capabilities.tap.maxEvents})`}>
-              <Input type="number" min={1} max={capabilities.tap.maxEvents} className="h-7 font-mono text-[11.5px]" value={limit} disabled={running} onChange={(event) => setLimit(event.target.value)} />
+              <Input type="number" min={1} max={capabilities.tap.maxEvents} className="h-8 font-mono text-[11.5px]" value={limit} disabled={running} onChange={(event) => setLimit(event.target.value)} />
             </PipelineField>
           </div>
           {running ? (
-            <Button variant="outline" className="h-7 text-[11.5px]" onClick={onCancel}>
+            <Button variant="outline" className="h-8 text-[11.5px]" onClick={onCancel}>
               <Square className="h-3 w-3" strokeWidth={1.5} />
               Cancel
             </Button>
           ) : (
-            <Button className="h-7 text-[11.5px]" disabled={!canTap || !capabilities.tap.available || !valid} onClick={() => onStart({ seconds: Number(seconds), maxEvents: Number(limit) })}>
+            <Button className="h-8 text-[11.5px]" disabled={!canTap || !capabilities.tap.available || !valid} onClick={() => onStart({ seconds: Number(seconds), maxEvents: Number(limit) })}>
               <Radio className="h-3.5 w-3.5" strokeWidth={1.5} />
               {tap.state === 'ready' ? 'Start live tap' : 'Tap again'}
             </Button>
           )}
           {state === 'completed' && (
-            <Button variant="outline" className="h-7 text-[11.5px]" onClick={onPreview}>
+            <Button variant="outline" className="h-8 text-[11.5px]" onClick={onPreview}>
               <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
               Preview these events
             </Button>
@@ -128,8 +128,8 @@ export function PipelineTapPanel({
             <div className="h-1 w-full overflow-hidden rounded-sm bg-muted" aria-hidden="true">
               <div className="h-full bg-primary transition-[width] duration-200" style={{ width: `${progress}%` }} />
             </div>
-            <p className="font-mono text-[10.5px] text-muted-foreground">
-              Capturing · <span data-testid="tap-remaining">{remaining ?? tap.seconds}</span>s left of {tap.seconds}s
+            <p className="text-[11.5px] tabular-nums text-muted-foreground">
+              Capturing, <span data-testid="tap-remaining">{remaining ?? tap.seconds}</span>s left of {tap.seconds}s
             </p>
           </div>
         )}
@@ -150,15 +150,15 @@ export function PipelineTapPanel({
           </PipelineNotice>
         )}
         {state === 'completed' && (
-          <div className="flex flex-wrap gap-3 font-mono text-[10.5px] text-muted-foreground">
+          <div className="flex flex-wrap gap-3 text-[11.5px] tabular-nums text-muted-foreground">
             <span>{events.length} events</span>
             {tap.ended && <span>{ENDED[tap.ended] ?? tap.ended}</span>}
             {!!tap.relayFailures && (
-              <span className="text-amber-600 dark:text-amber-400" data-testid="tap-relay-failures">
+              <span className="text-warning" data-testid="tap-relay-failures">
                 {tap.relayFailures} relay failure{tap.relayFailures === 1 ? '' : 's'}
               </span>
             )}
-            {!!tap.droppedOversize && <span className="text-amber-600 dark:text-amber-400">{tap.droppedOversize} skipped (over 64 KiB)</span>}
+            {!!tap.droppedOversize && <span className="text-warning">{tap.droppedOversize} skipped (over 64 KiB)</span>}
           </div>
         )}
       </div>
@@ -172,11 +172,11 @@ export function PipelineTapPanel({
                 role="option"
                 aria-selected={index === selected}
                 onClick={() => setSelected(index)}
-                className={cn('flex h-6 w-full items-center gap-2 border-b border-border px-3 text-left font-mono text-[10.5px]', index === selected ? 'bg-primary/10' : 'hover:bg-accent')}
+                className={cn('flex h-6 w-full items-center gap-2 border-b border-border/60 px-6 text-left font-mono text-[11.5px]', index === selected ? 'bg-primary/10' : 'hover:bg-accent')}
               >
                 <span className="w-6 shrink-0 text-muted-foreground">{index + 1}</span>
                 <span className="min-w-0 flex-1 truncate">{inputSummary(event.input)}</span>
-                {event.nanoInput && <span className="shrink-0 text-[10px] text-muted-foreground">{event.nanoInput}</span>}
+                {event.nanoInput && <span className="shrink-0 text-[11px] text-muted-foreground">{event.nanoInput}</span>}
               </button>
             ))}
           </div>

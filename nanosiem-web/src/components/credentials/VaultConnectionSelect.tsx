@@ -11,6 +11,10 @@ import {
   vaultProviderLabel,
 } from '@/lib/vault-connections';
 import { cn } from '@/lib/utils';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+
+/** Radix forbids an empty item value; this one stands for "no connection". */
+const NO_CONNECTION = '_none';
 
 export interface VaultConnectionSelectProps {
   value: string | undefined;
@@ -90,10 +94,10 @@ export function VaultConnectionSelect({
 
   return (
     <div className={cn('space-y-1.5', className)}>
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-3">
         <label
           htmlFor={selectId}
-          className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-muted-foreground/80"
+          className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/80"
         >
           <KeyRound className="w-3 h-3 text-muted-foreground" strokeWidth={1.75} />
           <span>{label}</span>
@@ -101,42 +105,43 @@ export function VaultConnectionSelect({
         {canView && !disabled && (
           <Link
             to="/ingestion/log-sources/credentials"
-            className="text-[10.5px] font-mono text-primary hover:underline"
+            className="text-[11px] text-primary hover:underline"
           >
             Manage credentials
           </Link>
         )}
       </div>
 
-      <select
-        id={selectId}
-        data-testid={testId}
-        aria-label={label}
-        value={currentValue}
-        disabled={disabled}
-        onChange={(e) => {
-          const next = e.target.value.trim();
-          onChange(next ? next : undefined);
+      <Select
+        value={currentValue || NO_CONNECTION}
+        onValueChange={(next) => {
+          // Inside a form, Radix can report '' while the options load; that is not a choice.
+          if (next) onChange(next === NO_CONNECTION ? undefined : next);
         }}
-        className="h-[30px] w-full rounded-md border border-border bg-background px-2 text-[12px] text-foreground outline-none focus:border-primary/50 font-mono disabled:opacity-60"
+        disabled={disabled}
       >
-        <option value="">{loading ? 'Loading saved connections…' : noneLabel}</option>
-        {!hasCurrentInList && currentValue && (
-          <option value={currentValue}>Saved connection ({currentValue})</option>
-        )}
-        {compatible.map((cred) => (
-          <option key={cred.id} value={cred.id}>
-            {cred.name} ({vaultProviderLabel(String(cred.provider))}
-            {cred.environment ? ` · ${cred.environment}` : ''})
-          </option>
-        ))}
-      </select>
+        <SelectTrigger id={selectId} data-testid={testId} aria-label={label} className="h-8 text-[12px]">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={NO_CONNECTION}>{loading ? 'Loading saved connections…' : noneLabel}</SelectItem>
+          {!hasCurrentInList && currentValue && (
+            <SelectItem value={currentValue}>Saved connection ({currentValue})</SelectItem>
+          )}
+          {compatible.map((cred) => (
+            <SelectItem key={cred.id} value={cred.id}>
+              {cred.name} ({vaultProviderLabel(String(cred.provider))}
+              {cred.environment ? `, ${cred.environment}` : ''})
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
 
       {helpText && (
-        <p className="text-[10.5px] text-muted-foreground leading-snug">{helpText}</p>
+        <p className="text-[11px] text-muted-foreground leading-snug">{helpText}</p>
       )}
       {!loading && canView && compatible.length === 0 && !currentValue && (
-        <p className="text-[10.5px] text-muted-foreground font-mono">
+        <p className="text-[11px] text-muted-foreground">
           No HTTP/SaaS vault credentials saved yet.
         </p>
       )}

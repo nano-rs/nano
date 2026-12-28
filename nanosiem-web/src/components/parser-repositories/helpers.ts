@@ -71,7 +71,6 @@ export interface ParserRepoView {
   name: string;
   url: string;
   branch: string;
-  visibility: 'public' | 'private';
   builtin: boolean;
   total: number;
   counts: {
@@ -79,7 +78,6 @@ export interface ParserRepoView {
     needsUpdate: number;
     imported: number;
     drift: number;
-    deleted: number;
   };
   lastCommit: { sha: string };
   lastSync: { ts: string | null; relative: string; result: 'ok' | 'warn' | 'failed' | 'pending' };
@@ -109,7 +107,7 @@ export function deriveSlug(repo: ParserRepository): { slug: string; org: string;
 }
 
 function shortSha(sha: string | null | undefined): string {
-  return (sha || '').slice(0, 7) || '—';
+  return (sha || '').slice(0, 7) || '-';
 }
 
 function formatRelative(ts: string | null | undefined, nowMs = Date.now()): string {
@@ -134,9 +132,9 @@ function cadenceFromHours(hours: number | null | undefined): ParserRepoView['aut
 }
 
 function nextSyncIn(repo: ParserRepository, nowMs = Date.now()): string {
-  if (!repo.auto_sync_enabled || !repo.last_synced_at) return '—';
+  if (!repo.auto_sync_enabled || !repo.last_synced_at) return '-';
   const last = Date.parse(repo.last_synced_at);
-  if (Number.isNaN(last)) return '—';
+  if (Number.isNaN(last)) return '-';
   const next = last + (repo.sync_interval_hours || 1) * 3600 * 1000;
   const diff = Math.max(0, next - nowMs);
   const min = Math.floor(diff / 60000);
@@ -172,9 +170,6 @@ export function buildRepoView(
     name,
     url: repo.url,
     branch: repo.branch || 'main',
-    // Backend doesn't surface visibility yet — assume public unless URL is
-    // a known private host. Consumers can override once that lands.
-    visibility: 'public',
     builtin: isNanoBuiltin,
     total: repo.parser_count || parsers.length,
     counts: {
@@ -182,7 +177,6 @@ export function buildRepoView(
       imported,
       needsUpdate,
       drift,
-      deleted: 0, // backend doesn't yet track upstream deletions for parsers
     },
     lastCommit: { sha: shortSha(repo.last_sync_commit) },
     lastSync: {
@@ -253,7 +247,7 @@ export function buildParserView(
   return {
     id: parser.id,
     name,
-    desc: parser.description?.trim() || '—',
+    desc: parser.description?.trim() || '-',
     path: parser.file_path,
     status,
     category: parser.category,

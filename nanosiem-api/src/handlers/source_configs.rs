@@ -32,7 +32,7 @@ use nanosiem_core::audit::{
     SOURCE_CONFIG_DEPLOYED, SOURCE_CONFIG_DEPLOY_ALL, SOURCE_CONFIG_TOGGLED,
     SOURCE_CONFIG_UNDEPLOYED, SOURCE_CONFIG_UPDATED,
 };
-use nanosiem_core::source_configs::{
+use nanosiem_parsers::source_configs::{
     DeploymentResult, MatchFieldPreset, NewRoutingRule, NewSourceConfiguration, RoutingRule,
     SourceConfigDeployment, SourceConfigType, SourceConfigTypeInfo, SourceConfiguration,
     SourceConfigurationWithRules, UpdateRoutingRule, UpdateSourceConfiguration,
@@ -138,7 +138,7 @@ pub async fn list_source_configs(
     ensure_permission(&auth, SOURCE_CONFIGS_VIEW)?;
 
     let want_telemetry = query.includes_telemetry();
-    let params = nanosiem_core::source_configs::ListParams {
+    let params = nanosiem_parsers::source_configs::ListParams {
         config_type: query.config_type,
         enabled: query.enabled,
         deployed: query.deployed,
@@ -1420,7 +1420,7 @@ async fn probe_kafka_broker_reachability(
 
 /// Whether `ls` receives events routed to `target`: its `source_type`, any
 /// of its match values, or (with none) its safe-name route key.
-fn log_source_claims_target(ls: &nanosiem_core::log_sources::LogSource, target: &str) -> bool {
+fn log_source_claims_target(ls: &nanosiem_parsers::log_sources::LogSource, target: &str) -> bool {
     let target = target.trim();
     if target.is_empty() {
         return false;
@@ -1428,7 +1428,7 @@ fn log_source_claims_target(ls: &nanosiem_core::log_sources::LogSource, target: 
     if ls.source_type.eq_ignore_ascii_case(target) {
         return true;
     }
-    let claimed = nanosiem_core::log_sources::connect::claimed_route_keys(std::slice::from_ref(ls));
+    let claimed = nanosiem_parsers::log_sources::connect::claimed_route_keys(std::slice::from_ref(ls));
     claimed.contains(&target.to_lowercase())
         || claimed.contains(&nanosiem_core::vector_naming::safe_name(target))
 }
@@ -1611,7 +1611,7 @@ pub async fn list_source_config_types(
         MatchFieldPreset,
         TestPullRequest,
         TestPullResponse,
-        nanosiem_core::source_configs::SourceDeployStatus,
+        nanosiem_parsers::source_configs::SourceDeployStatus,
     ))
 )]
 pub struct SourceConfigsApiDoc;
@@ -1633,7 +1633,7 @@ impl SourceConfigsApiDoc {
 mod tests {
     use super::*;
 
-    fn log_source(source_type: &str, name: &str, match_values: Option<Vec<&str>>) -> nanosiem_core::log_sources::LogSource {
+    fn log_source(source_type: &str, name: &str, match_values: Option<Vec<&str>>) -> nanosiem_parsers::log_sources::LogSource {
         serde_json::from_value(serde_json::json!({
             "id": uuid::Uuid::new_v4().to_string(),
             "name": name,

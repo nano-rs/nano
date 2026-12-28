@@ -25,7 +25,6 @@ const repo = {
   name: 'rules',
   url: 'https://github.com/nano-rs/rules',
   branch: 'main',
-  visibility: 'public',
   total: 3,
   counts: { available: 1, needsUpdate: 0, imported: 2, drift: 0, deleted: 0 },
   lastCommit: { sha: 'abc1234' },

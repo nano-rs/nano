@@ -25,7 +25,10 @@ import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import type { LookupAllowlistSettings } from '@/lib/api/lookup-url-allowlist';
+import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Input } from '@/components/ui/input';
+import { Notice } from '@/components/ui/notice';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { Term } from '@/components/ui/term';
 
@@ -163,18 +166,18 @@ export function LookupUrls() {
         }
         meta={
           settings ? (
-            <MetaRow className="mt-2 gap-x-3 font-mono text-[10.5px]">
+            <MetaRow className="mt-1">
               <span data-testid="lookup-mode">
                 {settings.mode === 'allowlist'
-                  ? `allowlist · ${settings.effective.length} host${settings.effective.length === 1 ? '' : 's'}`
-                  : 'any public host'}
+                  ? `Allowlist, ${settings.effective.length} host${settings.effective.length === 1 ? '' : 's'}`
+                  : 'Any public host'}
               </span>
               <span>{settings.domains.length}/{settings.max_domains} from settings</span>
               <span>{settings.deployment_domains.length} from deployment</span>
-              <span>applies within {settings.refresh_interval_secs}s</span>
+              <span>Applies within {settings.refresh_interval_secs}s</span>
               {settings.locked && (
-                <span className="inline-flex items-center gap-1 text-amber-500">
-                  <Lock className="w-[11px] h-[11px]" /> locked by deployment
+                <span className="inline-flex items-center gap-1 text-warning">
+                  <Lock className="w-[11px] h-[11px]" /> Locked by deployment
                 </span>
               )}
             </MetaRow>
@@ -182,41 +185,42 @@ export function LookupUrls() {
         }
       />
 
-      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-4 space-y-3 max-w-[880px]">
+      <div className="flex-1 overflow-y-auto scrollbar-thin px-6 pt-4 pb-6 space-y-4">
         {settings?.mode === 'any_public_host' && (
-          <div className="border border-border rounded-md px-3 py-2 text-[11.5px] text-muted-foreground">
+          <Notice>
             No hosts listed, so lookups may reach any public host. Internal and private addresses stay blocked.
             Add a host to allow only the hosts on the list.
-          </div>
+          </Notice>
         )}
         {settings?.locked && (
-          <div className="border border-amber-500/40 rounded-md px-3 py-2 text-[11.5px] text-muted-foreground">
+          <Notice tone="warning">
             This list is read-only. The install settings lock it (
             <span className="font-mono">INPUTLOOKUP_ALLOWED_DOMAINS_LOCKED</span>), so only the hosts set at install apply.
-          </div>
+          </Notice>
         )}
 
         {editable && (
           <form onSubmit={onAdd} className="flex items-center gap-2">
-            <input
+            <Input
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               placeholder="feeds.example.com"
               aria-label="Host to allow"
-              className="h-7 flex-1 max-w-[360px] rounded-md border border-border bg-card px-2 font-mono text-[12px] outline-none focus:border-primary"
+              className="h-8 flex-1 max-w-[360px] font-mono text-[12px]"
             />
-            <button
+            <Button
               type="submit"
+              size="sm"
               disabled={saving || !draft.trim()}
-              className="h-7 px-2.5 rounded-md bg-primary text-primary-foreground text-[12px] inline-flex items-center gap-1 disabled:opacity-50"
+              className="h-8 px-2.5 text-[12px]"
             >
               <Plus className="w-[12px] h-[12px]" /> Add host
-            </button>
+            </Button>
           </form>
         )}
 
-        <div className="border border-border rounded-md">
-          <div className="grid grid-cols-[1fr_120px_40px] h-7 items-center px-3 border-b border-border text-[10.5px] uppercase tracking-wide text-muted-foreground">
+        <div>
+          <div className="grid grid-cols-[1fr_120px_40px] h-7 items-center px-3 border-b border-border text-[11.5px] font-medium text-muted-foreground">
             <span>Host</span>
             <span>Source</span>
             <span />
@@ -238,9 +242,9 @@ export function LookupUrls() {
                 <span className={`font-mono text-[12px] truncate ${row.ignored ? 'text-muted-foreground line-through' : 'text-foreground'}`}>
                   {row.host}
                 </span>
-                <span className="font-mono text-[10.5px] text-muted-foreground">
+                <span className="font-mono text-[11px] text-muted-foreground">
                   {row.source}
-                  {row.ignored ? ' · ignored' : ''}
+                  {row.ignored ? ' (ignored)' : ''}
                 </span>
                 <span className="flex justify-end">
                   {editable && row.source === 'settings' && (

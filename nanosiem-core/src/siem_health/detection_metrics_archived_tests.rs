@@ -23,11 +23,11 @@
 //!   cargo test -p nanosiem-core --lib -- detection_metrics_archived_tests --ignored --test-threads=1
 //! ```
 
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::collect_detection_metrics_on;
-use crate::db::repository::detection_rules::delete_archive_live_tests::pool;
 use crate::detection::health::{count_noisy_rules, read_execution_health};
 use crate::siem_health::types::DetectionMetrics;
 
@@ -35,6 +35,13 @@ use crate::siem_health::types::DetectionMetrics;
 /// bar (500 over 7 days).
 const NOISY: i64 = 5_000;
 const WEEKLY_THRESHOLD: i64 = 500;
+
+async fn pool() -> Option<sqlx::PgPool> {
+    let url = nanosiem_test_db::pg_url().ok()?;
+    let pool = PgPoolOptions::new().max_connections(4).connect(&url).await.expect("connect");
+    crate::db::run_postgres_migrations(&pool).await.expect("migrations");
+    Some(pool)
+}
 
 /// A transaction that sees only the rules and coverage gaps the test adds.
 async fn scoped(pool: &sqlx::PgPool) -> Transaction<'static, Postgres> {

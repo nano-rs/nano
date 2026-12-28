@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ChevronDown, ChevronRight, Lock, Upload, X, FileText } from 'lucide-react';
+import { ChevronDown, ChevronRight, Upload, X, FileText } from 'lucide-react';
 import { useState, useRef } from 'react';
 import { Label } from '@/components/ui/label';
+import { StatusText } from '@/components/ui/status-text';
 import { Switch } from '@/components/ui/switch';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -35,19 +36,18 @@ export function TlsConfigSection({ value, onChange, disabled }: TlsConfigSection
   };
 
   return (
-    <div className="border border-border rounded-xl overflow-hidden">
+    <div className="border-t border-border pt-2">
       <button
         type="button"
         onClick={() => setExpanded(!expanded)}
         disabled={disabled}
-        className="w-full flex items-center justify-between p-3 bg-muted/30 hover:bg-muted/50 transition-colors disabled:opacity-50"
+        className="w-full flex items-center gap-3 rounded-md py-1.5 hover:bg-card/50 transition-colors disabled:opacity-50"
       >
         <div className="flex items-center gap-2">
-          {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-          <Lock className="w-4 h-4 text-muted-foreground" />
-          <span className="text-sm font-medium">TLS Configuration</span>
+          {expanded ? <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} /> : <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />}
+          <span className="text-[12.5px] font-medium">TLS Configuration</span>
           {value?.enabled && (
-            <span className="text-xs text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded">Enabled</span>
+            <StatusText tone="success">Enabled</StatusText>
           )}
         </div>
         <Switch
@@ -55,12 +55,13 @@ export function TlsConfigSection({ value, onChange, disabled }: TlsConfigSection
           onCheckedChange={handleToggle}
           disabled={disabled}
           onClick={(e) => e.stopPropagation()}
+          className="h-4 w-7"
         />
       </button>
 
       {expanded && value?.enabled && (
-        <div className="p-4 space-y-4 border-t border-border">
-          <p className="text-xs text-muted-foreground">
+        <div className="pt-3 space-y-4">
+          <p className="text-[11px] text-muted-foreground">
             Certificates are stored securely and deployed to the ingest server.
           </p>
 
@@ -148,8 +149,8 @@ function CertificateInput({
 
   return (
     <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <Label className="text-muted-foreground text-sm">{label}</Label>
+      <div className="flex items-center gap-3">
+        <Label className="text-[11.5px] text-muted-foreground">{label}</Label>
         <div className="flex items-center gap-2">
           {hasContent && sensitive && (
             <Button
@@ -157,7 +158,7 @@ function CertificateInput({
               variant="ghost"
               size="sm"
               onClick={() => setShowContent(!showContent)}
-              className="h-6 text-xs"
+              className="h-7 text-[11.5px]"
             >
               {showContent ? 'Hide' : 'Show'}
             </Button>
@@ -169,7 +170,7 @@ function CertificateInput({
               size="sm"
               onClick={handleClear}
               disabled={disabled}
-              className="h-6 text-xs text-red-400 hover:text-red-300"
+              className="h-7 text-[11.5px] text-destructive hover:text-destructive"
             >
               <X className="w-3 h-3" />
               Clear
@@ -181,7 +182,7 @@ function CertificateInput({
             size="sm"
             onClick={() => fileInputRef.current?.click()}
             disabled={disabled}
-            className="h-6 text-xs"
+            className="h-7 text-[11.5px]"
           >
             <Upload className="w-3 h-3" />
             Upload
@@ -203,13 +204,13 @@ function CertificateInput({
               value={value}
               onChange={(e) => onChange(e.target.value || undefined)}
               disabled={disabled}
-              className="font-mono text-xs h-24 border-border rounded-lg resize-none"
+              className="font-mono text-[11.5px] h-24 border-border rounded-md resize-none"
               placeholder={placeholder}
             />
           ) : (
-            <div className="flex items-center gap-2 p-3 bg-muted/30 rounded-lg border border-border">
-              <FileText className="w-4 h-4 text-emerald-400" />
-              <span className="text-sm text-muted-foreground">
+            <div className="flex items-center gap-2 py-1.5">
+              <FileText className="w-4 h-4 text-success" />
+              <span className="text-[12px] text-muted-foreground">
                 {label} loaded ({value?.length ?? 0} characters)
               </span>
             </div>
@@ -220,12 +221,12 @@ function CertificateInput({
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value || undefined)}
           disabled={disabled}
-          className="font-mono text-xs h-24 border-border rounded-lg resize-none"
+          className="font-mono text-[11.5px] h-24 border-border rounded-md resize-none"
           placeholder={placeholder}
         />
       )}
 
-      <p className="text-xs text-muted-foreground">{description}</p>
+      <p className="text-[11px] text-muted-foreground">{description}</p>
     </div>
   );
 }

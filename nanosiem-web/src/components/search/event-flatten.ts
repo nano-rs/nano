@@ -141,7 +141,7 @@ function unpackObjectArrayLeaves(
  */
 export function expandEventLeaves(
   event: Record<string, unknown>,
-  existing: Set<string>,
+  existing: ReadonlySet<string>,
   promotedNames?: Iterable<string>,
 ): [string, unknown][] {
   const out: [string, unknown][] = [];
@@ -250,7 +250,12 @@ export function flattenUnmapped(
       for (const [gk, gvals] of grouped.entries()) {
         out.push([gk, gvals.length === 1 ? gvals[0] : gvals]);
       }
-    } else {
+    } else if (
+      v !== null &&
+      v !== undefined &&
+      v !== '' &&
+      !(Array.isArray(v) && v.length === 0)
+    ) {
       out.push([key, v]);
     }
   }
@@ -290,7 +295,7 @@ export function flattenEventFields(
   fields: Record<string, unknown>,
   isOcsf = false,
   prefix = '',
-  promotedNames?: Set<string>,
+  promotedNames?: ReadonlySet<string>,
 ): [string, unknown][] {
   const result: [string, unknown][] = [];
 
@@ -307,7 +312,10 @@ export function flattenEventFields(
       const eventObj = getEventObject(fields);
       if (eventObj) {
         topLevelKeys.delete('event');
-        result.push(...expandEventLeaves(eventObj, topLevelKeys, promotedNames));
+        for (const [leafKey, leafVal] of expandEventLeaves(eventObj, topLevelKeys, promotedNames)) {
+          if (isOcsfInapplicableDefault(leafKey, leafVal, fields)) continue;
+          result.push([leafKey, leafVal]);
+        }
         continue;
       }
     }
@@ -485,7 +493,7 @@ const ENRICHMENT_CATEGORIES: Record<string, (k: string) => boolean> = {
   metadata: (k) => k.startsWith('metadata_') || k.startsWith('metadata.'),
 };
 
-export function isFieldHidden(fieldName: string, hiddenEnrichments: Set<string>): boolean {
+export function isFieldHidden(fieldName: string, hiddenEnrichments: ReadonlySet<string>): boolean {
   for (const [category, check] of Object.entries(ENRICHMENT_CATEGORIES)) {
     if (hiddenEnrichments.has(category) && check(fieldName)) return true;
   }
@@ -516,7 +524,7 @@ const CATEGORY_ACCENT = 'text-primary/80';
  */
 export function buildFieldCategories(
   flattenedFields: [string, unknown][],
-  knownSchemaFields: Set<string>,
+  knownSchemaFields: ReadonlySet<string>,
   isOcsf: boolean,
 ): FieldCategory[] {
   const categories: FieldCategory[] = [

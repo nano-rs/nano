@@ -68,9 +68,67 @@ use serde_json::Value;
 /// Marker substituted for secret values in API responses.
 ///
 /// Canonical definition — [`crate::scheduler::secrets`] and
-/// [`crate::parsers::vector_config::redaction`] re-export this so the masking
+/// `nanosiem_parsers::vector_config::redaction` re-export this so the masking
 /// UX (and the round-trip sentinel clients echo back) cannot drift.
 pub const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
+
+/// Scalar-string TOML keys whose values are bearer secrets and must not
+/// appear in any persisted Vector config snapshot (NAN-690 / NAN-3764).
+const SNAPSHOT_SCALAR_SECRET_KEYS: &[&str] = &[
+    "password",
+    "secret_access_key",
+    "session_token",
+    "connection_string",
+    "azure_client_secret",
+];
+
+/// Array-of-string TOML keys whose values are bearer secrets and must not
+/// appear in any persisted Vector config snapshot.
+///
+/// NOTE: redaction assumes a single-line array (`key = ["a", "b"]`). The HEC
+/// generators today emit exactly that shape; if a future change switches to a
+/// multi-line array (`key = [\n  "a",\n  "b",\n]`), only the opening line would
+/// be rewritten, so keep generator-shape regression tests alongside any change.
+const SNAPSHOT_ARRAY_SECRET_KEYS: &[&str] = &["valid_tokens"];
+
+/// Return a copy of a rendered Vector TOML with secret-bearing key/value lines
+/// scrubbed. Idempotent — safe to call on already-redacted output.
+pub fn redact_config_snapshot(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        if !line.contains('=') {
+            out.push_str(line);
+            continue;
+        }
+
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        let key = trimmed.split('=').next().map(str::trim).unwrap_or("");
+
+        if SNAPSHOT_SCALAR_SECRET_KEYS.contains(&key) {
+            out.push_str(indent);
+            out.push_str(key);
+            out.push_str(" = \"");
+            out.push_str(REDACTED_PLACEHOLDER);
+            out.push('"');
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else if SNAPSHOT_ARRAY_SECRET_KEYS.contains(&key) {
+            out.push_str(indent);
+            out.push_str(key);
+            out.push_str(" = [\"");
+            out.push_str(REDACTED_PLACEHOLDER);
+            out.push_str("\"]");
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
 
 /// Object keys whose values are bearer secrets and must never reach an API
 /// response.
@@ -771,5 +829,48 @@ mod tests {
 
         let merged = merge_config_secrets(wire, Some(&stored));
         assert_eq!(merged, stored, "round-trip mutated stored secrets");
+    }
+
+    #[test]
+    fn snapshot_redacts_kafka_sasl_password() {
+        let toml = "[sources.demo_source]\n\
+                    type = \"kafka\"\n\
+                    bootstrap_servers = \"broker:9092\"\n\
+                    \n\
+                    [sources.demo_source.sasl]\n\
+                    enabled = true\n\
+                    mechanism = \"SCRAM-SHA-256\"\n\
+                    username = \"svc-ingest\"\n\
+                    password = \"super-secret-pw\"\n";
+        let redacted = redact_config_snapshot(toml);
+        assert!(!redacted.contains("super-secret-pw"));
+        assert!(redacted.contains("password = \"***REDACTED***\""));
+        assert!(redacted.contains("username = \"svc-ingest\""));
+    }
+
+    #[test]
+    fn snapshot_redacts_aws_and_hec_and_is_idempotent() {
+        let toml = "[sources.aws_demo_source.auth]\n\
+                    access_key_id = \"AKIAEXAMPLE\"\n\
+                    secret_access_key = \"wJalrXUtnFEMI\"\n\
+                    session_token = \"FwoGZXIv\"\n\
+                    valid_tokens = [\"tok-a\", \"tok-b\"]\n";
+        let once = redact_config_snapshot(toml);
+        assert!(!once.contains("wJalrXUtnFEMI"));
+        assert!(!once.contains("FwoGZXIv"));
+        assert!(!once.contains("tok-a"));
+        assert!(once.contains("secret_access_key = \"***REDACTED***\""));
+        assert!(once.contains("session_token = \"***REDACTED***\""));
+        assert!(once.contains("valid_tokens = [\"***REDACTED***\"]"));
+        assert!(once.contains("access_key_id = \"AKIAEXAMPLE\""));
+        assert_eq!(redact_config_snapshot(&once), once);
+        assert_eq!(
+            redact_config_snapshot("password\n[sources.foo]\nvalid_tokens\n"),
+            "password\n[sources.foo]\nvalid_tokens\n"
+        );
+        assert_eq!(
+            redact_config_snapshot("password = \"x\""),
+            "password = \"***REDACTED***\""
+        );
     }
 }

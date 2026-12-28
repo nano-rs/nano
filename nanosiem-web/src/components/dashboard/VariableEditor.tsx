@@ -12,13 +12,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { DetailSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import {
   Select,
@@ -30,7 +25,6 @@ import {
 import {
   Plus,
   Trash2,
-  Variable,
   ChevronDown,
   ChevronUp,
   GripVertical,
@@ -46,8 +40,15 @@ export interface VariableEditorProps {
 }
 
 interface VariableFormState extends DashboardVariable {
+  _key: string;
   isExpanded: boolean;
   optionsText: string; // For editing options as newline-separated text
+}
+
+let nextVariableFormKey = 0;
+function allocateVariableFormKey(): string {
+  nextVariableFormKey += 1;
+  return `var-${nextVariableFormKey}`;
 }
 
 // DSH56: variable names are referenced as `$name` in queries and must be
@@ -61,6 +62,7 @@ function normalizeVariableName(raw: string): string {
 
 function createEmptyVariable(): VariableFormState {
   return {
+    _key: allocateVariableFormKey(),
     name: '',
     label: '',
     type: 'dropdown',
@@ -69,7 +71,6 @@ function createEmptyVariable(): VariableFormState {
     optionsText: '',
     query: '',
     queryField: '',
-    multi: false,
     isExpanded: true,
   };
 }
@@ -77,6 +78,7 @@ function createEmptyVariable(): VariableFormState {
 function variableToFormState(variable: DashboardVariable): VariableFormState {
   return {
     ...variable,
+    _key: allocateVariableFormKey(),
     optionsText: variable.options?.join('\n') || '',
     isExpanded: false,
   };
@@ -88,7 +90,6 @@ function formStateToVariable(state: VariableFormState): DashboardVariable {
     label: state.label.trim(),
     type: state.type,
     defaultValue: state.defaultValue || undefined,
-    multi: state.multi || undefined,
   };
 
   if (state.type === 'dropdown') {
@@ -212,178 +213,174 @@ export function VariableEditor({
 
   return (
     <>
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-[560px] max-w-[min(560px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
-      >
-        <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-          <Variable className="w-[13px] h-[13px] text-primary" />
-          <div className="flex-1 min-w-0">
-            <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-              Dashboard <Term id="dashboard-variable">variables</Term>
-            </div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              Reference in queries via <code className="font-mono text-primary">$variable_name</code>.
-            </div>
-          </div>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3">
-        <SheetHeader className="hidden">
-          <SheetTitle>Dashboard Variables</SheetTitle>
-          <SheetDescription>Manage dashboard variables.</SheetDescription>
-        </SheetHeader>
+    <DetailSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      title={<>Dashboard <Term id="dashboard-variable">variables</Term></>}
+      description={<>Reference in queries via <code className="font-mono text-foreground">$variable_name</code>.</>}
+      footer={
+        <>
+          <Button variant="outline" size="sm" className="h-8" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button size="sm" className="h-8" onClick={handleSave}>
+            Save variables
+          </Button>
+        </>
+      }
+    >
+        <div className="flex flex-col gap-3">
           {formVariables.length === 0 ? (
             <div className="text-center py-10 flex flex-col items-center gap-2">
-              <Variable className="w-10 h-10 text-muted-foreground/40" />
-              <p className="text-[13px] font-medium text-foreground">No variables defined</p>
+              <p className="text-[12.5px] font-medium text-foreground">No variables defined</p>
               <p className="text-[11.5px] text-muted-foreground">Add a variable to get started.</p>
             </div>
           ) : (
-            <div className="flex flex-col gap-2">
+            <div className="divide-y divide-border/60 border-y border-border">
               {formVariables.map((variable, index) => (
                 <div
-                  key={index}
-                  className="rounded-md border border-border bg-card overflow-hidden"
+                  key={variable._key}
+                  className="py-0.5"
                 >
                   {/* Variable header */}
-                  <button
-                    type="button"
-                    className="w-full h-[34px] px-2 flex items-center gap-2 hover:bg-foreground/[0.03] transition-colors text-left"
-                    onClick={() => handleToggleExpand(index)}
-                  >
-                    <GripVertical className="w-[12px] h-[12px] text-muted-foreground/60 shrink-0" />
-                    <div className="flex-1 min-w-0 flex items-center gap-2">
-                      <span className="text-[12.5px] font-semibold text-foreground truncate">
-                        {variable.label || variable.name || `Variable ${index + 1}`}
+                  <div className="w-full h-[34px] px-2 flex items-center gap-2 hover:bg-foreground/[0.03] transition-colors">
+                    <button
+                      type="button"
+                      aria-expanded={variable.isExpanded}
+                      className="flex-1 min-w-0 h-full flex items-center gap-2 text-left"
+                      onClick={() => handleToggleExpand(index)}
+                    >
+                      <GripVertical className="w-[12px] h-[12px] text-muted-foreground/60 shrink-0" />
+                      <div className="flex-1 min-w-0 flex items-center gap-2">
+                        <span className="text-[12.5px] font-semibold text-foreground truncate">
+                          {variable.label || variable.name || `Variable ${index + 1}`}
+                        </span>
+                        {variable.name && (
+                          <code className="font-mono text-[11px] text-muted-foreground">
+                            ${variable.name.replace(/\s+/g, '_').toLowerCase()}
+                          </code>
+                        )}
+                      </div>
+                      <span className="text-[11px] capitalize text-muted-foreground shrink-0">
+                        {variable.type}
                       </span>
-                      {variable.name && (
-                        <code className="font-mono text-[10.5px] text-primary bg-primary/10 px-1.5 py-0.5 rounded-[3px]">
-                          ${variable.name.replace(/\s+/g, '_').toLowerCase()}
-                        </code>
-                      )}
-                    </div>
-                    <span className="font-mono text-[9.5px] uppercase tracking-[0.1em] text-muted-foreground/70 shrink-0">
-                      {variable.type}
-                    </span>
-                    <span className="flex items-center gap-0.5 shrink-0">
-                      <span
-                        role="button"
-                        aria-disabled={index === 0}
-                        className={`w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground ${
-                          index === 0 ? 'opacity-40 pointer-events-none' : ''
-                        }`}
-                        onClick={e => {
-                          e.stopPropagation();
-                          if (index !== 0) handleMoveUp(index);
-                        }}
+                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label="Move variable up"
+                        disabled={index === 0}
+                        className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground disabled:opacity-40 disabled:pointer-events-none"
+                        onClick={() => handleMoveUp(index)}
                       >
                         <ChevronUp className="w-[12px] h-[12px]" />
-                      </span>
-                      <span
-                        role="button"
-                        aria-disabled={index === formVariables.length - 1}
-                        className={`w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground ${
-                          index === formVariables.length - 1 ? 'opacity-40 pointer-events-none' : ''
-                        }`}
-                        onClick={e => {
-                          e.stopPropagation();
-                          if (index !== formVariables.length - 1) handleMoveDown(index);
-                        }}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Move variable down"
+                        disabled={index === formVariables.length - 1}
+                        className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground disabled:opacity-40 disabled:pointer-events-none"
+                        onClick={() => handleMoveDown(index)}
                       >
                         <ChevronDown className="w-[12px] h-[12px]" />
-                      </span>
-                      <span
-                        role="button"
-                        className="w-5 h-5 rounded flex items-center justify-center text-rose-400 hover:bg-rose-500/10"
-                        onClick={e => {
-                          e.stopPropagation();
-                          setRemoveIndex(index);
-                        }}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Remove variable"
+                        className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        onClick={() => setRemoveIndex(index)}
                       >
                         <Trash2 className="w-[12px] h-[12px]" />
-                      </span>
-                    </span>
-                    {variable.isExpanded ? (
-                      <ChevronUp className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
-                    ) : (
-                      <ChevronDown className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
-                    )}
-                  </button>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={variable.isExpanded ? 'Collapse variable' : 'Expand variable'}
+                      aria-expanded={variable.isExpanded}
+                      className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground shrink-0"
+                      onClick={() => handleToggleExpand(index)}
+                    >
+                      {variable.isExpanded ? (
+                        <ChevronUp className="w-[12px] h-[12px]" />
+                      ) : (
+                        <ChevronDown className="w-[12px] h-[12px]" />
+                      )}
+                    </button>
+                  </div>
 
                   {/* Expanded form */}
                   {variable.isExpanded && (
-                    <div className="p-3 flex flex-col gap-3 border-t border-border">
+                    <div className="px-2 pb-4 pt-2 flex flex-col gap-3">
                       <div className="grid grid-cols-2 gap-3">
                         <div className="flex flex-col gap-1.5">
-                          <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                          <Label className="text-[11px] text-muted-foreground font-medium">
                             Variable name
                           </Label>
                           <Input
                             value={variable.name}
                             onChange={e => handleUpdateVariable(index, { name: normalizeVariableName(e.target.value) })}
                             placeholder="e.g., host"
-                            className="h-[28px] text-[12px] font-mono"
+                            className="h-8 text-[12px] font-mono"
                           />
-                          <p className="text-[10.5px] text-muted-foreground">
+                          <p className="text-[11px] text-muted-foreground">
                             Use <code className="font-mono text-primary">${variable.name || 'name'}</code> in queries
                           </p>
                         </div>
                         <div className="flex flex-col gap-1.5">
-                          <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                          <Label className="text-[11px] text-muted-foreground font-medium">
                             Display label
                           </Label>
                           <Input
                             value={variable.label}
                             onChange={e => handleUpdateVariable(index, { label: e.target.value })}
                             placeholder="e.g., Host"
-                            className="h-[28px] text-[12px]"
+                            className="h-8 text-[12px]"
                           />
                         </div>
                       </div>
 
                       <div className="grid grid-cols-2 gap-3">
                         <div className="flex flex-col gap-1.5">
-                          <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                          <Label className="text-[11px] text-muted-foreground font-medium">
                             Type
                           </Label>
                           <Select
                             value={variable.type}
                             onValueChange={v => handleUpdateVariable(index, { type: v as DashboardVariableType })}
                           >
-                            <SelectTrigger className="h-[28px] text-[12px]">
+                            <SelectTrigger className="h-8 text-[12px]">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="dropdown" className="text-[12px]">
+                              <SelectItem value="dropdown">
                                 Dropdown (static options)
                               </SelectItem>
-                              <SelectItem value="text" className="text-[12px]">
+                              <SelectItem value="text">
                                 Text input
                               </SelectItem>
-                              <SelectItem value="query" className="text-[12px]">
+                              <SelectItem value="query">
                                 Query (dynamic options)
                               </SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
                         <div className="flex flex-col gap-1.5">
-                          <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                          <Label className="text-[11px] text-muted-foreground font-medium">
                             Default value
                           </Label>
                           <Input
                             value={variable.defaultValue || ''}
                             onChange={e => handleUpdateVariable(index, { defaultValue: e.target.value })}
                             placeholder="Optional default"
-                            className="h-[28px] text-[12px]"
+                            className="h-8 text-[12px]"
                           />
                         </div>
                       </div>
 
                       {variable.type === 'dropdown' && (
                         <div className="flex flex-col gap-1.5">
-                          <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                          <Label className="text-[11px] text-muted-foreground font-medium">
                             Options (one per line)
                           </Label>
                           <Textarea
@@ -399,7 +396,7 @@ export function VariableEditor({
                       {variable.type === 'query' && (
                         <>
                           <div className="flex flex-col gap-1.5">
-                            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                            <Label className="text-[11px] text-muted-foreground font-medium">
                               Query
                             </Label>
                             <Textarea
@@ -409,21 +406,21 @@ export function VariableEditor({
                               rows={2}
                               className="font-mono text-[11.5px] resize-none"
                             />
-                            <p className="text-[10.5px] text-muted-foreground">
+                            <p className="text-[11px] text-muted-foreground">
                               Returns the distinct values to offer.
                             </p>
                           </div>
                           <div className="flex flex-col gap-1.5">
-                            <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                            <Label className="text-[11px] text-muted-foreground font-medium">
                               Field name
                             </Label>
                             <Input
                               value={variable.queryField || ''}
                               onChange={e => handleUpdateVariable(index, { queryField: e.target.value })}
-                              placeholder="e.g., host"
-                              className="h-[28px] text-[12px]"
+                              placeholder="e.g., device.hostname"
+                              className="h-8 text-[12px]"
                             />
-                            <p className="text-[10.5px] text-muted-foreground">
+                            <p className="text-[11px] text-muted-foreground">
                               Result column used for the options.
                             </p>
                           </div>
@@ -457,20 +454,11 @@ export function VariableEditor({
           </button>
 
           {error && (
-            <p className="text-[11.5px] text-rose-400 mt-1">{error}</p>
+            <Notice tone="danger" role="alert">{error}</Notice>
           )}
         </div>
 
-        <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2 shrink-0">
-          <Button variant="ghost" size="sm" className="h-[28px]" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button size="sm" className="h-[28px]" onClick={handleSave}>
-            Save variables
-          </Button>
-        </div>
-      </SheetContent>
-    </Sheet>
+    </DetailSheet>
 
     {/* Remove Variable Confirmation */}
     <ConfirmDialog

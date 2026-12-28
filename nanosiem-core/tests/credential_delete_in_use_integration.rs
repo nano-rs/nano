@@ -15,7 +15,7 @@
 
 mod common;
 
-use nanosiem_core::parsers::{CreateCloudCredential, CredentialRepository, CredentialRepositoryError};
+use nanosiem_core::credentials::{CreateCloudCredential, CredentialRepository, CredentialRepositoryError};
 use uuid::Uuid;
 
 fn credential(name: &str) -> CreateCloudCredential {

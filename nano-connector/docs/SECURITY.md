@@ -441,7 +441,7 @@ delegated cgroup: run the `tests/sandbox.rs` binary outside a sandbox, or set
     proxy has to add it in the broker: everything else about connecting is
     in one place.
 
-**Outside this crate:** `nanosiem-core/src/parsers/validator.rs` compiles
+**Outside this crate:** `nanosiem-parsers/src/parsers/validator.rs` compiles
 tenant parser VRL in the API process. The same deep-nesting input that
 crashes the VRL compiler above (about 700 levels in an 8 MiB stack, less on
 a 2 MiB tokio worker) should abort `nanosiem-api`. That was not tested here;

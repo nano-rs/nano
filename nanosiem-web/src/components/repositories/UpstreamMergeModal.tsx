@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import * as Diff from 'diff';
 import { DetailSheet, useDetailSheet } from '@/components/ui/detail-sheet';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
+import { StatusText } from '@/components/ui/status-text';
 import {
   Tooltip,
   TooltipContent,
@@ -14,7 +14,6 @@ import {
 } from '@/components/ui/tooltip';
 import {
   Check,
-  X,
   CircleCheck,
   XCircle,
   RotateCcw,
@@ -176,27 +175,25 @@ function HunkView({
   return (
     <div className={`border rounded-md overflow-hidden ${
       hunk.accepted === true
-        ? 'border-green-500/50 bg-green-500/5'
+        ? 'border-success/50 bg-success/5'
         : hunk.accepted === false
-        ? 'border-red-500/50 bg-red-500/5'
+        ? 'border-destructive/50 bg-destructive/5'
         : 'border-border'
     }`}>
       {/* Hunk header */}
-      <div className="flex items-center justify-between px-3 py-1 bg-muted/50 border-b">
-        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+      <div className="flex items-center justify-between px-3 py-1 border-b border-border">
+        <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
           {hasOld && hasNew ? (
             <span>Lines modified</span>
           ) : hasNew ? (
-            <span className="text-green-600">Lines added</span>
+            <span className="text-success">Lines added</span>
           ) : (
-            <span className="text-red-600">Lines removed</span>
+            <span className="text-destructive">Lines removed</span>
           )}
           {hunk.accepted !== null && (
-            <Badge variant="outline" className={`text-xs ${
-              hunk.accepted ? 'text-green-600 border-green-600' : 'text-amber-600 border-amber-600'
-            }`}>
+            <StatusText tone={hunk.accepted ? 'success' : 'warning'}>
               {hunk.accepted ? 'Will accept upstream' : 'Will keep yours'}
-            </Badge>
+            </StatusText>
           )}
         </div>
         <TooltipProvider>
@@ -206,10 +203,10 @@ function HunkView({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className={`h-6 px-2 text-[11px] ${hunk.accepted === false ? 'bg-amber-500/20' : ''}`}
+                  className={`h-7 px-2 text-[11.5px] ${hunk.accepted === false ? 'bg-warning/20' : ''}`}
                   onClick={onReject}
                 >
-                  <XCircle className="w-3.5 h-3.5 text-amber-600" />
+                  <XCircle className="w-3.5 h-3.5 text-warning" />
                   Keep Mine
                 </Button>
               </TooltipTrigger>
@@ -220,10 +217,10 @@ function HunkView({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className={`h-6 px-2 text-[11px] ${hunk.accepted === true ? 'bg-green-500/20' : ''}`}
+                  className={`h-7 px-2 text-[11.5px] ${hunk.accepted === true ? 'bg-success/20' : ''}`}
                   onClick={onAccept}
                 >
-                  <CircleCheck className="w-3.5 h-3.5 text-green-600" />
+                  <CircleCheck className="w-3.5 h-3.5 text-success" />
                   Accept
                 </Button>
               </TooltipTrigger>
@@ -235,7 +232,7 @@ function HunkView({
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="h-6 px-2"
+                    className="h-7 px-2"
                     aria-label="Reset decision"
                     onClick={onReset}
                   >
@@ -257,11 +254,11 @@ function HunkView({
             key={`old-${idx}`}
             className={`flex ${
               hunk.accepted === true
-                ? 'bg-red-500/10 text-red-400 line-through opacity-50'
-                : 'bg-red-500/15 text-red-700 dark:text-red-300'
+                ? 'bg-destructive/10 text-destructive line-through opacity-50'
+                : 'bg-destructive/15 text-destructive'
             }`}
           >
-            <div className="w-6 flex-shrink-0 text-center select-none bg-red-500/25 text-red-600">
+            <div className="w-6 flex-shrink-0 text-center select-none bg-destructive/25 text-destructive">
               -
             </div>
             <pre className="flex-1 px-2 py-0.5 whitespace-pre-wrap break-all">
@@ -281,11 +278,11 @@ function HunkView({
             key={`new-${idx}`}
             className={`flex ${
               hunk.accepted === false
-                ? 'bg-green-500/10 text-green-400 line-through opacity-50'
-                : 'bg-green-500/15 text-green-700 dark:text-green-300'
+                ? 'bg-success/10 text-success line-through opacity-50'
+                : 'bg-success/15 text-success'
             }`}
           >
-            <div className="w-6 flex-shrink-0 text-center select-none bg-green-500/25 text-green-600">
+            <div className="w-6 flex-shrink-0 text-center select-none bg-success/25 text-success">
               +
             </div>
             <pre className="flex-1 px-2 py-0.5 whitespace-pre-wrap break-all">
@@ -301,7 +298,7 @@ function HunkView({
 function MergeCancelButton() {
   const { requestClose } = useDetailSheet();
   return (
-    <Button size="sm" variant="outline" className="h-7 text-[11.5px]" onClick={requestClose}>
+    <Button size="sm" variant="outline" className="h-8 text-[12px]" onClick={requestClose}>
       Cancel
     </Button>
   );
@@ -391,7 +388,7 @@ export function UpstreamMergeModal({
           <MergeCancelButton />
           <Button
             size="sm"
-            className="h-7 text-[11.5px]"
+            className="h-8 text-[12px]"
             onClick={handleApply}
             disabled={!diff || queriesMatch}
           >
@@ -412,7 +409,7 @@ export function UpstreamMergeModal({
       ) : queriesMatch ? (
         <div className="flex items-center justify-center py-12">
           <div className="text-center">
-            <Check className="mx-auto mb-3 h-8 w-8 text-green-500" />
+            <Check className="mx-auto mb-3 h-8 w-8 text-success" />
             <p className="text-[13px] font-medium">Queries are identical</p>
             <p className="text-muted-foreground">No changes to merge.</p>
           </div>
@@ -421,38 +418,30 @@ export function UpstreamMergeModal({
         <div className="space-y-3">
           {/* Bulk actions */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3 text-[12px]">
-              <span className="font-mono text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span className="text-[11.5px] tabular-nums text-muted-foreground">
                 {stats.total} change{stats.total !== 1 ? 's' : ''}
               </span>
               {stats.accepted > 0 && (
-                <Badge variant="outline" className="border-green-600 font-mono text-green-600">
-                  <Check className="mr-1 h-3 w-3" />
-                  {stats.accepted} accepting
-                </Badge>
+                <StatusText tone="success">{stats.accepted} accepting</StatusText>
               )}
               {stats.rejected > 0 && (
-                <Badge variant="outline" className="border-amber-600 font-mono text-amber-600">
-                  <X className="mr-1 h-3 w-3" />
-                  {stats.rejected} keeping mine
-                </Badge>
+                <StatusText tone="warning">{stats.rejected} keeping mine</StatusText>
               )}
               {stats.undecided > 0 && (
-                <Badge variant="outline" className="font-mono text-muted-foreground">
-                  {stats.undecided} undecided
-                </Badge>
+                <StatusText>{stats.undecided} undecided</StatusText>
               )}
             </div>
             <div className="flex items-center gap-1.5">
-              <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={acceptAll}>
-                <CircleCheck className="h-3.5 w-3.5 text-green-600" />
+              <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={acceptAll}>
+                <CircleCheck className="h-3.5 w-3.5 text-success" />
                 Accept All
               </Button>
-              <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={rejectAll}>
-                <XCircle className="h-3.5 w-3.5 text-amber-600" />
+              <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={rejectAll}>
+                <XCircle className="h-3.5 w-3.5 text-warning" />
                 Keep All Mine
               </Button>
-              <Button variant="ghost" size="sm" className="h-7 text-[11.5px]" onClick={resetAll}>
+              <Button variant="ghost" size="sm" className="h-8 text-[12px]" onClick={resetAll}>
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset
               </Button>

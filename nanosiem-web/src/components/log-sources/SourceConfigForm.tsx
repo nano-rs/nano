@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useState } from 'react';
-import { X, Plus, Radio, Zap } from 'lucide-react';
+import { X, Plus } from 'lucide-react';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
@@ -13,8 +14,8 @@ import type { TlsSourceConfig } from '@/lib/api/types';
 import { Term } from '@/components/ui/term';
 
 const FIELD_LABEL =
-  'text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground';
-const HELP_TEXT = 'text-[10.5px] text-muted-foreground leading-relaxed';
+  'text-[11px] text-muted-foreground';
+const HELP_TEXT = 'text-[11px] text-muted-foreground leading-relaxed';
 const INPUT_BASE = 'h-8 text-[12px] bg-card';
 const INPUT_MONO = 'h-8 text-[12px] font-mono bg-card';
 const SELECT_TRIGGER = 'h-8 text-[12px] bg-card';
@@ -39,14 +40,12 @@ function IncludeBacklogToggle({
   return (
     <div className="space-y-1">
       <label className="flex items-center gap-2 text-[12px]">
-        <input
-          type="checkbox"
+        <Checkbox
           checked={checked}
-          onChange={(e) =>
-            onChange({ ...config, include_backlog: e.target.checked ? true : undefined })
+          onCheckedChange={(v) =>
+            onChange({ ...config, include_backlog: v === true ? true : undefined })
           }
           disabled={disabled}
-          className="h-3.5 w-3.5 accent-primary"
         />
         Ingest backlog
       </label>
@@ -156,13 +155,12 @@ export function SourceConfigForm({
 
     case 'otlp':
       return (
-        <div className="p-4 bg-muted/30 rounded-md text-center text-muted-foreground">
-          <Radio className="w-8 h-8 mx-auto mb-2 opacity-50" />
+        <div className="text-muted-foreground">
           <p className="text-[12px]">
             <Term id="otlp">OTLP</Term> sources receive OpenTelemetry logs over gRPC (:4317) and HTTP (:4318).
           </p>
-          <p className="text-[10.5px] mt-2">
-            Routed by the <code className="font-mono bg-muted px-1 rounded">source_type</code> tag.
+          <p className="text-[11px] mt-1">
+            Routed by the <code className="font-mono">source_type</code> tag.
           </p>
         </div>
       );
@@ -170,13 +168,12 @@ export function SourceConfigForm({
     case 'routed':
     default:
       return (
-        <div className="p-4 bg-muted/30 rounded-md text-center text-muted-foreground">
-          <Radio className="w-8 h-8 mx-auto mb-2 opacity-50" />
+        <div className="text-muted-foreground">
           <p className="text-[12px]">
             HTTP sources receive logs via the ingestion endpoint.
           </p>
-          <p className="text-[10.5px] mt-2">
-            Routed by the <code className="font-mono bg-muted px-1 rounded">X-Source-Type</code> header.
+          <p className="text-[11px] mt-1">
+            Routed by the <code className="font-mono">X-Source-Type</code> header.
           </p>
         </div>
       );
@@ -260,7 +257,7 @@ function KafkaConfigForm({ config, onChange, credentialId, onCredentialChange, d
               >
                 {topic}
                 <button type="button" onClick={() => removeTopic(topic)} disabled={disabled}>
-                  <X className="w-3 h-3 hover:text-red-400" />
+                  <X className="w-3 h-3 hover:text-destructive" />
                 </button>
               </div>
             ))}
@@ -380,7 +377,7 @@ function SqsConfigForm({ config, onChange, credentialId, onCredentialChange, dis
       </div>
 
       <details className="group">
-        <summary className="cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-fg">
+        <summary className="cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-foreground">
           Advanced tuning
         </summary>
         <div className="mt-2.5 space-y-3 border-l border-border pl-3">
@@ -545,7 +542,7 @@ function CrowdstrikeFdrConfigForm({ config, onChange, credentialId, onCredential
       </div>
 
       <details className="group">
-        <summary className="cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-fg">
+        <summary className="cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-foreground">
           Advanced tuning
         </summary>
         <div className="mt-2.5 space-y-3 border-l border-border pl-3">
@@ -706,7 +703,7 @@ function S3ConfigForm({ config, onChange, credentialId, onCredentialChange, disa
           than no value. Both are validated server-side; leaving them blank
           keeps today's behaviour exactly. */}
       <details className="group">
-        <summary className="cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-fg">
+        <summary className="cursor-pointer select-none text-[11.5px] text-muted-foreground hover:text-foreground">
           Advanced tuning
         </summary>
         <div className="mt-2.5 space-y-3 border-l border-border pl-3">
@@ -943,7 +940,7 @@ function EventHubsConfigForm({ config, onChange, credentialId, onCredentialChang
         a storage connection string.
       </p>
 
-      <div className="p-2.5 bg-muted/30 border border-border rounded-md text-[11px] text-muted-foreground leading-relaxed">
+      <div className="text-[11px] text-muted-foreground leading-relaxed">
         Starts at the newest events; messages already in the hub are not ingested. Azure Monitor batches (<span className="font-mono">{'{"records": [...]}'}</span>)
         are split into one event per record.
       </div>
@@ -965,15 +962,14 @@ function EventHubsConfigForm({ config, onChange, credentialId, onCredentialChang
 // deploy time, so the form has nothing per-config to ask for.
 function SplunkHecConfigForm() {
   return (
-    <div className="p-4 bg-muted/30 rounded-md text-center text-muted-foreground">
-      <Zap className="w-8 h-8 mx-auto mb-2 opacity-50" />
+    <div className="text-muted-foreground">
       <p className="text-[12px]">
         Splunk <Term id="hec">HEC</Term> events arrive on the platform-managed listener.
       </p>
-      <p className="text-[10.5px] mt-2 leading-relaxed">
-        Accepted on <code className="font-mono bg-muted px-1 rounded">:8088</code> with the shared{' '}
-        <code className="font-mono bg-muted px-1 rounded">VECTOR_AUTH_TOKEN</code>, routed by{' '}
-        <code className="font-mono bg-muted px-1 rounded">sourcetype</code> rules on this page.
+      <p className="text-[11px] mt-1 leading-relaxed">
+        Accepted on <code className="font-mono">:8088</code> with the shared{' '}
+        <code className="font-mono">VECTOR_AUTH_TOKEN</code>, routed by{' '}
+        <code className="font-mono">sourcetype</code> rules on this page.
       </p>
     </div>
   );

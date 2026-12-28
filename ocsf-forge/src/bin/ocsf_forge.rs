@@ -589,6 +589,7 @@ fn placeholder_ir_for_validation(
         },
         router: RouterSpec {
             discriminator_path: profile.discriminator_path.clone(),
+            discriminator_normalize: profile.discriminator_normalize.clone(),
             branches: vec![BranchSpec {
                 name: "default".to_string(),
                 match_values: Vec::new(),

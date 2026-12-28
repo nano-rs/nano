@@ -9,7 +9,7 @@ use crate::types::{DetectedFormat, Diagnostic, FeedProfile, VerificationReport};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use vrl::compiler::{runtime::Runtime, Function, Program, TargetValue, TimeZone};
 use vrl::diagnostic::Formatter;
@@ -80,86 +80,156 @@ fn cached_safe_vrl_functions() -> &'static [Box<dyn Function>] {
     SAFE_FNS.get_or_init(safe_vrl_functions)
 }
 
-/// Exhaustively walk a parsed VRL AST and return `true` if any `abort` expression exists
-/// anywhere (including inside branches, closures, assignments, containers, or queries).
-fn vrl_ast_contains_abort(program: vrl::parser::ast::Program) -> bool {
+/// Exhaustively walk a parsed VRL AST in a single pass to enforce sandbox invariants before
+/// invoking `vrl::compiler::compile`:
+/// 1. Blocks any `abort` expression anywhere (branches, closures, assignments, containers, queries).
+/// 2. Enforces exact nested `IfStatement` depth `<= max_if_depth` (treating flat `else if` chains —
+///    an `else` block whose single statement is an `IfStatement` — as depth +0 while still bounding
+///    chain length), providing AST-level defense in depth behind `precheck_vrl_source_bounds`.
+fn vrl_ast_safety_check(
+    program: vrl::parser::ast::Program,
+    max_if_depth: u32,
+) -> Result<(), String> {
     use vrl::parser::ast::{
         Assignment, Container, Expr, FunctionCall, Predicate, QueryTarget, RootExpr, Unary,
     };
 
-    fn block_has_abort(block: vrl::parser::ast::Block) -> bool {
-        block.into_inner().into_iter().any(|n| expr_has_abort(n.into_inner()))
+    fn check_block(
+        block: vrl::parser::ast::Block,
+        if_depth: u32,
+        else_chain: usize,
+        max_if_depth: u32,
+    ) -> Result<(), String> {
+        for node in block.into_inner() {
+            check_expr(node.into_inner(), if_depth, else_chain, max_if_depth)?;
+        }
+        Ok(())
     }
 
-    fn container_has_abort(container: Container) -> bool {
+    fn check_container(
+        container: Container,
+        if_depth: u32,
+        max_if_depth: u32,
+    ) -> Result<(), String> {
         match container {
-            Container::Group(g) => expr_has_abort(g.into_inner().into_inner().into_inner()),
-            Container::Block(b) => block_has_abort(b.into_inner()),
-            Container::Array(a) => a
-                .into_inner()
-                .into_iter()
-                .any(|n| expr_has_abort(n.into_inner())),
-            Container::Object(o) => o
-                .into_inner()
-                .into_iter()
-                .any(|(_, v)| expr_has_abort(v.into_inner())),
+            Container::Group(g) => {
+                check_expr(g.into_inner().into_inner().into_inner(), if_depth, 0, max_if_depth)
+            }
+            Container::Block(b) => check_block(b.into_inner(), if_depth, 0, max_if_depth),
+            Container::Array(a) => {
+                for n in a.into_inner() {
+                    check_expr(n.into_inner(), if_depth, 0, max_if_depth)?;
+                }
+                Ok(())
+            }
+            Container::Object(o) => {
+                for (_, v) in o.into_inner() {
+                    check_expr(v.into_inner(), if_depth, 0, max_if_depth)?;
+                }
+                Ok(())
+            }
         }
     }
 
-    fn call_has_abort(call: FunctionCall) -> bool {
-        call.arguments
-            .into_iter()
-            .any(|arg| expr_has_abort(arg.into_inner().expr.into_inner()))
-            || call
-                .closure
-                .is_some_and(|cl| block_has_abort(cl.into_inner().block.into_inner()))
+    fn check_call(
+        call: FunctionCall,
+        if_depth: u32,
+        max_if_depth: u32,
+    ) -> Result<(), String> {
+        for arg in call.arguments {
+            check_expr(arg.into_inner().expr.into_inner(), if_depth, 0, max_if_depth)?;
+        }
+        if let Some(cl) = call.closure {
+            check_block(cl.into_inner().block.into_inner(), if_depth, 0, max_if_depth)?;
+        }
+        Ok(())
     }
 
-    fn expr_has_abort(expr: Expr) -> bool {
+    fn check_expr(
+        expr: Expr,
+        if_depth: u32,
+        else_chain: usize,
+        max_if_depth: u32,
+    ) -> Result<(), String> {
         match expr {
-            Expr::Abort(_) => true,
-            Expr::Literal(_) | Expr::Variable(_) | Expr::Break(_) => false,
-            Expr::Container(c) => container_has_abort(c.into_inner()),
+            Expr::Abort(_) => Err(
+                "disallowed VRL expression: `abort` is blocked in sandboxed OCSF parsers"
+                    .to_string(),
+            ),
+            Expr::Literal(_) | Expr::Variable(_) | Expr::Break(_) => Ok(()),
+            Expr::Container(c) => check_container(c.into_inner(), if_depth, max_if_depth),
             Expr::IfStatement(if_stmt) => {
+                let next_depth = if_depth.saturating_add(1);
+                if next_depth > max_if_depth {
+                    return Err(format!(
+                        "VRL AST exceeds maximum nested `if` depth ({max_if_depth}); split deeply nested `if` blocks to stay within the type-check work budget"
+                    ));
+                }
                 let s = if_stmt.into_inner();
-                let pred_abort = match s.predicate.into_inner() {
-                    Predicate::One(e) => expr_has_abort(e.into_inner()),
-                    Predicate::Many(es) => es.into_iter().any(|e| expr_has_abort(e.into_inner())),
-                };
-                pred_abort
-                    || block_has_abort(s.if_node.into_inner())
-                    || s.else_node
-                        .is_some_and(|eb| block_has_abort(eb.into_inner()))
+                match s.predicate.into_inner() {
+                    Predicate::One(e) => {
+                        check_expr(e.into_inner(), next_depth, 0, max_if_depth)?;
+                    }
+                    Predicate::Many(es) => {
+                        for e in es {
+                            check_expr(e.into_inner(), next_depth, 0, max_if_depth)?;
+                        }
+                    }
+                }
+                check_block(s.if_node.into_inner(), next_depth, 0, max_if_depth)?;
+                if let Some(eb) = s.else_node {
+                    let mut else_exprs = eb.into_inner().into_inner();
+                    let is_flat_else_if = else_exprs.len() == 1
+                        && matches!(else_exprs[0].as_ref(), Expr::IfStatement(_));
+                    if is_flat_else_if {
+                        let next_chain = else_chain.saturating_add(1);
+                        if next_chain > MAX_SAFE_VRL_EXPR_DEPTH {
+                            return Err(format!(
+                                "VRL AST exceeds maximum `else if` chain length ({MAX_SAFE_VRL_EXPR_DEPTH})"
+                            ));
+                        }
+                        let child = else_exprs.pop().expect("len == 1");
+                        check_expr(child.into_inner(), if_depth, next_chain, max_if_depth)?;
+                    } else {
+                        for node in else_exprs {
+                            check_expr(node.into_inner(), next_depth, 0, max_if_depth)?;
+                        }
+                    }
+                }
+                Ok(())
             }
             Expr::Op(op) => {
                 let o = op.into_inner();
-                expr_has_abort(o.0.into_inner()) || expr_has_abort(o.2.into_inner())
+                check_expr(o.0.into_inner(), if_depth, 0, max_if_depth)?;
+                check_expr(o.2.into_inner(), if_depth, 0, max_if_depth)
             }
             Expr::Assignment(assign) => match assign.into_inner() {
                 Assignment::Single { expr, .. } | Assignment::Infallible { expr, .. } => {
-                    expr_has_abort(expr.into_inner())
+                    check_expr(expr.into_inner(), if_depth, 0, max_if_depth)
                 }
             },
             Expr::Query(q) => match q.into_inner().target.into_inner() {
-                QueryTarget::Internal(_) | QueryTarget::External(_) => false,
-                QueryTarget::FunctionCall(fc) => call_has_abort(fc),
-                QueryTarget::Container(c) => container_has_abort(c),
+                QueryTarget::Internal(_) | QueryTarget::External(_) => Ok(()),
+                QueryTarget::FunctionCall(fc) => check_call(fc, if_depth, max_if_depth),
+                QueryTarget::Container(c) => check_container(c, if_depth, max_if_depth),
             },
-            Expr::FunctionCall(fc) => call_has_abort(fc.into_inner()),
+            Expr::FunctionCall(fc) => check_call(fc.into_inner(), if_depth, max_if_depth),
             Expr::Unary(u) => match u.into_inner() {
                 Unary::Not(not) => {
                     let (_, inner) = not.into_inner().take();
-                    expr_has_abort(inner.into_inner())
+                    check_expr(inner.into_inner(), if_depth, 0, max_if_depth)
                 }
             },
-            Expr::Return(r) => expr_has_abort(r.into_inner().expr.into_inner()),
+            Expr::Return(r) => check_expr(r.into_inner().expr.into_inner(), if_depth, 0, max_if_depth),
         }
     }
 
-    program.into_iter().any(|root| match root.into_inner() {
-        RootExpr::Expr(e) => expr_has_abort(e.into_inner()),
-        RootExpr::Error(_) => false,
-    })
+    for root in program {
+        if let RootExpr::Expr(e) = root.into_inner() {
+            check_expr(e.into_inner(), 0, 0, max_if_depth)?;
+        }
+    }
+    Ok(())
 }
 
 /// Compiled VRL 0.38 program plus measured compile latency in microseconds.
@@ -168,11 +238,50 @@ pub struct CompiledVrl {
     pub compile_us: u64,
 }
 
-/// Maximum VRL source size (256 KiB) accepted by `compile_vrl_safe` to prevent compiler CPU/OOM DoS.
-pub const MAX_SAFE_VRL_SOURCE_BYTES: usize = 256 * 1024;
+/// Maximum VRL source size (512 KiB) accepted by `compile_vrl_safe` to support 100–256 branch
+/// polymorphic parsers while still preventing compiler CPU/OOM DoS.
+pub const MAX_SAFE_VRL_SOURCE_BYTES: usize = 512 * 1024;
 /// Maximum bracket/paren/brace nesting depth in VRL source before calling `vrl::parser::parse`
 /// (blocks recursive-descent stack-overflow DoS on adversarial raw VRL, Carbon-10 P0-1).
 const MAX_SAFE_VRL_NESTING_DEPTH: usize = 64;
+/// Maximum syntax-tree expression/chain nesting depth (brackets + `if`/`else` + operator/assignment/
+/// call/path chains), mirroring `nanosiem-parsers/src/parsers/vrl_guard.rs`.
+const MAX_SAFE_VRL_EXPR_DEPTH: usize = 128;
+/// Maximum direct nested `if`/`else { ... }` block depth (flat `else if` ladders stay at depth 1).
+/// Prevents VRL 0.39's exponential `O(3^D)` `IfStatement::type_info` compile bombs up to 512 KiB.
+const MAX_SAFE_VRL_IF_NESTING_DEPTH: u32 = 12;
+/// Budget for the exponential part of VRL type-checking:
+/// `Σ tokens ((2^enclosing_calls - 1) + (if nested_ifs > 6 { 3^(nested_ifs - 6) } else { 0 }))`.
+/// Bounds both nested-call (`2^C`) and repeated deep nested-`if` (`3^D`) compile bombs up to
+/// 512 KiB while charging zero nested-`if` work to normal 1–6 deep structured parsers.
+const MAX_SAFE_VRL_TYPE_WORK: u64 = 1 << 18;
+/// Nesting levels charged per assignment operator (`=`, `|=`) matching `vrl_guard.rs`.
+const VRL_ASSIGN_WEIGHT: usize = 4;
+/// VRL byte threshold above which `compile_vrl_safe` parses & compiles on a dedicated 32 MiB
+/// scoped thread stack (matching `nano-spool/src/ingest/registry.rs`).
+const LARGE_VRL_STACK_THRESHOLD_BYTES: usize = 8 * 1024;
+/// Dedicated stack size (32 MiB) for large VRL parses & compiles.
+const VRL_COMPILE_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VrlScanPrev {
+    Start,
+    Operator,
+    Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VrlScanFrameKind {
+    Bracket,
+    Cond,
+}
+
+struct VrlScanFrame {
+    kind: VrlScanFrameKind,
+    chain: usize,
+    call: bool,
+    if_body: bool,
+}
 
 fn precheck_vrl_source_bounds(src: &str) -> Result<(), String> {
     if src.len() > MAX_SAFE_VRL_SOURCE_BYTES {
@@ -181,83 +290,382 @@ fn precheck_vrl_source_bounds(src: &str) -> Result<(), String> {
             src.len()
         ));
     }
-    let mut depth: usize = 0;
-    let mut in_single = false;
-    let mut single_is_raw = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-    let mut prev_byte: Option<u8> = None;
-    for b in src.bytes() {
-        if in_comment {
-            if b == b'\n' {
-                in_comment = false;
+
+    let b = src.as_bytes();
+    let mut frames = vec![VrlScanFrame {
+        kind: VrlScanFrameKind::Bracket,
+        chain: 0,
+        call: false,
+        if_body: false,
+    }];
+    let mut bracket_depth: usize = 0;
+    let mut expr_depth: usize = 1;
+    let mut calls: u32 = 0;
+    let mut nested_if_blocks: u32 = 0;
+    let mut type_work: u64 = 0;
+    let mut prev = VrlScanPrev::Start;
+    let mut glued = false;
+    let mut pending_newline = false;
+    let mut arrow = false;
+    let mut in_params = false;
+    let mut pending_else_block = false;
+    let mut i: usize = 0;
+
+    macro_rules! bump_expr {
+        () => {{
+            if let Some(top) = frames.last_mut() {
+                top.chain += 1;
             }
-            prev_byte = Some(b);
-            continue;
-        }
-        if in_single || in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' && !(in_single && single_is_raw) {
-                escaped = true;
-            } else if (in_single && b == b'\'') || (in_double && b == b'"') {
-                in_single = false;
-                single_is_raw = false;
-                in_double = false;
+            expr_depth += 1;
+            if expr_depth > MAX_SAFE_VRL_EXPR_DEPTH {
+                return Err(format!(
+                    "VRL source exceeds maximum expression nesting depth ({MAX_SAFE_VRL_EXPR_DEPTH})"
+                ));
             }
-            prev_byte = Some(b);
-            continue;
+        }};
+    }
+    macro_rules! charge_token {
+        ($continues:expr) => {{
+            if pending_newline && !$continues && prev != VrlScanPrev::Operator {
+                if let Some(top) = frames.last_mut() {
+                    expr_depth -= top.chain;
+                    top.chain = 0;
+                }
+            }
+            pending_newline = false;
+            let call_cost = (1u64 << calls.min(63)) - 1;
+            let if_cost = if nested_if_blocks > 6 {
+                3u64.saturating_pow((nested_if_blocks - 6).min(39))
+            } else {
+                0
+            };
+            type_work = type_work
+                .saturating_add(call_cost)
+                .saturating_add(if_cost);
+            if type_work > MAX_SAFE_VRL_TYPE_WORK {
+                return Err(format!(
+                    "VRL source exceeds maximum type-check work budget ({MAX_SAFE_VRL_TYPE_WORK}; split deeply nested calls or `if` blocks)"
+                ));
+            }
+        }};
+    }
+    macro_rules! pop_frame {
+        () => {{
+            if frames.len() > 1 {
+                let f = frames.pop().expect("len > 1");
+                expr_depth -= 1 + f.chain;
+                if f.call {
+                    calls -= 1;
+                }
+                if f.if_body {
+                    nested_if_blocks -= 1;
+                }
+            }
+        }};
+    }
+
+    while i < b.len() {
+        let c = b[i];
+        let after_arrow = arrow;
+        if !matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'#') {
+            arrow = false;
         }
-        match b {
-            b'#' => in_comment = true,
-            b'\'' => {
-                in_single = true;
+        match c {
+            b'\n' => {
+                pending_newline = true;
+                glued = false;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                glued = false;
+                i += 1;
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                glued = false;
+            }
+            b'"' | b'\'' => {
+                pending_else_block = false;
+                charge_token!(false);
                 // Carbon-40 P1-5: VRL raw strings (`s'...'`) treat `\` literally (unlike `r'...'`).
-                single_is_raw = prev_byte == Some(b's');
+                let raw_single = c == b'\'' && i > 0 && b[i - 1] == b's';
+                i += 1;
+                while i < b.len() && b[i] != c {
+                    i += if b[i] == b'\\' && !raw_single { 2 } else { 1 };
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                prev = VrlScanPrev::Value;
+                glued = true;
             }
-            b'"' => in_double = true,
             b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_SAFE_VRL_NESTING_DEPTH {
+                charge_token!(false);
+                let mut opens_if_body = false;
+                if c == b'{' {
+                    // Require `prev == Value` before popping `Cond` so object literals inside
+                    // an `if` predicate (e.g. `if {} == {} { ... }` or `if .a == {} { ... }`)
+                    // never prematurely close `Cond` and bypass nested-`if` depth accounting.
+                    if prev == VrlScanPrev::Value
+                        && frames.last().is_some_and(|f| f.kind == VrlScanFrameKind::Cond)
+                    {
+                        pop_frame!();
+                        opens_if_body = true;
+                    } else if pending_else_block {
+                        opens_if_body = true;
+                    }
+                }
+                pending_else_block = false;
+                if glued {
+                    bump_expr!();
+                }
+                let call = glued && c == b'(';
+                if call {
+                    calls += 1;
+                }
+                if opens_if_body {
+                    nested_if_blocks += 1;
+                    if nested_if_blocks > MAX_SAFE_VRL_IF_NESTING_DEPTH {
+                        return Err(format!(
+                            "VRL source exceeds maximum nested `if` depth ({MAX_SAFE_VRL_IF_NESTING_DEPTH}); split deeply nested `if` blocks to stay within the type-check work budget"
+                        ));
+                    }
+                }
+                bracket_depth += 1;
+                if bracket_depth > MAX_SAFE_VRL_NESTING_DEPTH {
                     return Err(format!(
                         "VRL source exceeds maximum nesting depth ({MAX_SAFE_VRL_NESTING_DEPTH})"
                     ));
                 }
+                frames.push(VrlScanFrame {
+                    kind: VrlScanFrameKind::Bracket,
+                    chain: 0,
+                    call,
+                    if_body: opens_if_body,
+                });
+                expr_depth += 1;
+                if expr_depth > MAX_SAFE_VRL_EXPR_DEPTH {
+                    return Err(format!(
+                        "VRL source exceeds maximum expression nesting depth ({MAX_SAFE_VRL_EXPR_DEPTH})"
+                    ));
+                }
+                prev = VrlScanPrev::Start;
+                glued = false;
+                i += 1;
             }
             b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
+                pending_else_block = false;
+                charge_token!(false);
+                while frames.len() > 1
+                    && frames.last().is_some_and(|f| f.kind == VrlScanFrameKind::Cond)
+                {
+                    pop_frame!();
+                }
+                pop_frame!();
+                bracket_depth = bracket_depth.saturating_sub(1);
+                prev = VrlScanPrev::Value;
+                glued = true;
+                i += 1;
             }
-            _ => {}
+            b',' | b';' | b':' => {
+                pending_else_block = false;
+                charge_token!(false);
+                if !in_params {
+                    if let Some(top) = frames.last_mut() {
+                        expr_depth -= top.chain;
+                        top.chain = 0;
+                    }
+                }
+                prev = VrlScanPrev::Start;
+                glued = false;
+                i += 1;
+            }
+            b'.' => {
+                pending_else_block = false;
+                charge_token!(glued);
+                if glued {
+                    bump_expr!();
+                }
+                prev = VrlScanPrev::Operator;
+                glued = false;
+                i += 1;
+            }
+            b'!' if glued && prev == VrlScanPrev::Value && b.get(i + 1) == Some(&b'(') => {
+                i += 1;
+            }
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=' | b'&' | b'|' | b'?' | b'!' => {
+                pending_else_block = false;
+                charge_token!(true);
+                let two = b.get(i + 1).is_some_and(|&n| {
+                    matches!(
+                        (c, n),
+                        (b'=', b'=')
+                            | (b'!', b'=')
+                            | (b'<', b'=')
+                            | (b'>', b'=')
+                            | (b'&', b'&')
+                            | (b'|', b'|')
+                            | (b'?', b'?')
+                            | (b'|', b'=')
+                            | (b'-', b'>')
+                    )
+                });
+                if c == b'-' && two {
+                    arrow = true;
+                } else if c == b'|' && !two && (after_arrow || in_params) {
+                    in_params = !in_params;
+                }
+                let assign = (c == b'=' && !two) || (c == b'|' && b.get(i + 1) == Some(&b'='));
+                for _ in 0..if assign { VRL_ASSIGN_WEIGHT } else { 1 } {
+                    bump_expr!();
+                }
+                prev = VrlScanPrev::Operator;
+                glued = false;
+                i += if two { 2 } else { 1 };
+            }
+            _ if c == b'_' || c == b'@' || c == b'$' || c.is_ascii_alphanumeric() || c >= 0x80 => {
+                let start = i;
+                while i < b.len() {
+                    let d = b[i];
+                    if d == b'_'
+                        || d == b'@'
+                        || d == b'$'
+                        || d.is_ascii_alphanumeric()
+                        || d >= 0x80
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let word = &b[start..i];
+                let after_dot = start > 0 && b[start - 1] == b'.';
+                if (word == b"return" || word == b"abort") && !after_dot {
+                    pending_else_block = false;
+                    charge_token!(false);
+                    bump_expr!();
+                    prev = VrlScanPrev::Operator;
+                    glued = false;
+                } else if word == b"else" && !after_dot {
+                    charge_token!(true);
+                    bump_expr!();
+                    pending_else_block = true;
+                    prev = VrlScanPrev::Operator;
+                    glued = false;
+                } else if word == b"if" && !after_dot {
+                    pending_else_block = false;
+                    charge_token!(false);
+                    frames.push(VrlScanFrame {
+                        kind: VrlScanFrameKind::Cond,
+                        chain: 0,
+                        call: false,
+                        if_body: false,
+                    });
+                    expr_depth += 1;
+                    if expr_depth > MAX_SAFE_VRL_EXPR_DEPTH {
+                        return Err(format!(
+                            "VRL source exceeds maximum expression nesting depth ({MAX_SAFE_VRL_EXPR_DEPTH})"
+                        ));
+                    }
+                    prev = VrlScanPrev::Operator;
+                    glued = false;
+                } else {
+                    pending_else_block = false;
+                    charge_token!(false);
+                    prev = VrlScanPrev::Value;
+                    glued = true;
+                }
+            }
+            _ => {
+                pending_else_block = false;
+                glued = false;
+                i += 1;
+            }
         }
-        prev_byte = Some(b);
     }
     Ok(())
 }
 
 /// Compile `parser_vrl` strictly under [`safe_vrl_functions`] (also blocking VRL `abort`
-/// expressions via AST inspection and bounding source size & nesting depth) and measure compile latency.
+/// expressions via AST inspection, bounding source size, expression depth & type-check work, and
+/// using a dedicated 32 MiB scoped stack for large programs > 8 KiB) and measure compile latency.
 pub fn compile_vrl_safe(parser_vrl: &str) -> Result<CompiledVrl, String> {
     precheck_vrl_source_bounds(parser_vrl)?;
-    if let Ok(ast) = vrl::parser::parse(parser_vrl) {
-        if vrl_ast_contains_abort(ast) {
-            return Err(
-                "disallowed VRL expression: `abort` is blocked in sandboxed OCSF parsers"
-                    .to_string(),
-            );
-        }
-    }
+    #[cfg(test)]
+    COMPILED_SOURCES.with_borrow_mut(|sources| sources.push(parser_vrl.to_string()));
     let fns = cached_safe_vrl_functions();
-    let started = Instant::now();
-    let result = vrl::compiler::compile(parser_vrl, fns);
-    let compile_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    match result {
-        Ok(compiled) => Ok(CompiledVrl {
-            program: compiled.program,
-            compile_us,
-        }),
-        Err(diagnostics) => Err(Formatter::new(parser_vrl, diagnostics).to_string()),
+    let run_parse_and_compile = || -> Result<CompiledVrl, String> {
+        if let Ok(ast) = vrl::parser::parse(parser_vrl) {
+            vrl_ast_safety_check(ast, MAX_SAFE_VRL_IF_NESTING_DEPTH)?;
+        }
+        let started = Instant::now();
+        let result = vrl::compiler::compile(parser_vrl, fns);
+        let compile_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        match result {
+            Ok(compiled) => Ok(CompiledVrl {
+                program: compiled.program,
+                compile_us,
+            }),
+            Err(diagnostics) => Err(Formatter::new(parser_vrl, diagnostics).to_string()),
+        }
+    };
+    if parser_vrl.len() > LARGE_VRL_STACK_THRESHOLD_BYTES {
+        std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("forge-vrl-compile".to_string())
+                .stack_size(VRL_COMPILE_STACK_BYTES)
+                .spawn_scoped(scope, run_parse_and_compile)
+                .map_err(|e| format!("spawn forge vrl compile thread failed: {e}"))?;
+            handle
+                .join()
+                .map_err(|_| "forge vrl compile thread panicked".to_string())?
+        })
+    } else {
+        run_parse_and_compile()
     }
+}
+
+/// Programs [`compile_vrl_shared`] keeps. One synthesis alternates between a candidate and its
+/// branch-marker build; the rest is room for a second synthesis at the same time. Unit tests run
+/// side by side in one process, so they get more.
+const SHARED_PROGRAMS: usize = if cfg!(test) { 512 } else { 4 };
+
+type SharedPrograms = std::collections::VecDeque<(String, Arc<CompiledVrl>)>;
+
+fn shared_programs() -> std::sync::MutexGuard<'static, SharedPrograms> {
+    static PROGRAMS: Mutex<SharedPrograms> = Mutex::new(SharedPrograms::new());
+    PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`compile_vrl_safe`] for the steps of one synthesis (NAN-6180): verification, golden samples
+/// and branch coverage each need the program that an earlier step compiled, and compiling is
+/// most of a synthesis. Only byte-identical source reuses a program, and `compile_vrl_safe` has a
+/// single function list and mode, so the checks are the same. Failures are not kept.
+/// `compile_us` stays the time of the real compile.
+pub(crate) fn compile_vrl_shared(parser_vrl: &str) -> Result<Arc<CompiledVrl>, String> {
+    let hit = shared_programs().iter().find(|(src, _)| src == parser_vrl).map(|(_, c)| c.clone());
+    if let Some(compiled) = hit {
+        return Ok(compiled);
+    }
+    let compiled = Arc::new(compile_vrl_safe(parser_vrl)?);
+    let mut programs = shared_programs();
+    programs.push_front((parser_vrl.to_string(), compiled.clone()));
+    programs.truncate(SHARED_PROGRAMS);
+    Ok(compiled)
+}
+
+/// Drop the kept programs, so that a benchmark can time the same synthesis from cold again.
+#[doc(hidden)]
+pub fn forget_shared_programs() {
+    shared_programs().clear();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every source [`compile_vrl_safe`] compiled on this thread.
+    pub(crate) static COMPILED_SOURCES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn utc_timezone() -> &'static TimeZone {
@@ -474,7 +882,7 @@ pub(crate) fn verify_parser_with_contract_and_outputs(
     // -------------------------------------------------------------------------
     // Gate 1: Strict VRL 0.38 Compile under Safe Function Allowlist
     // -------------------------------------------------------------------------
-    let compiled = match compile_vrl_safe(parser_vrl) {
+    let compiled = match compile_vrl_shared(parser_vrl) {
         Ok(c) => c,
         Err(formatted) => {
             return (
@@ -506,7 +914,7 @@ pub(crate) fn verify_parser_with_contract_holdout_and_outputs(
     min_coverage: f64,
     contract: &OcsfContract,
 ) -> (VerificationReport, Vec<Value>) {
-    let compiled = match compile_vrl_safe(parser_vrl) {
+    let compiled = match compile_vrl_shared(parser_vrl) {
         Ok(c) => c,
         Err(formatted) => {
             return (
@@ -559,11 +967,49 @@ fn ir_has_intentional_base_branch(ir: &OcsfParserIr) -> bool {
         || ir.golden_samples.iter().any(|g| g.expect_class_uid == 0)
 }
 
+fn is_truthy_parse_fallback_marker(val: &Value) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i != 0)
+            .or_else(|| n.as_u64().map(|u| u != 0))
+            .or_else(|| n.as_f64().map(|f| f != 0.0 && !f.is_nan()))
+            .unwrap_or(false),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("null")
+                && trimmed != "0"
+        }
+        _ => false,
+    }
+}
+
+/// Return `true` when `out` explicitly marks a parse fallback via `unmapped.parse_fallback`
+/// (nested object key or flattened top-level key).
+pub fn has_truthy_parse_fallback(out: &Value) -> bool {
+    if out
+        .get("unmapped")
+        .and_then(Value::as_object)
+        .and_then(|u| u.get("parse_fallback"))
+        .is_some_and(is_truthy_parse_fallback_marker)
+    {
+        return true;
+    }
+    out.get("unmapped.parse_fallback")
+        .is_some_and(is_truthy_parse_fallback_marker)
+}
+
 /// Distinguish an intentional, cleanly parsed Base Event (`class_uid == 0`) emitted by a
 /// polymorphic parser (e.g. non-HTTP pino operational logs alongside 6003 API Activity)
-/// from an unparsed framing fallback (`time == 0`, `metadata.event_code == "unparsed"`,
-/// `_vrl_error`, or a parser that does not declare any Base Event branch).
-fn is_intentional_base_event_output(out: &Value, raw: &str, ir: &OcsfParserIr) -> bool {
+/// from an unparsed framing or router fallback (`unmapped.parse_fallback`, `time == 0`,
+/// `metadata.event_code == "unparsed"`, `_vrl_error`, or a parser that does not declare any Base Event branch).
+pub fn is_intentional_base_event_output(out: &Value, raw: &str, ir: &OcsfParserIr) -> bool {
+    if has_truthy_parse_fallback(out) {
+        return false;
+    }
     if extract_u32(out, "class_uid") != Some(0) {
         return false;
     }
@@ -746,6 +1192,7 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs_opts(
     let mut obj_ok_count = 0usize;
     let mut intentional_base_ok_count = 0usize;
     let mut intentional_base_flags: Vec<bool> = vec![false; samples.len()];
+    let mut structured_app_mapped_to_base = 0usize;
     let mut first_runtime_err: Option<String> = None;
 
     let norm_hints = crate::ocsf_normalize::OcsfNormalizeHints {
@@ -781,13 +1228,20 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs_opts(
                     if report.parsed_samples.len() < 5 {
                         report.parsed_samples.push(out.clone());
                     }
-                } else if is_obj && !is_non_base && is_intentional_base_event_output(&out, raw, ir) {
+                } else if is_obj
+                    && !is_non_base
+                    && !is_structured_app_worker_container_sample(raw)
+                    && is_intentional_base_event_output(&out, raw, ir)
+                {
                     intentional_base_ok_count += 1;
                     intentional_base_flags[idx] = true;
                     if report.parsed_samples.len() < 5 {
                         report.parsed_samples.push(out.clone());
                     }
                 } else {
+                    if is_obj && !is_non_base && is_structured_app_worker_container_sample(raw) {
+                        structured_app_mapped_to_base += 1;
+                    }
                     if is_non_base && !time_ok {
                         missing_time_count += 1;
                     }
@@ -1113,6 +1567,22 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs_opts(
                 "Extract structured fields or named-capture regex templates and route events to a canonical non-zero OCSF {} class instead of Base Event (0).",
                 contract.version()
             )),
+        });
+    }
+    if structured_app_mapped_to_base > 0 {
+        gate5_ok = false;
+        report.errors.push(Diagnostic {
+            gate: "gate5_coverage".to_string(),
+            code: "STRUCTURED_APP_MAPPED_TO_BASE".to_string(),
+            attribute_path: "class_uid".to_string(),
+            message: format!(
+                "{structured_app_mapped_to_base}/{} structured application/worker/container/webhook samples were mapped to Base Event (class_uid=0)",
+                samples.len()
+            ),
+            suggestion: Some(
+                "Do not map structured application/worker/container events to class_uid 0 (Base Event); choose the closest concrete OCSF class such as 6002 Application Lifecycle, 6003 API Activity, or 4002 HTTP Activity."
+                    .to_string(),
+            ),
         });
     }
     let effective_min_coverage = clamp_min_entity_coverage(min_coverage);
@@ -1977,6 +2447,108 @@ fn has_structured_fields(profile: &FeedProfile) -> bool {
         || (!matches!(profile.format, DetectedFormat::UnstructuredText) && profile.total_samples > 0)
 }
 
+/// Detect whether a raw log sample is a structured application, serverless/edge worker execution
+/// trace (e.g., Cloudflare Workers `ScriptName`/`EventType`/`Outcome`/`CPUTimeMs`), container /
+/// Kubernetes runtime log (e.g., GCP `k8s_container` `textPayload`/`pod_name`/`container_name`),
+/// or SCM/CI-CD webhook payload (`github_event`/`workflow_run`/`repository`+`sender`) that MUST
+/// be mapped to a concrete non-zero OCSF class (`6002`, `6003`, `4002`, etc.) rather than
+/// `class_uid = 0` (`Base Event`).
+///
+/// Intentionally returns `false` for minimal heartbeat / generic ops lines like
+/// `{"kind":"ops","ts":...,"msg":"cache refreshed"}` so polymorphic intentional-Base operational
+/// branches remain supported.
+pub fn is_structured_app_worker_container_sample(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if obj.len() < 4 {
+        return false;
+    }
+
+    let has_ci = |name: &str| obj.keys().any(|k| k.eq_ignore_ascii_case(name));
+
+    // 1. Serverless / Edge Worker execution traces (Cloudflare Workers, AWS Lambda, etc.)
+    let has_worker_signal = (has_ci("ScriptName")
+        || has_ci("script_name")
+        || has_ci("DispatchNamespace")
+        || has_ci("CPUTimeMs")
+        || has_ci("WallTimeMs")
+        || has_ci("function_name")
+        || has_ci("functionName"))
+        && (has_ci("EventType")
+            || has_ci("event_type")
+            || has_ci("Outcome")
+            || has_ci("EventTimestampMs")
+            || has_ci("Entrypoint")
+            || has_ci("Exceptions")
+            || has_ci("invocation_id")
+            || has_ci("request_id"));
+    if has_worker_signal {
+        return true;
+    }
+
+    // 2. Container / Kubernetes / Cloud Run runtime stdout/stderr logs (e.g. GCP `k8s_container`)
+    let resource_type_lc = obj
+        .get("resource")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("type"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+    if resource_type_lc.as_deref().is_some_and(|rt| {
+        rt.contains("k8s_container")
+            || rt.contains("cloud_run")
+            || rt.contains("ecs_task")
+            || rt.contains("container")
+            || rt.contains("gae_app")
+    }) {
+        return true;
+    }
+    let has_container_labels = obj
+        .get("resource")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("labels"))
+        .and_then(Value::as_object)
+        .is_some_and(|labels| {
+            labels.contains_key("pod_name")
+                || labels.contains_key("container_name")
+                || labels.contains_key("namespace_name")
+        });
+    if (has_container_labels
+        || has_ci("pod_name")
+        || has_ci("container_name")
+        || has_ci("namespace_name"))
+        && (has_ci("textPayload")
+            || has_ci("jsonPayload")
+            || has_ci("message")
+            || has_ci("log")
+            || has_ci("severity")
+            || has_ci("logName"))
+    {
+        return true;
+    }
+
+    // 3. SCM / CI-CD Webhook payloads (GitHub, GitLab, etc.)
+    if has_ci("github_event")
+        || has_ci("github_delivery")
+        || has_ci("workflow_run")
+        || has_ci("workflow_job")
+        || (has_ci("repository") && has_ci("sender") && has_ci("action"))
+    {
+        return true;
+    }
+
+    // 4. Native OCSF JSON payloads MUST NEVER be degraded to class_uid=0!
+    if crate::native_ocsf::is_native_ocsf_json_object(&obj) {
+        return true;
+    }
+
+    false
+}
+
 /// Detect whether raw samples contain extractable security telemetry tokens (IPv4/IPv6,
 /// timestamps, HTTP methods/URIs, key=value pairs, structured CSV, syslog PRI, JSON, or XML)
 /// so Gate 5 rejects 100%-`Base Event` vacuum passes while preserving genuine noise-only fallback.
@@ -2563,28 +3135,173 @@ fn unexercised_branch_diagnostic_exempting(
     })
 }
 
-/// A drift-repair branch inherited from the already-verified prior IR: identical routing
-/// (discriminator, match values and conditions). The name alone is not enough (Round 3 a6): a
-/// reused branch name with new routing is new behavior the drift samples must exercise. A v1
-/// branch the merge widened is still taken by the v1 goldens in the repair samples.
+/// True when `ir_framing` preserves `prior_framing`'s envelope, format, and every existing
+/// `regex_templates` rule (allowing additive union of new regex templates on `UnstructuredText`
+/// feeds without invalidating prior branches).
+pub(crate) fn framing_preserves_prior(
+    ir_framing: &crate::ir::FramingSpec,
+    prior_framing: &crate::ir::FramingSpec,
+) -> bool {
+    ir_framing.envelope == prior_framing.envelope
+        && ir_framing.format == prior_framing.format
+        && prior_framing
+            .regex_templates
+            .iter()
+            .all(|pt| ir_framing.regex_templates.contains(pt))
+}
+
+fn non_exact_match_conditions(b: &crate::ir::BranchSpec) -> Vec<&crate::ir::BranchMatch> {
+    b.match_conditions
+        .iter()
+        .filter(|c| {
+            c.field_path().is_some()
+                || !matches!(
+                    c,
+                    crate::ir::BranchMatch::Equals { .. }
+                        | crate::ir::BranchMatch::EqualsAny { .. }
+                )
+        })
+        .collect()
+}
+
+/// True when `b` and `p` express identical routing criteria after normalizing exact discriminator
+/// values (ignoring `match_values` ordering / `EqualsAny` canonicalization differences).
+fn branch_routing_equivalent(
+    b: &crate::ir::BranchSpec,
+    p: &crate::ir::BranchSpec,
+    norm: Option<&crate::ir::DiscriminatorNormalize>,
+) -> bool {
+    let b_exact: std::collections::BTreeSet<String> =
+        crate::ir::branch_exact_discriminator_values_normalized(b, norm)
+            .into_iter()
+            .collect();
+    let p_exact: std::collections::BTreeSet<String> =
+        crate::ir::branch_exact_discriminator_values_normalized(p, norm)
+            .into_iter()
+            .collect();
+    b_exact == p_exact && non_exact_match_conditions(b) == non_exact_match_conditions(p)
+}
+
+/// True when `b` preserves/extends a prior branch `p`'s routing (subset of normalized exact values
+/// + same non-exact predicates) so `prune_dead_synthesized_branches` NEVER deletes any prior branch
+/// even after additive field updates, `match_values` normalization/widening, additive regex
+/// template union, or single-branch v1 -> multi-branch v2 upgrades (`Fable R1 P1-3`).
+pub(crate) fn branch_originates_from_prior(
+    b: &crate::ir::BranchSpec,
+    ir: &OcsfParserIr,
+    prior: &OcsfParserIr,
+) -> bool {
+    if !framing_preserves_prior(&ir.framing, &prior.framing) {
+        return false;
+    }
+    let norm = ir.router.discriminator_normalize.as_ref();
+    if ir.router.discriminator_path == prior.router.discriminator_path
+        && ir.router.discriminator_normalize == prior.router.discriminator_normalize
+    {
+        return prior.router.branches.iter().any(|p| {
+            if p.class_uid != b.class_uid {
+                return false;
+            }
+            if !p.has_match_criteria() && !b.has_match_criteria() {
+                return true;
+            }
+            if branch_routing_equivalent(b, p, norm) {
+                return true;
+            }
+            // Prior branch widened additively with extra exact match values keeps all prior values
+            // as a non-empty subset (and identical non-exact predicates). Conversely, when a shared
+            // multi-value Base Event (`class_uid == 0`) branch splits off upgraded value(s), the
+            // untouched remnant keeps a strict non-empty subset of prior values with identical body.
+            let p_exact: std::collections::BTreeSet<String> =
+                crate::ir::branch_exact_discriminator_values_normalized(p, norm)
+                    .into_iter()
+                    .collect();
+            let b_exact: std::collections::BTreeSet<String> =
+                crate::ir::branch_exact_discriminator_values_normalized(b, norm)
+                    .into_iter()
+                    .collect();
+            let same_non_exact = non_exact_match_conditions(b) == non_exact_match_conditions(p);
+            let widened_prior = !p_exact.is_empty() && p_exact.is_subset(&b_exact) && same_non_exact;
+            let split_base_remnant = is_split_base_remnant(b, p, norm);
+            widened_prior || split_base_remnant
+        });
+    }
+    // Single-branch v1 -> multi-branch v2 upgrade: protect the upgraded v1 branch (anchored by
+    // golden discriminator values or kept as trailing default).
+    if prior.router.discriminator_path.is_none() && ir.router.discriminator_path.is_some() {
+        return prior.router.branches.iter().any(|p| {
+            p.class_uid == b.class_uid
+                && (p.name == b.name || (!p.has_match_criteria() && !b.has_match_criteria()))
+        });
+    }
+    false
+}
+
+/// Whether `b` and `p` have identical OCSF mapping behavior across every behavioral field of
+/// [`crate::ir::BranchSpec`] (`class_uid`, `category_uid`, `activity`, `time`, `status`,
+/// `severity_source`, `bindings`, `explicit_profiles`).
+fn branch_body_unchanged(b: &crate::ir::BranchSpec, p: &crate::ir::BranchSpec) -> bool {
+    p.class_uid == b.class_uid
+        && p.category_uid == b.category_uid
+        && p.activity == b.activity
+        && p.time == b.time
+        && p.status == b.status
+        && p.severity_source == b.severity_source
+        && p.bindings == b.bindings
+        && p.explicit_profiles == b.explicit_profiles
+}
+
+/// NAN-6230: An untouched remnant of a split multi-value pure-exact Base Event (`class_uid == 0`)
+/// branch carries a non-empty subset of already-verified prior exact values, zero non-exact
+/// predicates, and an unchanged behavioral body (`branch_body_unchanged`).
+fn is_split_base_remnant(
+    b: &crate::ir::BranchSpec,
+    p: &crate::ir::BranchSpec,
+    norm: Option<&crate::ir::DiscriminatorNormalize>,
+) -> bool {
+    if p.class_uid != 0
+        || b.class_uid != 0
+        || !crate::ir::is_pure_exact_discriminator_branch(p)
+        || !crate::ir::is_pure_exact_discriminator_branch(b)
+        || !branch_body_unchanged(b, p)
+    {
+        return false;
+    }
+    let p_exact: std::collections::BTreeSet<String> =
+        crate::ir::branch_exact_discriminator_values_normalized(p, norm)
+            .into_iter()
+            .collect();
+    let b_exact: std::collections::BTreeSet<String> =
+        crate::ir::branch_exact_discriminator_values_normalized(b, norm)
+            .into_iter()
+            .collect();
+    !b_exact.is_empty() && b_exact.is_subset(&p_exact)
+}
+
+/// A drift-repair branch inherited from the already-verified prior IR: identical normalized routing
+/// (discriminator, match values and conditions) and unchanged behavior (`class_uid`, `category_uid`,
+/// `activity`, `time`, `status`, `severity_source`, `bindings`, `explicit_profiles`) under a
+/// framing that preserves all prior framing rules.
+/// The name alone is not enough (Round 3 a6): a reused branch name with new routing is new behavior
+/// the drift samples must exercise.
 pub(crate) fn routing_inherited(
     b: &crate::ir::BranchSpec,
     ir: &OcsfParserIr,
     prior: &OcsfParserIr,
 ) -> bool {
-    // Carbon-10 P1-1: only exempt an inherited branch when BOTH routing AND behavior (`class_uid`,
-    // `activity`, `time`, `status`, `bindings`, and parser `framing`) are unchanged from the
-    // already-verified prior IR; any modified branch body MUST be exercised by the repair samples.
-    ir.framing == prior.framing
+    // Carbon-10 P1-1 + NAN-6206 P1-3 + NAN-6230 Fable R1 P1-3: exempt an inherited branch when
+    // framing preserves prior rules AND BOTH normalized routing AND full branch body are unchanged
+    // from the already-verified prior IR; any modified branch body MUST be exercised by the repair
+    // samples.
+    let norm = ir.router.discriminator_normalize.as_ref();
+    framing_preserves_prior(&ir.framing, &prior.framing)
+        && ir.router.discriminator_path == prior.router.discriminator_path
+        && ir.router.discriminator_normalize == prior.router.discriminator_normalize
         && prior.router.branches.iter().any(|p| {
-            ir.router.discriminator_path == prior.router.discriminator_path
-                && p.match_values == b.match_values
-                && p.match_conditions == b.match_conditions
-                && p.class_uid == b.class_uid
-                && p.activity == b.activity
-                && p.time == b.time
-                && p.status == b.status
-                && p.bindings == b.bindings
+            if !branch_body_unchanged(b, p) {
+                return false;
+            }
+            branch_routing_equivalent(b, p, norm) || is_split_base_remnant(b, p, norm)
         })
 }
 
@@ -2647,7 +3364,7 @@ fn branch_coverage_with(
         Ok(v) => v,
         Err(e) => return BranchCoverage::MarkerBuildFailed(e),
     };
-    let compiled = match compile_vrl_safe(&vrl) {
+    let compiled = match compile_vrl_shared(&vrl) {
         Ok(c) => c,
         Err(e) => return BranchCoverage::MarkerBuildFailed(e.to_string()),
     };
@@ -2773,6 +3490,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "default".to_string(),
                     match_values: Vec::new(),
@@ -3118,6 +3836,7 @@ raw_log = string!(.message)
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![BranchSpec {
                     name: "base".to_string(),
                     match_values: Vec::new(),
@@ -3666,6 +4385,130 @@ raw_log = string!(.message)
     }
 
     #[test]
+    fn nan6230_nano_platform_api_non_http_logs_emit_ocsf_6002_and_malformed_stays_base() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("ocsf-forge parent repo root");
+        let yaml_path = repo_root
+            .join("deploy")
+            .join("parsers-ocsf")
+            .join("nano-platform-api")
+            .join("parser.yaml");
+        if !yaml_path.is_file() && !repo_root.join("nanosiem-core").join("Cargo.toml").is_file() {
+            return;
+        }
+        let raw_yaml = std::fs::read_to_string(&yaml_path).expect("read nano-platform-api parser.yaml");
+        let doc: serde_yaml::Value = serde_yaml::from_str(&raw_yaml).expect("parse parser.yaml");
+        let parser_vrl = doc
+            .get("parser_vrl")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("parser_vrl");
+        let compiled = compile_vrl_safe(parser_vrl).expect("compile nano-platform-api VRL");
+        let contract = OcsfContract::global();
+
+        let assert_valid = |label: &str, raw: &str| -> Value {
+            let out = execute_vrl_on_sample(&compiled.program, raw)
+                .unwrap_or_else(|e| panic!("{label}: runtime error: {e}"));
+            let val = contract.validate_event(&out);
+            assert!(
+                val.valid && val.errors.is_empty(),
+                "{label}: OCSF 1.10.0 contract failed: {:?}",
+                val.errors
+            );
+            out
+        };
+
+        // 1. Startup / listening -> 6002 / 3 (Start) with application + device + host profile
+        let startup = assert_valid(
+            "startup",
+            r#"{"level": 30, "time": 1787083100000, "msg": "platform-api listening on :8080", "replica": "platform-api-7d9c8b6f5-x2kqz"}"#,
+        );
+        assert_eq!(startup["class_uid"], 6002);
+        assert_eq!(startup["activity_id"], 3);
+        assert_eq!(startup["activity_name"], "Start");
+        assert_eq!(startup["type_uid"], 600203);
+        assert_eq!(startup["application"]["name"], "platform-api");
+        assert_eq!(startup["device"]["hostname"], "platform-api-7d9c8b6f5-x2kqz");
+        assert_eq!(startup["device"]["type_id"], 0);
+        assert_eq!(startup["metadata"]["profiles"], serde_json::json!(["host"]));
+        assert!(startup.get("unmapped").is_none(), "no redundant unmapped keys: {startup}");
+
+        // 2. Shutdown -> 6002 / 4 (Stop)
+        let shutdown = assert_valid(
+            "shutdown",
+            r#"{"level": 30, "time": 1787083190000, "msg": "platform-api shutting down gracefully", "replica": "platform-api-7d9c8b6f5-x2kqz"}"#,
+        );
+        assert_eq!(shutdown["class_uid"], 6002);
+        assert_eq!(shutdown["activity_id"], 4);
+        assert_eq!(shutdown["activity_name"], "Stop");
+        assert_eq!(shutdown["type_uid"], 600204);
+
+        // 3. Restart -> 6002 / 5 (Restart)
+        let restart = assert_valid(
+            "restart",
+            r#"{"level": 30, "time": 1787083195000, "msg": "worker pool restarting after config reload", "replica": "platform-api-7d9c8b6f5-x2kqz"}"#,
+        );
+        assert_eq!(restart["class_uid"], 6002);
+        assert_eq!(restart["activity_id"], 5);
+        assert_eq!(restart["activity_name"], "Restart");
+
+        // 4. Error line -> 6002 / 99 (Other), status Failure, status_detail populated
+        let err_ev = assert_valid(
+            "error",
+            r#"{"level": 50, "time": 1787083150000, "msg": "postgres pool acquire failed", "replica": "platform-api-7d9c8b6f5-x2kqz", "err": {"message": "connection timed out"}}"#,
+        );
+        assert_eq!(err_ev["class_uid"], 6002);
+        assert_eq!(err_ev["activity_id"], 99);
+        assert_eq!(err_ev["status_id"], 2);
+        assert_eq!(err_ev["status"], "Failure");
+        assert_eq!(err_ev["severity_id"], 4);
+        assert_eq!(err_ev["status_detail"], "connection timed out");
+
+        // 5. Fatal without replica -> 6002 / 99, no device, no spurious host profile
+        let fatal = assert_valid(
+            "fatal",
+            r#"{"level": 60, "time": 1787083160000, "msg": "unrecoverable: license check-in failed", "error": "license server unreachable"}"#,
+        );
+        assert_eq!(fatal["class_uid"], 6002);
+        assert_eq!(fatal["activity_id"], 99);
+        assert_eq!(fatal["severity_id"], 6);
+        assert_eq!(fatal["status_detail"], "license server unreachable");
+        assert!(fatal.get("device").is_none());
+        assert!(fatal["metadata"].get("profiles").is_none());
+
+        // 6. Invalid hostname replica (e.g. IP or consecutive dots `"a..b"`) -> never emits invalid device.hostname
+        let bad_replica = assert_valid(
+            "bad_replica",
+            r#"{"level": 30, "time": 1787083170000, "msg": "background sync complete", "replica": "192.0.2.10"}"#,
+        );
+        assert_eq!(bad_replica["class_uid"], 6002);
+        assert!(bad_replica.get("device").is_none());
+        assert_eq!(bad_replica["unmapped"]["replica_raw"], "192.0.2.10");
+
+        let double_dot_replica = assert_valid(
+            "double_dot_replica",
+            r#"{"level": 30, "time": 1787083171000, "msg": "background sync complete", "replica": "a..b"}"#,
+        );
+        assert_eq!(double_dot_replica["class_uid"], 6002);
+        assert!(double_dot_replica.get("device").is_none());
+        assert!(double_dot_replica["metadata"].get("profiles").is_none());
+        assert_eq!(double_dot_replica["unmapped"]["replica_raw"], "a..b");
+
+        // 7. HTTP access log stays API Activity 6003
+        let http = assert_valid(
+            "http",
+            r#"{"level":30,"time":1796342766643,"replica":"api-649ccd978c-d6pdp","method":"GET","path":"/health","status":200,"ms":1,"ip":"198.51.100.10","ua":"GoogleHC/1.0","msg":"GET /health 200 1ms"}"#,
+        );
+        assert_eq!(http["class_uid"], 6003);
+        assert_eq!(http["activity_id"], 2);
+
+        // 8. Malformed non-JSON stays Base Event 0
+        let malformed = assert_valid("malformed", "[emerg] node: bad JSON on stdout");
+        assert_eq!(malformed["class_uid"], 0);
+        assert_eq!(malformed["metadata"]["event_code"], "unparsed");
+    }
+
+    #[test]
     fn ws2_polymorphic_parser_with_intentional_base_event_branch_passes_gates_and_holdout() {
         let mut ir = minimal_ir(false);
         ir.parser_name = "poly_platform_api_ocsf".to_string();
@@ -3768,6 +4611,165 @@ raw = string!(.message)
         assert!(
             !stub_report.passed,
             "vacuum unparsed stub must still fail verification even when IR has Base branch"
+        );
+    }
+
+    #[test]
+    fn fable_r2_p1_1_ast_and_lexer_block_object_literal_if_nesting_bypass() {
+        for pred in ["if {} == {} { ", "if .a == {} { "] {
+            let mut bomb = String::new();
+            for _ in 0..14 {
+                bomb.push_str(pred);
+            }
+            bomb.push_str(".hit = true ");
+            for _ in 0..14 {
+                bomb.push_str("} ");
+            }
+            // Layer 1: lexer precheck rejects immediately.
+            let pre_err = precheck_vrl_source_bounds(&bomb)
+                .expect_err("lexer precheck must reject object-literal nested-if bypass");
+            assert!(
+                pre_err.contains("nested `if` depth"),
+                "unexpected precheck error: {pre_err}"
+            );
+
+            // Layer 2: AST safety check independently enforces exact nested IfStatement depth.
+            let ast = vrl::parser::parse(&bomb).expect("bomb parses as valid VRL AST");
+            let ast_err = vrl_ast_safety_check(ast, MAX_SAFE_VRL_IF_NESTING_DEPTH)
+                .expect_err("AST safety check must independently reject 14-deep nested IfStatement");
+            assert!(
+                ast_err.contains("nested `if` depth"),
+                "unexpected AST error: {ast_err}"
+            );
+        }
+
+        // Flat 25-arm `else if` ladder MUST remain allowed (depth == 1) in both layers!
+        let mut ladder = String::from("if .a == 0 { .r = 0 }");
+        for i in 1..25 {
+            ladder.push_str(&format!(" else if .a == {i} {{ .r = {i} }}"));
+        }
+        ladder.push_str(" else { .r = 99 }");
+        precheck_vrl_source_bounds(&ladder).expect("flat else-if ladder passes lexer precheck");
+        let ladder_ast = vrl::parser::parse(&ladder).expect("ladder parses");
+        vrl_ast_safety_check(ladder_ast, MAX_SAFE_VRL_IF_NESTING_DEPTH)
+            .expect("flat else-if ladder passes AST safety check");
+        compile_vrl_safe(&ladder).expect("flat else-if ladder compiles cleanly");
+    }
+
+    #[test]
+    fn nan6230_fable_r1_p1_3_split_base_remnant_requires_pure_exact_and_unchanged_body() {
+        use crate::ir::{BranchMatch, TransformOp};
+
+        let mut prior = minimal_ir(false);
+        prior.router.discriminator_path = Some(vec!["logName".to_string()]);
+        prior.router.branches[0].name = "http_branch".to_string();
+        prior.router.branches[0].match_values = vec!["req_a".to_string(), "req_b".to_string()];
+
+        let mut base_branch = prior.router.branches[0].clone();
+        base_branch.name = "shared_base".to_string();
+        base_branch.class_uid = 0;
+        base_branch.class_name = "Base Event".to_string();
+        base_branch.category_uid = 0;
+        base_branch.category_name = "Uncategorized".to_string();
+        base_branch.activity = ActivityRule::Constant {
+            activity_id: 0,
+            activity_name: "Unknown".to_string(),
+        };
+        base_branch.match_values = vec!["postgres.log".to_string(), "stdout".to_string()];
+        base_branch.severity_source = Some(TransformOp::Path {
+            segments: vec!["severity".to_string()],
+        });
+        base_branch.explicit_profiles = vec!["cloud".to_string()];
+        prior.router.branches.push(base_branch.clone());
+
+        // 0. Positive control: untouched pure-exact `class_uid == 0` remnant is inherited & prior-origin.
+        let mut ok_remnant = base_branch.clone();
+        ok_remnant.match_values = vec!["postgres.log".to_string()];
+        let mut cand_ok = prior.clone();
+        cand_ok.router.branches[1] = ok_remnant.clone();
+        assert!(
+            routing_inherited(&ok_remnant, &cand_ok, &prior),
+            "untouched pure-exact class_uid=0 remnant must be inherited"
+        );
+        assert!(
+            branch_originates_from_prior(&ok_remnant, &cand_ok, &prior),
+            "untouched pure-exact class_uid=0 remnant must originate from prior"
+        );
+
+        // (a) `class_uid > 0` CANNOT shrink exact values.
+        let mut shrunk_http = prior.router.branches[0].clone();
+        shrunk_http.match_values = vec!["req_a".to_string()];
+        let mut cand_http = prior.clone();
+        cand_http.router.branches[0] = shrunk_http.clone();
+        assert!(
+            !routing_inherited(&shrunk_http, &cand_http, &prior),
+            "class_uid > 0 branch must NOT be allowed to shrink exact values"
+        );
+        assert!(
+            !branch_originates_from_prior(&shrunk_http, &cand_http, &prior),
+            "class_uid > 0 branch shrinking exact values must NOT match prior"
+        );
+
+        // (b) Non-pure `class_uid == 0` (has StartsWith predicate alongside match_values) CANNOT shrink exact values.
+        let mut prior_non_pure = prior.clone();
+        prior_non_pure.router.branches[1]
+            .match_conditions
+            .push(BranchMatch::StartsWith {
+                prefix: "pg_".to_string(),
+                field_path: Some(vec!["message".to_string()]),
+            });
+        let mut shrunk_non_pure = prior_non_pure.router.branches[1].clone();
+        shrunk_non_pure.match_values = vec!["postgres.log".to_string()];
+        let mut cand_non_pure = prior_non_pure.clone();
+        cand_non_pure.router.branches[1] = shrunk_non_pure.clone();
+        assert!(
+            !routing_inherited(&shrunk_non_pure, &cand_non_pure, &prior_non_pure),
+            "non-pure class_uid=0 branch must NOT be allowed to shrink exact values"
+        );
+        assert!(
+            !branch_originates_from_prior(&shrunk_non_pure, &cand_non_pure, &prior_non_pure),
+            "non-pure class_uid=0 branch shrinking exact values must NOT match prior"
+        );
+
+        // (c) Mutating `severity_source`, `explicit_profiles`, or `category_uid` on a `class_uid == 0`
+        //     remnant MUST return false from `routing_inherited` and `branch_originates_from_prior`.
+        let mut mutated_sev = ok_remnant.clone();
+        mutated_sev.severity_source = None;
+        let mut cand_sev = prior.clone();
+        cand_sev.router.branches[1] = mutated_sev.clone();
+        assert!(
+            !routing_inherited(&mutated_sev, &cand_sev, &prior),
+            "mutating severity_source on class_uid=0 remnant must invalidate routing_inherited"
+        );
+        assert!(
+            !branch_originates_from_prior(&mutated_sev, &cand_sev, &prior),
+            "mutating severity_source on class_uid=0 remnant must invalidate branch_originates_from_prior"
+        );
+
+        let mut mutated_prof = ok_remnant.clone();
+        mutated_prof.explicit_profiles = vec!["cloud".to_string(), "host".to_string()];
+        let mut cand_prof = prior.clone();
+        cand_prof.router.branches[1] = mutated_prof.clone();
+        assert!(
+            !routing_inherited(&mutated_prof, &cand_prof, &prior),
+            "mutating explicit_profiles on class_uid=0 remnant must invalidate routing_inherited"
+        );
+        assert!(
+            !branch_originates_from_prior(&mutated_prof, &cand_prof, &prior),
+            "mutating explicit_profiles on class_uid=0 remnant must invalidate branch_originates_from_prior"
+        );
+
+        let mut mutated_cat = ok_remnant.clone();
+        mutated_cat.category_uid = 6;
+        let mut cand_cat = prior.clone();
+        cand_cat.router.branches[1] = mutated_cat.clone();
+        assert!(
+            !routing_inherited(&mutated_cat, &cand_cat, &prior),
+            "mutating category_uid on class_uid=0 remnant must invalidate routing_inherited"
+        );
+        assert!(
+            !branch_originates_from_prior(&mutated_cat, &cand_cat, &prior),
+            "mutating category_uid on class_uid=0 remnant must invalidate branch_originates_from_prior"
         );
     }
 }

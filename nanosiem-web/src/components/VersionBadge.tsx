@@ -27,7 +27,7 @@ export function VersionBadge({ withSeparator = false }: { withSeparator?: boolea
   return (
     <>
       {withSeparator && <DropdownMenuSeparator />}
-      <div className="px-2 py-1 text-[10.5px] font-mono text-muted-foreground/80 flex items-center justify-between">
+      <div className="px-2 py-1 text-[11px] font-mono text-muted-foreground/80 flex items-center justify-between">
         <span>nano v{data.version}</span>
       </div>
     </>

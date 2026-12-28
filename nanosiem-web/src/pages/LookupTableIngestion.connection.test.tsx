@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import type { CloudCredential, LookupTable, ScheduledJob } from '@/lib/api';
+import type { LookupTable, ScheduledJob } from '@/lib/api';
 
 const mocks = vi.hoisted(() => ({
   permissions: new Set<string>([
@@ -17,7 +17,6 @@ const mocks = vi.hoisted(() => ({
     'detections:view',
   ]),
   toast: vi.fn(),
-  credentials: [] as CloudCredential[],
   ingestion: null as ScheduledJob | null,
   upsertIngestion: vi.fn(),
   createFromSchema: vi.fn(),
@@ -42,19 +41,6 @@ vi.mock('@/hooks/use-toast', () => ({
 vi.mock('@/hooks/useDocumentTitle', () => ({ useDocumentTitle: () => {} }));
 vi.mock('@/hooks/useBreadcrumbTitle', () => ({ useBreadcrumbTitle: () => {} }));
 vi.mock('@/contexts/pivt-page', () => ({ usePivtPage: () => {} }));
-
-vi.mock('@/lib/api', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return {
-    ...actual,
-    api: {
-      listCredentials: vi.fn(async () => ({
-        credentials: mocks.credentials,
-        total: mocks.credentials.length,
-      })),
-    },
-  };
-});
 
 const sampleTable: LookupTable = {
   id: 'tbl_1',
@@ -97,63 +83,6 @@ vi.mock('@/hooks/use-api', () => ({
 import { LookupTableView } from './LookupTableView';
 import { LookupTableCreate } from './LookupTableCreate';
 
-const sampleCredentials: CloudCredential[] = [
-  {
-    id: 'cred_saas_1',
-    name: 'Spur Feeds Token',
-    provider: 'saas_api' as CloudCredential['provider'],
-    environment: 'prod',
-    active_version: 1,
-    created_at: '2026-12-01T00:00:00Z',
-    updated_at: '2026-12-01T00:00:00Z',
-  },
-  {
-    id: 'cred_okta_1',
-    name: 'Okta Directory API',
-    provider: 'okta' as CloudCredential['provider'],
-    environment: 'prod',
-    active_version: 1,
-    created_at: '2026-12-01T00:00:00Z',
-    updated_at: '2026-12-01T00:00:00Z',
-  },
-  {
-    id: 'cred_s3_ignored',
-    name: 'AWS S3 CloudTrail Bucket',
-    provider: 'aws_s3',
-    environment: 'prod',
-    active_version: 1,
-    created_at: '2026-12-01T00:00:00Z',
-    updated_at: '2026-12-01T00:00:00Z',
-  },
-  {
-    id: 'cred_smtp_ignored',
-    name: 'Corporate SMTP Relay',
-    provider: 'smtp' as CloudCredential['provider'],
-    environment: 'prod',
-    active_version: 1,
-    created_at: '2026-12-01T00:00:00Z',
-    updated_at: '2026-12-01T00:00:00Z',
-  },
-  {
-    id: 'cred_azblob_ignored',
-    name: 'Legacy Azure Blob Archive',
-    provider: 'azure_blob' as CloudCredential['provider'],
-    environment: 'prod',
-    active_version: 1,
-    created_at: '2026-12-01T00:00:00Z',
-    updated_at: '2026-12-01T00:00:00Z',
-  },
-  {
-    id: 'cred_hec_ignored',
-    name: 'Legacy Splunk HEC Token',
-    provider: 'splunk_hec' as CloudCredential['provider'],
-    environment: 'prod',
-    active_version: 1,
-    created_at: '2026-12-01T00:00:00Z',
-    updated_at: '2026-12-01T00:00:00Z',
-  },
-];
-
 function makeJob(overrides: Partial<ScheduledJob> = {}): ScheduledJob {
   return {
     id: 'job_1',
@@ -173,9 +102,8 @@ function makeJob(overrides: Partial<ScheduledJob> = {}): ScheduledJob {
   };
 }
 
-describe('Lookup Table Scheduled Ingestion Connection Picker', () => {
+describe('Lookup Table Scheduled Ingestion (Open URL & Preserved Auth)', () => {
   beforeEach(() => {
-    mocks.credentials = sampleCredentials;
     mocks.ingestion = null;
     mocks.upsertIngestion.mockResolvedValue(makeJob());
     mocks.createFromSchema.mockResolvedValue({ name: 'feed_tbl' });
@@ -187,7 +115,7 @@ describe('Lookup Table Scheduled Ingestion Connection Picker', () => {
     vi.clearAllMocks();
   });
 
-  it('filters credentials to HTTP/SaaS-compatible entries and binds connection_id without inline auth_headers', async () => {
+  it('hides VaultConnectionSelect and Manage credentials in LookupTableView and saves public URL ingestion cleanly', async () => {
     render(
       <MemoryRouter initialEntries={['/rules/lookup-tables/threat_ips']}>
         <Routes>
@@ -199,66 +127,139 @@ describe('Lookup Table Scheduled Ingestion Connection Picker', () => {
     fireEvent.click(screen.getByRole('button', { name: /Automated ingestion/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Configure ingestion' }));
 
-    const select = (await screen.findByTestId('lookup-ingestion-connection-select')) as HTMLSelectElement;
-    await waitFor(() => {
-      expect(select.innerHTML).toContain('Spur Feeds Token');
-    });
-
-    // HTTP/SaaS allow-listed credentials appear; non-HTTP providers (aws_s3, smtp, azure_blob, splunk_hec) are filtered out (R2-13)
-    expect(select.innerHTML).toContain('Okta Directory API');
-    expect(select.innerHTML).not.toContain('AWS S3 CloudTrail Bucket');
-    expect(select.innerHTML).not.toContain('Corporate SMTP Relay');
-    expect(select.innerHTML).not.toContain('Legacy Azure Blob Archive');
-    expect(select.innerHTML).not.toContain('Legacy Splunk HEC Token');
+    expect(screen.queryByTestId('lookup-ingestion-connection-select')).toBeNull();
+    expect(screen.queryByText(/Manage credentials/i)).toBeNull();
+    expect(screen.queryByText(/Add inline auth header/i)).toBeNull();
+    expect(screen.queryByText('Vault connection')).toBeNull();
 
     fireEvent.change(screen.getByPlaceholderText('https://example.com/data.csv'), {
       target: { value: 'https://feeds.example.com/ips.csv' },
     });
-    fireEvent.change(select, { target: { value: 'cred_saas_1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledOnce());
     const call = mocks.upsertIngestion.mock.calls[0][0];
-    expect(call.request.connection_id).toBe('cred_saas_1');
+    expect(call.request.url).toBe('https://feeds.example.com/ips.csv');
+    expect(call.request.connection_id).toBeUndefined();
+    expect(call.request.clear_connection_id).toBeUndefined();
     expect(call.request.auth_headers).toBeUndefined();
   });
 
-  it('preserves legacy inline auth_headers backward compatibility and allows migrating to a saved connection', async () => {
-    mocks.ingestion = makeJob({
-      connection_id: null,
-      auth_headers: { Authorization: '***REDACTED***' },
-    });
-
+  it('hides VaultConnectionSelect and Manage credentials in LookupTableCreate URL mode and saves open URL cleanly', async () => {
     render(
-      <MemoryRouter initialEntries={['/rules/lookup-tables/threat_ips']}>
-        <Routes>
-          <Route path="/rules/lookup-tables/:name" element={<LookupTableView />} />
-        </Routes>
+      <MemoryRouter>
+        <LookupTableCreate />
       </MemoryRouter>,
     );
 
-    // Legacy inline headers hint and existing redacted header render cleanly
-    const hint = await screen.findByTestId('legacy-inline-headers-hint');
-    expect(hint.textContent).toContain('Using legacy inline auth headers');
-    expect(screen.getByDisplayValue('Authorization')).toBeTruthy();
+    fireEvent.click(screen.getByText('Import from URL'));
 
-    // Selecting a saved connection + clicking "Clear legacy inline headers" migrates cleanly
-    const select = screen.getByTestId('lookup-ingestion-connection-select') as HTMLSelectElement;
-    await waitFor(() => expect(select.innerHTML).toContain('Spur Feeds Token'));
+    expect(screen.queryByTestId('lookup-create-connection-select')).toBeNull();
+    expect(screen.queryByText(/Manage credentials/i)).toBeNull();
+    expect(screen.queryByText(/Add inline auth header/i)).toBeNull();
 
-    fireEvent.change(select, { target: { value: 'cred_saas_1' } });
-    expect(screen.queryByTestId('legacy-inline-headers-hint')).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText('untitled_lookup_table'), {
+      target: { value: 'feed_tbl' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('https://intel.example.com/feeds/ips.csv'), {
+      target: { value: 'https://feeds.example.com/data.csv' },
+    });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear legacy inline headers' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save table' }));
 
     await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledOnce());
     const call = mocks.upsertIngestion.mock.calls[0][0];
-    expect(call.request.connection_id).toBe('cred_saas_1');
-    expect(call.request.auth_headers).toEqual({});
+    expect(call.request.url).toBe('https://feeds.example.com/data.csv');
+    expect(call.request.connection_id).toBeUndefined();
+    expect(call.request.auth_headers).toBeUndefined();
   });
 
-  it('locks inline auth header key inputs as read-only while value is ***REDACTED*** (P3-3)', async () => {
+  it('omits connection_id and clear_connection_id on same-origin save so the backend preserves existing API-bound vault bindings atomically', async () => {
+    mocks.ingestion = makeJob({
+      connection_id: 'cred_saas_1',
+      auth_headers: undefined,
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/rules/lookup-tables/threat_ips']}>
+        <Routes>
+          <Route path="/rules/lookup-tables/:name" element={<LookupTableView />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('Vault connection')).toBeTruthy();
+    const notice = screen.getByTestId('vault-connection-notice');
+    expect(notice.textContent).toContain('https://feeds.example.com');
+    expect(screen.queryByTestId('lookup-ingestion-connection-select')).toBeNull();
+    expect(screen.queryByText(/Manage credentials/i)).toBeNull();
+
+    // Same-origin path update saves cleanly without echoing stale connection_id.
+    fireEvent.change(screen.getByPlaceholderText('https://example.com/data.csv'), {
+      target: { value: 'https://feeds.example.com/ips-v2.csv' },
+    });
+    expect(screen.queryByTestId('vault-origin-mismatch-error')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledOnce());
+    const savedCall = mocks.upsertIngestion.mock.calls[0][0];
+    expect(savedCall.request.url).toBe('https://feeds.example.com/ips-v2.csv');
+    expect(savedCall.request.connection_id).toBeUndefined();
+    expect(savedCall.request.clear_connection_id).toBeUndefined();
+  });
+
+  it('blocks cross-origin URL changes on a vault-authenticated feed until the vault connection is explicitly detached', async () => {
+    mocks.ingestion = makeJob({
+      connection_id: 'cred_saas_1',
+      url: 'https://feeds.example.com/ips.csv',
+      auth_headers: undefined,
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/rules/lookup-tables/threat_ips']}>
+        <Routes>
+          <Route path="/rules/lookup-tables/:name" element={<LookupTableView />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const urlInput = await screen.findByPlaceholderText('https://example.com/data.csv');
+
+    // Redirecting to a different host while vault connection is bound must block Save.
+    fireEvent.change(urlInput, {
+      target: { value: 'https://public-third-party.example.org/ips.csv' },
+    });
+    const errorEl = screen.getByTestId('vault-origin-mismatch-error');
+    expect(errorEl.textContent).toContain(
+      'Changing the host on a vault-authenticated feed requires detaching the vault connection first.',
+    );
+    const saveBtn = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(mocks.upsertIngestion).not.toHaveBeenCalled();
+
+    // Detaching the vault connection clears the block and allows Save with clear_connection_id: true.
+    fireEvent.click(screen.getByTestId('detach-vault-connection-btn'));
+    expect(screen.queryByTestId('vault-origin-mismatch-error')).toBeNull();
+    expect(saveBtn.disabled).toBe(false);
+
+    // Toggling back ("Keep connection") re-engages the cross-origin guard.
+    fireEvent.click(screen.getByTestId('detach-vault-connection-btn'));
+    expect(screen.getByTestId('vault-origin-mismatch-error')).toBeTruthy();
+    expect(saveBtn.disabled).toBe(true);
+
+    // Detach again and save.
+    fireEvent.click(screen.getByTestId('detach-vault-connection-btn'));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledOnce());
+    const detachCall = mocks.upsertIngestion.mock.calls[0][0];
+    expect(detachCall.request.url).toBe('https://public-third-party.example.org/ips.csv');
+    expect(detachCall.request.connection_id).toBeUndefined();
+    expect(detachCall.request.clear_connection_id).toBe(true);
+  });
+
+  it('locks pre-existing inline auth header key inputs as read-only while value is ***REDACTED*** (P3-3)', async () => {
     mocks.ingestion = makeJob({
       connection_id: null,
       auth_headers: { Authorization: '***REDACTED***' },
@@ -271,6 +272,9 @@ describe('Lookup Table Scheduled Ingestion Connection Picker', () => {
         </Routes>
       </MemoryRouter>,
     );
+
+    expect(screen.queryByTestId('lookup-ingestion-connection-select')).toBeNull();
+    expect(screen.queryByTestId('legacy-inline-headers-hint')).toBeNull();
 
     const keyInput = (await screen.findByLabelText('Auth header name 1')) as HTMLInputElement;
     const valueInput = screen.getByLabelText('Auth header value 1') as HTMLInputElement;
@@ -288,80 +292,5 @@ describe('Lookup Table Scheduled Ingestion Connection Picker', () => {
     expect(keyInput.readOnly).toBe(false);
     fireEvent.change(keyInput, { target: { value: 'X-API-Key' } });
     expect(keyInput.value).toBe('X-API-Key');
-  });
-
-  it('submits connection_id from LookupTableCreate URL mode', async () => {
-    render(
-      <MemoryRouter>
-        <LookupTableCreate />
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByText('Import from URL'));
-    fireEvent.change(screen.getByPlaceholderText('untitled_lookup_table'), {
-      target: { value: 'feed_tbl' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('https://intel.example.com/feeds/ips.csv'), {
-      target: { value: 'https://feeds.example.com/data.csv' },
-    });
-
-    const select = (await screen.findByTestId('lookup-create-connection-select')) as HTMLSelectElement;
-    await waitFor(() => expect(select.innerHTML).toContain('Spur Feeds Token'));
-    fireEvent.change(select, { target: { value: 'cred_saas_1' } });
-
-    fireEvent.click(screen.getByRole('button', { name: 'save table' }));
-
-    await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledOnce());
-    expect(mocks.upsertIngestion.mock.calls[0][0].request.connection_id).toBe('cred_saas_1');
-    expect(mocks.upsertIngestion.mock.calls[0][0].request.auth_headers).toBeUndefined();
-  });
-
-  it('sends clear_connection_id: true (and omits connection_id) when detaching a bound vault connection, and omits clear_connection_id when unchanged (R2-26)', async () => {
-    mocks.ingestion = makeJob({
-      connection_id: 'cred_saas_1',
-      auth_headers: undefined,
-    });
-
-    render(
-      <MemoryRouter initialEntries={['/rules/lookup-tables/threat_ips']}>
-        <Routes>
-          <Route path="/rules/lookup-tables/:name" element={<LookupTableView />} />
-        </Routes>
-      </MemoryRouter>,
-    );
-
-    const select = (await screen.findByTestId('lookup-ingestion-connection-select')) as HTMLSelectElement;
-    await waitFor(() => expect(select.value).toBe('cred_saas_1'));
-
-    // 1. Saving with the bound connection unchanged omits `clear_connection_id`
-    fireEvent.change(screen.getByPlaceholderText('https://example.com/data.csv'), {
-      target: { value: 'https://feeds.example.com/ips-v2.csv' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledTimes(1));
-    const unchangedCall = mocks.upsertIngestion.mock.calls[0][0];
-    expect(unchangedCall.request.connection_id).toBe('cred_saas_1');
-    expect(unchangedCall.request.clear_connection_id).toBeUndefined();
-
-    // 2. Switching dropdown back to None/Manual sends `clear_connection_id: true` and omits `connection_id`
-    fireEvent.change(select, { target: { value: '' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledTimes(2));
-    const detachCall = mocks.upsertIngestion.mock.calls[1][0];
-    expect(detachCall.request.clear_connection_id).toBe(true);
-    expect(detachCall.request.connection_id).toBeUndefined();
-
-    // 3. Subsequent save while still unbound omits both `connection_id` and `clear_connection_id`
-    fireEvent.change(screen.getByPlaceholderText('https://example.com/data.csv'), {
-      target: { value: 'https://feeds.example.com/ips-v3.csv' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => expect(mocks.upsertIngestion).toHaveBeenCalledTimes(3));
-    const postDetachCall = mocks.upsertIngestion.mock.calls[2][0];
-    expect(postDetachCall.request.clear_connection_id).toBeUndefined();
-    expect(postDetachCall.request.connection_id).toBeUndefined();
   });
 });

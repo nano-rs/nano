@@ -3,6 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { LogSourceHero } from './LogSourceDetail';
 import type { LogSource } from '@/lib/api';
 
@@ -23,78 +24,87 @@ function makeSource(overrides: Partial<LogSource> = {}): LogSource {
   } as LogSource;
 }
 
-describe('LogSourceHero deploy/redeploy clarity', () => {
+describe('LogSourceHero Screen 5 header clarity (NAN-6192)', () => {
   afterEach(cleanup);
 
-  it('shows calm saved status and outline Redeploy when source is live and up to date', () => {
+  it('shows calm single-line Receiving status, outline Pause, and primary Search these events without legacy KPI strip', () => {
     render(
-      <LogSourceHero
-        source={makeSource({ deployed: true, validated: true })}
-        dirty={false}
-        hasDraft={false}
-        activeVersion={2}
-        health={null}
-        deploying={false}
-        undeploying={false}
-        onToggleEnabled={vi.fn()}
-        onDeploy={vi.fn()}
-        onUndeploy={vi.fn()}
-        onClone={vi.fn()}
-      />,
+      <MemoryRouter>
+        <LogSourceHero
+          source={makeSource({ deployed: true, validated: true })}
+          dirty={false}
+          hasDraft={false}
+          activeVersion={2}
+          health={{ last_event_at: new Date().toISOString() }}
+          deploying={false}
+          undeploying={false}
+          onToggleEnabled={vi.fn()}
+          onDeploy={vi.fn()}
+          onUndeploy={vi.fn()}
+          onClone={vi.fn()}
+          onViewLogs={vi.fn()}
+        />
+      </MemoryRouter>,
     );
 
-    expect(screen.getByTestId('deploy-status-hint').textContent).toBe('Live · All changes saved');
-    expect(screen.queryByText(/Feed workspace/i)).toBeNull();
+    expect(screen.getByTestId('source-status-summary').textContent).toContain('Receiving.');
+    expect(screen.queryByText('Events, last 24h')).toBeNull();
     expect(screen.queryByText('DEPLOYED')).toBeNull();
     expect(screen.queryByText('Validated')).toBeNull();
-    const redeployBtn = screen.getByRole('button', { name: 'Redeploy' });
-    // Demoted to outline (border + muted text, not solid primary bg-primary)
-    expect(redeployBtn.className).toContain('border');
-    expect(redeployBtn.className).not.toContain('bg-primary ');
-    expect(redeployBtn.hasAttribute('disabled')).toBe(false);
+
+    const pauseBtn = screen.getByTestId('source-pause-resume-btn');
+    expect(pauseBtn.textContent).toBe('Pause');
+    expect(pauseBtn.className).toContain('border');
+
+    const searchBtn = screen.getByTestId('source-search-events-btn');
+    expect(searchBtn.textContent).toBe('Search these events');
+    expect(searchBtn.className).toContain('bg-primary');
+    expect(screen.queryByTestId('source-deploy-btn')).toBeNull();
   });
 
-  it('shows bright primary Deploy and no saved hint when source is not yet deployed', () => {
+  it('shows primary Deploy and Not deployed yet status when source is undeployed', () => {
     render(
-      <LogSourceHero
-        source={makeSource({ deployed: false, validated: true })}
-        dirty={false}
-        hasDraft={false}
-        health={null}
-        deploying={false}
-        undeploying={false}
-        onToggleEnabled={vi.fn()}
-        onDeploy={vi.fn()}
-        onUndeploy={vi.fn()}
-        onClone={vi.fn()}
-      />,
+      <MemoryRouter>
+        <LogSourceHero
+          source={makeSource({ deployed: false, validated: true })}
+          dirty={false}
+          hasDraft={false}
+          health={null}
+          deploying={false}
+          undeploying={false}
+          onToggleEnabled={vi.fn()}
+          onDeploy={vi.fn()}
+          onUndeploy={vi.fn()}
+          onClone={vi.fn()}
+        />
+      </MemoryRouter>,
     );
 
-    expect(screen.queryByTestId('deploy-status-hint')).toBeNull();
-    const deployBtn = screen.getByRole('button', { name: 'Deploy' });
+    expect(screen.getByTestId('source-status-summary').textContent).toContain('Not deployed yet.');
+    const deployBtn = screen.getByTestId('source-deploy-btn');
+    expect(deployBtn.textContent).toBe('Deploy');
     expect(deployBtn.className).toContain('bg-primary');
   });
 
-  it('hides the up-to-date hint and keeps Redeploy outline when unpublished draft exists', () => {
+  it('shows Resume and Paused status when source is disabled', () => {
     render(
-      <LogSourceHero
-        source={makeSource({ deployed: true, validated: true })}
-        dirty={false}
-        hasDraft={true}
-        activeVersion={2}
-        health={null}
-        deploying={false}
-        undeploying={false}
-        onToggleEnabled={vi.fn()}
-        onDeploy={vi.fn()}
-        onUndeploy={vi.fn()}
-        onClone={vi.fn()}
-      />,
+      <MemoryRouter>
+        <LogSourceHero
+          source={makeSource({ deployed: true, validated: true, enabled: false })}
+          dirty={false}
+          hasDraft={false}
+          health={null}
+          deploying={false}
+          undeploying={false}
+          onToggleEnabled={vi.fn()}
+          onDeploy={vi.fn()}
+          onUndeploy={vi.fn()}
+          onClone={vi.fn()}
+        />
+      </MemoryRouter>,
     );
 
-    expect(screen.queryByTestId('deploy-status-hint')).toBeNull();
-    const redeployBtn = screen.getByRole('button', { name: 'Redeploy' });
-    expect(redeployBtn.className).toContain('border');
-    expect(redeployBtn.className).not.toContain('bg-primary ');
+    expect(screen.getByTestId('source-status-summary').textContent).toContain('Paused.');
+    expect(screen.getByTestId('source-pause-resume-btn').textContent).toBe('Resume');
   });
 });

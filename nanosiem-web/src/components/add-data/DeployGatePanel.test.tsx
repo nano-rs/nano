@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 /**
  * NAN-4754 (ported, NAN-4912): the Review step gate comes from real state.
- * The original report: every row green ("Tests · not run" included), footer
+ * The original report: every row green ("Tests: not run" included), footer
  * "Acknowledge warnings to deploy", no acknowledge control, an empty parser
  * called valid. On the ClickHouse product the gate also says whether a push
  * source is connected (token issued, events received).
@@ -63,10 +63,10 @@ describe('deploy gate (NAN-4754, dedicated)', () => {
     const onAction = vi.fn();
     render(<Harness over={{ testsRun: false, passingTests: 0 }} onAction={onAction} />);
     expect(screen.getByTestId('gate-tests').getAttribute('data-status')).toBe('block');
-    expect(screen.getByTestId('gate-tests').textContent).toContain('Tests · not run against 1 sample');
+    expect(screen.getByTestId('gate-tests').textContent).toContain('Tests: not run against 1 sample');
     expect(screen.getByTestId('gate-diagnostics').textContent).toContain('no warnings');
     expect(screen.queryByRole('checkbox')).toBeNull();
-    expect(screen.getByTestId('gate-status').textContent).toContain('Blocked · Tests · not run against 1 sample');
+    expect(screen.getByTestId('gate-status').textContent).toContain('Blocked. Tests: not run against 1 sample');
     expect(publish().disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Run tests' }));
     expect(onAction).toHaveBeenCalledWith('run-tests');
@@ -76,7 +76,7 @@ describe('deploy gate (NAN-4754, dedicated)', () => {
     const onAction = vi.fn();
     render(<Harness over={{ vrl: '', syntaxValid: null, testsRun: false, passingTests: 0 }} onAction={onAction} />);
     expect(screen.getByTestId('gate-parser').getAttribute('data-status')).toBe('block');
-    expect(screen.getByTestId('gate-parser').textContent).toContain('Parser · empty · draft or write one in step 3');
+    expect(screen.getByTestId('gate-parser').textContent).toContain('Parser: empty, draft or write one in step 3');
     expect(screen.queryByTestId('gate-diagnostics')).toBeNull();
     expect(publish().disabled).toBe(true);
     fireEvent.click(screen.getAllByRole('button', { name: 'Go to step 3' })[0]);
@@ -97,8 +97,8 @@ describe('deploy gate (NAN-4754, dedicated)', () => {
   it('receiving events and passing samples: cleared with no acknowledgement', () => {
     render(<Harness over={{}} />);
     expect(screen.queryByRole('checkbox')).toBeNull();
-    expect(screen.getByTestId('gate-transport').textContent).toContain('Connection · 3 events received (24h)');
-    expect(screen.getByTestId('gate-tests').textContent).toContain('Tests · 1/1 samples pass');
+    expect(screen.getByTestId('gate-transport').textContent).toContain('Connection: 3 events received (24h)');
+    expect(screen.getByTestId('gate-tests').textContent).toContain('Tests: 1/1 samples pass');
     expect(publish().disabled).toBe(false);
   });
 
@@ -106,7 +106,7 @@ describe('deploy gate (NAN-4754, dedicated)', () => {
     const onAction = vi.fn();
     render(<Harness over={{ connection: { activeTokens: 0, eventsReceived: 0 } }} onAction={onAction} />);
     expect(screen.getByTestId('gate-transport').getAttribute('data-status')).toBe('warn');
-    expect(screen.getByTestId('gate-transport').textContent).toContain('Connection · no token issued');
+    expect(screen.getByTestId('gate-transport').textContent).toContain('Connection: no token issued');
     fireEvent.click(screen.getByRole('button', { name: 'Go to step 2' }));
     expect(onAction).toHaveBeenCalledWith('connect');
     expect(publish().disabled).toBe(true);
@@ -140,7 +140,7 @@ describe('computeDeployGate', () => {
 
   it('failing samples block', () => {
     const gate = computeDeployGate(input({ passingTests: 1, failingTests: 1, sampleCount: 2 }));
-    expect(gate.blocker?.label).toBe('Tests · 1 of 2 samples fail · fix in step 3');
+    expect(gate.blocker?.label).toBe('Tests: 1 of 2 samples fail, fix in step 3');
   });
 
   it('comment-only VRL counts as empty', () => {

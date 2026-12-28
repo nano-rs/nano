@@ -76,7 +76,7 @@ describe('deployActionPresentation', () => {
     });
     expect(p.label).toBe('Redeploy');
     expect(p.variant).toBe('outline');
-    expect(p.statusHint).toBe('Live · All changes saved');
+    expect(p.statusHint).toBe('Live, all changes saved');
     expect(p.tooltip).toContain('You do not need to redeploy');
     expect(p.tooltip).not.toContain('—');
   });

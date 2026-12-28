@@ -440,3 +440,56 @@ describe('selectable field-value keyboard menu', () => {
     expect(disabledExclude?.getAttribute('aria-disabled')).toBe('true');
   });
 });
+
+describe('inline expanded deduplication and severity colors', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('nanosiem-detail-view-mode', 'inline');
+  });
+
+  it('hides the raw event line while expanded and restores it via the Raw toggle', async () => {
+    mount();
+    expect(screen.getByTestId('event-raw-line')).toBeTruthy();
+
+    fireEvent.click(chevron(), { detail: 1 });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Raw' })).toBeTruthy());
+    // Raw event line should not repeat above the Field | Value table by default.
+    expect(screen.queryByTestId('event-raw-line')).toBeNull();
+
+    // Toggling Raw brings the raw event line back on demand.
+    fireEvent.click(screen.getByRole('button', { name: 'Raw' }));
+    expect(screen.getByRole('button', { name: 'Hide raw' })).toBeTruthy();
+    expect(screen.getByTestId('event-raw-line')).toBeTruthy();
+  });
+
+  it('colors High severity with warning (yellow) and Critical with destructive (red) to match Rules and Alerts', () => {
+    const sevRows = [
+      { id: 'sev-high', timestamp: new Date('2026-10-07T12:00:00Z'), source: 'test', fullEvent: true, fields: { message: 'high event', severity: 'High' } },
+      { id: 'sev-crit', timestamp: new Date('2026-10-07T12:01:00Z'), source: 'test', fullEvent: true, fields: { message: 'crit event', severity: 'Critical' } },
+    ];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['schema-fields'], { schema: 'udm', fields: [] });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SearchResults
+            results={sevRows}
+            totalCount={2}
+            isSearching={false}
+            hasSearched
+            isAggregateQuery={false}
+            displayType="events"
+            onAddToQuery={vi.fn()}
+            onLoadMore={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const highBtn = screen.getByRole('button', { name: 'High' });
+    const critBtn = screen.getByRole('button', { name: 'Critical' });
+    expect(highBtn.className).toContain('text-warning');
+    expect(highBtn.className).not.toContain('text-destructive');
+    expect(critBtn.className).toContain('text-destructive');
+  });
+});

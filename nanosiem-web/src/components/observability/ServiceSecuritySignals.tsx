@@ -21,36 +21,17 @@ import { Link } from 'react-router-dom';
 import { ShieldAlert, ChevronRight } from 'lucide-react';
 import { useDetections } from '@/hooks/use-api';
 import { api } from '@/lib/api';
-import { cn } from '@/lib/utils';
 import { formatUTCCompact, parseUTCTimestamp } from '@/lib/date-utils';
 import type { ServiceSecuritySignalsResponse, ServiceSecuritySignal } from '@/lib/api/observability';
 import type { TimeRange } from '@/lib/api/types';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { buildMultiFieldFilter, type SchemaProfileId, type SemanticField } from '@/lib/schema-fields';
 import { matchSearchUrl } from '@/components/matches/search-window';
+import { SeverityBadge } from '@/components/ui/status-text';
 
 // How many of the sampled signals to render inline. The backend already caps
 // the sample; this keeps the strip from growing tall on a noisy host.
 const SHOWN = 5;
-
-interface SevTone {
-  text: string;
-  dot: string;
-}
-
-const SEV_TONE: Record<string, SevTone> = {
-  critical: { text: 'text-danger', dot: 'bg-danger' },
-  high: { text: 'text-danger', dot: 'bg-danger' },
-  medium: { text: 'text-warn', dot: 'bg-warn' },
-  low: { text: 'text-fg-3', dot: 'bg-foreground/30' },
-  info: { text: 'text-fg-3', dot: 'bg-foreground/30' },
-};
-
-const SEV_FALLBACK: SevTone = { text: 'text-fg-3', dot: 'bg-foreground/30' };
-
-function sevTone(sev: string | null): SevTone {
-  return (sev != null && SEV_TONE[sev.toLowerCase()]) || SEV_FALLBACK;
-}
 
 /** Build a SIEM search query scoped to the signal's matched entity, over the
  *  active profile's columns (NAN-4903: profile-aware field map). */
@@ -122,17 +103,17 @@ export function ServiceSecuritySignals({ service, apiTimeRange }: ServiceSecurit
 
   // O54: signal_total is the true range total (count query); signal_count only
   // reflects the bounded sample (signals.length), so the header + overflow must
-  // key off signal_total or they undercount (e.g. "100 · +0 more" for 500 hits).
+  // key off signal_total or they undercount (e.g. "100, +0 more" for 500 hits).
   const { signal_total, host_count, signals } = data;
 
   // Zero state: a single quiet line, not a panel.
   if (signal_total === 0) {
     return (
-      <div className="flex items-center gap-2 px-1 text-[11px] text-fg-4">
-        <ShieldAlert className="w-[13px] h-[13px] text-fg-4 shrink-0" />
+      <div className="flex items-center gap-2 px-1 text-[11px] text-muted-foreground">
+        <ShieldAlert className="w-[13px] h-[13px] text-muted-foreground shrink-0" />
         <span>
           No security detections on this service's{' '}
-          <span className="font-mono text-fg-3 tabular-nums">{host_count}</span>{' '}
+          <span className="font-mono text-muted-foreground tabular-nums">{host_count}</span>{' '}
           {host_count === 1 ? 'host' : 'hosts'} in range.
         </span>
       </div>
@@ -143,19 +124,16 @@ export function ServiceSecuritySignals({ service, apiTimeRange }: ServiceSecurit
   const overflow = signal_total - shown.length;
 
   return (
-    <div className="rounded-lg border border-danger/30 bg-danger/5 overflow-hidden">
-      <div className="px-3.5 py-2.5 border-b border-danger/20 flex items-center gap-2">
-        <ShieldAlert className="w-[13px] h-[13px] text-danger shrink-0" />
-        <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-danger font-semibold">
-          Related security signals
-        </span>
-        <span className="font-mono text-[10.5px] text-fg-3 tabular-nums">
+    <div>
+      <div className="flex items-center gap-2 border-b border-border pb-2">
+        <h2 className="text-[12.5px] font-semibold text-foreground">Related security signals</h2>
+        <span className="text-[11px] text-muted-foreground tabular-nums">
           {signal_total} on {host_count} {host_count === 1 ? 'host' : 'hosts'}
         </span>
         <div className="flex-1" />
         <Link
           to="/alerts"
-          className="inline-flex items-center gap-1 text-[10.5px] text-fg-3 hover:text-fg"
+          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
         >
           Alerts <ChevronRight className="w-3 h-3" />
         </Link>
@@ -173,30 +151,27 @@ export function ServiceSecuritySignals({ service, apiTimeRange }: ServiceSecurit
             if (rulesLoading || (!rules && !rulesError)) ev.preventDefault();
           }}
           aria-disabled={!ready || rulesLoading || (!rules && !rulesError)}
-          className="group flex items-center gap-2.5 px-3.5 py-2 border-b border-danger/10 last:border-b-0 hover:bg-danger/10"
+          className="group flex items-center gap-2.5 py-2 border-b border-border/60 hover:bg-card/50"
         >
-          <span className={cn('w-1.5 h-1.5 rounded-full shrink-0', sevTone(s.severity).dot)} />
-          <span className="font-mono text-[11.5px] text-fg truncate flex-1" title={s.rule_name}>
+          <span className="font-mono text-[11.5px] text-foreground truncate flex-1" title={s.rule_name}>
             {s.rule_name}
           </span>
           {(s.src_host || s.src_ip) && (
-            <span className="font-mono text-[10.5px] text-fg-3 truncate max-w-[160px] shrink-0">
+            <span className="font-mono text-[11px] text-muted-foreground truncate max-w-[160px] shrink-0">
               {s.src_host || s.src_ip}
             </span>
           )}
           {s.severity && (
-            <span className={cn('font-mono text-[10px] uppercase tracking-wider shrink-0', sevTone(s.severity).text)}>
-              {s.severity}
-            </span>
+            <SeverityBadge severity={s.severity} />
           )}
-          <span className="font-mono text-[10.5px] text-fg-4 tabular-nums shrink-0 w-[96px] text-right">
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums shrink-0 w-[96px] text-right">
             {fmtTs(s.ts)}
           </span>
-          <ChevronRight className="w-3 h-3 text-fg-4 group-hover:text-fg-2 shrink-0" />
+          <ChevronRight className="w-3 h-3 text-muted-foreground group-hover:text-foreground shrink-0" />
         </Link>
       ))}
       {overflow > 0 && (
-        <div className="px-3.5 py-1.5 text-[10.5px] text-fg-4 font-mono tabular-nums">
+        <div className="py-1.5 text-[11px] text-muted-foreground tabular-nums">
           +{overflow} more in range
         </div>
       )}

@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-482 — redesigned /rules dashboard.
-//
-// Port of design-ref/rules.html + shadcn/rules-*.jsx into the real app against
-// the live detection API. The old visuals lived at Detections.tsx (kept in-tree
-// under a legacy export until a sunset PR).
+// NAN-6163: redesigned /rules landing page.
+// Spacious typographic header, 4 borderless stat blocks, single-row filter bar,
+// inline bulk selection bar, and grouped rule list with single-open accordion.
 
-import { Term } from '@/components/ui/term';
-import { MetaRow, PageHeader } from '@/components/ui/page-header';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, Plus, RefreshCw, Search as SearchIcon, Database, ShieldAlert, History, X } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import {
@@ -18,8 +14,6 @@ import {
   useDetectionStats,
   useTodayCounts,
   useAlertCounts,
-  useAlertVelocity,
-  useFleetHealth,
   useSchedulingLag,
 } from '@/hooks/use-api';
 import { useAuth } from '@/contexts/AuthContext';
@@ -27,79 +21,265 @@ import { useCapabilities } from '@/hooks/use-capabilities';
 import { openPivtPanel } from '@/enterprise/components/pivt/commands/router';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
-import type { DailyStat, DetectionRule } from '@/lib/api/types';
+import type { DetectionRule } from '@/lib/api/types';
+import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import {
+  InspectorCard,
+  InspectorFactGrid,
+  InspectorField,
+  MasterDetailLayout,
+} from '@/components/ui/inspector-card';
+import { Skeleton } from '@/components/ui/skeleton';
+import { formatRuleSchedule } from '@/components/alerts/alertHeadline';
+import { cn } from '@/lib/utils';
 
-import { BANDS, TACTIC_CHIPS, bandOf, buildRuleView, ruleHasTactic, tacticLabel, type BandId, type SeverityKey } from '@/components/rules/helpers';
-import { RulesOverview } from '@/components/rules/RulesOverview';
-import { SegmentedSev, FilterSelect, TacticChips } from '@/components/rules/RulesToolbarChips';
-import { RuleRow, Chk } from '@/components/rules/RuleRow';
-import { BandHeader } from '@/components/rules/BandHeader';
-import { BulkActionBar } from '@/components/rules/BulkActionBar';
+import {
+  bandOf,
+  buildActivitySeries,
+  buildRuleView,
+  LANDING_GROUPS,
+  reconcileLastMatchLabel,
+  ruleEditPath,
+  ruleHasTactic,
+  ruleMatchesSearch,
+  ruleTactics,
+  SEV_META,
+  TACTIC_CHIPS,
+  tacticLabel,
+  type BandId,
+  type SeverityKey,
+} from '@/components/rules/helpers';
+import { RulesStatsStrip } from '@/components/rules/RulesStatsStrip';
+import {
+  RulesFilterBar,
+  type RulesModeFilter,
+  type RulesSevFilter,
+} from '@/components/rules/RulesFilterBar';
+import { RulesBulkBar } from '@/components/rules/RulesBulkBar';
+import { RuleListGroup, type RuleListGroupItem } from '@/components/rules/RuleListGroup';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { MAX_CONTEXT_RULES, ruleLifecycleActions, ruleRow, ruleSummary } from './rules/rulesPivt';
 
-// Activity strip — 28 days of match counts from the per-rule stats endpoint.
-function buildActivity(stats: DailyStat[] | undefined, todayCount: number, days = 28): number[] {
-  const byDate = new Map(stats?.map((s) => [s.date, s.match_count]) || []);
-  const today = new Date();
-  const todayStr = today.toISOString().split('T')[0];
-  const out: number[] = [];
-  for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i);
-    const iso = d.toISOString().split('T')[0];
-    out.push(iso === todayStr ? todayCount : byDate.get(iso) || 0);
-  }
-  return out;
-}
+const VALID_SEV = new Set<RulesSevFilter>(['all', 'critical', 'high', 'medium', 'low', 'info']);
+const VALID_MODE = new Set<RulesModeFilter>(['all', 'scheduled', 'real-time']);
+const STANDARD_TACTICS = TACTIC_CHIPS.slice(1);
 
-type SevFilter = 'all' | SeverityKey;
-type ModeFilter = 'all' | 'scheduled' | 'real-time';
-type StatusFilter = 'all' | 'live' | 'staging' | 'disabled';
-
-const VALID_SEV = new Set<SevFilter>(['all', 'critical', 'high', 'medium', 'low', 'info']);
-const VALID_MODE = new Set<ModeFilter>(['all', 'scheduled', 'real-time']);
-const VALID_STATUS = new Set<StatusFilter>(['all', 'live', 'staging', 'disabled']);
-
-function parseSevParam(raw: string | null): SevFilter {
+function parseSevParam(raw: string | null): RulesSevFilter {
   if (!raw) return 'all';
-  const norm = raw.trim().toLowerCase() as SevFilter;
+  const norm = raw.trim().toLowerCase() as RulesSevFilter;
   return VALID_SEV.has(norm) ? norm : 'all';
 }
 
-function parseModeParam(raw: string | null): ModeFilter {
+function parseModeParam(raw: string | null): RulesModeFilter {
   if (!raw) return 'all';
-  const norm = raw.trim().toLowerCase() as ModeFilter;
+  const norm = raw.trim().toLowerCase() as RulesModeFilter;
   return VALID_MODE.has(norm) ? norm : 'all';
-}
-
-function parseStatusParam(raw: string | null): StatusFilter {
-  if (!raw) return 'all';
-  const norm = raw.trim().toLowerCase() as StatusFilter;
-  return VALID_STATUS.has(norm) ? norm : 'all';
 }
 
 function parseTacticParam(raw: string | null): string {
   const trimmed = raw?.trim();
-  if (!trimmed) return 'All tactics';
+  if (!trimmed || trimmed.toLowerCase() === 'all' || trimmed.toLowerCase() === 'all tactics') {
+    return 'all';
+  }
   const normalized = tacticLabel(trimmed);
-  const canonical = TACTIC_CHIPS.find((c) => c.toLowerCase() === normalized.toLowerCase());
+  const canonical = STANDARD_TACTICS.find((c) => c.toLowerCase() === normalized.toLowerCase());
   return canonical ?? normalized;
 }
 
+const RULE_SEVERITY_TEXT: Record<SeverityKey, string> = {
+  critical: 'text-destructive',
+  high: 'text-warning',
+  medium: 'text-foreground/85',
+  low: 'text-muted-foreground',
+  info: 'text-muted-foreground',
+};
+
+function formatDetectionStatusLabel(status: DetectionRule['mode']): string {
+  switch (status) {
+    case 'alerting':
+      return 'Alerting';
+    case 'live':
+      return 'Live';
+    case 'staging':
+      return 'Staging';
+    case 'paused':
+      return 'Paused';
+    default:
+      return status;
+  }
+}
+
+function RuleInspectorCard({
+  item,
+  canEdit,
+  canPromote,
+  modeUpdating,
+  onClose,
+  onSetMode,
+  onInspectFull,
+}: {
+  item: RuleListGroupItem;
+  canEdit: boolean;
+  canPromote: boolean;
+  modeUpdating: boolean;
+  onClose: () => void;
+  onSetMode: (id: string, mode: 'live' | 'paused') => void;
+  onInspectFull: () => void;
+}) {
+  const rule = item.view;
+  const sevLabel = SEV_META[rule.severity]?.label ?? 'Info';
+  const scheduleLabel = formatRuleSchedule(rule.raw);
+  const activityTotal = rule.activity.reduce((sum, n) => sum + n, 0);
+  const matches30d = Math.max(activityTotal, rule.matchCount);
+  const tactics = ruleTactics(rule.raw);
+  const techniques = rule.raw.mitre_techniques ?? [];
+  const mitreText = [...tactics, ...techniques].filter(Boolean).join(', ');
+  const isInactive = rule.detectionStatus === 'staging' || rule.detectionStatus === 'paused';
+  const toggleLabel =
+    rule.detectionStatus === 'paused'
+      ? 'Resume'
+      : rule.detectionStatus === 'staging'
+        ? 'Set live'
+        : 'Pause';
+  const matchesHref = `/rules/${encodeURIComponent(rule.id)}/matches`;
+
+  return (
+    <InspectorCard
+      title={rule.name}
+      titleMono
+      titleTooltip={rule.name}
+      badge={
+        <span className={cn('text-[11.5px] font-medium', RULE_SEVERITY_TEXT[rule.severity])}>
+          {sevLabel}
+        </span>
+      }
+      subtitle={
+        rule.raw.description?.trim() ? (
+          <span className="line-clamp-2">{rule.raw.description.trim()}</span>
+        ) : undefined
+      }
+      onClose={onClose}
+      closeTestId="rule-inspector-close"
+      onInspectFull={onInspectFull}
+      inspectFullTestId="rule-inspect-full-btn"
+      data-testid="rule-inspector-card"
+      actions={
+        <>
+          {canPromote && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={modeUpdating}
+              data-testid="rule-inspector-mode-btn"
+              onClick={() => onSetMode(rule.id, isInactive ? 'live' : 'paused')}
+              className="h-8 flex-1 text-[12px]"
+            >
+              {toggleLabel}
+            </Button>
+          )}
+          {canEdit && (
+            <Button
+              asChild
+              size="sm"
+              variant="outline"
+              className="h-8 flex-1 text-[12px]"
+            >
+              <Link to={ruleEditPath(rule)} data-testid="rule-inspector-edit-link">
+                Edit rule
+              </Link>
+            </Button>
+          )}
+          <Button
+            asChild
+            size="sm"
+            variant="outline"
+            className="h-8 flex-1 text-[12px]"
+          >
+            <Link to={matchesHref} data-testid="rule-inspector-matches-link">
+              Matches
+            </Link>
+          </Button>
+        </>
+      }
+    >
+      <InspectorFactGrid>
+        <InspectorField
+          label="Mode"
+          valueTestId="rule-inspector-mode"
+          value={formatDetectionStatusLabel(rule.detectionStatus)}
+        />
+        <InspectorField
+          label="Severity"
+          valueClassName={RULE_SEVERITY_TEXT[rule.severity]}
+          value={sevLabel}
+        />
+        <InspectorField label="Schedule" value={scheduleLabel} />
+        <InspectorField
+          label="30d matches"
+          mono
+          valueTestId="rule-inspector-matches"
+          value={matches30d.toLocaleString()}
+        />
+        <InspectorField
+          label="Last fire"
+          tabular={item.lastMatchHasMatched}
+          value={item.lastMatchLabel}
+        />
+        <InspectorField
+          label="MITRE"
+          truncate
+          title={mitreText || undefined}
+          value={mitreText || '-'}
+        />
+        <InspectorField
+          hidden={!rule.owner}
+          label="Owner"
+          truncate
+          value={rule.owner}
+        />
+      </InspectorFactGrid>
+    </InspectorCard>
+  );
+}
+
+function RulesLoadingSkeleton() {
+  return (
+    <div className="mt-6 flex flex-col" aria-busy="true" aria-label="Loading detection rules">
+      <div className="pb-2 border-b border-input-border">
+        <Skeleton className="h-4 w-44" />
+      </div>
+      {[0, 1, 2, 3, 4].map((idx) => (
+        <div
+          key={idx}
+          className="min-h-[52px] py-2 border-b border-border flex items-center justify-between gap-6"
+        >
+          <div className="flex flex-col gap-1.5 flex-1 max-w-[380px]">
+            <Skeleton className="h-3.5 w-60" />
+            <Skeleton className="h-3 w-32" />
+          </div>
+          <Skeleton className="h-4 w-[152px]" />
+          <Skeleton className="h-3.5 w-16" />
+          <Skeleton className="h-3.5 w-14" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function Rules() {
-  useDocumentTitle('Rules');
+  useDocumentTitle('Detection rules');
   const navigate = useNavigate();
   const { hasPermission } = useAuth();
   const { toast } = useToast();
 
   const canCreate = hasPermission('detections:create');
-  // Bulk Enable / Disable change rule modes (detections:promote); bulk Delete
-  // needs detections:delete. No bulk action → no selection checkboxes.
+  const canEdit = hasPermission('detections:edit');
   const canPromote = hasPermission('detections:promote');
   const canDelete = hasPermission('detections:delete');
   const canBulk = canPromote || canDelete;
+  const canSearch = hasPermission('search:execute');
   // NAN-5709: the Repositories page and its API gate on rule_repositories:view.
   const canViewRepositories = hasPermission('rule_repositories:view');
   // NAN-4595: drafting rules from a narrative runs in the pivt panel.
@@ -107,54 +287,57 @@ export function Rules() {
   const canDraftWithPivt =
     canCreate &&
     capabilities.melod &&
-    hasPermission('search:execute') &&
+    canSearch &&
     hasPermission('melod:chat') &&
     hasPermission('melod:detection');
-  // `?ids=a,b` narrows the list to specific rules (pivt opens it this way
-  // after creating candidates in staging). All interactive filters also sync
-  // into URL searchParams so filtered views survive reload and link sharing.
+
+  // All interactive filters sync into URL searchParams (?q=, ?severity=, ?tactic=,
+  // ?mode=, ?ids=). Legacy ?sev= bookmarks are also accepted on read and migrated
+  // to ?severity= on write.
   const [searchParams, setSearchParams] = useSearchParams();
   const idFilter = useMemo(() => {
     const raw = searchParams.get('ids');
     const ids = raw ? raw.split(',').map((v) => v.trim()).filter(Boolean) : [];
     return ids.length ? new Set(ids) : null;
   }, [searchParams]);
-  const sev = useMemo(() => parseSevParam(searchParams.get('sev')), [searchParams]);
+  const severity = useMemo(
+    () => parseSevParam(searchParams.get('severity') ?? searchParams.get('sev')),
+    [searchParams],
+  );
   const mode = useMemo(() => parseModeParam(searchParams.get('mode')), [searchParams]);
-  const status = useMemo(() => parseStatusParam(searchParams.get('status')), [searchParams]);
   const tactic = useMemo(() => parseTacticParam(searchParams.get('tactic')), [searchParams]);
   const query = searchParams.get('q') ?? '';
 
   const updateFilterParams = useCallback(
     (patch: {
-      sev?: SevFilter;
-      mode?: ModeFilter;
-      status?: StatusFilter;
+      severity?: RulesSevFilter;
+      mode?: RulesModeFilter;
       tactic?: string;
       q?: string;
+      clearIds?: boolean;
     }) => {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          if (patch.sev !== undefined) {
-            if (patch.sev === 'all') next.delete('sev');
-            else next.set('sev', patch.sev);
+          if (patch.severity !== undefined) {
+            next.delete('sev');
+            if (patch.severity === 'all') next.delete('severity');
+            else next.set('severity', patch.severity);
           }
           if (patch.mode !== undefined) {
             if (patch.mode === 'all') next.delete('mode');
             else next.set('mode', patch.mode);
           }
-          if (patch.status !== undefined) {
-            if (patch.status === 'all') next.delete('status');
-            else next.set('status', patch.status);
-          }
           if (patch.tactic !== undefined) {
-            if (!patch.tactic || patch.tactic === 'All tactics') next.delete('tactic');
+            if (!patch.tactic || patch.tactic === 'all') next.delete('tactic');
             else next.set('tactic', patch.tactic);
           }
           if (patch.q !== undefined) {
             if (patch.q === '') next.delete('q');
             else next.set('q', patch.q);
+          }
+          if (patch.clearIds) {
+            next.delete('ids');
           }
           return next;
         },
@@ -164,122 +347,161 @@ export function Rules() {
     [setSearchParams],
   );
 
-  const setSev = useCallback((v: SevFilter) => updateFilterParams({ sev: v }), [updateFilterParams]);
-  const setMode = useCallback((v: ModeFilter) => updateFilterParams({ mode: v }), [updateFilterParams]);
-  const setStatus = useCallback((v: StatusFilter) => updateFilterParams({ status: v }), [updateFilterParams]);
+  const setSeverity = useCallback((v: RulesSevFilter) => updateFilterParams({ severity: v }), [updateFilterParams]);
+  const setMode = useCallback((v: RulesModeFilter) => updateFilterParams({ mode: v }), [updateFilterParams]);
   const setTactic = useCallback((v: string) => updateFilterParams({ tactic: v }), [updateFilterParams]);
   const setQuery = useCallback((v: string) => updateFilterParams({ q: v }), [updateFilterParams]);
-
-  const clearIdFilter = useCallback(() => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.delete('ids');
-      return next;
-    }, { replace: true });
-  }, [setSearchParams]);
+  const clearIdFilter = useCallback(() => updateFilterParams({ clearIds: true }), [updateFilterParams]);
+  const clearDropdownFilters = useCallback(
+    () => updateFilterParams({ severity: 'all', mode: 'all', tactic: 'all', q: '' }),
+    [updateFilterParams],
+  );
+  const clearAllFilters = useCallback(
+    () => updateFilterParams({ severity: 'all', mode: 'all', tactic: 'all', q: '', clearIds: true }),
+    [updateFilterParams],
+  );
 
   const { data: apiRules, loading, error: rulesError, refetch } = useDetections();
   const { data: stats } = useDetectionStats(28);
   const { data: todayCounts, refetch: refetchTodayCounts } = useTodayCounts();
-  // NAN-1541: the rules page is a detection surface — scope alert counts/velocity to
-  // security detections so observability monitor alerts don't leak into these numbers.
+  // NAN-1541: scope alert counts to security detections so observability monitor
+  // alerts never leak into this page.
   const { data: alertCounts } = useAlertCounts(['detection']);
-  const { data: alertVelocity } = useAlertVelocity(24, ['detection']);
-  const { data: fleetHealth } = useFleetHealth();
   const { data: schedulingLag } = useSchedulingLag();
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [openBands, setOpenBands] = useState<Record<BandId, boolean>>(() => {
-    const m: Record<string, boolean> = {};
-    BANDS.forEach((b) => { m[b.id] = b.defaultOpen; });
-    return m as Record<BandId, boolean>;
-  });
-  // A pivt-filtered list (`?ids=`) is usually fresh staging rules, a band
-  // that starts collapsed: open every band so they are visible. Likewise open
-  // Staging / Disabled automatically when filtered specifically to them.
-  useEffect(() => {
-    if (idFilter) {
-      setOpenBands(Object.fromEntries(BANDS.map((b) => [b.id, true])) as Record<BandId, boolean>);
-      return;
-    }
-    if (status === 'staging' || status === 'disabled') {
-      setOpenBands((prev) => (prev[status] ? prev : { ...prev, [status]: true }));
-    }
-  }, [idFilter, status]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkUpdating, setBulkUpdating] = useState(false);
+  const [modeUpdatingId, setModeUpdatingId] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
-  // Null = bulk delete (uses `selected`). A specific id = single-row delete.
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   const rules: DetectionRule[] = useMemo(() => apiRules || [], [apiRules]);
 
-  // Freeze `now` once per render so every bandOf() call within this pass agrees
-  // on the firing/active/silent boundaries — avoids a 1ms race where a rule
-  // classified as `firing` in the overview strip reads as `active` in the row.
-  const now = useMemo(() => new Date(), [rules]);
+  // Prune any selected IDs that are no longer present after a refresh/delete.
+  useEffect(() => {
+    if (!apiRules) return;
+    const liveIds = new Set(apiRules.map((r) => r.id));
+    setSelected((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (liveIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [apiRules]);
 
-  // Build view models once — they pair the raw rule with today-count + 28d activity.
-  const views = useMemo(() => {
+  // Build reconciled row items once with a single frozen timestamp so header
+  // stats and group buckets always agree on the firing/active/silent boundaries.
+  const items: RuleListGroupItem[] = useMemo(() => {
+    const now = new Date();
     return rules.map((r) => {
-      const t = todayCounts?.[r.id] ?? 0;
-      const activity = buildActivity(stats?.[r.id], t);
-      return buildRuleView(r, t, activity);
+      const todayCount = todayCounts?.[r.id] ?? 0;
+      const dailyStats = stats?.[r.id];
+      const activity = buildActivitySeries(dailyStats, todayCount, 28, now);
+      const view = buildRuleView(r, todayCount, activity);
+      const band = bandOf(r, now, { todayCount, dailyStats });
+      const last = reconcileLastMatchLabel(r, todayCount, dailyStats, now);
+      return {
+        view,
+        band,
+        lastMatchLabel: last.label,
+        lastMatchHasMatched: last.hasMatched,
+      };
     });
   }, [rules, todayCounts, stats]);
 
-  // Filter pipeline — applied before band grouping.
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return views.filter((v) => {
-      if (idFilter && !idFilter.has(v.id)) return false;
-      if (sev !== 'all' && v.severity !== sev) return false;
-      if (mode !== 'all' && v.mode !== mode) return false;
-      if (status !== 'all') {
-        if (status === 'live' && !(v.detectionStatus === 'live' || v.detectionStatus === 'alerting')) return false;
-        if (status === 'staging' && v.detectionStatus !== 'staging') return false;
-        if (status === 'disabled' && v.detectionStatus !== 'paused') return false;
+  // Standard 12 MITRE tactics plus any extra tactic present on loaded rules or URL.
+  const tacticOptions = useMemo(() => {
+    const out = [...STANDARD_TACTICS];
+    const seen = new Set(out.map((t) => t.toLowerCase()));
+    const add = (label: string) => {
+      const key = label.toLowerCase();
+      if (label && !seen.has(key)) {
+        seen.add(key);
+        out.push(label);
       }
-      // Match ANY of the rule's tactics, whether tagged by id (TA0002) or name.
-      if (tactic !== 'All tactics' && !ruleHasTactic(v.raw, tactic)) return false;
-      if (needle && !v.name.toLowerCase().includes(needle)) return false;
+    };
+    rules.forEach((r) => ruleTactics(r).forEach(add));
+    if (tactic !== 'all') add(tactic);
+    return out;
+  }, [rules, tactic]);
+
+  // Hundreds of rows: let the search box take the next key before they redraw.
+  const filterQuery = useDeferredValue(query);
+  const filteredItems = useMemo(() => {
+    const needle = filterQuery.trim().toLowerCase();
+    return items.filter(({ view }) => {
+      if (idFilter && !idFilter.has(view.id)) return false;
+      if (severity !== 'all' && view.severity !== severity) return false;
+      if (mode !== 'all' && view.mode !== mode) return false;
+      if (tactic !== 'all' && !ruleHasTactic(view.raw, tactic)) return false;
+      if (needle && !ruleMatchesSearch(view, needle)) return false;
       return true;
     });
-  }, [views, idFilter, sev, mode, status, tactic, query]);
+  }, [items, idFilter, severity, mode, tactic, filterQuery]);
 
   const grouped = useMemo(() => {
-    const g: Record<BandId, typeof filtered> = {
-      firing: [], active: [], silent: [], staging: [], disabled: [],
+    const byBand: Record<BandId, RuleListGroupItem[]> = {
+      firing: [],
+      active: [],
+      silent: [],
+      staging: [],
+      disabled: [],
     };
-    filtered.forEach((v) => { g[bandOf(v.raw, now)].push(v); });
-    return g;
-  }, [filtered, now]);
+    filteredItems.forEach((item) => {
+      byBand[item.band].push(item);
+    });
+    return byBand;
+  }, [filteredItems]);
 
-  const silentCount = useMemo(() => rules.filter((r) => bandOf(r, now) === 'silent').length, [rules, now]);
+  const visibleGroups = useMemo(
+    () =>
+      LANDING_GROUPS.map((group) => ({ group, items: grouped[group.id] })).filter(
+        (entry) => entry.items.length > 0,
+      ),
+    [grouped],
+  );
+
+  // Fleet stats computed over the full rule set (reconciled with todayCounts + stats).
+  const statsSummary = useMemo(() => {
+    let liveCount = 0;
+    let stagingCount = 0;
+    let pausedCount = 0;
+    let firingCount = 0;
+    let silentCount = 0;
+    for (const item of items) {
+      const m = item.view.detectionStatus;
+      if (m === 'live' || m === 'alerting') liveCount += 1;
+      else if (m === 'staging') stagingCount += 1;
+      else if (m === 'paused') pausedCount += 1;
+      if (item.band === 'firing') firingCount += 1;
+      else if (item.band === 'silent') silentCount += 1;
+    }
+    return { liveCount, stagingCount, pausedCount, firingCount, silentCount };
+  }, [items]);
 
   const toggleSelect = useCallback((id: string) => {
-    setSelected((s) => {
-      const n = new Set(s);
-      if (n.has(id)) n.delete(id); else n.add(id);
-      return n;
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
   }, []);
 
-  const toggleSelectAll = useCallback(() => {
-    if (selected.size === filtered.length) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(filtered.map((v) => v.id)));
-    }
-  }, [filtered, selected.size]);
+  const toggleExpand = useCallback((id: string) => {
+    setExpandedId((prev) => (prev === id ? null : id));
+  }, []);
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
     refetch();
     refetchTodayCounts();
-  };
+  }, [refetch, refetchTodayCounts]);
 
-  // `/` focuses the rule search; `c` opens a new rule (detections:create).
-  // Ignored while typing in a field or with a modifier held.
+  // Silent keyboard shortcuts: `/` focuses search; `c` creates a new rule.
+  // Ignored while typing in an input/textarea/select/contentEditable or with modifiers.
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -303,7 +525,7 @@ export function Rules() {
     return () => window.removeEventListener('keydown', onKey);
   }, [canCreate, navigate]);
 
-  const bulkSetMode = async (targetMode: string, label: string) => {
+  const bulkSetMode = async (targetMode: 'live' | 'paused', label: string) => {
     if (selected.size === 0) return;
     setBulkUpdating(true);
     try {
@@ -330,7 +552,7 @@ export function Rules() {
   };
 
   const confirmDelete = async () => {
-    const ids = deleteTarget ? [deleteTarget] : Array.from(selected);
+    const ids = Array.from(selected);
     if (ids.length === 0) return;
     setBulkUpdating(true);
     try {
@@ -345,88 +567,110 @@ export function Rules() {
         description: parts.join(', '),
         variant: failed > 0 ? 'destructive' : 'default',
       });
-      if (!deleteTarget) setSelected(new Set());
+      setSelected(new Set());
       refetch();
     } catch {
       toast({ title: 'Error', description: 'Failed to delete rules.', variant: 'destructive' });
     } finally {
       setBulkUpdating(false);
       setDeleteConfirmOpen(false);
-      setDeleteTarget(null);
     }
   };
 
-  // Per-row Set mode handler — reuses bulkUpdateRules under the hood for
-  // consistent audit + validation behaviour.
-  const setRuleMode = async (id: string, targetMode: string) => {
-    try {
-      await api.bulkUpdateRules({ rule_ids: [id], mode: targetMode });
-      toast({ title: 'Rule updated', description: `Mode set to ${targetMode}.` });
-      refetch();
-    } catch {
-      toast({ title: 'Error', description: 'Failed to update rule.', variant: 'destructive' });
-    }
-  };
-
-  const requestDelete = (id: string) => {
-    setDeleteTarget(id);
-    setDeleteConfirmOpen(true);
-  };
-
-  const firingCount = useMemo(() => rules.filter((r) => bandOf(r, now) === 'firing').length, [rules, now]);
-  const liveCount = useMemo(
-    () => rules.filter((r) => r.mode === 'live' || r.mode === 'alerting').length,
-    [rules],
+  const setRuleMode = useCallback(
+    async (id: string, targetMode: 'live' | 'paused') => {
+      if (modeUpdatingId === id) return;
+      setModeUpdatingId(id);
+      try {
+        const result = await api.bulkUpdateRules({ rule_ids: [id], mode: targetMode });
+        if (result?.failed?.length > 0) {
+          toast({
+            title: 'Error',
+            description: result.failed[0]?.error || 'Failed to update rule.',
+            variant: 'destructive',
+          });
+          return;
+        }
+        toast({
+          title: 'Rule updated',
+          description: targetMode === 'live' ? 'Rule set to live.' : 'Rule paused.',
+        });
+        refetch();
+      } catch {
+        toast({ title: 'Error', description: 'Failed to update rule.', variant: 'destructive' });
+      } finally {
+        setModeUpdatingId((curr) => (curr === id ? null : curr));
+      }
+    },
+    [modeUpdatingId, refetch, toast],
   );
-  const hasActiveFilters =
-    Boolean(idFilter) ||
-    sev !== 'all' ||
-    mode !== 'all' ||
-    status !== 'all' ||
-    tactic !== 'All tactics' ||
-    query.trim() !== '';
 
-  // NAN-5592: what pivt knows and may do here (the rules on screen, the
-  // filters, the open or selected rule). Lifecycle actions run as the analyst,
-  // one confirmed server transition each.
-  const focusedRuleId = expandedId ?? (selected.size === 1 ? Array.from(selected)[0] : null);
+  const hasDropdownFilters =
+    severity !== 'all' || mode !== 'all' || tactic !== 'all' || query.trim() !== '';
+
+  // NAN-5592: what pivt knows and may do on /rules (visible rules, filters,
+  // open or selected rule, and confirmed single-step lifecycle transitions).
+  const visibleExpandedId =
+    expandedId && filteredItems.some((item) => item.view.id === expandedId) ? expandedId : null;
+  const visibleRuleIds = useMemo(
+    () => visibleGroups.flatMap((entry) => entry.items.map((item) => item.view.id)),
+    [visibleGroups],
+  );
+  const inspectedRuleItem = useMemo(
+    () => (visibleExpandedId ? filteredItems.find((item) => item.view.id === visibleExpandedId) ?? null : null),
+    [filteredItems, visibleExpandedId],
+  );
+  const focusedRuleId = visibleExpandedId ?? (selected.size === 1 ? Array.from(selected)[0] : null);
   const pivtActions = useMemo(
     () => [
       ...ruleLifecycleActions({
-        visible: () => filtered.map((v) => v.raw),
+        visible: () => filteredItems.map((item) => item.view.raw),
         focused: () => focusedRuleId,
         onChanged: refetch,
       }),
-      definePivtAction<{ severity?: SevFilter; status?: StatusFilter; name?: string }>({
+      definePivtAction<{
+        severity?: RulesSevFilter;
+        tactic?: string;
+        mode?: RulesModeFilter;
+        name?: string;
+      }>({
         name: 'rules.filter',
-        description: 'Filter the rule list by severity, status and/or a name substring.',
+        description: 'Filter the rule list by severity, tactic, mode, and/or a search string.',
         params: {
-          severity: { type: 'enum', description: 'Rule severity', values: ['all', 'critical', 'high', 'medium', 'low', 'info'] },
-          status: { type: 'enum', description: 'Rule status', values: ['all', 'live', 'staging', 'disabled'] },
-          name: { type: 'string', description: 'Name contains (empty clears)', maxLength: 200 },
+          severity: {
+            type: 'enum',
+            description: 'Rule severity',
+            values: ['all', 'critical', 'high', 'medium', 'low', 'info'],
+          },
+          tactic: { type: 'string', description: 'MITRE tactic name (or "all" to clear)', maxLength: 100 },
+          mode: { type: 'enum', description: 'Execution mode', values: ['all', 'scheduled', 'real-time'] },
+          name: { type: 'string', description: 'Search query (empty clears)', maxLength: 200 },
         },
         permission: 'detections:view',
         mutates: false,
         preview: (p) => ({
           summary: 'Filter the list',
           rows: [
-            ['severity', p.severity ?? sev],
-            ['status', p.status ?? status],
-            ['name', p.name ?? query],
+            ['severity', p.severity ?? severity],
+            ['tactic', p.tactic ?? tactic],
+            ['mode', p.mode ?? mode],
+            ['search', p.name ?? query],
           ],
         }),
         run: async (p) => {
           updateFilterParams({
-            ...(p.severity !== undefined ? { sev: p.severity } : {}),
-            ...(p.status !== undefined ? { status: p.status } : {}),
+            ...(p.severity !== undefined ? { severity: p.severity } : {}),
+            ...(p.tactic !== undefined ? { tactic: parseTacticParam(p.tactic) } : {}),
+            ...(p.mode !== undefined ? { mode: p.mode } : {}),
             ...(p.name !== undefined ? { q: p.name } : {}),
           });
           return { summary: 'Filtered' };
         },
       }),
     ],
-    [filtered, focusedRuleId, refetch, sev, status, query, updateFilterParams],
+    [filteredItems, focusedRuleId, refetch, severity, tactic, mode, query, updateFilterParams],
   );
+
   const focusedRule = focusedRuleId ? rules.find((r) => r.id === focusedRuleId) : undefined;
   usePivtPage({
     icon: 'Shield',
@@ -434,393 +678,249 @@ export function Rules() {
       pageKey: 'rules',
       title: 'Detection rules',
       facts: [
-        { label: 'showing', value: `${filtered.length} of ${rules.length}` },
-        { label: 'filters', value: [sev, status, mode, tactic, query ? `"${query}"` : ''].filter(Boolean).join(', ') },
-        { label: 'firing', value: String(firingCount) },
+        { label: 'showing', value: `${filteredItems.length} of ${rules.length}` },
+        {
+          label: 'filters',
+          value: [
+            severity !== 'all' ? severity : '',
+            mode !== 'all' ? mode : '',
+            tactic !== 'all' ? tactic : '',
+            query ? `"${query}"` : '',
+          ]
+            .filter(Boolean)
+            .join(', '),
+        },
+        { label: 'firing', value: String(statsSummary.firingCount) },
         ...(focusedRule ? [{ label: 'open', value: focusedRule.name }] : []),
       ],
       entity: focusedRule ? { kind: 'rule', id: focusedRule.id, name: focusedRule.name } : undefined,
-      selection: selected.size > 0 ? { kind: 'rule', ids: Array.from(selected).slice(0, 20) } : undefined,
+      selection:
+        selected.size > 0 ? { kind: 'rule', ids: Array.from(selected).slice(0, 20) } : undefined,
       data: {
-        counts: { total: rules.length, showing: filtered.length, firing: firingCount, silent: silentCount },
-        filters: { severity: sev, status, schedule: mode, tactic, name: query },
-        open_rule: focusedRule ? { ...ruleSummary(focusedRule), query: focusedRule.query.slice(0, 500) } : null,
-        rules: filtered.slice(0, MAX_CONTEXT_RULES).map((v) => ruleRow(v.raw, v.today)),
+        counts: {
+          total: rules.length,
+          showing: filteredItems.length,
+          firing: statsSummary.firingCount,
+          silent: statsSummary.silentCount,
+        },
+        filters: { severity, schedule: mode, tactic, name: query },
+        open_rule: focusedRule
+          ? { ...ruleSummary(focusedRule), query: focusedRule.query.slice(0, 500) }
+          : null,
+        rules: filteredItems
+          .slice(0, MAX_CONTEXT_RULES)
+          .map((item) => ruleRow(item.view.raw, item.view.today)),
       },
     }),
     actions: pivtActions,
     suggestions: ['Which rules are noisiest?', 'Which staging rules look ready to go live?'],
   });
 
+  const deleteCount = selected.size;
+  const deletePlural = deleteCount === 1 ? '' : 's';
+
   return (
-    <div
-      className="relative flex flex-col gap-2.5"
-      style={{ containerType: 'inline-size' }}
-    >
-      {/* Page header — fleet totals only; actionable counts live once in RulesOverview */}
-      <PageHeader
-        title="Detection Rules"
-        description="Manage scheduled and real-time OCSF detection rules across staging, live, and alerting modes."
-        meta={
-          <MetaRow
-            items={[
-              <span key="live">
-                <span className="font-mono tabular-nums text-foreground">{liveCount}</span> live
-              </span>,
-              <span key="total">
-                <span className="font-mono tabular-nums text-foreground">{rules.length}</span> total
-              </span>,
-            ]}
-          />
-        }
-        actions={
-          <>
-            {canViewRepositories && (
-              <Link
-                to="/rules/repositories"
-                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
-              >
-                <Database className="w-3.5 h-3.5" strokeWidth={1.5} />
-                {/* NAN-957: label matches destination page title "Rule repositories". */}
-                Repositories
-              </Link>
-            )}
-            {canCreate && (
-              <Link
-                to="/rules/retro-hunt/new"
-                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
-              >
-                <History className="w-3.5 h-3.5" strokeWidth={1.5} />
-                Retro-hunt
-              </Link>
-            )}
-            {canDraftWithPivt && (
-              <button
-                type="button"
-                onClick={() => openPivtPanel('@detection ')}
-                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
-              >
-                Draft with pivt
-              </button>
-            )}
-            {canCreate && (
-              <Link
-                to="/rules/editor/new"
-                className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" strokeWidth={1.5} />
-                New rule
-              </Link>
-            )}
-          </>
-        }
-      />
+    <div className="w-full px-6 pt-5 pb-6">
+      {/* Header row */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2.5">
+        <h1 className="flex-1 basis-[240px] m-0 text-[20px] font-semibold leading-tight tracking-tight text-foreground">
+          Detection rules
+        </h1>
+        {canViewRepositories && (
+          <Link
+            to="/rules/repositories"
+            className="px-2 py-1.5 text-[13px] leading-5 text-fg-2 hover:text-foreground transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Repositories
+          </Link>
+        )}
+        {canCreate && (
+          <Link
+            to="/rules/retro-hunt/new"
+            className="pl-2 pr-3 py-1.5 text-[13px] leading-5 text-fg-2 hover:text-foreground transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Retro-hunt
+          </Link>
+        )}
+        {canDraftWithPivt && (
+          <button
+            type="button"
+            onClick={() => openPivtPanel('@detection ')}
+            className="h-8 px-3 rounded-md border border-input-border bg-transparent text-[13px] text-foreground hover:bg-card/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Draft with pivt
+          </button>
+        )}
+        {canCreate && (
+          <Link
+            to="/rules/editor/new"
+            className="h-8 px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[13px] font-medium inline-flex items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            New rule
+          </Link>
+        )}
+      </div>
 
-      {/* 4-cell overview strip — detection fleet dot matrix, 24h velocity bars, silent review, fleet health */}
-      <RulesOverview
-        rules={rules}
-        silentCount={silentCount}
+      {/* 4 open typographic stats */}
+      <RulesStatsStrip
+        liveCount={statsSummary.liveCount}
+        stagingCount={statsSummary.stagingCount}
+        pausedCount={statsSummary.pausedCount}
+        totalCount={rules.length}
         alerts24h={alertCounts?.total ?? 0}
-        fleetHealth={fleetHealth}
-        velocity={alertVelocity}
+        silentCount={statsSummary.silentCount}
         schedulingLag={schedulingLag}
-        onReviewSilent={() => navigate('/rules/tuning?tab=silent')}
       />
 
-      {/* Tactic chips */}
-      <TacticChips value={tactic} onChange={setTactic} />
+      {/* Single-row filter bar */}
+      <RulesFilterBar
+        searchRef={searchRef}
+        query={query}
+        onQueryChange={setQuery}
+        severity={severity}
+        onSeverityChange={setSeverity}
+        tactic={tactic}
+        tacticOptions={tacticOptions}
+        onTacticChange={setTactic}
+        mode={mode}
+        onModeChange={setMode}
+        hasActiveFilters={hasDropdownFilters}
+        onClearFilters={clearDropdownFilters}
+        pivtFilterCount={idFilter?.size ?? 0}
+        onClearPivtFilter={clearIdFilter}
+      />
 
-      {/* Toolbar */}
-      <div className="flex items-center gap-2 flex-wrap">
-        <div className="relative flex-1 min-w-[180px] max-w-[300px]">
-          <SearchIcon className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
-          <input
-            ref={searchRef}
-            aria-label="Search rules"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search rules…"
-            className="h-8 w-full pl-8 pr-3 rounded-md border border-border bg-transparent text-[11.5px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary/60"
-          />
-          <kbd className="absolute right-2 top-1/2 -translate-y-1/2 font-mono text-[9.5px] text-muted-foreground/60 border border-border px-1 rounded @max-[820px]:hidden">
-            /
-          </kbd>
-        </div>
-        <SegmentedSev value={sev} onChange={setSev} />
-        <div className="flex items-center gap-2 @max-[900px]:hidden">
-          <FilterSelect<ModeFilter>
-            label="Mode:"
-            value={mode}
-            onChange={setMode}
-            options={[
-              { id: 'all', label: 'All' },
-              { id: 'scheduled', label: 'Scheduled' },
-              { id: 'real-time', label: 'Real-time' },
-            ]}
-          />
-          <FilterSelect<StatusFilter>
-            label="Status:"
-            value={status}
-            onChange={setStatus}
-            options={[
-              { id: 'all', label: 'All' },
-              { id: 'live', label: 'Live' },
-              { id: 'staging', label: 'Staging' },
-              { id: 'disabled', label: 'Disabled' },
-            ]}
-          />
-        </div>
-        {idFilter && (
-          <span className="h-6 pl-2 pr-1 rounded-[4px] border border-border text-[11px] text-foreground inline-flex items-center gap-1.5">
-            Only <span className="font-mono tabular-nums">{idFilter.size}</span> {idFilter.size === 1 ? 'rule' : 'rules'} from pivt
-            <button
-              type="button"
-              onClick={clearIdFilter}
-              aria-label="Show all rules"
-              className="h-4 w-4 inline-flex items-center justify-center rounded text-muted-foreground hover:text-foreground"
-            >
-              <X className="w-3 h-3" strokeWidth={1.5} />
-            </button>
-          </span>
-        )}
-        <div className="flex-1 @max-[900px]:hidden" />
-        {hasActiveFilters && (
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums ml-auto">
-            {filtered.length} of {rules.length}
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={refresh}
-          disabled={loading}
-          className={`h-8 w-8 rounded-md border border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground flex items-center justify-center shrink-0 disabled:opacity-50 ${hasActiveFilters ? '' : 'ml-auto'}`}
-          title="Refresh"
-          aria-label="Refresh"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
-        </button>
-      </div>
-
-      {/* Sectioned table */}
-      <div
-        className="rounded-md border border-border bg-card overflow-hidden"
-        style={{ containerType: 'inline-size' }}
-      >
-        <table className="w-full border-collapse" style={{ tableLayout: 'fixed' }}>
-          <colgroup>
-            <col style={{ width: '3px' }} />
-            <col style={{ width: '28px' }} />
-            <col style={{ width: '22px' }} />
-            <col style={{ width: '70px' }} />
-            <col />
-            <col className="@max-[820px]:hidden" style={{ width: '180px' }} />
-            <col className="@max-[1100px]:hidden" style={{ width: '90px' }} />
-            <col style={{ width: '92px' }} />
-            <col className="@max-[960px]:hidden" style={{ width: '92px' }} />
-            <col style={{ width: '82px' }} />
-            <col style={{ width: '36px' }} />
-          </colgroup>
-          <thead className="sticky top-0 z-10 bg-card">
-            <tr className="border-b border-border">
-              <th className="p-0" />
-              <th className="w-[28px] pl-1 pr-0 h-8 align-middle">
-                {canBulk && (
-                  <Chk
-                    checked={filtered.length > 0 && selected.size === filtered.length}
-                    indeterminate={selected.size > 0 && selected.size < filtered.length}
-                    onChange={toggleSelectAll}
-                    ariaLabel="Select all rules"
-                  />
-                )}
-              </th>
-              <th className="h-8" />
-              <th className="h-8 px-2 text-right text-[11px] font-medium text-muted-foreground">
-                24h
-              </th>
-              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground">
-                Rule
-              </th>
-              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground @max-[820px]:hidden">
-                Last 28 days
-              </th>
-              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground @max-[1100px]:hidden">
-                Last match
-              </th>
-              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground">
-                <Term id="rule-severity">Severity</Term>
-              </th>
-              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground @max-[960px]:hidden">
-                <Term id="rule-mode">Mode</Term>
-              </th>
-              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground">
-                Status
-              </th>
-              <th className="h-8" />
-            </tr>
-          </thead>
-          <tbody>
-            {BANDS.map((band) => {
-              const items = grouped[band.id];
-              if (items.length === 0) return null;
-              const open = openBands[band.id];
-              return (
-                <BandGroup
-                  key={band.id}
-                  band={band}
-                  items={items}
-                  open={open}
-                  onToggle={() => setOpenBands((o) => ({ ...o, [band.id]: !o[band.id] }))}
-                  expandedId={expandedId}
-                  selected={selected}
-                  onToggleExpand={(id) => setExpandedId((v) => (v === id ? null : id))}
-                  onToggleSelect={toggleSelect}
-                  onSetMode={setRuleMode}
-                  onDelete={requestDelete}
-                  selectable={canBulk}
-                />
-              );
-            })}
-            {rulesError && !apiRules && (
-              <tr>
-                <td colSpan={99} className="py-10">
-                  <div role="alert" className="flex flex-col items-center justify-center gap-1.5 text-center">
-                    <AlertTriangle className="w-6 h-6 text-destructive" strokeWidth={1.5} />
-                    <div className="text-[12px] text-foreground font-medium">Could not load rules</div>
-                    <div className="font-mono text-[10.5px] text-muted-foreground break-all max-w-[480px]">
-                      {rulesError.message}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={refresh}
-                      className="mt-1 h-7 px-3 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5"
-                    >
-                      Retry
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            )}
-            {filtered.length === 0 && !(rulesError && !apiRules) && !(loading && !apiRules) && (
-              <tr>
-                <td colSpan={99} className="py-10">
-                  <div className="flex flex-col items-center justify-center gap-1.5 text-center">
-                    <ShieldAlert className="w-6 h-6 text-muted-foreground/60" strokeWidth={1.5} />
-                    <div className="text-[12px] text-foreground font-medium">
-                      No rules match your filters
-                    </div>
-                    <div className="text-[10.5px] text-muted-foreground">
-                      Adjust the filters or clear the search.
-                    </div>
-                  </div>
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Footer shortcuts */}
-      <div className="h-6 flex items-center justify-end text-[11px] text-muted-foreground">
-        <MetaRow
-          className="gap-x-3 text-[10.5px]"
-          items={[
-            <span key="search">
-              <kbd className="font-mono">/</kbd> search
-            </span>,
-            canCreate ? (
-              <span key="create">
-                <kbd className="font-mono">C</kbd> create new
-              </span>
-            ) : null,
-          ]}
-        />
-      </div>
-
-      {/* Bulk action bar */}
+      {/* Inline bulk selection bar */}
       {canBulk && selected.size > 0 && (
-        <BulkActionBar
+        <RulesBulkBar
           count={selected.size}
           disabled={bulkUpdating}
-          onEnable={canPromote ? () => bulkSetMode('live', 'enabled') : undefined}
-          onDisable={canPromote ? () => bulkSetMode('paused', 'disabled') : undefined}
+          onSetLive={canPromote ? () => void bulkSetMode('live', 'set live') : undefined}
+          onPause={canPromote ? () => void bulkSetMode('paused', 'paused') : undefined}
           onDelete={canDelete ? () => setDeleteConfirmOpen(true) : undefined}
           onClear={() => setSelected(new Set())}
         />
       )}
 
-      {(() => {
-        const count = deleteTarget ? 1 : selected.size;
-        const plural = count === 1 ? '' : 's';
-        return (
-          <ConfirmDialog
-            open={deleteConfirmOpen}
-            onOpenChange={(v) => {
-              setDeleteConfirmOpen(v);
-              if (!v) setDeleteTarget(null);
-            }}
-            variant="danger"
-            title={`Delete ${count} rule${plural}?`}
-            description={
-              <>
-                The selected detection rule{plural} stop running immediately and move to
-                Archived. Their matches, alerts and signal logs are kept and stay linked to
-                them.
-              </>
-            }
-            confirmLabel={`Delete ${count} rule${plural}`}
-            loading={bulkUpdating}
-            onConfirm={confirmDelete}
-          />
-        );
-      })()}
-    </div>
-  );
-}
+      {/* Initial loading state */}
+      {loading && !apiRules && <RulesLoadingSkeleton />}
 
-// Extracted so the main table body stays flat and JSX-simple.
-function BandGroup({
-  band,
-  items,
-  open,
-  onToggle,
-  expandedId,
-  selected,
-  onToggleExpand,
-  onToggleSelect,
-  onSetMode,
-  onDelete,
-  selectable,
-}: {
-  selectable: boolean;
-  band: (typeof BANDS)[number];
-  items: ReturnType<typeof buildRuleView>[];
-  open: boolean;
-  onToggle: () => void;
-  expandedId: string | null;
-  selected: Set<string>;
-  onToggleExpand: (id: string) => void;
-  onToggleSelect: (id: string) => void;
-  onSetMode: (id: string, mode: 'staging' | 'live' | 'alerting' | 'paused') => void;
-  onDelete: (id: string) => void;
-}) {
-  return (
-    <>
-      <BandHeader band={band} count={items.length} open={open} onToggle={onToggle} />
-      {open &&
-        items.map((rule) => (
-          <RuleRow
-            key={rule.id}
-            rule={rule}
-            expanded={expandedId === rule.id}
-            onToggle={() => onToggleExpand(rule.id)}
-            selected={selected.has(rule.id)}
-            onSelect={() => onToggleSelect(rule.id)}
-            onSetMode={onSetMode}
-            onDelete={onDelete}
-            selectable={selectable}
-          />
-        ))}
-    </>
+      {/* Error state */}
+      {rulesError && !apiRules && (
+        <div
+          role="alert"
+          className="mt-6 py-8 flex flex-col items-center justify-center gap-2 text-center"
+        >
+          <AlertTriangle className="w-5 h-5 text-destructive" strokeWidth={1.5} />
+          <div className="text-[14px] font-medium text-foreground">Could not load rules</div>
+          <div className="font-mono text-[12px] text-muted-foreground break-all max-w-[520px]">
+            {rulesError.message}
+          </div>
+          <button
+            type="button"
+            onClick={refresh}
+            className="mt-2 h-8 px-3 rounded-md border border-input-border text-[13px] text-foreground hover:bg-card/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Grouped rule list + inline right-hand InspectorCard */}
+      {visibleGroups.length > 0 && (
+        <MasterDetailLayout
+          itemIds={visibleRuleIds}
+          selectedId={visibleExpandedId}
+          onSelectId={setExpandedId}
+          onCloseInspector={() => setExpandedId(null)}
+          keyboardEnabled={!deleteConfirmOpen}
+          inspector={
+            inspectedRuleItem ? (
+              <div className="lg:mt-6">
+                <RuleInspectorCard
+                  item={inspectedRuleItem}
+                  canEdit={canEdit}
+                  canPromote={canPromote}
+                  modeUpdating={modeUpdatingId === inspectedRuleItem.view.id}
+                  onClose={() => setExpandedId(null)}
+                  onSetMode={setRuleMode}
+                  onInspectFull={() =>
+                    navigate(
+                      canEdit
+                        ? ruleEditPath(inspectedRuleItem.view)
+                        : `/rules/${encodeURIComponent(inspectedRuleItem.view.id)}/matches`,
+                    )
+                  }
+                />
+              </div>
+            ) : null
+          }
+        >
+          <div className="overflow-x-auto">
+            <div className="min-w-[640px]">
+              {visibleGroups.map((entry, idx) => (
+                <RuleListGroup
+                  key={entry.group.id}
+                  group={entry.group}
+                  items={entry.items}
+                  showColumnHeaders={idx === 0}
+                  expandedId={expandedId}
+                  modeUpdatingId={modeUpdatingId}
+                  selected={selected}
+                  selectable={canBulk}
+                  canEdit={canEdit}
+                  canPromote={canPromote}
+                  canSearch={canSearch}
+                  onToggleExpand={toggleExpand}
+                  onToggleSelect={toggleSelect}
+                  onSetMode={setRuleMode}
+                />
+              ))}
+            </div>
+          </div>
+        </MasterDetailLayout>
+      )}
+
+      {/* Empty states */}
+      {!loading && !(rulesError && !apiRules) && filteredItems.length === 0 && (
+        rules.length > 0 ? (
+          <p className="mt-6 text-[13px] leading-5 text-fg-2">
+            No rules match.{' '}
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="min-h-[24px] text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+            >
+              Clear filters
+            </button>
+          </p>
+        ) : (
+          <div className="mt-6 py-8 flex flex-col items-start gap-1">
+            <p className="m-0 text-[14px] font-medium text-foreground">No detection rules yet</p>
+            <p className="m-0 text-[13px] text-muted-foreground">
+              Create a rule or import a rule repository to start detecting threats.
+            </p>
+          </div>
+        )
+      )}
+
+      {/* Confirm dialog for bulk delete */}
+      <ConfirmDialog
+        open={deleteConfirmOpen}
+        onOpenChange={setDeleteConfirmOpen}
+        variant="danger"
+        title={`Delete ${deleteCount} rule${deletePlural}?`}
+        description={
+          <>
+            The selected detection rule{deletePlural} stop running immediately and move to
+            Archived. Their matches, alerts and signal logs are kept and stay linked to them.
+          </>
+        }
+        confirmLabel={`Delete ${deleteCount} rule${deletePlural}`}
+        loading={bulkUpdating}
+        onConfirm={confirmDelete}
+      />
+    </div>
   );
 }
 

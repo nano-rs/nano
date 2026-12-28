@@ -187,17 +187,20 @@ describe('filters', () => {
 });
 
 describe('URL state', () => {
-  it('round-trips every param and omits defaults', () => {
-    const raw = 'view=gaps&mode=staging,live&source=okta&tactic=ta0008&hunted=7&gap=huntable_no_rule&class=blind&q=powershell&tech=t1059.001&tab=gaps';
+  it('round-trips every param including severity and tab aliases, and omits defaults', () => {
+    const raw = 'view=gaps&mode=staging,live&severity=critical,high&source=okta&tactic=ta0008&hunted=7&gap=huntable_no_rule&class=blind&q=powershell&tech=t1059.001&tab=gaps';
     const state = parseCoverageParams(new URLSearchParams(raw));
     expect(state.view).toBe('gaps');
     expect([...state.modes].sort()).toEqual(['live', 'staging']);
+    expect([...state.severities].sort()).toEqual(['critical', 'high']);
     expect(state.tactic).toBe('TA0008');
     expect(state.tech).toBe('T1059.001');
     expect(state.hunted).toBe(7);
     const again = parseCoverageParams(writeCoverageParams(state));
     expect(again).toEqual(state);
     expect(writeCoverageParams(parseCoverageParams(new URLSearchParams())).toString()).toBe('');
+    expect(parseCoverageParams(new URLSearchParams('tab=killchain')).tab).toBe('matrix');
+    expect(parseCoverageParams(new URLSearchParams('tab=matrix')).tab).toBe('matrix');
   });
 
   it('drops invalid values and keeps foreign params', () => {

@@ -15,7 +15,6 @@ import {
   Cloud,
   Copy,
   Database,
-  GitBranch,
   Globe,
   GripVertical,
   Lock,
@@ -35,30 +34,20 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { Button } from '@/components/ui/button';
+import { CodeBlock } from '@/components/ui/code-block';
 import { LoadErrorBanner } from '@/components/ui/load-error-banner';
+import { detectCodeLanguage } from '@/lib/code-highlight';
 import { Input } from '@/components/ui/input';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { SectionLabel } from '@/components/ui/section-label';
 import { StatusText } from '@/components/ui/status-text';
 import { Textarea } from '@/components/ui/textarea';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { DetailSheet, FormSheet } from '@/components/ui/detail-sheet';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { Notice } from '@/components/ui/notice';
+import { Stat, StatStrip } from '@/components/ui/stat-strip';
+import { Switch } from '@/components/ui/switch';
 import {
   Select,
   SelectContent,
@@ -96,6 +85,7 @@ import { SourceTypeCombobox } from '@/components/log-sources/SourceTypeCombobox'
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { sourceConfigSearchUrl } from '@/lib/source-config-search';
 import { Term } from '@/components/ui/term';
+import { copyText } from '@/lib/clipboard';
 
 // ============================================================================
 // Constants & helpers
@@ -236,7 +226,7 @@ const computeEps = (events24h: number | null | undefined): number => {
 };
 
 const fmtRelative = (iso: string | null | undefined): string => {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const ms = Date.now() - new Date(iso).getTime();
   if (!Number.isFinite(ms) || ms < 0) return 'just now';
   const s = Math.floor(ms / 1000);
@@ -705,7 +695,7 @@ export default function SourceConfigurationDetail() {
   const configErrorStatus = (configError as { status?: number } | null)?.status;
   if (configError && configErrorStatus !== 404) {
     return (
-      <div className="p-6">
+      <div className="w-full px-6 pt-5 pb-6">
         <LoadErrorBanner
           what="this source configuration"
           error={configError}
@@ -734,6 +724,7 @@ export default function SourceConfigurationDetail() {
   // (one default rule, simplest mental model).
   const isPull = isPullSource(config.config_type);
   const effectivePullMode: PullMode | null = isPull ? pullMode ?? 'single' : null;
+  const deployHasNoRoute = config.routing_rules.length === 0 && !config.default_source_type?.trim();
   const showSingleMode = isPull && effectivePullMode === 'single';
 
   // ============================================================================
@@ -742,7 +733,7 @@ export default function SourceConfigurationDetail() {
 
   return (
     <TooltipProvider delayDuration={200}>
-      <div className="-m-3 flex h-[calc(100%+1.5rem)] min-h-0 flex-col overflow-hidden [contain:layout]">
+      <div className="flex h-full min-h-0 w-full flex-col gap-4 overflow-hidden px-6 pt-5 pb-6 [contain:layout]">
         {/* NAN-4941: a source configuration opens inside Log Sources; push
             listeners belong to the Credentials tab, pull transports to Cloud pull. */}
         <LogSourcesTabs active={isListenerConfigType(config.config_type) ? 'credentials' : 'cloud-pull'} />
@@ -776,34 +767,22 @@ export default function SourceConfigurationDetail() {
 
         {/* Non-destructive Test connection diagnostic banner (pull sources) */}
         {(pullTestResult || pullTestError) && (
-          <div
+          <Notice
             data-testid="detail-test-pull-banner"
-            className={cn(
-              'shrink-0 border-b px-4 py-2.5 text-[11.5px] space-y-2',
-              pullTestError || !pullTestResult?.ok
-                ? 'border-destructive/30 bg-destructive/[0.06]'
-                : 'border-success/30 bg-success/[0.06]',
-            )}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2 min-w-0">
-                {pullTestError || !pullTestResult?.ok ? (
-                  <CircleAlert className="w-4 h-4 text-destructive shrink-0 mt-0.5" strokeWidth={1.5} />
-                ) : (
-                  <CheckCircle2 className="w-4 h-4 text-success shrink-0 mt-0.5" strokeWidth={1.5} />
-                )}
-                <div className="min-w-0">
-                  <div className="font-medium text-foreground">
-                    {pullTestError ?? (pullTestResult?.ok ? pullTestResult.summary : pullTestResult?.error || pullTestResult?.summary)}
-                  </div>
-                  {pullTestResult?.hint && (
-                    <div className="text-[11px] text-muted-foreground mt-0.5">{pullTestResult.hint}</div>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
+            className="shrink-0"
+            tone={pullTestError || !pullTestResult?.ok ? 'danger' : 'success'}
+            icon={
+              pullTestError || !pullTestResult?.ok ? (
+                <CircleAlert className="w-4 h-4" strokeWidth={1.5} />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" strokeWidth={1.5} />
+              )
+            }
+            title={pullTestError ?? (pullTestResult?.ok ? pullTestResult.summary : pullTestResult?.error || pullTestResult?.summary)}
+            actions={
+              <>
                 {pullTestResult && (
-                  <span className="font-mono text-[10px] text-muted-foreground px-1.5 py-0.5 rounded bg-background/60 border border-border">
+                  <span className="font-mono text-[11px] text-muted-foreground">
                     {pullTestResult.latency_ms}ms
                   </span>
                 )}
@@ -816,14 +795,18 @@ export default function SourceConfigurationDetail() {
                   }}
                   className="text-muted-foreground hover:text-foreground"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-3.5 h-3.5" strokeWidth={1.5} />
                 </button>
-              </div>
-            </div>
-            {pullTestResult && pullTestResult.samples.length > 0 && (
-              <PullSampleViewer samples={pullTestResult.samples} maxHeightClass="max-h-64" />
+              </>
+            }
+          >
+            {pullTestResult?.hint && (
+              <div className="mt-0.5 text-[11.5px] text-muted-foreground">{pullTestResult.hint}</div>
             )}
-          </div>
+            {pullTestResult && pullTestResult.samples.length > 0 && (
+              <PullSampleViewer className="mt-2" samples={pullTestResult.samples} maxHeightClass="max-h-64" />
+            )}
+          </Notice>
         )}
 
         {/* NAN-649: pull-source binding callout + mode switcher. HTTP / Vector
@@ -861,7 +844,7 @@ export default function SourceConfigurationDetail() {
           </div>
         ) : (
           /* Rules pane (left rail) + editor + test panel (right pane) */
-          <div className="flex-1 min-h-0 grid grid-cols-[340px_1fr] grid-rows-[1fr] min-w-0">
+          <div className="flex-1 min-h-0 grid grid-cols-[340px_1fr] grid-rows-[1fr] min-w-0 border-t border-border">
             <RulesList
               config={config}
               selectedRuleId={selectedRuleId}
@@ -873,7 +856,7 @@ export default function SourceConfigurationDetail() {
               onReorder={handleReorderDrop}
             />
 
-            <div className="h-full flex flex-col min-h-0 min-w-0 border-l-0">
+            <div className="h-full flex flex-col min-h-0 min-w-0">
               <div className="h-full min-h-0 overflow-auto">
                 <RuleEditor
                   rule={selectedRule}
@@ -941,18 +924,21 @@ export default function SourceConfigurationDetail() {
           onSubmit={(req) => createRuleMutation.mutate(req)}
         />
 
-        <AlertDialog open={deployTargetOpen} onOpenChange={setDeployTargetOpen}>
-          <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
-            <AlertDialogHeader className="border-b border-border px-5 py-4">
-              <AlertDialogTitle className="text-[14px] font-semibold">
-                Deploy source config
-              </AlertDialogTitle>
-              <AlertDialogDescription className="text-[12px] text-muted-foreground">
-                Push &ldquo;{config.name}&rdquo; to the ingest pipeline. Routing becomes live immediately.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <div className="px-5 py-4 text-[12px] text-foreground/90 space-y-2">
-              {config.routing_rules.length === 0 && !config.default_source_type?.trim() && (
+        <ConfirmDialog
+          open={deployTargetOpen}
+          onOpenChange={setDeployTargetOpen}
+          title="Deploy source config"
+          description={
+            <>Push &ldquo;{config.name}&rdquo; to the ingest pipeline. Routing becomes live immediately.</>
+          }
+          confirmLabel="Deploy"
+          confirmIcon={<Rocket className="h-3.5 w-3.5" />}
+          loading={deployMutation.isPending}
+          onConfirm={() => deployMutation.mutate()}
+        >
+          {deployHasNoRoute || hasPendingChanges ? (
+            <div className="text-[12px] text-foreground/90 space-y-2">
+              {deployHasNoRoute && (
                 <div className="text-warning flex items-start gap-2">
                   <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" strokeWidth={1.5} />
                   <span>
@@ -973,47 +959,26 @@ export default function SourceConfigurationDetail() {
                 </div>
               )}
             </div>
-            <AlertDialogFooter className="border-t border-border px-5 py-3">
-              <AlertDialogCancel className="h-8 text-[11.5px]">Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                className="h-8 text-[11.5px]"
-                onClick={() => deployMutation.mutate()}
-              >
-                {deployMutation.isPending && (
-                  <LoadingIcon className="h-3.5 w-3.5" />
-                )}
-                <Rocket className="h-3.5 w-3.5" />
-                Deploy
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+          ) : null}
+        </ConfirmDialog>
 
-        <AlertDialog open={undeployTargetOpen} onOpenChange={setUndeployTargetOpen}>
-          <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
-            <AlertDialogHeader className="border-b border-border px-5 py-4">
-              <AlertDialogTitle className="text-[14px] font-semibold">
-                Undeploy source config
-              </AlertDialogTitle>
-              <AlertDialogDescription className="text-[12px] text-muted-foreground">
-                Remove &ldquo;{config.name}&rdquo; from the ingest pipeline. Ingestion stops immediately.
-                You can re-deploy at any time.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter className="border-t border-border px-5 py-3">
-              <AlertDialogCancel className="h-8 text-[11.5px]">Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                className="h-8 text-[11.5px] bg-warning hover:bg-warning/90 text-warning-foreground"
-                onClick={() => undeployMutation.mutate()}
-              >
-                <Power className="h-3.5 w-3.5" />
-                Undeploy
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        <ConfirmDialog
+          open={undeployTargetOpen}
+          onOpenChange={setUndeployTargetOpen}
+          title="Undeploy source config"
+          description={
+            <>
+              Remove &ldquo;{config.name}&rdquo; from the ingest pipeline. Ingestion stops immediately.
+              You can re-deploy at any time.
+            </>
+          }
+          confirmLabel="Undeploy"
+          confirmIcon={<Power className="h-3.5 w-3.5" />}
+          variant="warning"
+          onConfirm={() => undeployMutation.mutate()}
+        />
 
-        <AlertDialog
+        <ConfirmDialog
           open={!!deleteRuleTarget}
           onOpenChange={(o) => {
             if (!o) {
@@ -1021,81 +986,68 @@ export default function SourceConfigurationDetail() {
               setAffectedLogSources([]);
             }
           }}
+          className="max-w-lg"
+          title="Delete routing rule"
+          description={
+            <>
+              {deleteRuleTarget && (
+                <>
+                  Removes the rule that routes{' '}
+                  <code className="font-mono text-foreground/90">{deleteRuleTarget.match_field}</code>{' '}
+                  {deleteRuleTarget.match_type === 'default' ? (
+                    '(catch-all)'
+                  ) : (
+                    <>
+                      {matchTypeMeta(deleteRuleTarget.match_type).display}{' '}
+                      <code className="font-mono text-foreground/90">
+                        {deleteRuleTarget.match_value}
+                      </code>
+                    </>
+                  )}{' '}
+                  to{' '}
+                  <code className="font-mono text-foreground/90">
+                    {deleteRuleTarget.target_source_type}
+                  </code>
+                  .
+                </>
+              )}
+            </>
+          }
+          confirmLabel="Delete rule"
+          confirmIcon={<Trash2 className="h-3.5 w-3.5" />}
+          confirmDisabled={checkingAffected}
+          variant="danger"
+          onConfirm={() => deleteRuleTarget && deleteRuleMutation.mutate(deleteRuleTarget.id)}
         >
-          <AlertDialogContent className="max-w-lg gap-0 p-0 bg-card border-border text-foreground">
-            <AlertDialogHeader className="border-b border-border px-5 py-4">
-              <AlertDialogTitle className="text-[14px] font-semibold">
-                Delete routing rule
-              </AlertDialogTitle>
-              <AlertDialogDescription className="text-[12px] text-muted-foreground">
-                {deleteRuleTarget && (
-                  <>
-                    Removes the rule that routes{' '}
-                    <code className="font-mono text-foreground/90">{deleteRuleTarget.match_field}</code>{' '}
-                    {deleteRuleTarget.match_type === 'default' ? (
-                      '(catch-all)'
-                    ) : (
-                      <>
-                        {matchTypeMeta(deleteRuleTarget.match_type).display}{' '}
-                        <code className="font-mono text-foreground/90">
-                          {deleteRuleTarget.match_value}
-                        </code>
-                      </>
-                    )}{' '}
-                    →{' '}
-                    <code className="font-mono text-foreground/90">
-                      {deleteRuleTarget.target_source_type}
-                    </code>
-                    .
-                  </>
-                )}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <div className="px-5 py-4">
-              {checkingAffected ? (
-                <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
-                  <LoadingIcon className="h-3.5 w-3.5" />
-                  Checking for affected log sources…
-                </div>
-              ) : affectedLogSources.length > 0 ? (
-                <div className="rounded-md border border-warning/30 bg-warning/10 p-3 flex items-start gap-2">
-                  <CircleAlert className="h-4 w-4 text-warning mt-0.5 shrink-0" strokeWidth={1.5} />
-                  <div className="min-w-0">
-                    <div className="text-[11.5px] font-medium text-warning">
-                      {affectedLogSources.length} log source
-                      {affectedLogSources.length > 1 ? 's' : ''} will stop receiving logs
-                    </div>
-                    <ul className="mt-1.5 text-[11px] text-foreground/80 list-disc list-inside space-y-0.5">
-                      {affectedLogSources.slice(0, 6).map((ls) => (
-                        <li key={ls.id} className="font-mono">
-                          {ls.name}
-                        </li>
-                      ))}
-                      {affectedLogSources.length > 6 && (
-                        <li className="text-muted-foreground">
-                          …and {affectedLogSources.length - 6} more
-                        </li>
-                      )}
-                    </ul>
-                  </div>
-                </div>
-              ) : null}
+          {checkingAffected ? (
+            <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
+              <LoadingIcon className="h-3.5 w-3.5" />
+              Checking for affected log sources…
             </div>
-            <AlertDialogFooter className="border-t border-border px-5 py-3">
-              <AlertDialogCancel className="h-8 text-[11.5px]">Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                disabled={checkingAffected}
-                className="h-8 text-[11.5px] bg-destructive hover:bg-destructive/90 text-destructive-foreground"
-                onClick={() =>
-                  deleteRuleTarget && deleteRuleMutation.mutate(deleteRuleTarget.id)
-                }
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Delete rule
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+          ) : affectedLogSources.length > 0 ? (
+            <Notice
+              tone="warning"
+              icon={<CircleAlert className="h-4 w-4" strokeWidth={1.5} />}
+              title={
+                <>
+                  {affectedLogSources.length} log source
+                  {affectedLogSources.length > 1 ? 's' : ''} will stop receiving logs
+                </>
+              }
+            >
+              <ul className="mt-1.5 text-[11.5px] text-foreground/80 list-disc list-inside space-y-0.5">
+                {affectedLogSources.slice(0, 6).map((ls) => (
+                  <li key={ls.id}>{ls.name}</li>
+                ))}
+                {affectedLogSources.length > 6 && (
+                  <li className="text-muted-foreground">
+                    …and {affectedLogSources.length - 6} more
+                  </li>
+                )}
+              </ul>
+            </Notice>
+          ) : null}
+        </ConfirmDialog>
       </div>
     </TooltipProvider>
   );
@@ -1152,218 +1104,172 @@ function SourceConfigHeader({
       : null;
 
   return (
-    <div className="shrink-0 border-b border-border bg-card/40 px-4 py-3">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <PageHeader
-            title={config.name}
-            description={config.description || undefined}
-            meta={
-              <MetaRow
-                className="gap-x-3"
-                items={[
-                  <span key="transport" className="inline-flex items-center gap-1.5 text-muted-foreground">
-                    <Icon className="h-3 w-3 shrink-0" />
-                    {transportLabel}
-                  </span>,
-                  config.deployed ? (
-                    <StatusText key="deploy" tone="success" className="font-normal text-foreground">
-                      Deployed
-                    </StatusText>
-                  ) : (
-                    <StatusText key="deploy" tone="neutral">
-                      Ready
-                    </StatusText>
-                  ),
-                  hasPendingChanges && (
-                    <Tooltip key="pending">
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-warning cursor-help"
-                        >
-                          <CircleAlert className="w-3 h-3" strokeWidth={1.5} />
-                          Pending changes
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent side="bottom" sideOffset={6} className="text-[11px]">
-                        <div className="font-medium mb-1">Changes not yet deployed:</div>
-                        <ul className="list-disc list-inside space-y-0.5">
-                          {pendingChanges.map((c, i) => (
-                            <li key={i}>{c}</li>
-                          ))}
-                        </ul>
-                      </TooltipContent>
-                    </Tooltip>
-                  ),
-                ]}
-              />
-            }
+    <div className="shrink-0 space-y-4">
+      <PageHeader
+        title={config.name}
+        description={config.description || undefined}
+        meta={
+          <MetaRow
+            className="text-[11.5px]"
+            items={[
+              <span key="transport" className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <Icon className="h-3 w-3 shrink-0" />
+                {transportLabel}
+              </span>,
+              config.deployed ? (
+                <StatusText key="deploy" tone="success" className="font-normal text-foreground">
+                  Deployed
+                </StatusText>
+              ) : (
+                <StatusText key="deploy" tone="neutral">
+                  Ready
+                </StatusText>
+              ),
+              hasPendingChanges && (
+                <Tooltip key="pending">
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-warning cursor-help"
+                    >
+                      <CircleAlert className="w-3 h-3" strokeWidth={1.5} />
+                      Pending changes
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" sideOffset={6} className="text-[11px]">
+                    <div className="font-medium mb-1">Changes not yet deployed:</div>
+                    <ul className="list-disc list-inside space-y-0.5">
+                      {pendingChanges.map((c, i) => (
+                        <li key={i}>{c}</li>
+                      ))}
+                    </ul>
+                  </TooltipContent>
+                </Tooltip>
+              ),
+            ]}
           />
-          {lastDeployFailure && (
-            <div
-              className="mt-1.5 flex items-start gap-1.5 max-w-[760px] text-[11px] text-destructive"
-              data-testid="source-config-deploy-failure"
-            >
-              <span className="shrink-0 font-semibold">
-                {config.last_deployment?.status?.startsWith('quarantine') ? 'Quarantined:' : 'Last deploy failed:'}
-              </span>
-              <span className="font-mono text-[10.5px] break-words">{lastDeployFailure}</span>
-            </div>
+        }
+        actions={
+          <>
+          {canEdit && (
+            <EnabledToggle
+              checked={config.enabled}
+              onClick={() => onToggle(!config.enabled)}
+            />
           )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4 shrink-0">
-          {/* Telemetry strip */}
-          {config.deployed && (
-            <div className="hidden lg:flex items-center gap-4 shrink-0 pr-2">
-              <HeaderStat
-                label="Events / 24h"
-                value={fmtCount(config.events_24h)}
-                mono
-              />
-              <div className="w-px h-8 bg-border" />
-              <HeaderStat label="EPS" value={eps > 0 ? fmtCount(eps) : '0'} mono />
-              <div className="w-px h-8 bg-border" />
-              <HeaderStat
-                label="Volume / day"
-                value={bytesPerDay != null ? fmtBytes(bytesPerDay) : '—'}
-                mono
-                hint={
-                  bytesPerDay == null
-                    ? 'Awaiting backend telemetry.'
-                    : undefined
-                }
-              />
-              <div className="w-px h-8 bg-border" />
-              <HeaderStat
-                label="Last event"
-                value={lastEventAt ? fmtRelative(lastEventAt) : '—'}
-                mono
-                hint={
-                  lastEventAt == null
-                    ? 'Awaiting backend telemetry.'
-                    : undefined
-                }
-              />
-            </div>
-          )}
-
-          <div className="flex items-center gap-1.5">
-            {canEdit && (
-              <EnabledToggle
-                checked={config.enabled}
-                onClick={() => onToggle(!config.enabled)}
-              />
-            )}
-            {canTestPull && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-[28px] px-2.5 text-[11.5px] gap-1"
-                disabled={testingPull}
-                onClick={onTestPull}
-                data-testid="detail-test-pull-button"
-              >
-                {testingPull ? <LoadingIcon className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                {testingPull ? 'Testing…' : 'Test connection'}
-              </Button>
-            )}
+          {canTestPull && (
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] px-2.5 text-[11.5px]"
-              onClick={onOpenConnection}
+              className="h-8 px-2.5 text-[12px] gap-1"
+              disabled={testingPull}
+              onClick={onTestPull}
+              data-testid="detail-test-pull-button"
             >
-              <Plug className="h-3 w-3" />
-              Connection
+              {testingPull ? <LoadingIcon className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+              {testingPull ? 'Testing…' : 'Test connection'}
             </Button>
-            {canViewLogs && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-[28px] px-2.5 text-[11.5px] text-foreground/80"
-                onClick={onViewLogs}
-              >
-                View logs
-              </Button>
-            )}
-            {canDeploy && config.deployed && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-[28px] px-2.5 text-[11.5px] border-warning/40 text-warning hover:bg-warning/10"
-                onClick={onUndeploy}
-              >
-                <Power className="h-3 w-3" />
-                Undeploy
-              </Button>
-            )}
-            {canDeploy && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="inline-flex" tabIndex={!hasPendingChanges && config.deployed ? 0 : undefined}>
-                    <Button
-                      variant={config.deployed && !hasPendingChanges ? 'outline' : 'default'}
-                      size="sm"
-                      className={cn(
-                        'h-[28px] px-3 text-[11.5px]',
-                        config.deployed && !hasPendingChanges && 'text-muted-foreground',
-                      )}
-                      onClick={onDeploy}
-                      disabled={!hasPendingChanges && config.deployed}
-                    >
-                      <Rocket className="h-3 w-3" />
-                      {config.deployed ? (hasPendingChanges ? 'Deploy changes' : 'Up to date') : 'Deploy'}
-                    </Button>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" align="end" className="max-w-[300px] text-[11px] leading-snug">
-                  {config.deployed
-                    ? hasPendingChanges
-                      ? 'Push pending configuration and routing changes to the live ingest pipeline.'
-                      : 'Already live and saved. No pending changes to deploy.'
-                    : 'Deploy this source configuration to start ingesting events.'}
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </div>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 px-2.5 text-[12px]"
+            onClick={onOpenConnection}
+          >
+            <Plug className="h-3 w-3" />
+            Connection
+          </Button>
+          {canViewLogs && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-8 px-2.5 text-[12px] text-foreground/80"
+              onClick={onViewLogs}
+            >
+              View logs
+            </Button>
+          )}
+          {canDeploy && config.deployed && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 px-2.5 text-[12px] border-warning/40 text-warning hover:bg-warning/10"
+              onClick={onUndeploy}
+            >
+              <Power className="h-3 w-3" />
+              Undeploy
+            </Button>
+          )}
+          {canDeploy && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex" tabIndex={!hasPendingChanges && config.deployed ? 0 : undefined}>
+                  <Button
+                    variant={config.deployed && !hasPendingChanges ? 'outline' : 'default'}
+                    size="sm"
+                    className={cn(
+                      'h-8 px-3 text-[12px]',
+                      config.deployed && !hasPendingChanges && 'text-muted-foreground',
+                    )}
+                    onClick={onDeploy}
+                    disabled={!hasPendingChanges && config.deployed}
+                  >
+                    <Rocket className="h-3 w-3" />
+                    {config.deployed ? (hasPendingChanges ? 'Deploy changes' : 'Up to date') : 'Deploy'}
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" align="end" className="max-w-[300px] text-[11px] leading-snug">
+                {config.deployed
+                  ? hasPendingChanges
+                    ? 'Push pending configuration and routing changes to the live ingest pipeline.'
+                    : 'Already live and saved. No pending changes to deploy.'
+                  : 'Deploy this source configuration to start ingesting events.'}
+              </TooltipContent>
+            </Tooltip>
+          )}
+          </>
+        }
+      />
+      {lastDeployFailure && (
+        <div
+          className="flex items-start gap-1.5 text-[11.5px] text-destructive"
+          data-testid="source-config-deploy-failure"
+        >
+          <span className="shrink-0 font-semibold">
+            {config.last_deployment?.status?.startsWith('quarantine') ? 'Quarantined:' : 'Last deploy failed:'}
+          </span>
+          <span className="font-mono break-words">{lastDeployFailure}</span>
         </div>
-      </div>
+      )}
+      {config.deployed && (
+        <StatStrip className="hidden lg:flex">
+          <Stat label="Events / 24h" value={fmtCount(config.events_24h)} />
+          <Stat label="EPS" value={eps > 0 ? fmtCount(eps) : '0'} />
+          <Stat
+            label={<StatLabel label="Volume / day" pending={bytesPerDay == null} />}
+            value={bytesPerDay != null ? fmtBytes(bytesPerDay) : '-'}
+          />
+          <Stat
+            label={<StatLabel label="Last event" pending={lastEventAt == null} />}
+            value={lastEventAt ? fmtRelative(lastEventAt) : '-'}
+          />
+        </StatStrip>
+      )}
     </div>
   );
 }
 
-function HeaderStat({
-  label,
-  value,
-  mono,
-  hint,
-}: {
-  label: string;
-  value: string;
-  mono?: boolean;
-  hint?: string;
-}) {
+function StatLabel({ label, pending }: { label: string; pending: boolean }) {
   return (
-    <div className="flex flex-col items-end">
-      <div
-        className={cn(
-          'text-[12.5px] tabular-nums text-foreground',
-          mono && 'font-mono',
-        )}
-      >
-        {value}
-      </div>
-      <div className="flex items-center gap-1 mt-0.5">
-        <SectionLabel as="div" className="text-[10.5px]">{label}</SectionLabel>
-        {hint && (
-          <InfoTip label={`About ${label.toLowerCase()}`} variant="inline" side="bottom" sideOffset={6}>
-            {hint}
-          </InfoTip>
-        )}
-      </div>
-    </div>
+    <span className="inline-flex items-center gap-1">
+      {label}
+      {pending && (
+        <InfoTip label={`About ${label.toLowerCase()}`} variant="inline" side="bottom" sideOffset={6}>
+          Awaiting backend telemetry.
+        </InfoTip>
+      )}
+    </span>
   );
 }
 
@@ -1377,22 +1283,14 @@ function EnabledToggle({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <button
-          type="button"
-          onClick={onClick}
-          aria-pressed={checked}
-          className={cn(
-            'w-[30px] h-[17px] rounded-full flex items-center transition-colors relative shrink-0 mr-1',
-            checked ? 'bg-primary' : 'bg-foreground/[0.05] border border-border',
-          )}
-        >
-          <span
-            className={cn(
-              'absolute w-[13px] h-[13px] rounded-full bg-white shadow transition-all',
-              checked ? 'left-[15px]' : 'left-[2px]',
-            )}
+        <span className="mr-1 inline-flex">
+          <Switch
+            checked={checked}
+            onCheckedChange={onClick}
+            aria-label="Transport enabled"
+            className="h-4 w-7"
           />
-        </button>
+        </span>
       </TooltipTrigger>
       <TooltipContent side="bottom" sideOffset={6} className="text-[11px]">
         {checked ? 'Disable transport' : 'Enable transport'}
@@ -1422,13 +1320,15 @@ function ConnectionSummary({ config }: { config: SourceConfigurationWithRules })
   const summary = buildConnectionSummary(config);
 
   const copy = (key: string, text: string) => {
-    void navigator.clipboard?.writeText(text);
-    setCopied(key);
-    setTimeout(() => setCopied(null), 1400);
+    void copyText(text).then((ok) => {
+      if (!ok) return;
+      setCopied(key);
+      setTimeout(() => setCopied(null), 1400);
+    });
   };
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
       <ConnectionField
         label="Endpoint"
         copy={summary.full ? () => copy('endpoint', summary.full!) : undefined}
@@ -1437,7 +1337,7 @@ function ConnectionSummary({ config }: { config: SourceConfigurationWithRules })
       >
         <div className="font-mono text-[11.5px] text-foreground break-all">
           {summary.method && <span className="text-primary">{summary.method}</span>}{' '}
-          <span>{summary.full ?? '—'}</span>
+          <span>{summary.full ?? '-'}</span>
         </div>
       </ConnectionField>
       {summary.auth && (
@@ -1461,28 +1361,32 @@ function ConnectionSummary({ config }: { config: SourceConfigurationWithRules })
         </ConnectionField>
       )}
       {summary.snippet && (
-        <div className="bg-card border border-border rounded-md px-3 py-2">
-          <div className="flex items-center justify-between mb-1.5">
+        <div>
+          <div className="mb-1 flex items-center gap-2">
             <SectionLabel as="div">Example</SectionLabel>
             <button
               type="button"
               onClick={() => copy('snippet', summary.snippet!)}
-              className="text-[10.5px] text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
+              className="text-[11px] text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
             >
               {copied === 'snippet' ? (
                 <>
-                  <Check className="w-[10px] h-[10px] text-success" /> Copied
+                  <Check className="w-3 h-3 text-success" /> Copied
                 </>
               ) : (
                 <>
-                  <Copy className="w-[10px] h-[10px]" /> Copy
+                  <Copy className="w-3 h-3" /> Copy
                 </>
               )}
             </button>
           </div>
-          <pre className="font-mono text-[10.5px] text-foreground/80 leading-[1.55] whitespace-pre-wrap">
-            {summary.snippet}
-          </pre>
+          <CodeBlock
+            language={detectCodeLanguage(summary.snippet)}
+            code={summary.snippet}
+            copyable
+            maxHeightClassName="max-h-60"
+            preClassName="px-3 py-2 text-[11.5px] leading-[1.55]"
+          />
         </div>
       )}
     </div>
@@ -1503,8 +1407,8 @@ function ConnectionField({
   children: ReactNode;
 }) {
   return (
-    <div className="bg-card border border-border rounded-md px-3 py-2">
-      <div className="flex items-center justify-between mb-0.5 gap-2">
+    <div>
+      <div className="mb-0.5 flex items-center gap-2">
         <div className="flex items-center gap-1">
           <SectionLabel as="div">{label}</SectionLabel>
           {hostHint && (
@@ -1518,15 +1422,15 @@ function ConnectionField({
           <button
             type="button"
             onClick={copy}
-            className="text-[10.5px] text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
+            className="text-[11px] text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
           >
             {copied ? (
               <>
-                <Check className="w-[10px] h-[10px] text-success" /> Copied
+                <Check className="w-3 h-3 text-success" /> Copied
               </>
             ) : (
               <>
-                <Copy className="w-[10px] h-[10px]" /> Copy
+                <Copy className="w-3 h-3" /> Copy
               </>
             )}
           </button>
@@ -1727,18 +1631,32 @@ function EditConnectionSheet({
   onCancel: () => void;
 }) {
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-[560px] sm:max-w-[560px] gap-0 p-0 bg-card border-l border-border text-foreground flex flex-col"
-      >
-        <SheetHeader className="border-b border-border px-5 py-4">
-          <SheetTitle className="text-[14px] font-semibold">Connection</SheetTitle>
-          <SheetDescription className="text-[11px] text-muted-foreground">
-            {TRANSPORT_LABEL[config.config_type] ?? config.config_type}
-          </SheetDescription>
-        </SheetHeader>
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
+    <DetailSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Connection"
+      description={TRANSPORT_LABEL[config.config_type] ?? config.config_type}
+      footer={
+        <>
+          <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={onCancel}>
+            Cancel
+          </Button>
+          {canEdit && (
+            <Button
+              size="sm"
+              className="h-8 text-[12px]"
+              disabled={!isDirty || saving}
+              onClick={onSave}
+            >
+              {saving && <LoadingIcon className="h-3.5 w-3.5" />}
+              <Save className="h-3.5 w-3.5" />
+              Save
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="space-y-5">
           <section className="space-y-2">
             <SectionLabel as="h3">Details</SectionLabel>
             <ConnectionSummary config={config} />
@@ -1774,31 +1692,8 @@ function EditConnectionSheet({
               />
             </div>
           </section>
-        </div>
-        <SheetFooter className="border-t border-border px-5 py-3 flex-row sm:justify-between sm:space-x-0">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-8 text-[11.5px]"
-            onClick={onCancel}
-          >
-            Cancel
-          </Button>
-          {canEdit && (
-            <Button
-              size="sm"
-              className="h-8 text-[11.5px]"
-              disabled={!isDirty || saving}
-              onClick={onSave}
-            >
-              {saving && <LoadingIcon className="h-3.5 w-3.5" />}
-              <Save className="h-3.5 w-3.5" />
-              Save
-            </Button>
-          )}
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+      </div>
+    </DetailSheet>
   );
 }
 
@@ -1852,13 +1747,10 @@ function RulesList({
     sourceTypeSet.has(rule.target_source_type) || matchValueSet.has(rule.target_source_type);
 
   return (
-    <div className="flex flex-col min-h-0 bg-card/30 border-r border-border">
-      <div className="flex items-center justify-between px-3 h-[36px] border-b border-border shrink-0">
-        <div className="flex items-center gap-2">
-          <GitBranch className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
-          <SectionLabel as="div" className="text-foreground">
-            Routing rules
-          </SectionLabel>
+    <div className="flex flex-col min-h-0 border-r border-border">
+      <div className="flex items-center justify-between pr-3 pt-3 shrink-0">
+        <div className="flex items-baseline gap-2">
+          <h2 className="text-[12.5px] font-semibold text-foreground">Routing rules</h2>
           <span className="text-[11px] tabular-nums text-muted-foreground">
             {config.routing_rules.length}
           </span>
@@ -1867,20 +1759,20 @@ function RulesList({
           <button
             type="button"
             onClick={onAdd}
-            className="h-[22px] px-2 rounded-[4px] border border-border text-foreground/80 hover:text-foreground hover:bg-foreground/[0.05] text-[11px] inline-flex items-center gap-1"
+            className="h-7 px-2 rounded-md border border-border text-foreground/80 hover:text-foreground hover:bg-foreground/[0.05] text-[11.5px] inline-flex items-center gap-1"
           >
             <Plus className="w-[11px] h-[11px]" />
             Add rule
           </button>
         )}
       </div>
-      <div className="px-3 py-1.5 border-b border-border bg-foreground/[0.02] shrink-0">
-        <div className="text-[10.5px] text-muted-foreground leading-relaxed">
+      <div className="pr-3 pt-0.5 pb-2 border-b border-border shrink-0">
+        <div className="text-[11.5px] text-muted-foreground leading-relaxed">
           Ordered list: <span className="text-foreground/80">first match wins</span>. A
           default rule catches anything unmatched.
         </div>
       </div>
-      <div className="flex-1 min-h-0 overflow-auto">
+      <div className="flex-1 min-h-0 overflow-auto divide-y divide-border/60">
         {config.routing_rules.length === 0 ? (
           <div className="px-4 py-8 text-center text-[11.5px] text-muted-foreground">
             No routing rules yet. Add one to start dispatching events to a parser.
@@ -1906,16 +1798,16 @@ function RulesList({
                 }}
                 onClick={() => onSelect(rule.id)}
                 className={cn(
-                  'relative px-3 py-2.5 border-b border-border cursor-pointer transition-colors',
+                  'relative px-3 py-2.5 cursor-pointer transition-colors',
                   selectedRuleId === rule.id
-                    ? 'bg-primary/[0.08]'
-                    : 'hover:bg-foreground/[0.02]',
+                    ? 'bg-muted'
+                    : 'hover:bg-card/50',
                   dragId === rule.id && 'opacity-40',
                 )}
               >
                 <div className="flex items-start gap-2">
                   <div className="flex flex-col items-center gap-0.5 mt-0.5 shrink-0">
-                    <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                    <div className="text-[11px] text-muted-foreground tabular-nums">
                       {fallback ? '↓' : String(i + 1)}
                     </div>
                     {!fallback && canEdit && (
@@ -1928,17 +1820,17 @@ function RulesList({
                         {display.match_field || '(unnamed)'}
                       </div>
                       {fallback && (
-                        <span className="text-[10.5px] text-muted-foreground">
+                        <span className="text-[11px] text-muted-foreground">
                           Fallback
                         </span>
                       )}
                       {draft && (
-                        <span className="text-[10.5px] font-medium text-warning">
+                        <span className="text-[11px] font-medium text-warning">
                           Unsaved
                         </span>
                       )}
                     </div>
-                    <div className="font-mono text-[10.5px] text-muted-foreground leading-[1.4] truncate">
+                    <div className="font-mono text-[11.5px] text-muted-foreground leading-[1.4] truncate">
                       {fallback ? (
                         <span className="font-sans text-muted-foreground/70">(any unmatched event)</span>
                       ) : (
@@ -1951,7 +1843,7 @@ function RulesList({
                         </>
                       )}
                     </div>
-                    <div className="flex items-center gap-2 mt-1.5 font-mono text-[10px]">
+                    <div className="flex items-center gap-2 mt-1 font-mono text-[11.5px]">
                       <div className="flex items-center gap-1 text-muted-foreground">
                         <span className="text-muted-foreground/60">→</span>
                         <span className="text-foreground/80 truncate">
@@ -1973,10 +1865,10 @@ function RulesList({
                     </div>
                   </div>
                   <div className="flex flex-col items-end gap-0.5 shrink-0">
-                    <div className="font-mono text-[10.5px] text-foreground tabular-nums">
-                      {fires != null ? fmtCount(fires) : '—'}
+                    <div className="text-[11px] text-foreground tabular-nums">
+                      {fires != null ? fmtCount(fires) : '-'}
                     </div>
-                    <div className="font-mono text-[9px] text-muted-foreground/70">
+                    <div className="text-[11px] text-muted-foreground">
                       {lastFired ? fmtRelative(lastFired) : ''}
                     </div>
                   </div>
@@ -2019,7 +1911,7 @@ function RuleEditor({
 }) {
   if (!rule) {
     return (
-      <div className="p-6 text-muted-foreground text-[12px]">Select a rule on the left.</div>
+      <div className="py-4 pl-6 text-muted-foreground text-[12px]">Select a rule on the left.</div>
     );
   }
   const fallback = rule.match_type === 'default';
@@ -2034,15 +1926,14 @@ function RuleEditor({
   const matchedPreset = presets.find((p) => p.path === rule.match_field) ?? null;
 
   return (
-    <div className="p-4 space-y-4">
+    <div className="space-y-5 py-3 pl-6">
       {/* Action row */}
-      <div className="flex items-center gap-3">
-        <SectionLabel as="div">Rule</SectionLabel>
-        <div className="flex-1" />
+      <div className="flex min-h-8 items-center gap-3">
+        <h2 className="text-[12.5px] font-semibold text-foreground">Rule</h2>
         {canEdit && isDirty && (
           <Button
             size="sm"
-            className="h-[26px] text-[11px]"
+            className="h-8 text-[12px]"
             onClick={onSave}
             disabled={saving}
           >
@@ -2055,7 +1946,7 @@ function RuleEditor({
           <Button
             variant="ghost"
             size="sm"
-            className="h-[26px] text-[11px] text-destructive hover:bg-destructive/10"
+            className="h-8 text-[12px] text-destructive hover:bg-destructive/10"
             onClick={onDelete}
           >
             <Trash2 className="h-3 w-3" />
@@ -2083,13 +1974,13 @@ function RuleEditor({
               <TooltipTrigger asChild>
                 <div
                   className={cn(
-                    'h-[28px] rounded-md border border-border bg-foreground/[0.02] px-2.5',
+                    'h-8 rounded-md border border-border bg-muted/40 px-2.5',
                     'flex items-center gap-2 text-[12px] font-mono text-foreground',
                   )}
                 >
-                  <Lock className="w-[10px] h-[10px] text-muted-foreground shrink-0" />
+                  <Lock className="w-3 h-3 text-muted-foreground shrink-0" />
                   <span className="truncate">{rule.match_field}</span>
-                  <span className="ml-auto font-sans text-[10.5px] text-muted-foreground shrink-0">
+                  <span className="ml-auto font-sans text-[11px] text-muted-foreground shrink-0">
                     Canonical
                   </span>
                 </div>
@@ -2104,7 +1995,7 @@ function RuleEditor({
               onChange={(e) => onChange({ match_field: e.target.value })}
               disabled={!canEdit || fallback}
               placeholder={canonical?.field ?? 'source_type'}
-              className="h-[28px] text-[12px] font-mono bg-card"
+              className="h-8 text-[12px] font-mono bg-card"
             />
           )}
 
@@ -2118,7 +2009,7 @@ function RuleEditor({
             </SelectTrigger>
             <SelectContent>
               {MATCH_TYPES.map((m) => (
-                <SelectItem key={m.value} value={m.value} className="text-[12px]">
+                <SelectItem key={m.value} value={m.value}>
                   {m.label}
                 </SelectItem>
               ))}
@@ -2130,11 +2021,11 @@ function RuleEditor({
             disabled={!canEdit || fallback || rule.match_type === 'default'}
             onChange={(e) => onChange({ match_value: e.target.value })}
             placeholder={rule.match_type === 'regex' ? '^pattern$' : 'value…'}
-            className="h-[28px] text-[12px] font-mono bg-card"
+            className="h-8 text-[12px] font-mono bg-card"
           />
         </div>
 
-        <div className="text-[10.5px] text-muted-foreground leading-relaxed pt-1.5 flex items-center gap-2 flex-wrap">
+        <div className="text-[11.5px] text-muted-foreground leading-relaxed pt-1.5 flex items-center gap-2 flex-wrap">
           {rule.match_type === 'default'
             ? 'Catches any event not matched by a preceding rule. Route to a safe default parser.'
             : rule.match_type === 'regex'
@@ -2149,7 +2040,7 @@ function RuleEditor({
             <button
               type="button"
               onClick={() => onChange({ match_field: canonical.field })}
-              className="text-primary hover:underline ml-auto"
+              className="text-primary hover:underline"
             >
               Use canonical field ({canonical.field})
             </button>
@@ -2158,7 +2049,7 @@ function RuleEditor({
             <button
               type="button"
               onClick={() => onChange({ match_field: '' })}
-              className="text-muted-foreground hover:text-foreground hover:underline ml-auto"
+              className="text-muted-foreground hover:text-foreground hover:underline"
             >
               Use custom field
             </button>
@@ -2178,7 +2069,7 @@ function RuleEditor({
               placeholder="Select a parser…"
               disabled={!canEdit}
             />
-            <div className="text-[10.5px] text-muted-foreground leading-relaxed mt-1.5">
+            <div className="text-[11.5px] text-muted-foreground leading-relaxed mt-1.5">
               Log sources subscribe by this tag.
             </div>
           </div>
@@ -2190,14 +2081,10 @@ function RuleEditor({
 
 function SectionCard({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="bg-card border border-border rounded-md overflow-hidden">
-      <div className="px-3 h-[28px] flex items-center border-b border-border bg-foreground/[0.02]">
-        <SectionLabel as="div" className="text-foreground">
-          {title}
-        </SectionLabel>
-      </div>
-      <div className="p-3">{children}</div>
-    </div>
+    <section>
+      <h3 className="mb-2 text-[12.5px] font-medium text-foreground">{title}</h3>
+      {children}
+    </section>
   );
 }
 
@@ -2237,15 +2124,14 @@ function DispatchedSources({
   }, [rules, defaultSourceType, logSources]);
 
   return (
-    <div className="shrink-0 border-t border-border bg-card/30 px-4 py-2.5 flex items-center gap-3 flex-wrap">
+    <div className="shrink-0 border-t border-border pt-3 flex items-center gap-3 flex-wrap">
       <div className="flex items-center gap-2 shrink-0">
-        <ArrowUpRight className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
         <SectionLabel as="div">Dispatches to</SectionLabel>
         <span className="text-[11px] tabular-nums text-foreground/80">
           {dispatched.length} log source{dispatched.length === 1 ? '' : 's'}
         </span>
       </div>
-      <div className="flex items-center gap-1.5 flex-wrap">
+      <div className="flex items-center gap-x-4 gap-y-1 flex-wrap">
         {dispatched.length === 0 ? (
           <span className="text-[11px] text-muted-foreground/70">
             No log sources subscribe to these source types
@@ -2255,7 +2141,7 @@ function DispatchedSources({
             <a
               key={ls.id}
               href={`/ingestion/log-sources/${ls.id}`}
-              className="font-mono text-[10.5px] text-foreground/80 bg-card border border-border rounded px-2 py-1 hover:border-primary/40 hover:text-primary transition-colors inline-flex items-center gap-1"
+              className="text-[11.5px] text-foreground/80 hover:text-primary hover:underline inline-flex items-center gap-1"
             >
               {ls.name}
               <ArrowUpRight className="w-[9px] h-[9px] opacity-60" />
@@ -2322,18 +2208,18 @@ function AddRuleSheet({
   };
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-[520px] sm:max-w-[520px] gap-0 p-0 bg-card border-l border-border text-foreground flex flex-col"
-      >
-        <SheetHeader className="border-b border-border px-5 py-4">
-          <SheetTitle className="text-[14px] font-semibold">Add routing rule</SheetTitle>
-          <SheetDescription className="text-[11px] text-muted-foreground">
-            First match wins, ordered by priority
-          </SheetDescription>
-        </SheetHeader>
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Add routing rule"
+      description="First match wins, ordered by priority"
+      onSubmit={submit}
+      submitOnEnter={false}
+      submitLabel="Add rule"
+      pending={submitting}
+      submitDisabled={!matchField || !targetSourceType}
+    >
+      <div className="space-y-4">
           <div className="space-y-1.5">
             <SectionLabel as="label">Match field</SectionLabel>
             {showPresetSelect ? (
@@ -2351,13 +2237,13 @@ function AddRuleSheet({
               />
             )}
             {showPresetSelect ? (
-              <p className="text-[10.5px] text-muted-foreground">
+              <p className="text-[11px] text-muted-foreground">
                 {presets.find((p) => p.path === matchField)?.description ??
                   'Pick the field your publisher labels events with.'}
               </p>
             ) : (
               canonical && (
-                <p className="text-[10.5px] text-muted-foreground">
+                <p className="text-[11px] text-muted-foreground">
                   Canonical field for this transport: <span className="font-mono">{canonical.field}</span>.{' '}
                   {canonical.hint}
                 </p>
@@ -2372,7 +2258,7 @@ function AddRuleSheet({
               </SelectTrigger>
               <SelectContent>
                 {MATCH_TYPES.map((m) => (
-                  <SelectItem key={m.value} value={m.value} className="text-[12px]">
+                  <SelectItem key={m.value} value={m.value}>
                     {m.label}
                   </SelectItem>
                 ))}
@@ -2399,28 +2285,8 @@ function AddRuleSheet({
               placeholder="Select a parser…"
             />
           </div>
-        </div>
-        <SheetFooter className="border-t border-border px-5 py-3 flex-row sm:justify-between sm:space-x-0">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-          >
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 text-[11.5px]"
-            disabled={submitting || !matchField || !targetSourceType}
-            onClick={submit}
-          >
-            {submitting && <LoadingIcon className="h-3.5 w-3.5" />}
-            Add rule
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+      </div>
+    </FormSheet>
   );
 }
 
@@ -2447,10 +2313,10 @@ function PullSourceBindingHeader({
 }) {
   const copy = BINDING_CALLOUT[configType];
   return (
-    <div className="shrink-0 border-b border-border bg-foreground/[0.02] px-4 py-2.5">
+    <div className="shrink-0">
       <div className="flex items-start gap-3 flex-wrap">
         <div className="flex-1 min-w-[280px]">
-          <div className="text-[11.5px] text-foreground/85 leading-relaxed">
+          <div className="text-[12px] text-muted-foreground leading-relaxed">
             {copy?.binding}{' '}
             {mode === 'single' && copy?.multipleHint}
           </div>
@@ -2458,33 +2324,23 @@ function PullSourceBindingHeader({
             href={ROUTING_MODEL_DOCS_URL}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 mt-1 text-[10.5px] text-primary hover:underline"
+            className="inline-flex items-center gap-1 mt-1 text-[11.5px] text-primary hover:underline"
           >
             Learn about pull-source routing
             <ArrowUpRight className="w-2.5 h-2.5" />
           </a>
         </div>
-        {/* Mode switcher: segmented control. Disabled (read-only display)
-            when the user lacks edit permission. */}
-        <div
+        {/* Read-only display when the user lacks edit permission. */}
+        <FilterTabs
           role="tablist"
           aria-label="Routing mode"
-          className="inline-flex items-stretch rounded-md border border-border bg-card overflow-hidden shrink-0"
-        >
-          <ModeButton
-            label="Single source type"
-            active={mode === 'single'}
-            disabled={!canEdit}
-            onClick={() => onModeChange('single')}
-          />
-          <div className="w-px bg-border" />
-          <ModeButton
-            label="Multiple source types"
-            active={mode === 'multi'}
-            disabled={!canEdit}
-            onClick={() => onModeChange('multi')}
-          />
-        </div>
+          value={mode}
+          onValueChange={onModeChange}
+          options={[
+            { value: 'single', label: 'Single source type', disabled: !canEdit },
+            { value: 'multi', label: 'Multiple source types', disabled: !canEdit },
+          ]}
+        />
       </div>
     </div>
   );
@@ -2498,41 +2354,11 @@ function PullSourceBindingHeader({
  */
 function HecBindingCallout() {
   return (
-    <div className="shrink-0 border-b border-border bg-foreground/[0.02] px-4 py-2.5">
-      <div className="text-[11.5px] text-foreground/85 leading-relaxed max-w-[860px]">
+    <div className="shrink-0">
+      <div className="text-[12px] text-muted-foreground leading-relaxed">
         {HEC_BINDING_CALLOUT}
       </div>
     </div>
-  );
-}
-
-function ModeButton({
-  label,
-  active,
-  disabled,
-  onClick,
-}: {
-  label: string;
-  active: boolean;
-  disabled: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      disabled={disabled}
-      onClick={onClick}
-      className={cn(
-        'h-[26px] px-3 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
-        active
-          ? 'bg-foreground/[0.06] text-foreground'
-          : 'text-muted-foreground hover:bg-foreground/[0.03] hover:text-foreground',
-      )}
-    >
-      {label}
-    </button>
   );
 }
 
@@ -2579,7 +2405,7 @@ function MatchFieldPresetSelect({
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
           placeholder="custom.vrl.path"
-          className="h-[28px] text-[12px] font-mono bg-card"
+          className="h-8 text-[12px] font-mono bg-card"
         />
         <button
           type="button"
@@ -2588,7 +2414,7 @@ function MatchFieldPresetSelect({
             onChange(presets[0]?.path ?? '');
           }}
           disabled={disabled}
-          className="text-[10px] text-muted-foreground hover:text-foreground hover:underline shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="text-[11px] text-muted-foreground hover:text-foreground hover:underline shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           Use preset
         </button>
@@ -2614,16 +2440,16 @@ function MatchFieldPresetSelect({
       </SelectTrigger>
       <SelectContent>
         {presets.map((p) => (
-          <SelectItem key={p.path} value={p.path} className="text-[12px]">
+          <SelectItem key={p.path} value={p.path}>
             <div className="flex flex-col">
               <span className="font-medium">{p.label}</span>
-              <span className="font-mono text-[10.5px] text-muted-foreground">
+              <span className="font-mono text-[11px] text-muted-foreground">
                 .{p.path}
               </span>
             </div>
           </SelectItem>
         ))}
-        <SelectItem value="__custom__" className="text-[12px] text-muted-foreground">
+        <SelectItem value="__custom__" className="text-muted-foreground">
           Custom path…
         </SelectItem>
       </SelectContent>
@@ -2729,15 +2555,12 @@ function SingleSourceTypeMode({
   ).length;
 
   return (
-    <div className="max-w-[640px] mx-auto px-6 py-6 space-y-4">
-      <div className="space-y-1.5">
-        <SectionLabel as="div">Single source type</SectionLabel>
-        <h2 className="text-[14px] font-semibold text-foreground">
-          Route every event from this feed to one parser
-        </h2>
-      </div>
+    <div className="space-y-4 border-t border-border pt-4">
+      <h2 className="text-[12.5px] font-semibold text-foreground">
+        Route every event from this feed to one parser
+      </h2>
 
-      <div className="bg-card border border-border rounded-md p-4 space-y-3">
+      <div className="max-w-[560px] space-y-3">
         <div className="space-y-1.5">
           <SectionLabel as="label">Source type for this feed</SectionLabel>
           <SourceTypeCombobox
@@ -2747,14 +2570,14 @@ function SingleSourceTypeMode({
             placeholder="Select a parser…"
             disabled={!canEdit}
           />
-          <p className="text-[10.5px] text-muted-foreground">
+          <p className="text-[11px] text-muted-foreground">
             Log sources subscribe by this tag.
           </p>
         </div>
-        <div className="flex items-center justify-end gap-2 pt-1">
+        <div className="flex items-center gap-2 pt-1">
           <Button
             size="sm"
-            className="h-[28px] text-[11.5px]"
+            className="h-8 text-[12px]"
             onClick={handleSave}
             disabled={!canSave}
           >
@@ -2768,9 +2591,7 @@ function SingleSourceTypeMode({
       </div>
 
       {nonDefaultCount > 0 && (
-        <div className="rounded-md border border-warning/30 bg-warning/[0.06] px-3 py-2.5 flex items-start gap-2">
-          <CircleAlert className="h-3.5 w-3.5 text-warning mt-0.5 shrink-0" strokeWidth={1.5} />
-          <div className="text-[11.5px] text-foreground/80 leading-relaxed">
+        <Notice tone="warning" icon={<CircleAlert className="h-3.5 w-3.5" strokeWidth={1.5} />}>
             This config also has {nonDefaultCount} non-default rule
             {nonDefaultCount === 1 ? '' : 's'}, still active. Switch to{' '}
             <button
@@ -2781,8 +2602,7 @@ function SingleSourceTypeMode({
               Multiple source types
             </button>{' '}
             mode to review them.
-          </div>
-        </div>
+        </Notice>
       )}
     </div>
   );

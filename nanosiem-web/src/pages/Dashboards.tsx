@@ -4,14 +4,8 @@ import { validateDashboardImportShape } from '@/lib/dashboard-import';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Box,
-  ChevronRight,
-  Clock,
-  Eye,
   Globe,
   Grid as GridIcon,
-  LayoutDashboard,
-  Layers,
   List,
   Lock,
   MoreHorizontal,
@@ -20,7 +14,6 @@ import {
   Search,
   Trash2,
   Upload,
-  User,
   Users,
   X,
 } from 'lucide-react';
@@ -29,16 +22,11 @@ import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { PageHeader } from '@/components/ui/page-header';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
 import { PivtIcon } from '@/components/icons/PivtIcon';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -75,21 +63,15 @@ type FilterTab = 'my' | 'all';
 
 const RECENT_STRIP_HIDDEN_KEY = 'nanosiem:dashboards:recent-hidden';
 
-function ownerInitials(name?: string): string {
-  if (!name) return '·';
-  const parts = name.trim().split(/\s+/).slice(0, 2);
-  return parts.map(p => p[0]?.toUpperCase() ?? '').join('') || '·';
-}
-
-function VisibilityIcon({ visibility, className }: { visibility?: DashboardVisibility; className?: string }) {
+export function VisibilityIcon({ visibility, className }: { visibility?: DashboardVisibility; className?: string }) {
   switch (visibility) {
     case 'public':
-      return <Globe className={cn('text-emerald-500', className)} aria-label="Public" />;
+      return <Globe className={cn('text-muted-foreground/75', className)} strokeWidth={1.5} aria-label="Public" />;
     case 'group':
-      return <Users className={cn('text-sky-500', className)} aria-label="Shared with groups" />;
+      return <Users className={cn('text-muted-foreground/75', className)} strokeWidth={1.5} aria-label="Shared with groups" />;
     case 'private':
     default:
-      return <Lock className={cn('text-muted-foreground/70', className)} aria-label="Private" />;
+      return <Lock className={cn('text-muted-foreground/75', className)} strokeWidth={1.5} aria-label="Private" />;
   }
 }
 
@@ -103,75 +85,57 @@ interface DashCardProps {
 function DashCardGallery({ d, onDelete, canDelete }: DashCardProps) {
   const preview = useMemo(() => synthesizePreview(d.id, d.panel_count), [d.id, d.panel_count]);
   return (
-    <div data-testid="dashboard-card" data-dashboard-id={d.id} data-dashboard-name={d.name} data-panel-count={d.panel_count} className="group relative bg-card border border-border rounded-lg p-3.5 hover:border-primary/40 hover:shadow-[0_6px_20px_rgba(0,0,0,0.15)] transition-all flex flex-col gap-3">
-      <Link to={`/dashboards/${d.id}`} className="flex items-start gap-2 min-w-0">
-        <div className="w-7 h-7 rounded-md bg-primary/10 text-primary flex items-center justify-center shrink-0">
-          <GridIcon className="w-[14px] h-[14px]" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold text-foreground flex items-center gap-1.5 min-w-0">
-            <span className="truncate">{d.name}</span>
-            <span className="shrink-0">
-              <VisibilityIcon visibility={d.visibility} className="w-[11px] h-[11px]" />
-            </span>
-          </div>
-          <div className="text-[10.5px] font-mono uppercase tracking-[0.1em] text-muted-foreground/70 mt-0.5">
-            {d.panel_count} {d.panel_count === 1 ? 'panel' : 'panels'}
-          </div>
-        </div>
+    <div data-testid="dashboard-card" data-dashboard-id={d.id} data-dashboard-name={d.name} data-panel-count={d.panel_count} className="group relative flex flex-col gap-2.5 rounded-md border border-border p-3.5 transition-colors hover:bg-card/50">
+      <Link to={`/dashboards/${d.id}`} className="flex min-w-0 items-center gap-1.5 pr-6 text-[12.5px] font-semibold text-foreground">
+        <span className="truncate">{d.name}</span>
+        <span className="shrink-0">
+          <VisibilityIcon visibility={d.visibility} className="w-[12px] h-[12px]" />
+        </span>
       </Link>
       {canDelete && (
-        <div className="absolute top-2.5 right-2.5 opacity-0 group-hover:opacity-100 transition-opacity">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className="w-5 h-5 rounded hover:bg-foreground/5 flex items-center justify-center text-muted-foreground hover:text-foreground"
-                aria-label="More actions"
-              >
-                <MoreHorizontal className="w-[12px] h-[12px]" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="bg-popover border-border">
-              <DropdownMenuItem
-                onClick={onDelete}
-                className="text-rose-400 focus:text-rose-400 focus:bg-rose-500/10"
-              >
-                <Trash2 className="w-3.5 h-3.5 mr-2" />
-                Delete
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+        <div className="absolute top-2.5 right-2.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+          <DashboardRowMenu onDelete={onDelete} />
         </div>
       )}
-      <Link
-        to={`/dashboards/${d.id}`}
-        className="rounded-md bg-foreground/[0.03] border border-border p-2 block"
-      >
+      <Link to={`/dashboards/${d.id}`} className="block">
         <WireframePreview spec={preview} height={84} />
       </Link>
-      <div className="text-[11px] text-muted-foreground leading-[1.45] line-clamp-2 min-h-[32px]">
-        {d.description || ' '}
-      </div>
-      <div className="flex items-center gap-3 font-mono text-[10px] text-muted-foreground uppercase tracking-[0.08em] pt-1 border-t border-border">
-        <span className="flex items-center gap-1">
-          <Layers className="w-[11px] h-[11px] text-muted-foreground/70" />
-          <span className="tabular-nums">{d.panel_count}</span>
-        </span>
-        {d.owner_name && (
-          <span className="flex items-center gap-1 min-w-0">
-            <span className="w-4 h-4 rounded-full bg-primary/15 text-primary flex items-center justify-center text-[8px] font-semibold shrink-0">
-              {ownerInitials(d.owner_name)}
-            </span>
-            <span className="truncate max-w-[80px] normal-case tracking-normal">{d.owner_name}</span>
-          </span>
-        )}
-        <span className="flex items-center gap-1 ml-auto">
-          <Clock className="w-[10px] h-[10px] text-muted-foreground/70" />
-          <span className="normal-case tracking-normal">{formatRelativeUTC(new Date(d.updated_at))}</span>
-        </span>
-      </div>
+      {d.description && (
+        <div className="line-clamp-2 text-[11.5px] leading-[1.45] text-muted-foreground">{d.description}</div>
+      )}
+      <MetaRow
+        className="mt-auto gap-x-3"
+        items={[
+          `${d.panel_count} ${d.panel_count === 1 ? 'panel' : 'panels'}`,
+          d.owner_name,
+          formatRelativeUTC(new Date(d.updated_at)),
+        ]}
+      />
     </div>
+  );
+}
+
+function DashboardRowMenu({ onDelete }: { onDelete?: () => void }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+          aria-label="More actions"
+        >
+          <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="bg-popover border-border">
+        <DropdownMenuItem
+          onClick={onDelete} className="text-destructive focus:text-destructive focus:bg-destructive/10"
+        >
+          <Trash2 className="mr-2 h-3.5 w-3.5" strokeWidth={1.5} />
+          Delete
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -180,95 +144,31 @@ function DashCardList({ d, onDelete, canDelete }: DashCardProps) {
     <div data-testid="dashboard-card" data-dashboard-id={d.id} data-dashboard-name={d.name} data-panel-count={d.panel_count} className="group relative">
       <Link
         to={`/dashboards/${d.id}`}
-        className="w-full h-[52px] px-3 border-b border-border hover:bg-foreground/[0.03] transition-colors flex items-center gap-3"
+        className="flex w-full items-center gap-4 py-2 pr-10 transition-colors hover:bg-card/50"
       >
-        <div className="w-7 h-7 rounded-md bg-primary/10 text-primary flex items-center justify-center shrink-0">
-          <GridIcon className="w-[14px] h-[14px]" />
-        </div>
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold text-foreground flex items-center gap-2">
+          <div className="flex items-center gap-2 text-[12.5px] font-medium text-foreground">
             <span className="truncate">{d.name}</span>
-            <VisibilityIcon visibility={d.visibility} className="w-[11px] h-[11px]" />
+            <VisibilityIcon visibility={d.visibility} className="w-[12px] h-[12px] shrink-0" />
           </div>
           {d.description && (
-            <div className="text-[11px] text-muted-foreground truncate">{d.description}</div>
+            <div className="truncate text-[11.5px] text-muted-foreground">{d.description}</div>
           )}
         </div>
-        <div className="flex items-center gap-5 font-mono text-[10.5px] text-muted-foreground shrink-0">
-          <span className="w-[68px] tabular-nums">{d.panel_count} panels</span>
-          {d.owner_name && <span className="w-[110px] truncate">{d.owner_name}</span>}
+        <div className="flex shrink-0 items-center gap-5 text-[11px] text-muted-foreground">
+          <span className="w-[68px] tabular-nums">
+            {d.panel_count} {d.panel_count === 1 ? 'panel' : 'panels'}
+          </span>
+          <span className="w-[110px] truncate">{d.owner_name}</span>
           <span className="w-[110px]">{formatRelativeUTC(new Date(d.updated_at))}</span>
-          <ChevronRight className="w-3.5 h-3.5 text-muted-foreground/70" />
         </div>
       </Link>
       {canDelete && (
-        <div className="absolute top-1/2 -translate-y-1/2 right-9 opacity-0 group-hover:opacity-100 transition-opacity">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className="w-6 h-6 rounded hover:bg-foreground/5 flex items-center justify-center text-muted-foreground hover:text-foreground"
-                aria-label="More actions"
-              >
-                <MoreHorizontal className="w-[12px] h-[12px]" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="bg-popover border-border">
-              <DropdownMenuItem
-                onClick={onDelete}
-                className="text-rose-400 focus:text-rose-400 focus:bg-rose-500/10"
-              >
-                <Trash2 className="w-3.5 h-3.5 mr-2" />
-                Delete
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+        <div className="absolute top-1/2 -translate-y-1/2 right-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+          <DashboardRowMenu onDelete={onDelete} />
         </div>
       )}
     </div>
-  );
-}
-
-function NewDashboardCard({
-  density,
-  onClick,
-}: {
-  density: Density;
-  /** Opens the blank dialog; pivt generation has its own button (NAN-4600). */
-  onClick: () => void;
-}) {
-  if (density === 'list') {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        className="w-full h-[52px] px-3 border-b border-dashed border-primary/40 hover:bg-primary/5 transition-colors flex items-center gap-3 text-left text-primary"
-      >
-        <div className="w-7 h-7 rounded-md bg-primary/10 flex items-center justify-center shrink-0">
-          <Plus className="w-[14px] h-[14px]" />
-        </div>
-        <span className="text-[13px] font-semibold">New dashboard</span>
-        <span className="text-[11px] text-muted-foreground font-normal">
-          Create a blank board
-        </span>
-      </button>
-    );
-  }
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="text-center bg-card border border-dashed border-primary/35 rounded-lg p-3.5 hover:border-primary hover:bg-primary/5 transition-colors flex flex-col items-center justify-center gap-2.5 min-h-[252px] group"
-    >
-      <div className="w-10 h-10 rounded-full bg-primary/10 text-primary flex items-center justify-center group-hover:bg-primary/20 transition-colors">
-        <Plus className="w-[18px] h-[18px]" />
-      </div>
-      <div className="flex flex-col gap-0.5">
-        <div className="text-[13px] font-semibold text-foreground">New Dashboard</div>
-        <div className="text-[11px] text-muted-foreground">Blank board</div>
-      </div>
-      <div className="mt-1 text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground/70">BLANK</div>
-    </button>
   );
 }
 
@@ -280,43 +180,28 @@ interface RecentStripProps {
 function RecentStrip({ recent, onClose }: RecentStripProps) {
   if (recent.length === 0) return null;
   return (
-    <div className="rounded-lg border border-border bg-card p-3.5">
-      <div className="flex items-center gap-2 mb-2.5">
-        <Eye className="w-[12px] h-[12px] text-muted-foreground" />
-        <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-          Recently viewed
-        </span>
-        <div className="flex-1" />
+    <section>
+      <div className="mb-1.5 flex items-center gap-1">
+        <SectionLabel>Recently viewed</SectionLabel>
         <button
           type="button"
           onClick={onClose}
-          className="w-5 h-5 rounded hover:bg-foreground/5 flex items-center justify-center text-muted-foreground/70 hover:text-foreground"
+          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
           aria-label="Hide recently viewed"
           title="Hide"
         >
-          <X className="w-3 h-3" />
+          <X className="w-3 h-3" strokeWidth={1.5} />
         </button>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+      <div className="flex flex-wrap gap-x-8 gap-y-2">
         {recent.slice(0, 4).map(d => (
-          <Link
-            key={d.id}
-            to={`/dashboards/${d.id}`}
-            className="text-left p-2 rounded-md border border-border hover:border-primary/40 hover:bg-foreground/[0.03] flex items-center gap-2 transition-colors min-w-0"
-          >
-            <div className="w-6 h-6 rounded bg-primary/10 text-primary flex items-center justify-center shrink-0">
-              <GridIcon className="w-[11px] h-[11px]" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="text-[11.5px] font-semibold text-foreground truncate">{d.name}</div>
-              <div className="text-[9.5px] font-mono text-muted-foreground/70">
-                {d.panel_count} panels · {formatRelativeUTC(new Date(d.updated_at))}
-              </div>
-            </div>
+          <Link key={d.id} to={`/dashboards/${d.id}`} className="group/recent min-w-0 max-w-[280px]">
+            <div className="truncate text-[12.5px] font-medium text-foreground group-hover/recent:text-primary">{d.name}</div>
+            <div className="text-[11px] text-muted-foreground">{formatRelativeUTC(new Date(d.updated_at))}</div>
           </Link>
         ))}
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -523,8 +408,8 @@ export function Dashboards() {
 
   // A failed list has an unknown count, not zero.
   const counts = useMemo(() => ({
-    my: myQuery.error ? '—' : myQuery.data?.length ?? 0,
-    all: allQuery.error ? '—' : allQuery.data?.length ?? 0,
+    my: myQuery.error ? '-' : myQuery.data?.length ?? 0,
+    all: allQuery.error ? '-' : allQuery.data?.length ?? 0,
   }), [myQuery.data, allQuery.data, myQuery.error, allQuery.error]);
 
   // NAN-5595: pivt knows which dashboards the analyst is browsing (context
@@ -554,7 +439,7 @@ export function Dashboards() {
   });
 
   return (
-    <div className="flex-1 overflow-auto p-4 flex flex-col gap-4">
+    <div className="flex w-full flex-col gap-4 px-6 pt-5 pb-6">
       <input
         type="file"
         ref={fileInputRef}
@@ -569,7 +454,7 @@ export function Dashboards() {
         description="Build, import, and share security monitoring views powered by saved nPL visualizations."
         actions={
           <>
-            <Button variant="outline" size="sm" className="h-[30px]" onClick={() => refetch()}>
+            <Button variant="outline" size="sm" className="h-8" onClick={() => refetch()}>
               <RefreshCw className="w-[12px] h-[12px]" />
               Refresh
             </Button>
@@ -577,22 +462,22 @@ export function Dashboards() {
               <Button
                 variant="outline"
                 size="sm"
-                className="h-[30px]"
+                className="h-8"
                 onClick={handleImportClick}
                 disabled={importing}
               >
-                {importing ? <LoadingIcon className="w-[12px] h-[12px]" /> : <Upload className="w-[12px] h-[12px]" />}
+                {importing ? <LoadingIcon variant="stripes" className="w-[12px] h-[12px]" /> : <Upload className="w-[12px] h-[12px]" />}
                 Import
               </Button>
             )}
             {canGenerate && (
-              <Button variant="outline" size="sm" className="h-[30px]" onClick={generateWithPivt}>
+              <Button variant="outline" size="sm" className="h-8" onClick={generateWithPivt}>
                 <PivtIcon className="w-[12px] h-[12px]" />
                 Generate with pivt
               </Button>
             )}
             {canCreate && (
-              <Button size="sm" className="h-[30px]" onClick={() => openBlank()}>
+              <Button size="sm" className="h-8" onClick={() => openBlank()}>
                 <Plus className="w-[12px] h-[12px]" />
                 New Dashboard
               </Button>
@@ -603,39 +488,15 @@ export function Dashboards() {
 
       {/* Tabs + search + density */}
       <div className="flex items-center gap-3 flex-wrap">
-        <div className="inline-flex items-center p-0.5 rounded-md border border-border bg-foreground/[0.03]">
-          {([
-            { id: 'my' as const, label: 'My dashboards', icon: User, count: counts.my },
-            { id: 'all' as const, label: 'All', icon: Globe, count: counts.all },
-          ]).map(t => {
-            const active = dashboardFilter === t.id;
-            const I = t.icon;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setDashboardFilter(t.id)}
-                className={cn(
-                  'h-[26px] px-2.5 rounded-[4px] flex items-center gap-1.5 text-[12px] font-medium transition-colors',
-                  active
-                    ? 'bg-card text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.1)]'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                <I className={cn('w-[12px] h-[12px]', active && 'text-primary')} />
-                <span>{t.label}</span>
-                <span
-                  className={cn(
-                    'font-mono text-[10px] tabular-nums ml-0.5',
-                    active ? 'text-muted-foreground' : 'text-muted-foreground/70',
-                  )}
-                >
-                  {t.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <FilterTabs
+          aria-label="Dashboards shown"
+          value={dashboardFilter}
+          onValueChange={setDashboardFilter}
+          options={[
+            { value: 'my', label: 'My dashboards', count: counts.my },
+            { value: 'all', label: 'All', count: counts.all },
+          ]}
+        />
 
         <div className="flex-1 relative max-w-[380px]">
           <Search className="w-[13px] h-[13px] absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
@@ -643,23 +504,24 @@ export function Dashboards() {
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             placeholder="Search dashboards, descriptions…"
-            className="h-[30px] pl-8 text-[12px]"
+            className="h-8 pl-8 text-[12px]"
           />
         </div>
 
         <div className="flex-1" />
 
-        <div className="inline-flex items-center p-0.5 rounded-md border border-border bg-foreground/[0.03]">
+        <div className="inline-flex items-center gap-1">
           <button
             type="button"
             onClick={() => setDensity('gallery')}
             className={cn(
-              'h-[24px] w-[26px] rounded-[3px] flex items-center justify-center',
+              'h-8 w-8 rounded-md flex items-center justify-center',
               density === 'gallery'
-                ? 'bg-card text-primary shadow-[0_1px_3px_rgba(0,0,0,0.1)]'
+                ? 'bg-muted text-foreground'
                 : 'text-muted-foreground hover:text-foreground',
             )}
             aria-label="Gallery view"
+            aria-pressed={density === 'gallery'}
           >
             <GridIcon className="w-[12px] h-[12px]" />
           </button>
@@ -667,12 +529,13 @@ export function Dashboards() {
             type="button"
             onClick={() => setDensity('list')}
             className={cn(
-              'h-[24px] w-[26px] rounded-[3px] flex items-center justify-center',
+              'h-8 w-8 rounded-md flex items-center justify-center',
               density === 'list'
-                ? 'bg-card text-primary shadow-[0_1px_3px_rgba(0,0,0,0.1)]'
+                ? 'bg-muted text-foreground'
                 : 'text-muted-foreground hover:text-foreground',
             )}
             aria-label="List view"
+            aria-pressed={density === 'list'}
           >
             <List className="w-[12px] h-[12px]" />
           </button>
@@ -687,7 +550,7 @@ export function Dashboards() {
       {/* Body */}
       {loading ? (
         <div className="flex items-center justify-center py-16">
-          <LoadingIcon className="w-6 h-6 text-primary" />
+          <LoadingIcon variant="stripes" className="w-6 h-6 text-primary" />
         </div>
       ) : activeQuery.error ? (
         <LoadErrorBanner what="dashboards" error={activeQuery.error} onRetry={refetch} />
@@ -701,9 +564,7 @@ export function Dashboards() {
         />
       ) : density === 'gallery' ? (
         <div className="flex flex-col gap-2">
-          <SectionHeader label="All dashboards" count={filteredDashboards.length} />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-            {canCreate && <NewDashboardCard density="gallery" onClick={() => openBlank()} />}
             {filteredDashboards.map(d => (
               <DashCardGallery
                 key={d.id}
@@ -717,9 +578,7 @@ export function Dashboards() {
         </div>
       ) : (
         <div className="flex flex-col gap-2">
-          <SectionHeader label="All dashboards" count={filteredDashboards.length} />
-          <div className="bg-card border border-border rounded-lg overflow-hidden">
-            {canCreate && <NewDashboardCard density="list" onClick={() => openBlank()} />}
+          <div className="divide-y divide-border/60 border-y border-border">
             {filteredDashboards.map(d => (
               <DashCardList
                 key={d.id}
@@ -734,24 +593,15 @@ export function Dashboards() {
       )}
 
       {/* Delete confirmation */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <DialogContent className="bg-card border-border max-w-md">
-          <DialogHeader>
-            <DialogTitle>Delete dashboard</DialogTitle>
-            <DialogDescription className="text-muted-foreground">
-              Delete &ldquo;{dashboardToDelete?.name}&rdquo;? This cannot be undone.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button onClick={handleDeleteDashboard} className="bg-rose-600 hover:bg-rose-700">
-              Delete
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={deleteDialogOpen}
+        onOpenChange={setDeleteDialogOpen}
+        variant="danger"
+        title="Delete dashboard"
+        description={<>Delete &ldquo;{dashboardToDelete?.name}&rdquo;? This cannot be undone.</>}
+        confirmLabel="Delete"
+        onConfirm={handleDeleteDashboard}
+      />
 
       {/* Blank create, every edition (NAN-2356). Generation is pivt (NAN-4600). */}
       <CreateDashboardDialog
@@ -760,20 +610,6 @@ export function Dashboards() {
         onCreate={handleCreateDashboard}
         creating={creating}
       />
-    </div>
-  );
-}
-
-function SectionHeader({ label, count }: { label: string; count: number }) {
-  return (
-    <div className="flex items-center gap-2 px-0.5">
-      <Box className="w-[12px] h-[12px] text-muted-foreground" />
-      <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-        {label}
-      </span>
-      <span className="font-mono text-[10px] text-muted-foreground/70">·</span>
-      <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{count}</span>
-      <div className="flex-1 h-px bg-border ml-2" />
     </div>
   );
 }
@@ -795,46 +631,25 @@ function EmptyState({
   if (searching) {
     return (
       <div className="text-center py-16">
-        <Search className="w-10 h-10 mx-auto text-muted-foreground/40 mb-3" />
-        <div className="text-[13px] text-foreground font-medium">No matching dashboards</div>
+        <div className="text-[12.5px] text-foreground font-medium">No matching dashboards</div>
         <div className="text-[11.5px] text-muted-foreground mt-1">Try a different search term.</div>
       </div>
     );
   }
   return (
-    <div className="flex flex-col items-center gap-5 py-10">
-      <div className="text-center">
-        <LayoutDashboard className="w-10 h-10 mx-auto text-muted-foreground/40 mb-3" />
-        <div className="text-[13px] text-foreground font-medium">No dashboards yet</div>
-      </div>
+    <div className="flex flex-col items-center gap-4 py-16 text-center">
+      <div className="text-[12.5px] font-medium text-foreground">No dashboards yet</div>
       {canCreate && (
-        <div
-          className={cn(
-            'grid grid-cols-1 gap-3 w-full',
-            showAi ? 'sm:grid-cols-2 max-w-[520px]' : 'max-w-[260px]',
-          )}
-        >
-          <button
-            type="button"
-            onClick={onNew}
-            className="bg-card border border-dashed border-primary/35 rounded-lg p-4 hover:border-primary hover:bg-primary/5 transition-colors flex flex-col items-center gap-2 group"
-          >
-            <div className="w-9 h-9 rounded-full bg-primary/10 text-primary flex items-center justify-center group-hover:bg-primary/20 transition-colors">
-              <Plus className="w-[16px] h-[16px]" />
-            </div>
-            <div className="text-[13px] font-semibold text-foreground">Blank canvas</div>
-          </button>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button variant="outline" size="sm" onClick={onNew}>
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+            Blank canvas
+          </Button>
           {showAi && (
-            <button
-              type="button"
-              onClick={onAi}
-              className="bg-card border border-dashed border-primary/35 rounded-lg p-4 hover:border-primary hover:bg-primary/5 transition-colors flex flex-col items-center gap-2 group"
-            >
-              <div className="w-9 h-9 rounded-full bg-primary/10 text-primary flex items-center justify-center group-hover:bg-primary/20 transition-colors">
-                <PivtIcon className="w-[16px] h-[16px]" />
-              </div>
-              <div className="text-[13px] font-semibold text-foreground">Generate with pivt</div>
-            </button>
+            <Button variant="outline" size="sm" onClick={onAi}>
+              <PivtIcon className="h-3.5 w-3.5" />
+              Generate with pivt
+            </Button>
           )}
         </div>
       )}

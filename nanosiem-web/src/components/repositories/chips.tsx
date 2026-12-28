@@ -1,81 +1,104 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-504 — small visual primitives shared across the redesigned Rule
-// Repositories page. StatusChip / SeverityDot / FilterPills / Chk are lifted
-// verbatim from design-ref/shadcn/repos-table.jsx.
+// NAN-6165: calibrated visual primitives for /rules/repositories.
+// Calm semantic dot statuses, sentence-case severity labels, soft category tabs,
+// and an accessible native checkbox anchored to its row.
 
 import { useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import type { CategoryCount, RepoRuleStatus, RepoSeverity } from './helpers';
 
 interface StatusMeta {
-  color: string;
-  bg: string;
+  dotClass: string;
+  textClass: string;
   label: string;
 }
 
 const STATUS_META: Record<RepoRuleStatus, StatusMeta> = {
-  NEW: {
-    color: 'var(--color-primary)',
-    bg: 'color-mix(in srgb, var(--color-primary) 14%, transparent)',
-    label: 'NEW',
+  AVAILABLE: {
+    dotClass: 'bg-muted-foreground/60',
+    textClass: 'text-muted-foreground',
+    label: 'Available',
   },
-  UPDATED: {
-    color: 'var(--color-warning)',
-    bg: 'color-mix(in srgb, var(--color-warning) 14%, transparent)',
-    label: 'UPDATED',
+  NEW: {
+    dotClass: 'bg-primary',
+    textClass: 'text-primary',
+    label: 'New',
   },
   IMPORTED: {
-    color: 'var(--color-success)',
-    bg: 'color-mix(in srgb, var(--color-success) 14%, transparent)',
-    label: 'IMPORTED',
+    dotClass: 'bg-success',
+    textClass: 'text-foreground',
+    label: 'Imported',
+  },
+  UPDATED: {
+    dotClass: 'bg-warning',
+    textClass: 'text-warning',
+    label: 'Updated',
   },
   DRIFT: {
-    color: 'var(--color-destructive)',
-    bg: 'color-mix(in srgb, var(--color-destructive) 14%, transparent)',
-    label: 'DRIFT',
+    dotClass: 'bg-destructive',
+    textClass: 'text-destructive',
+    label: 'Drift',
   },
   DELETED: {
-    color: 'var(--color-muted-foreground)',
-    bg: 'color-mix(in srgb, var(--color-muted-foreground) 14%, transparent)',
-    label: 'DELETED',
-  },
-  AVAILABLE: {
-    color: 'var(--color-foreground)',
-    bg: 'color-mix(in srgb, var(--color-foreground) 6%, transparent)',
-    label: 'AVAILABLE',
+    dotClass: 'bg-muted-foreground/50',
+    textClass: 'text-muted-foreground',
+    label: 'Deleted',
   },
 };
 
-export function StatusChip({ status, mini }: { status: RepoRuleStatus; mini?: boolean }) {
-  const m = STATUS_META[status];
+export function StatusChip({
+  status,
+  mini,
+  className,
+}: {
+  status: RepoRuleStatus;
+  mini?: boolean;
+  className?: string;
+}) {
+  const meta = STATUS_META[status];
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded-md font-mono uppercase tracking-wider font-semibold',
-        mini ? 'text-[9px] px-1 py-[1px]' : 'text-[9.5px] px-1.5 py-[2px]',
+        'inline-flex items-center gap-1.5 whitespace-nowrap',
+        mini ? 'text-[11.5px] leading-4' : 'text-[12.5px] leading-4',
+        meta.textClass,
+        className,
       )}
-      style={{ color: m.color, background: m.bg }}
     >
-      <span className="w-1 h-1 rounded-full" style={{ background: m.color }} />
-      {m.label}
+      <span
+        aria-hidden="true"
+        className={cn('w-1.5 h-1.5 rounded-full shrink-0', meta.dotClass)}
+      />
+      <span>{meta.label}</span>
     </span>
   );
 }
 
-const SEV_COLOR: Record<RepoSeverity, string> = {
-  critical: 'var(--color-destructive)',
-  high: 'var(--color-destructive)',
-  medium: 'var(--color-warning)',
-  low: 'var(--color-success)',
-  unknown: 'var(--color-muted-foreground)',
+const SEVERITY_META: Record<
+  RepoSeverity | 'informational' | 'info',
+  { label: string; textClass: string }
+> = {
+  critical: { label: 'Critical', textClass: 'text-destructive' },
+  high: { label: 'High', textClass: 'text-warning' },
+  medium: { label: 'Medium', textClass: 'text-fg-2' },
+  low: { label: 'Low', textClass: 'text-muted-foreground' },
+  informational: { label: 'Info', textClass: 'text-muted-foreground' },
+  info: { label: 'Info', textClass: 'text-muted-foreground' },
+  unknown: { label: 'Info', textClass: 'text-muted-foreground' },
 };
 
-export function SeverityDot({ sev }: { sev: RepoSeverity }) {
+export function SeverityDot({
+  sev,
+  className,
+}: {
+  sev: RepoSeverity | 'informational' | 'info';
+  className?: string;
+}) {
+  const meta = SEVERITY_META[sev] ?? SEVERITY_META.unknown;
   return (
-    <span className="inline-flex items-center gap-1.5 text-[10px] font-mono tabular-nums text-muted-foreground">
-      <span className="w-[7px] h-[7px] rounded-full" style={{ background: SEV_COLOR[sev] }} />
-      {sev}
+    <span className={cn('text-[12.5px] leading-4 whitespace-nowrap', meta.textClass, className)}>
+      {meta.label}
     </span>
   );
 }
@@ -90,29 +113,30 @@ export function FilterPills({
   onActivate: (id: CategoryCount['id']) => void;
 }) {
   return (
-    <div className="flex items-center gap-1 flex-wrap">
+    <div
+      role="tablist"
+      aria-label="Rule status categories"
+      className="flex items-center gap-1 flex-wrap"
+    >
       {categories.map((c) => {
         const active = activeId === c.id;
         return (
           <button
             key={c.id}
             type="button"
+            role="tab"
+            aria-selected={active}
             onClick={() => onActivate(c.id)}
             className={cn(
-              'h-[26px] px-2.5 rounded-md text-[11.5px] border transition flex items-center gap-1.5',
+              'h-8 px-2.5 rounded-md text-[13px] transition-colors inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               active
-                ? 'border-primary/40 bg-primary/10 text-primary'
-                : 'border-border bg-card hover:border-border/80 text-foreground/70 hover:text-foreground',
+                ? 'bg-muted font-medium text-foreground'
+                : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
             )}
           >
-            {c.label}
-            <span
-              className={cn(
-                'font-mono text-[10px] tabular-nums rounded px-[5px] py-[1px]',
-                active ? 'bg-primary/15 text-primary' : 'bg-foreground/5 text-muted-foreground',
-              )}
-            >
-              {c.count}
+            <span>{c.label}</span>
+            <span className="font-mono text-[11.5px] tabular-nums text-muted-foreground">
+              {c.count.toLocaleString()}
             </span>
           </button>
         );
@@ -153,10 +177,10 @@ export function Chk({ checked, indeterminate, disabled, onChange, ariaLabel }: C
       />
       <span
         className={cn(
-          'w-[14px] h-[14px] rounded-[3px] border flex items-center justify-center transition-colors shrink-0',
+          'w-[15px] h-[15px] rounded-[3.5px] border flex items-center justify-center transition-colors shrink-0 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-1',
           checked || indeterminate
-            ? 'bg-primary border-primary'
-            : 'border-muted-foreground/50 hover:border-foreground/70 bg-card',
+            ? 'bg-primary border-primary text-primary-foreground'
+            : 'border-input-border hover:border-foreground/50 bg-background',
         )}
       >
         {indeterminate ? (
@@ -164,9 +188,10 @@ export function Chk({ checked, indeterminate, disabled, onChange, ariaLabel }: C
             viewBox="0 0 14 14"
             className="w-[10px] h-[10px]"
             fill="none"
-            stroke="var(--color-brand-ink)"
+            stroke="currentColor"
             strokeWidth="2.5"
             strokeLinecap="round"
+            aria-hidden="true"
           >
             <path d="M3 7h8" />
           </svg>
@@ -175,10 +200,11 @@ export function Chk({ checked, indeterminate, disabled, onChange, ariaLabel }: C
             viewBox="0 0 14 14"
             className="w-[10px] h-[10px]"
             fill="none"
-            stroke="var(--color-brand-ink)"
+            stroke="currentColor"
             strokeWidth="2.5"
             strokeLinecap="round"
             strokeLinejoin="round"
+            aria-hidden="true"
           >
             <path d="M3 7.5l3 3 5.5-6" />
           </svg>

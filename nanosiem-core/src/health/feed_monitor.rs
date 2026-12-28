@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use clickhouse::Client as ClickHouseClient;
 use sqlx::{PgPool, Row};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use super::types::FeedStalenessStatus;
 
@@ -45,8 +46,28 @@ impl FeedMonitor {
         }
     }
 
-    /// Check staleness of all log sources with alerts enabled
+    /// Sources whose silent alerting is managed by the per-source health alert
+    /// rules table (`log_source_health_alerts.silent_enabled = true`, NAN-6187).
+    pub async fn list_silent_enabled_source_ids(&self) -> std::collections::HashSet<Uuid> {
+        crate::log_sources::health_alerts::LogSourceHealthAlertRepository::new(self.pool.clone())
+            .list_silent_enabled_source_ids()
+            .await
+    }
+
+    /// Check staleness of all log sources with alerts enabled, excluding sources
+    /// already managed by `log_source_health_alerts.silent_enabled = true`.
     pub async fn check_all_feeds(&self) -> Vec<FeedStalenessStatus> {
+        let managed = self.list_silent_enabled_source_ids().await;
+        self.check_all_feeds_excluding(&managed).await
+    }
+
+    /// Check staleness of all log sources with legacy alerts enabled except those
+    /// in `excluded` (whose legacy stale alerts are resolved on handover by the
+    /// caller; NAN-6187 P2-3).
+    pub async fn check_all_feeds_excluding(
+        &self,
+        excluded: &std::collections::HashSet<Uuid>,
+    ) -> Vec<FeedStalenessStatus> {
         let mut statuses = Vec::new();
 
         // Get log sources with stale alerts enabled
@@ -59,6 +80,9 @@ impl FeedMonitor {
         };
 
         for source in sources {
+            if excluded.contains(&source.id) {
+                continue;
+            }
             // NAN-5785: an unreadable probe is "unknown", never "fresh" nor
             // "never sent": the source is skipped this pass, so its state
             // (an open alert, or none) holds until a probe succeeds.

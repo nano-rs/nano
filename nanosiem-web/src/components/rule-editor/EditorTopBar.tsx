@@ -34,6 +34,7 @@ import { PivtIcon } from '@/components/icons/PivtIcon';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Separator } from '@/components/ui/separator';
 import { TruncatedText } from '@/components/ui/truncated-text';
 import {
@@ -46,7 +47,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
 import { DEVIATIONS_ALERTING_DISABLED_REASON, isDeviationsRule } from '@/lib/detection-metadata';
-import { MODE_META, SEV_COLOR, SEV_LABEL, cronHuman, displayMode, normalizeSeverity } from './helpers';
+import { SEV_COLOR, cronHuman, displayMode, normalizeSeverity } from './helpers';
 import { iconForSlug } from './folder-icons';
 
 export type ViewMode = 'code' | 'flow' | 'form';
@@ -115,34 +116,22 @@ interface EditorTopBarProps {
   folderSettings?: Record<string, string>;
 }
 
+const MODE_TONE: Record<string, StatusTone> = { alerting: 'success', live: 'info', staging: 'neutral', paused: 'neutral' };
+
 function ModePill({ mode }: { mode: string }) {
   const display = displayMode(mode);
-  const meta = MODE_META[display];
   return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1.5 px-2 h-5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em]',
-        meta.tone,
-      )}
-      style={{ background: meta.bg }}
-    >
-      <span className="w-1.5 h-1.5 rounded-full" style={{ background: meta.dotVar }} />
-      {meta.label}
-    </span>
+    <StatusText tone={MODE_TONE[display] ?? 'neutral'} className="capitalize">
+      {display}
+    </StatusText>
   );
 }
 
 function SevChip({ severity }: { severity: string }) {
   const sev = normalizeSeverity(severity);
   return (
-    <span
-      className="inline-flex items-center h-5 px-1.5 rounded-[3px] text-[9.5px] font-mono font-semibold tracking-[0.1em] uppercase"
-      style={{
-        background: `color-mix(in srgb, ${SEV_COLOR[sev]} 18%, transparent)`,
-        color: SEV_COLOR[sev],
-      }}
-    >
-      {SEV_LABEL[sev]}
+    <span className="text-[11px] font-medium capitalize" style={{ color: SEV_COLOR[sev] }}>
+      {sev}
     </span>
   );
 }
@@ -231,7 +220,7 @@ function FolderChip({
     return (
       <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap" data-testid="rule-folder-chip">
         <TriggerIcon className="w-3 h-3" strokeWidth={1.75} />
-        <span className="text-[10px] font-mono uppercase tracking-[0.08em]">folder</span>
+        <span className="text-[11px]">Folder</span>
         <span className="text-[11px] font-mono text-foreground">{display}</span>
       </span>
     );
@@ -247,13 +236,13 @@ function FolderChip({
           data-testid="rule-folder-chip"
         >
           <TriggerIcon className="w-3 h-3" strokeWidth={1.75} />
-          <span className="text-[10px] font-mono uppercase tracking-[0.08em]">folder</span>
+          <span className="text-[11px]">Folder</span>
           <span className="text-[11px] font-mono text-foreground">{display}</span>
           <ChevronDown className="w-3 h-3 text-muted-foreground/70" strokeWidth={1.75} />
         </button>
       </PopoverTrigger>
       <PopoverContent className="w-[220px] p-1" align="start" sideOffset={4}>
-        <div className="px-2 pt-1.5 pb-1 font-mono text-[9.5px] tracking-[0.12em] uppercase text-muted-foreground/70">
+        <div className="px-2 pt-1.5 pb-1 text-[11px] text-muted-foreground">
           Built-in
         </div>
         {CANONICAL.map((name) => {
@@ -278,7 +267,7 @@ function FolderChip({
         })}
         {customFolders.length > 0 && (
           <>
-            <div className="px-2 pt-2 pb-1 font-mono text-[9.5px] tracking-[0.12em] uppercase text-muted-foreground/70">
+            <div className="px-2 pt-2 pb-1 text-[11px] text-muted-foreground">
               Custom
             </div>
             {customFolders.map((name) => {
@@ -364,12 +353,16 @@ export function MetaChipStrip({
   availableFolders,
   onFolderChange,
   folderSettings,
+  savedMode,
 }: {
   metadata: Metadata;
   availableFolders?: string[];
   onFolderChange?: (folder: string) => void;
   folderSettings?: Record<string, string>;
+  /** Saved mode already shown beside the title; the strip repeats the mode only when the draft differs. */
+  savedMode?: string;
 }) {
+  const showMode = !savedMode || displayMode(metadata.mode || 'staging') !== displayMode(savedMode);
   const tactics = (metadata.mitre_tactics || '').split(',').map((s) => s.trim()).filter(Boolean);
   const techniques = (metadata.mitre_techniques || '').split(',').map((s) => s.trim()).filter(Boolean);
   const tags = (metadata.tags || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -382,19 +375,17 @@ export function MetaChipStrip({
       className="min-h-9 flex flex-wrap items-center px-4 py-1.5 gap-x-2 gap-y-1 border-t border-border/40 bg-background/60"
       data-testid="rule-editor-meta-strip"
     >
-      <span className="text-[9.5px] font-mono text-muted-foreground uppercase tracking-[0.12em] pr-1">Meta</span>
-
       <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap">
-        <span className="text-[10px] font-mono uppercase tracking-[0.08em]">sev</span>
+        <span className="text-[11px]">Severity</span>
         <SevChip severity={metadata.severity || 'medium'} />
       </span>
-      <Separator orientation="vertical" className="h-4" />
 
-      <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap">
-        <span className="text-[10px] font-mono uppercase tracking-[0.08em]">mode</span>
-        <span className="text-[11px] font-mono text-foreground">{metadata.mode || 'staging'}</span>
-      </span>
-      <Separator orientation="vertical" className="h-4" />
+      {showMode && (
+        <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap">
+          <span className="text-[11px]">Mode</span>
+          <span className="text-[11px] font-mono text-foreground">{metadata.mode || 'staging'}</span>
+        </span>
+      )}
 
       <FolderChip
         current={metadata.folder}
@@ -402,14 +393,12 @@ export function MetaChipStrip({
         onChange={onFolderChange}
         folderSettings={folderSettings}
       />
-      <Separator orientation="vertical" className="h-4" />
 
       <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap">
         <Clock className="w-3 h-3" strokeWidth={1.75} />
-        <span className="text-[10px] font-mono uppercase tracking-[0.08em]">schedule</span>
+        <span className="text-[11px]">Schedule</span>
         <span className="text-[11px] font-mono text-foreground">{sched}</span>
       </span>
-      <Separator orientation="vertical" className="h-4" />
 
       {(metadata.dataset === 'deviations' || metadata.baseline_version) && (
         <>
@@ -417,7 +406,7 @@ export function MetaChipStrip({
             data-testid="rule-baseline-version-pill"
             className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap"
           >
-            <span className="text-[10px] font-mono uppercase tracking-[0.08em]">dataset</span>
+            <span className="text-[11px]">Dataset</span>
             <span className="text-[11px] font-mono text-foreground">{metadata.dataset || 'deviations'}</span>
             {metadata.baseline_version && (
               <span className="ml-0.5 rounded-sm border border-border bg-card px-1 text-[10px] font-mono text-primary">
@@ -425,26 +414,21 @@ export function MetaChipStrip({
               </span>
             )}
           </span>
-          <Separator orientation="vertical" className="h-4" />
         </>
       )}
 
       {tactics.length > 0 && (
         <>
           <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap">
-            <span className="text-[10px] font-mono uppercase tracking-[0.08em]">mitre</span>
+            <span className="text-[11px]">MITRE</span>
             <span className="font-mono text-[11px] text-foreground">{tactics[0]}</span>
             {techniques[0] && (
-              <>
-                <span className="text-muted-foreground/60">·</span>
-                <span className="font-mono text-[11px] text-foreground">{techniques[0]}</span>
-              </>
+              <span className="font-mono text-[11px] text-foreground">{techniques[0]}</span>
             )}
             {techniques.length > 1 && (
               <span className="font-mono text-[10px] text-muted-foreground">+{techniques.length - 1}</span>
             )}
           </span>
-          <Separator orientation="vertical" className="h-4" />
         </>
       )}
 
@@ -559,26 +543,15 @@ export function EditorTopBar({
             </span>
           )}
           {archived && (
-            <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] uppercase bg-muted text-muted-foreground">
-              ARCHIVED
-            </span>
+            <StatusText className="shrink-0">Archived</StatusText>
           )}
           {dirty && (
-            <span
-              className="shrink-0 inline-flex items-center gap-1 h-5 px-1.5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] text-[var(--warning)]"
-              style={{ background: 'color-mix(in srgb, var(--warning) 15%, transparent)' }}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--warning)]" />
-              UNSAVED
-            </span>
+            <StatusText tone="warning" className="shrink-0">
+              Unsaved
+            </StatusText>
           )}
           {isNewMode && (
-            <span
-              className="shrink-0 inline-flex items-center gap-1 h-5 px-1.5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] text-[var(--primary)]"
-              style={{ background: 'color-mix(in srgb, var(--primary) 15%, transparent)' }}
-            >
-              DRAFT
-            </span>
+            <StatusText className="shrink-0">Draft</StatusText>
           )}
         </div>
 
@@ -598,14 +571,14 @@ export function EditorTopBar({
                   onClick={() => enabled && onViewMode(m)}
                   disabled={!enabled}
                   className={cn(
-                    'h-6 px-2 rounded-[3px] text-[10.5px] font-mono font-semibold tracking-[0.08em] uppercase transition-colors inline-flex items-center gap-1',
+                    'h-6 px-2 rounded-[3px] text-[11.5px] font-medium capitalize transition-colors inline-flex items-center gap-1',
                     active
-                      ? 'bg-[color-mix(in_srgb,var(--primary)_18%,transparent)] text-[var(--primary)]'
+                      ? 'bg-muted text-foreground'
                       : enabled
                         ? 'hover:text-foreground'
                         : 'opacity-40 cursor-not-allowed',
                   )}
-                  title={!enabled ? `${m.toUpperCase()} view coming soon` : undefined}
+                  title={!enabled ? `${m[0].toUpperCase()}${m.slice(1)} view coming soon` : undefined}
                 >
                   <Icon className={cn('w-3 h-3', m === 'flow' && 'rotate-90')} strokeWidth={1.75} />
                   {m}
@@ -658,7 +631,7 @@ export function EditorTopBar({
               {onOpenTune && (
                 <DropdownMenuItem density="compact" onClick={onOpenTune}>
                   <PivtIcon strokeWidth={1.5} />
-                  <EnterpriseTerm id="ai-tuning" nested>AI tune</EnterpriseTerm> rule
+                  <EnterpriseTerm id="ai-tuning" nested>pivt tune</EnterpriseTerm> rule
                 </DropdownMenuItem>
               )}
               {/* bg-border: the shared separator's bg-muted is invisible on the dark popover. */}
@@ -743,6 +716,7 @@ export function EditorTopBar({
         availableFolders={availableFolders}
         onFolderChange={onFolderChange}
         folderSettings={folderSettings}
+        savedMode={!isNewMode && !archived ? effectiveMode : undefined}
       />
     </div>
   );

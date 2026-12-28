@@ -21,6 +21,7 @@ import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { useToast } from '@/hooks/use-toast';
 import { Term } from '@/components/ui/term';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
+import { Notice } from '@/components/ui/notice';
 
 /** nPL commands AI-written searches may not run unless allowed here. */
 const AI_RESTRICTED_COMMANDS: { name: string; label: string; hint: string }[] = [
@@ -197,25 +198,27 @@ export function SearchSettings() {
   const combinedError = loadError ?? limitsError;
   if (combinedError && !settings && !queryLimits) {
     return (
-      <div className="px-6 py-5" data-testid="search-settings-error">
-        <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-4 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />
-          <div className="flex-1 min-w-0">
-            <div className="text-[12.5px] font-medium text-destructive">Failed to load settings</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">{combinedError.message}</div>
+      <div className="w-full px-6 pt-5 pb-6" data-testid="search-settings-error">
+        <Notice
+          tone="danger"
+          title="Failed to load settings"
+          icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+          actions={
             <Button
-              onClick={() => {
-                refetch();
-                refetchLimits();
-              }}
-              variant="outline"
-              size="sm"
-              className="h-7 text-[11.5px] px-2.5 mt-2 border-destructive/30 text-destructive"
-            >
-              Try again
-            </Button>
-          </div>
-        </div>
+          onClick={() => {
+            refetch();
+            refetchLimits();
+          }}
+          variant="outline"
+          size="sm"
+          className="h-8 text-[12px] px-2.5"
+        >
+          Try again
+        </Button>
+          }
+        >
+          {combinedError.message}
+        </Notice>
       </div>
     );
   }
@@ -224,7 +227,7 @@ export function SearchSettings() {
   const id = (suffix: string) => `${baseId}-${suffix}`;
 
   return (
-    <div className="px-6 py-5 space-y-7">
+    <div className="w-full px-6 pt-5 pb-6 space-y-7">
       <PageHeader
         title="Search"
         description={
@@ -236,33 +239,31 @@ export function SearchSettings() {
 
       {/* CONCURRENCY LIMITS */}
       <section>
-        <SectionLabel className="mb-1">Concurrency limits</SectionLabel>
-        <p className="text-[11.5px] text-muted-foreground mb-3 max-w-[720px]">
+        <SectionLabel as="h2" className="mb-1 text-[12.5px] font-semibold text-foreground">Concurrency limits</SectionLabel>
+        <p className="text-[12px] text-muted-foreground mb-3">
           How many searches people can run at the same time. Detection rules are not limited. Per-priority execution
           time and memory budgets are configured at the search engine deployment layer.
         </p>
 
         {loadError && !settings ? (
-          <div
-            className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 flex items-start gap-2.5"
+          <Notice
             data-testid="admission-load-error"
-          >
-            <AlertTriangle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />
-            <div className="flex-1 min-w-0">
-              <div className="text-[12.5px] font-medium text-destructive">
-                Failed to load admission settings
-              </div>
-              <div className="text-[11px] text-muted-foreground mt-0.5">{loadError.message}</div>
+            tone="danger"
+            title="Failed to load admission settings"
+            icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+            actions={
               <Button
-                onClick={() => refetch()}
-                variant="outline"
-                size="sm"
-                className="h-7 text-[11.5px] px-2.5 mt-2 border-destructive/30 text-destructive"
-              >
-                Retry
-              </Button>
-            </div>
-          </div>
+            onClick={() => refetch()}
+            variant="outline"
+            size="sm"
+            className="h-8 text-[12px] px-2.5"
+          >
+            Retry
+          </Button>
+            }
+          >
+            {loadError.message}
+          </Notice>
         ) : (
           <>
             <div className="flex flex-col">
@@ -316,7 +317,7 @@ export function SearchSettings() {
                       <label htmlFor={inputId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
                         {row.label}
                       </label>
-                      <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{row.hint}</div>
+                      <div id={descId} className="text-[11.5px] text-muted-foreground mt-0.5">{row.hint}</div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <NumberInput
@@ -330,7 +331,7 @@ export function SearchSettings() {
                         style={{ width: numberInputWidth(row.max) }}
                       />
                       {row.suffix && (
-                        <span className="font-mono text-[10.5px] text-muted-foreground">{row.suffix}</span>
+                        <span className="text-[11.5px] text-muted-foreground">{row.suffix}</span>
                       )}
                     </div>
                   </div>
@@ -339,10 +340,9 @@ export function SearchSettings() {
             </div>
 
             {validationError && (
-              <div className="flex items-center gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-1.5 mt-3">
-                <AlertTriangle className="w-3.5 h-3.5 text-warning shrink-0" />
-                <span className="text-[11.5px] text-warning">{validationError}</span>
-              </div>
+              <Notice tone="warning" className="mt-3" icon={<AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.5} />}>
+                {validationError}
+              </Notice>
             )}
 
             <div className="flex justify-end items-center gap-2 pt-3">
@@ -353,7 +353,7 @@ export function SearchSettings() {
                 onClick={handleSave}
                 disabled={!hasChanges || saving || !!validationError}
                 size="sm"
-                className="h-7 text-[11.5px] px-2.5"
+                className="h-8 text-[12px] px-2.5"
               >
                 {saving ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
                 Save admission settings
@@ -365,32 +365,30 @@ export function SearchSettings() {
 
       {/* QUERY SAFETY LIMITS */}
       <section className="pt-4 border-t border-border">
-        <SectionLabel className="mb-1">Query safety</SectionLabel>
-        <p className="text-[11.5px] text-muted-foreground mb-3 max-w-[720px]">
+        <SectionLabel as="h2" className="mb-1 text-[12.5px] font-semibold text-foreground">Query safety</SectionLabel>
+        <p className="text-[12px] text-muted-foreground mb-3">
           Limits on steps that use a lot of memory, so one search cannot run the server out of memory.
         </p>
 
         {limitsError && !queryLimits ? (
-          <div
-            className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 flex items-start gap-2.5"
+          <Notice
             data-testid="query-limits-load-error"
-          >
-            <AlertTriangle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />
-            <div className="flex-1 min-w-0">
-              <div className="text-[12.5px] font-medium text-destructive">
-                Failed to load query safety limits
-              </div>
-              <div className="text-[11px] text-muted-foreground mt-0.5">{limitsError.message}</div>
+            tone="danger"
+            title="Failed to load query safety limits"
+            icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.5} />}
+            actions={
               <Button
-                onClick={() => refetchLimits()}
-                variant="outline"
-                size="sm"
-                className="h-7 text-[11.5px] px-2.5 mt-2 border-destructive/30 text-destructive"
-              >
-                Retry
-              </Button>
-            </div>
-          </div>
+            onClick={() => refetchLimits()}
+            variant="outline"
+            size="sm"
+            className="h-8 text-[12px] px-2.5"
+          >
+            Retry
+          </Button>
+            }
+          >
+            {limitsError.message}
+          </Notice>
         ) : (
           <>
             <div className="flex flex-col">
@@ -444,7 +442,7 @@ export function SearchSettings() {
                       <label htmlFor={inputId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
                         {row.label}
                       </label>
-                      <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{row.hint}</div>
+                      <div id={descId} className="text-[11.5px] text-muted-foreground mt-0.5">{row.hint}</div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <NumberInput
@@ -457,7 +455,7 @@ export function SearchSettings() {
                         className="h-8 text-center font-mono text-[12px]"
                         style={{ width: numberInputWidth(row.max) }}
                       />
-                      <span className="font-mono text-[10.5px] text-muted-foreground">{row.suffix}</span>
+                      <span className="text-[11.5px] text-muted-foreground">{row.suffix}</span>
                     </div>
                   </div>
                 );
@@ -470,11 +468,11 @@ export function SearchSettings() {
                       <label htmlFor={id('block-cost')} className="text-[12.5px] font-medium text-foreground cursor-pointer">
                         Block queries with cost-analysis errors
                       </label>
-                      <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded border border-border bg-muted text-muted-foreground">
+                      <span className="text-[11px] text-muted-foreground">
                         ClickHouse only
                       </span>
                     </div>
-                    <div className="text-[11px] text-muted-foreground mt-0.5">
+                    <div className="text-[11.5px] text-muted-foreground mt-0.5">
                       Stop a search that the ClickHouse <Term id="cost-guard">cost check</Term> says is too expensive,
                       instead of only warning. On nano/spool, oversized queries escalate automatically via the pre-flight gate.
                     </div>
@@ -490,7 +488,7 @@ export function SearchSettings() {
 
               <div className="pt-3 pb-1">
                 <div className="text-[12.5px] font-medium text-foreground">Commands allowed in AI searches</div>
-                <div className="text-[11px] text-muted-foreground mt-0.5">
+                <div className="text-[11.5px] text-muted-foreground mt-0.5">
                   Searches written by AI (<EnterpriseTerm id="pivt">pivt</EnterpriseTerm>, the nano MCP and Desktop agents) cannot run these commands unless you allow them here. People's own searches are not affected.
                 </div>
               </div>
@@ -506,7 +504,7 @@ export function SearchSettings() {
                     >
                       {cmd.label}
                     </label>
-                    <div className="text-[11px] text-muted-foreground mt-0.5">{cmd.hint}</div>
+                    <div className="text-[11.5px] text-muted-foreground mt-0.5">{cmd.hint}</div>
                   </div>
                   <Switch
                     id={id(`ai-cmd-${cmd.name}`)}
@@ -530,7 +528,7 @@ export function SearchSettings() {
                 onClick={handleSaveLimits}
                 disabled={!hasLimitsChanges || savingLimits}
                 size="sm"
-                className="h-7 text-[11.5px] px-2.5"
+                className="h-8 text-[12px] px-2.5"
               >
                 {savingLimits ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
                 Save query limits

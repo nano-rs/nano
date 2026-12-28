@@ -122,7 +122,7 @@ function SyntheticFixtureRow({
           data-testid={`synthetic-case-payload-${caseKey}`}
           className="px-3 pb-3 pt-1 space-y-2 bg-muted/15"
         >
-          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[10.5px] text-muted-foreground">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
             <span>expected: {String(fixture.expectedMatch)}</span>
             <span>actual: {String(fixture.actualMatch)}</span>
             <span>
@@ -344,7 +344,7 @@ export function ProofInspectorDrawer({
                     data-testid="reverify-npl-btn"
                   >
                     {rerunning ? (
-                      <LoadingIcon className="w-3 h-3 mr-1" />
+                      <LoadingIcon variant="parse" className="w-3 h-3 mr-1" />
                     ) : (
                       <RefreshCw className="w-3 h-3 mr-1" strokeWidth={1.5} />
                     )}
@@ -362,7 +362,7 @@ export function ProofInspectorDrawer({
                 className="flex-1 border-0 rounded-none focus-visible:ring-0 font-mono text-[11.5px] leading-relaxed min-h-[150px] resize-y bg-transparent"
               />
               {nplOverride !== undefined && (
-                <div className="border-t border-border px-3 py-1.5 font-mono text-[10.5px] text-muted-foreground bg-muted/20">
+                <div className="border-t border-border px-3 py-1.5 font-mono text-[11px] text-muted-foreground bg-muted/20">
                   Using your edited nPL on import.
                 </div>
               )}
@@ -371,19 +371,19 @@ export function ProofInspectorDrawer({
 
           {/* Calm, Unified Verification Checks List */}
           <section aria-labelledby="four-gate-proof-heading" className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
               <SectionLabel as="h3" id="four-gate-proof-heading">
                 Checks
               </SectionLabel>
-              <span className="font-mono text-[10.5px] text-muted-foreground">
+              <span className="font-mono text-[11px] text-muted-foreground">
                 <Term id="ocsf">OCSF</Term> {outcome.proofBundle.ocsfVersion}
               </span>
             </div>
 
-            <div className="border border-border rounded-md bg-card divide-y divide-border overflow-hidden">
+            <div className="border-y border-border divide-y divide-border/60">
               {/* Check 1: Compile & Schema */}
-              <div data-testid="proof-gate-1" className="px-3.5 py-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-3">
+              <div data-testid="proof-gate-1" className="py-2.5 space-y-2">
+                <div className="flex items-center gap-3">
                   <div className="flex items-center gap-2.5 text-[12.5px] text-foreground">
                     {outcome.proofBundle.gate1Compile.passed ? (
                       <Check className="w-3.5 h-3.5 text-success shrink-0" strokeWidth={2} aria-hidden="true" />
@@ -402,8 +402,8 @@ export function ProofInspectorDrawer({
                   >
                     {outcome.proofBundle.gate1Compile.passed
                       ? outcome.proofBundle.gate1Compile.tier0Eligible
-                        ? 'Passed · real-time'
-                        : 'Passed · scheduled'
+                        ? 'Passed (real-time)'
+                        : 'Passed (scheduled)'
                       : 'Failed'}
                   </span>
                 </div>
@@ -422,7 +422,7 @@ export function ProofInspectorDrawer({
                   type="button"
                   aria-expanded={openGate === 'g2'}
                   onClick={() => setOpenGate((prev) => (prev === 'g2' ? null : 'g2'))}
-                  className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-muted/25 transition-colors"
+                  className="w-full flex items-center gap-3 px-3.5 py-2.5 text-left hover:bg-muted/25 transition-colors"
                 >
                   <div className="flex items-center gap-2.5 text-[12.5px] text-foreground">
                     {outcome.proofBundle.gate2Positive.passed ? (
@@ -483,7 +483,7 @@ export function ProofInspectorDrawer({
                   type="button"
                   aria-expanded={openGate === 'g3'}
                   onClick={() => setOpenGate((prev) => (prev === 'g3' ? null : 'g3'))}
-                  className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-muted/25 transition-colors"
+                  className="w-full flex items-center gap-3 px-3.5 py-2.5 text-left hover:bg-muted/25 transition-colors"
                 >
                   <div className="flex items-center gap-2.5 text-[12.5px] text-foreground">
                     {outcome.proofBundle.gate3Negative.passed ? (
@@ -546,7 +546,7 @@ export function ProofInspectorDrawer({
               type="button"
               aria-expanded={detailsOpen}
               onClick={() => setDetailsOpen((prev) => !prev)}
-              className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-muted/25 transition-colors"
+              className="w-full flex items-center gap-3 px-3.5 py-2.5 text-left hover:bg-muted/25 transition-colors"
             >
               <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
                 {detailsOpen ? (
@@ -612,10 +612,9 @@ export function ProofInspectorDrawer({
                   </div>
                 </div>
 
-                <div className="border-t border-border/70 pt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] text-muted-foreground">
-                  <span>
-                    Rule ID: {outcome.vendorRuleId} · Engine: {outcome.proofBundle.converterEngine}
-                  </span>
+                <div className="border-t border-border/70 pt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                  <span>Rule ID: {outcome.vendorRuleId}</span>
+                  <span>Engine: {outcome.proofBundle.converterEngine}</span>
                   <span>
                     {outcome.proofBundle.gate4Cegis.roundsExecuted} /{' '}
                     {outcome.proofBundle.gate4Cegis.maxRounds} pass
@@ -625,18 +624,18 @@ export function ProofInspectorDrawer({
                 </div>
 
                 {outcome.proofBundle.gate4Cegis.history.length > 0 && (
-                  <div className="space-y-1 font-mono text-[10.5px] text-muted-foreground">
+                  <div className="space-y-1 font-mono text-[11px] text-muted-foreground">
                     {outcome.proofBundle.gate4Cegis.history.map((round) => (
                       <div key={round.round} className="flex flex-wrap items-center gap-2">
                         <span className="text-foreground">Pass {round.round}</span>
                         <span>({round.repairSource})</span>
                         <span>
-                          Compile:{round.gate1Passed ? 'ok' : 'fail'} · Attack:
-                          {round.gate2Passed ? 'ok' : 'fail'} · Harmless:
+                          Compile:{round.gate1Passed ? 'ok' : 'fail'}, Attack:
+                          {round.gate2Passed ? 'ok' : 'fail'}, Harmless:
                           {round.gate3Passed ? 'ok' : 'fail'}
                         </span>
                         {round.errors.length > 0 && (
-                          <span className="text-destructive truncate max-w-[420px]">
+                          <span className="text-destructive min-w-0 [overflow-wrap:anywhere]">
                             {round.errors[0]}
                           </span>
                         )}

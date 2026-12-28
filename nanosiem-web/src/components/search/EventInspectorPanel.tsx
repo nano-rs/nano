@@ -24,6 +24,7 @@ import { FieldName } from '@/components/ui/field-label';
 import { resolveRawView } from './event-raw-text';
 import { keywordsForField, type HighlightTerms } from './keyword-highlight';
 import { Term } from '@/components/ui/term';
+import { Kbd } from '@/components/ui/kbd';
 import { IdentityConfidenceGuard } from './IdentityConfidenceGuard';
 import { extractRowIdentityGuards } from './identity-confidence';
 
@@ -703,8 +704,8 @@ export function EventInspectorPanel({
 
       {/* Footer with keyboard hints */}
       <div className="px-4 py-2 border-t border-border flex-shrink-0 flex items-center gap-3 text-[10px] text-muted-foreground sticky bottom-0 bg-card">
-        <span><kbd className="px-1 py-0.5 bg-muted rounded text-[10px]">↑↓</kbd> step</span>
-        <span><kbd className="px-1 py-0.5 bg-muted rounded text-[10px]">Esc</kbd> close</span>
+        <span><Kbd>↑↓</Kbd> step</span>
+        <span><Kbd>Esc</Kbd> close</span>
       </div>
     </div>
     </div>

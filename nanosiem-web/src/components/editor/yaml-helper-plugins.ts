@@ -8,6 +8,7 @@
  */
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view';
 
+import { findFrontmatterBounds } from '@/lib/detection-metadata';
 import { isInYamlSection } from './detection-language';
 import { getDatasetYamlOptions, YAML_FIELD_OPTIONS } from './detection-autocomplete';
 
@@ -44,9 +45,9 @@ export function createClickableFieldPlugin() {
         const text = view.state.doc.toString();
 
         // Only process YAML section
-        const yamlStart = text.indexOf('---');
-        const yamlEnd = text.indexOf('---', yamlStart + 3);
-        if (yamlStart === -1 || yamlEnd === -1) return Decoration.none;
+        const bounds = findFrontmatterBounds(text);
+        if (!bounds) return Decoration.none;
+        const yamlEnd = bounds.closeStart;
 
         // Find placeholder values (e.g., tags: tag1, tag2)
         for (const [field, placeholder] of Object.entries(PLACEHOLDER_VALUES)) {
@@ -236,13 +237,12 @@ export function createEmptyFieldHintsPlugin(options?: { continuousBaselines?: bo
         const cursorPos = view.state.selection.main.head;
 
         // Only process YAML section
-        const yamlStart = text.indexOf('---');
-        const yamlEnd = text.indexOf('---', yamlStart + 3);
-        if (yamlStart === -1 || yamlEnd === -1) return Decoration.none;
+        const bounds = findFrontmatterBounds(text);
+        if (!bounds) return Decoration.none;
 
-        const yamlSection = text.substring(yamlStart, yamlEnd);
+        const yamlSection = text.substring(bounds.openEnd, bounds.closeStart);
         const lines = yamlSection.split('\n');
-        let lineOffset = yamlStart;
+        let lineOffset = bounds.openEnd;
 
         for (const line of lines) {
           // Check if this line has a field with an empty value

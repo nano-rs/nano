@@ -79,17 +79,16 @@ export async function addMetricToDashboard(args: AddMetricToDashboardArgs): Prom
       : [];
 
     const updatedLayout: DashboardLayout = {
+      ...existingLayout,
       columns: existingLayout.columns || 12,
       rowHeight: existingLayout.rowHeight || 80,
       items: [...existingItems, layoutItemBelow(panel.id, existingItems)],
-      variables: existingLayout.variables,
-      defaultTimeRange: existingLayout.defaultTimeRange,
-      autoRun: existingLayout.autoRun,
     };
 
     await api.updateDashboard(args.dashboardId, {
       panels: [...existingPanels, panel],
       layout: updatedLayout,
+      expected_updated_at: full.updated_at,
     });
     return args.dashboardId;
   }
@@ -105,6 +104,7 @@ export async function addMetricToDashboard(args: AddMetricToDashboardArgs): Prom
     description: 'Created from the metrics explorer',
     layout,
     panels: [panel],
+    visibility: 'private',
   });
   return created.id;
 }

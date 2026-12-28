@@ -7,9 +7,12 @@
 //! four fields the detection engine actually reads (case id, case number,
 //! is_new_case, notebook_id).
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::extensions::case_storm::StormRollupStore;
 use crate::extensions::ExtensionError;
 use crate::models::Alert;
 
@@ -48,13 +51,23 @@ pub trait CaseGroupingHook: Send + Sync {
         permissions: Option<AlertCasePermissions>,
     ) -> Result<Option<AlertGrouped>, ExtensionError>;
 
-    /// Returns `true` when this hook already enforces [`crate::detection::service::CaseStormBreaker`]
-    /// (e.g., [`crate::detection::service::StormBreakerCaseGroupingHook`]), so
-    /// [`crate::detection::DetectionService`] and [`crate::detection::SignalProcessor`]
+    /// Returns `true` when this hook already enforces `nanosiem_rules::detection::service::CaseStormBreaker`
+    /// (e.g., `StormBreakerCaseGroupingHook` beside it), so
+    /// the engine's `DetectionService` and `SignalProcessor`
     /// do not double-wrap or double-count storm roll-ups.
     fn enforces_case_storm_breaker(&self) -> bool {
         false
     }
+
+    /// Where storm overflow alerts go once the breaker wraps this hook. `None`
+    /// means there are no cases to roll up into.
+    ///
+    /// No default on purpose: a hook that creates cases but forgot this would
+    /// silently leave overflow alerts without one. A hook that delegates must
+    /// forward it, and a hook that gates `group_alert` must gate the store the
+    /// same way, because the breaker calls the store directly. Called per alert
+    /// on some paths, so return a shared store instead of building one.
+    fn storm_rollup_store(&self) -> Option<Arc<dyn StormRollupStore>>;
 }
 
 /// No-op hook used by open-core builds.
@@ -69,5 +82,9 @@ impl CaseGroupingHook for NoopCaseGroupingHook {
         _permissions: Option<AlertCasePermissions>,
     ) -> Result<Option<AlertGrouped>, ExtensionError> {
         Ok(None)
+    }
+
+    fn storm_rollup_store(&self) -> Option<Arc<dyn StormRollupStore>> {
+        None
     }
 }

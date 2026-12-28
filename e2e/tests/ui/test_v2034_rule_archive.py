@@ -180,7 +180,7 @@ def test_archive_hides_rule_and_unarchive_restores_realtime(
         items = _menu_items(page)
         assert items == ["Unarchive rule"], f"the archived rule offers a dead control: {items}"
         assert not page.contains("streams via materialized view"), "the header still claims the rule streams"
-        assert page.contains("not running · read-only"), "the code header does not show the archived state"
+        assert page.contains("not running, read-only"), "the code header does not show the archived state"
         for dead in ("Test rule", "Save rule", "Saved"):
             assert page.count({"role": "button", "name": dead, "exact": True}) == 0, f"{dead} on an archived rule"
         assert not page.contains("Tune settings"), "Tune settings on an archived rule"

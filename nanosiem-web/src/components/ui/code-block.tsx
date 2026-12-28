@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import {
   CODE_TOKEN_STYLES,
@@ -8,43 +8,20 @@ import {
   tokenizeCode,
   type CodeBlockLanguage,
 } from '@/lib/code-highlight';
-import { copyText } from '@/lib/clipboard';
+import { useCopyStatus } from '@/hooks/use-copy-status';
 import { cn } from '@/lib/utils';
 
 export type { CodeBlockLanguage };
 
 function CopyCodeButton({ text, label }: { text: string; label?: string }) {
-  const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const timerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  const handleCopy = useCallback(async () => {
-    if (!text) return;
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-    }
-    const ok = await copyText(text);
-    setStatus(ok ? 'copied' : 'failed');
-    timerRef.current = window.setTimeout(() => {
-      setStatus('idle');
-      timerRef.current = null;
-    }, 1500);
-  }, [text]);
-
+  const { status, copy } = useCopyStatus(text);
   const visibleLabel = status === 'copied' ? 'Copied' : status === 'failed' ? 'Failed' : 'Copy';
 
   return (
     <span className="absolute right-1.5 top-1.5 z-10 inline-flex items-center">
       <button
         type="button"
-        onClick={() => void handleCopy()}
+        onClick={() => void copy()}
         title={label ?? 'Copy to clipboard'}
         data-copied={status === 'copied' ? '' : undefined}
         className={cn(

@@ -400,9 +400,11 @@ describe('NotificationBell error state, 4 new backend types, safe links & UTC to
     expect(resolveSafeNotificationLink('/cases/123', has(new Set()), hasAny(new Set()), { cases: true })).toBeNull();
     expect(resolveSafeNotificationLink('/cases/123', has(all), hasAny(all), { cases: true })).toBe('/cases/123');
     expect(resolveSafeNotificationLink('/alerts/abc', has(all), hasAny(all), {})).toBe('/alerts/abc');
-    // /automation/playbooks uses playbooks:view (not soar:view).
+    // Legacy /automation/playbooks now redirects to /automation/flows and uses soar:view.
     const pbOnly = new Set(['playbooks:view']);
-    expect(resolveSafeNotificationLink('/automation/playbooks', has(pbOnly), hasAny(pbOnly), { playbooks: true, soar: false })).toBe('/automation/playbooks');
+    const soarView = new Set(['soar:view']);
+    expect(resolveSafeNotificationLink('/automation/playbooks', has(pbOnly), hasAny(pbOnly), { playbooks: true, soar: false })).toBeNull();
+    expect(resolveSafeNotificationLink('/automation/playbooks', has(soarView), hasAny(soarView), { soar: true })).toBe('/automation/playbooks');
     expect(resolveSafeNotificationLink('/automation/runs', has(pbOnly), hasAny(pbOnly), { playbooks: true, soar: true })).toBeNull();
   });
 
@@ -496,7 +498,6 @@ describe('MarketplaceShell ⌘K collision fix & RecentChangesDrawer Escape key',
   test('MarketplaceShell leaves ⌘K alone and uses / outside inputs to focus search', () => {
     withProviders(
       <MarketplacePageShell
-        totalCount={1}
         repos={[]}
         airGap={false}
         statsStrip={<div />}
@@ -529,7 +530,6 @@ describe('MarketplaceShell ⌘K collision fix & RecentChangesDrawer Escape key',
     const platformImportClick = vi.fn();
     withProviders(
       <MarketplacePageShell
-        totalCount={1}
         repos={[]}
         airGap
         statsStrip={<div />}

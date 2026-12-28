@@ -1044,4 +1044,382 @@ impl CloudTrailGenerator {
             _ => None,
         }
     }
+
+    /// Generate an enterprise-weight AWS CloudTrail v1.09 JSON event (~1.8–2.8 KB)
+    /// for `--payload-profile enterprise`.
+    ///
+    /// Includes authentic production CloudTrail fields: full `userIdentity.sessionContext`
+    /// (`sessionIssuer`, `attributes`, `webIdFederationData`), detailed `requestParameters`
+    /// and `responseElements`, `tlsDetails`, `additionalEventData`, `vpcEndpointId`,
+    /// `sharedEventID`, and multi-entry `resources[]`.
+    pub fn generate_enterprise(
+        &self,
+        ts: DateTime<Utc>,
+        entity: &Entity,
+        oom_stress_rate: f64,
+        rng: &mut impl Rng,
+    ) -> Event {
+        let eff_ts = if oom_stress_rate > 0.0
+            && rng.random::<f64>() < oom_stress_rate.clamp(0.0, 0.85) * 0.1
+        {
+            ts - Duration::hours(48)
+        } else {
+            ts
+        };
+        let (account_id, account_alias) = ACCOUNTS[rng.random_range(0..ACCOUNTS.len())];
+        let region = REGIONS[rng.random_range(0..REGIONS.len())];
+        let short_user = entity
+            .user
+            .split('\\')
+            .next_back()
+            .unwrap_or("jdoe")
+            .to_ascii_lowercase();
+        let ua = USER_AGENTS[rng.random_range(0..USER_AGENTS.len())];
+        let req_id = crate::generators::format_uuid_v4(rng);
+        let evt_id = crate::generators::format_uuid_v4(rng);
+        let sess_creation = (eff_ts - Duration::minutes(rng.random_range(15i64..240)))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let sess_expiry = (eff_ts + Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let inst_hex = format!("i-{:017x}", rng.random::<u64>());
+        let role_principal = format!("AROA{:016X}", rng.random::<u64>());
+        let access_key = format!("ASIA{:016X}", rng.random::<u64>());
+        let vpce_id = format!("vpce-{:017x}", rng.random::<u64>());
+
+        let scenario = rng.random_range(0u8..6);
+        let (
+            event_source,
+            event_name,
+            change_type,
+            cloud_svc,
+            read_only,
+            role_name,
+            session_name,
+            src_ip,
+            req_params,
+            resp_elems,
+            resources,
+            mfa_auth,
+        ) = match scenario {
+            0 => (
+                "ec2.amazonaws.com",
+                "RunInstances",
+                "create",
+                "compute",
+                false,
+                "eks-prod-autoscaler-role",
+                format!("eks-node-{:08x}", rng.random::<u32>()),
+                "10.0.14.22",
+                serde_json::json!({
+                    "instancesSet": {
+                        "items": [{
+                            "imageId": format!("ami-{:017x}", rng.random::<u64>()),
+                            "minCount": 1,
+                            "maxCount": 1,
+                            "keyName": "corp-eks-prod-key",
+                        }]
+                    },
+                    "instanceType": "m6i.2xlarge",
+                    "blockDeviceMapping": {
+                        "items": [{
+                            "deviceName": "/dev/xvda",
+                            "ebs": {"volumeSize": 100, "deleteOnTermination": true, "volumeType": "gp3", "encrypted": true}
+                        }]
+                    },
+                    "availabilityZone": format!("{region}a"),
+                    "networkInterfaceSet": {
+                        "items": [{
+                            "deviceIndex": 0,
+                            "subnetId": "subnet-0a1b2c3d4e5f67890",
+                            "associatePublicIpAddress": false,
+                            "groupSet": {"items": [{"groupId": "sg-01a2b3c4d5e6f7890"}]}
+                        }]
+                    },
+                    "iamInstanceProfile": {
+                        "arn": format!("arn:aws:iam::{account_id}:instance-profile/eks-prod-worker-profile")
+                    },
+                    "tagSpecificationSet": {
+                        "items": [{
+                            "resourceType": "instance",
+                            "tags": [
+                                {"key": "Environment", "value": account_alias},
+                                {"key": "ManagedBy", "value": "karpenter"},
+                                {"key": "CostCenter", "value": "platform-infra-402"}
+                            ]
+                        }]
+                    }
+                }),
+                serde_json::json!({
+                    "reservationId": format!("r-{:017x}", rng.random::<u64>()),
+                    "ownerId": account_id,
+                    "instancesSet": {
+                        "items": [{
+                            "instanceId": inst_hex,
+                            "instanceState": {"code": 0, "name": "pending"},
+                            "privateIpAddress": format!("10.2.{}.{}", rng.random_range(10u8..90), rng.random_range(10u8..240)),
+                            "subnetId": "subnet-0a1b2c3d4e5f67890",
+                            "vpcId": "vpc-0a1b2c3d4e5f67890"
+                        }]
+                    }
+                }),
+                serde_json::json!([
+                    {"accountId": account_id, "type": "AWS::EC2::Instance", "ARN": format!("arn:aws:ec2:{region}:{account_id}:instance/{inst_hex}")},
+                    {"accountId": account_id, "type": "AWS::EC2::Subnet", "ARN": format!("arn:aws:ec2:{region}:{account_id}:subnet/subnet-0a1b2c3d4e5f67890")}
+                ]),
+                false,
+            ),
+            1 => {
+                let target_role = ["deploy-pipeline-prod", "payments-api-workload", "data-warehouse-etl"][rng.random_range(0..3)];
+                let target_arn = format!("arn:aws:iam::{account_id}:role/{target_role}");
+                (
+                    "sts.amazonaws.com",
+                    "AssumeRole",
+                    "access",
+                    "iam",
+                    true,
+                    "AWSReservedSSO_PlatformEngineer_9a2b3c4d",
+                    format!("{short_user}@corp.example"),
+                    "73.162.10.50",
+                    serde_json::json!({
+                        "roleArn": target_arn,
+                        "roleSessionName": format!("aws-cli-{short_user}-{:06x}", rng.random::<u32>() & 0xffffff),
+                        "durationSeconds": 3600,
+                        "externalId": "corp-sso-federation-v2",
+                        "tags": [
+                            {"key": "PrincipalOwner", "value": format!("{short_user}@corp.example")},
+                            {"key": "ChangeTicket", "value": format!("CHG{:07}", rng.random_range(100_000u32..9_999_999))}
+                        ]
+                    }),
+                    serde_json::json!({
+                        "credentials": {
+                            "accessKeyId": format!("ASIA{:016X}", rng.random::<u64>()),
+                            "sessionToken": "IQoJb3JpZ2luX2VjEC8aCXVzLWVhc3QtMSJHMEUCIQDf8a9c01e4b27...",
+                            "expiration": sess_expiry
+                        },
+                        "assumedRoleUser": {
+                            "assumedRoleId": format!("AROA{:016X}:aws-cli-{short_user}", rng.random::<u64>()),
+                            "arn": format!("arn:aws:sts::{account_id}:assumed-role/{target_role}/aws-cli-{short_user}")
+                        },
+                        "packedPolicySize": 18
+                    }),
+                    serde_json::json!([
+                        {"accountId": account_id, "type": "AWS::IAM::Role", "ARN": target_arn}
+                    ]),
+                    true,
+                )
+            }
+            2 => {
+                let bucket = ["acme-prod-data", "acme-audit-logs", "acme-ml-artifacts"][rng.random_range(0..3)];
+                let obj_key = format!(
+                    "exports/{}/partition_{:04}/events_{:08x}.parquet",
+                    eff_ts.format("%Y/%m"),
+                    rng.random_range(1u16..256),
+                    rng.random::<u32>()
+                );
+                (
+                    "s3.amazonaws.com",
+                    "PutObject",
+                    "update",
+                    "storage",
+                    false,
+                    "data-lake-writer-role",
+                    format!("spark-executor-{:06x}", rng.random::<u32>() & 0xffffff),
+                    "10.0.22.41",
+                    serde_json::json!({
+                        "bucketName": bucket,
+                        "Host": format!("{bucket}.s3.{region}.amazonaws.com"),
+                        "key": obj_key,
+                        "x-amz-server-side-encryption": "aws:kms",
+                        "x-amz-server-side-encryption-aws-kms-key-id": format!("arn:aws:kms:{region}:{account_id}:key/7f9e3d21-4c8a-4b1e-9a02-1c8f4e2b9a11"),
+                        "x-amz-acl": "bucket-owner-full-control"
+                    }),
+                    serde_json::json!({
+                        "x-amz-server-side-encryption": "aws:kms",
+                        "x-amz-version-id": format!("v{:016x}", rng.random::<u64>()),
+                        "ETag": format!("\"{:032x}\"", rng.random::<u128>())
+                    }),
+                    serde_json::json!([
+                        {"accountId": account_id, "type": "AWS::S3::Object", "ARN": format!("arn:aws:s3:::{bucket}/{obj_key}")},
+                        {"accountId": account_id, "type": "AWS::S3::Bucket", "ARN": format!("arn:aws:s3:::{bucket}")}
+                    ]),
+                    false,
+                )
+            }
+            3 => {
+                let key_arn = format!("arn:aws:kms:{region}:{account_id}:key/7f9e3d21-4c8a-4b1e-9a02-1c8f4e2b9a11");
+                (
+                    "kms.amazonaws.com",
+                    "GenerateDataKey",
+                    "access",
+                    "storage",
+                    true,
+                    "payments-api-workload",
+                    format!("payments-api-{:08x}b2-{:05x}", rng.random::<u32>(), rng.random::<u32>() & 0xfffff),
+                    "10.0.31.18",
+                    serde_json::json!({
+                        "keyId": key_arn,
+                        "keySpec": "AES_256",
+                        "encryptionContext": {
+                            "aws:s3:arn": format!("arn:aws:s3:::acme-prod-data/ledger/batch_{:06}.parquet", rng.random_range(1000u32..999_999)),
+                            "tenant": account_alias,
+                            "service": "payments-settlement-api"
+                        }
+                    }),
+                    serde_json::json!({
+                        "keyId": key_arn,
+                        "encryptionAlgorithm": "SYMMETRIC_DEFAULT"
+                    }),
+                    serde_json::json!([
+                        {"accountId": account_id, "type": "AWS::KMS::Key", "ARN": key_arn}
+                    ]),
+                    false,
+                )
+            }
+            4 => {
+                let sec_arn = format!("arn:aws:secretsmanager:{region}:{account_id}:secret:prod/payments/db-credentials-9aB3cD");
+                (
+                    "secretsmanager.amazonaws.com",
+                    "GetSecretValue",
+                    "access",
+                    "storage",
+                    true,
+                    "payments-api-workload",
+                    format!("payments-api-{:08x}c4-{:05x}", rng.random::<u32>(), rng.random::<u32>() & 0xfffff),
+                    "10.0.31.19",
+                    serde_json::json!({
+                        "secretId": sec_arn,
+                        "versionStage": "AWSCURRENT"
+                    }),
+                    serde_json::json!({
+                        "aRN": sec_arn,
+                        "name": "prod/payments/db-credentials",
+                        "versionId": crate::generators::format_uuid_v4(rng),
+                        "versionStages": ["AWSCURRENT"]
+                    }),
+                    serde_json::json!([
+                        {"accountId": account_id, "type": "AWS::SecretsManager::Secret", "ARN": sec_arn}
+                    ]),
+                    false,
+                )
+            }
+            _ => {
+                let sg_id = format!("sg-{:017x}", rng.random::<u64>());
+                (
+                    "ec2.amazonaws.com",
+                    "AuthorizeSecurityGroupIngress",
+                    "update",
+                    "networking",
+                    false,
+                    "terraform-infra-ci-role",
+                    format!("github-actions-deploy-{}", rng.random_range(10000u32..999_999)),
+                    "10.0.4.18",
+                    serde_json::json!({
+                        "groupId": sg_id,
+                        "ipPermissions": {
+                            "items": [{
+                                "ipProtocol": "tcp",
+                                "fromPort": 8443,
+                                "toPort": 8443,
+                                "ipRanges": {
+                                    "items": [{
+                                        "cidrIp": "10.2.0.0/16",
+                                        "description": "Allow internal ALB health checks and mTLS ingress"
+                                    }]
+                                },
+                                "groups": {},
+                                "prefixListIds": {}
+                            }]
+                        }
+                    }),
+                    serde_json::json!({
+                        "_return": true,
+                        "securityGroupRuleSet": {
+                            "items": [{
+                                "securityGroupRuleId": format!("sgr-{:017x}", rng.random::<u64>()),
+                                "groupId": sg_id,
+                                "isEgress": false,
+                                "ipProtocol": "tcp",
+                                "fromPort": 8443,
+                                "toPort": 8443,
+                                "cidrIpv4": "10.2.0.0/16"
+                            }]
+                        }
+                    }),
+                    serde_json::json!([
+                        {"accountId": account_id, "type": "AWS::EC2::SecurityGroup", "ARN": format!("arn:aws:ec2:{region}:{account_id}:security-group/{sg_id}")}
+                    ]),
+                    true,
+                )
+            }
+        };
+
+        let event = serde_json::json!({
+            "eventVersion": "1.09",
+            "userIdentity": {
+                "type": "AssumedRole",
+                "principalId": format!("{role_principal}:{session_name}"),
+                "arn": format!("arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}"),
+                "accountId": account_id,
+                "accessKeyId": access_key,
+                "sessionContext": {
+                    "sessionIssuer": {
+                        "type": "Role",
+                        "principalId": role_principal,
+                        "arn": format!("arn:aws:iam::{account_id}:role/{role_name}"),
+                        "accountId": account_id,
+                        "userName": role_name,
+                    },
+                    "attributes": {
+                        "creationDate": sess_creation,
+                        "mfaAuthenticated": if mfa_auth { "true" } else { "false" },
+                    }
+                }
+            },
+            "eventTime": eff_ts.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "eventSource": event_source,
+            "eventName": event_name,
+            "awsRegion": region,
+            "sourceIPAddress": src_ip,
+            "userAgent": ua,
+            "requestParameters": req_params,
+            "responseElements": resp_elems,
+            "requestID": req_id,
+            "eventID": evt_id,
+            "readOnly": read_only,
+            "resources": resources,
+            "eventType": "AwsApiCall",
+            "managementEvent": true,
+            "recipientAccountId": account_id,
+            "vpcEndpointId": vpce_id,
+            "eventCategory": "Management",
+            "tlsDetails": {
+                "tlsVersion": "TLSv1.3",
+                "cipherSuite": "TLS_AES_128_GCM_SHA256",
+                "clientProvidedHostHeader": event_source
+            },
+            "additionalEventData": {
+                "SignatureVersion": "SigV4",
+                "bytesTransferredIn": rng.random_range(420u64..8_192),
+                "bytesTransferredOut": rng.random_range(1_024u64..32_768),
+            },
+            "_nanosiem": {
+                "accountAlias": account_alias,
+                "cloudService": cloud_svc,
+                "changeType": change_type,
+                "mfaAuthenticated": mfa_auth,
+                "callerType": "AssumedRole",
+                "callerName": role_name,
+                "status": "Success",
+            }
+        });
+
+        Event {
+            message: serde_json::to_string(&event).unwrap(),
+            timestamp: eff_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            source_type: "aws_cloudtrail".to_string(),
+            display_label: format!("[cloudtrail:ent] {role_name} {event_name}"),
+        }
+    }
 }

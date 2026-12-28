@@ -347,7 +347,7 @@ def _find_rust_scorer_binary() -> Optional[Path]:
 
 class TestCompiledRustBehaviorParity(unittest.TestCase):
     """Verify mathematical, canonicalizer, packet-security, and replay parity
-    against the real compiled Rust `nanosiem_core::behavior` binary (`WS-F`)."""
+    against the real compiled Rust `nanosiem_behavior` binary (`WS-F`)."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -355,7 +355,7 @@ class TestCompiledRustBehaviorParity(unittest.TestCase):
         if cls.rust_bin is None:
             raise unittest.SkipTest(
                 "Compiled Rust example `behavior_scorer_cli` not built; run "
-                "`scripts/capped-run.sh cargo build --release -p nanosiem-core --example behavior_scorer_cli`"
+                "`scripts/capped-run.sh cargo build --release -p nanosiem-behavior --example behavior_scorer_cli`"
             )
 
     def _rpc_batch(self, requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

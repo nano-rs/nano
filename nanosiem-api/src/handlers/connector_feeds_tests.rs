@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use nanosiem_core::log_sources::feed_lane_setup::hec_source_claims as hec_parser_claims;
+use nanosiem_parsers::log_sources::feed_lane_setup::hec_source_claims as hec_parser_claims;
 
 #[test]
 fn readiness_matches_hec_transport_and_claimed_lane() {
@@ -43,7 +43,7 @@ fn every_bundled_spec_is_listed_with_its_fields() {
         let plan = first_party::plan(s.slug).unwrap();
         assert!(!admin::credential_fields(&plan.spec).unwrap().is_empty(), "{}", s.slug);
         assert!(
-            nanosiem_core::parsers::CONNECTOR_CREDENTIAL_PROVIDERS.contains(&s.credential_provider),
+            nanosiem_parsers::parsers::CONNECTOR_CREDENTIAL_PROVIDERS.contains(&s.credential_provider),
             "{} uses provider {} which migration 298 must admit",
             s.slug,
             s.credential_provider

@@ -6,6 +6,7 @@ import tseslint from 'typescript-eslint';
 
 import infoTipPlugin from './eslint-rules/info-tip.mjs';
 import noUiSlopPlugin from './eslint-rules/no-ui-slop.mjs';
+import { loadRatchet } from './eslint-rules/ui-ratchet.mjs';
 
 const nanoPlugin = {
   rules: {
@@ -25,6 +26,8 @@ const LEGACY_LEFT_ACCENT_RATCHET = {
   'src/enterprise/components/notebook/NotebookShareDialog.tsx': 1,
   'src/enterprise/pages/TuningDashboard.tsx': 1,
 };
+
+const UI_RATCHET = loadRatchet();
 
 export default tseslint.config(
   { ignores: ['dist'] },
@@ -92,8 +95,22 @@ export default tseslint.config(
         'error',
         { maxPerFile: LEGACY_LEFT_ACCENT_RATCHET },
       ],
+      'nano/no-fixed-palette-color': [
+        'error',
+        { maxPerFile: UI_RATCHET['no-fixed-palette-color'] },
+      ],
       'nano/no-mid-dot-separator': 'warn',
       'nano/no-uppercase-eyebrow': 'warn',
+    },
+  },
+  {
+    // NAN-6262: new buttons use the shared <Button>. Legacy counts are capped
+    // per file and only fall; see eslint-rules/ui-ratchet.mjs.
+    files: ['src/**/*.tsx'],
+    ignores: ['src/components/ui/**', '**/*.test.tsx', '**/*.spec.tsx', '**/__tests__/**'],
+    plugins: { nano: nanoPlugin },
+    rules: {
+      'nano/no-raw-button': ['error', { maxPerFile: UI_RATCHET['no-raw-button'] }],
     },
   }
 );

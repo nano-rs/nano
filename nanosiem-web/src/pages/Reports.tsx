@@ -7,24 +7,21 @@
  * cron to generate downloadable artifacts (CSV/HTML). Each definition expands to
  * its run history; each run expands to its downloadable artifacts.
  *
- * Density pass: 10.5-11px mono row meta, colored status pills, single 1px
- * borders, no shadows (matches Settings/AuditLog + Dashboards).
+ * Open rows, status as text, machine values in mono.
  */
 
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  CalendarClock,
   ChevronDown,
   ChevronRight,
   Download,
-  Globe,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Trash2,
-  User as UserIcon,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
@@ -49,37 +46,25 @@ import { formatUTC } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
 import type { ReportArtifactMeta, ReportDefinition, ReportRun } from '@/lib/api';
 import { Term } from '@/components/ui/term';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { LoadErrorBanner } from '@/components/ui/load-error-banner';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import { Empty } from '@/components/ui/empty';
 
 type FilterTab = 'mine' | 'all';
 
-function statusPillCls(status?: string): string {
-  switch (status) {
-    case 'success':
-      return 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20';
-    case 'failed':
-      return 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20';
-    case 'running':
-      return 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20';
-    default:
-      return 'bg-muted/40 text-muted-foreground border-border';
-  }
-}
+const STATUS_TONE: Record<string, StatusTone> = {
+  success: 'success',
+  failed: 'danger',
+  running: 'info',
+};
 
-function StatusPill({ status }: { status?: string }) {
-  return (
-    <span
-      className={cn(
-        'font-mono text-[10px] font-semibold tracking-[0.08em] uppercase px-1.5 py-0.5 rounded border',
-        statusPillCls(status),
-      )}
-    >
-      {status || 'never'}
-    </span>
-  );
+function RunStatus({ status }: { status?: string }) {
+  return <StatusText tone={STATUS_TONE[status ?? ''] ?? 'neutral'}>{status || 'never'}</StatusText>;
 }
 
 function formatDuration(ms?: number): string {
-  if (ms == null) return '—';
+  if (ms == null) return '-';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
@@ -143,7 +128,7 @@ function RunRow({ run }: { run: ReportRun }) {
   return (
     <>
       <tr
-        className={cn('hover:bg-foreground/[0.025] transition-colors', canExpand && 'cursor-pointer')}
+        className={cn('hover:bg-card/50 transition-colors', canExpand && 'cursor-pointer')}
         onClick={canExpand ? toggle : undefined}
       >
         <td className="px-3 py-1.5 w-6">
@@ -156,33 +141,31 @@ function RunRow({ run }: { run: ReportRun }) {
           ) : null}
         </td>
         <td className="px-3 py-1.5">
-          <StatusPill status={run.status} />
+          <RunStatus status={run.status} />
         </td>
         <td className="px-3 py-1.5">
-          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
             {formatUTC(run.started_at)}
           </span>
         </td>
         <td className="px-3 py-1.5">
-          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
             {formatDuration(run.duration_ms)}
           </span>
         </td>
         <td className="px-3 py-1.5">
-          <span className="font-mono text-[10.5px] text-foreground tabular-nums">
-            {run.row_count != null ? run.row_count.toLocaleString() : '—'}
+          <span className="font-mono text-[11px] text-foreground tabular-nums">
+            {run.row_count != null ? run.row_count.toLocaleString() : '-'}
           </span>
         </td>
         <td className="px-3 py-1.5">
-          <span className="font-mono text-[10px] uppercase tracking-wide text-muted-foreground/80">
+          <span className="text-[11px] text-muted-foreground">
             {run.triggered_by}
           </span>
         </td>
         <td className="px-3 py-1.5">
           {(run.truncated || run.artifact_truncated) && (
-            <span className="font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border bg-yellow-500/10 text-yellow-700 dark:text-yellow-400 border-yellow-500/20">
-              truncated
-            </span>
+            <span className="text-[11px] font-medium text-warning">truncated</span>
           )}
         </td>
       </tr>
@@ -192,11 +175,11 @@ function RunRow({ run }: { run: ReportRun }) {
           <td colSpan={6} className="px-3 py-2">
             {loading ? (
               <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                <LoadingIcon className="w-3.5 h-3.5" />
+                <LoadingIcon variant="stripes" className="w-3.5 h-3.5" />
                 Loading artifacts…
               </div>
             ) : run.error ? (
-              <div className="text-[11px] text-red-600 dark:text-red-400 font-mono whitespace-pre-wrap break-words">
+              <div className="text-[11px] text-destructive font-mono whitespace-pre-wrap break-words">
                 {run.error}
               </div>
             ) : artifacts && artifacts.length > 0 ? (
@@ -214,14 +197,14 @@ function RunRow({ run }: { run: ReportRun }) {
                     title={a.filename}
                   >
                     {downloadingId === a.id ? (
-                      <LoadingIcon className="w-3 h-3" />
+                      <LoadingIcon variant="stripes" className="w-3 h-3" />
                     ) : (
                       <Download className="w-3 h-3 text-muted-foreground" />
                     )}
-                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wide">
+                    <span className="text-[11px] font-medium">
                       {a.kind}
                     </span>
-                    <span className="font-mono text-[9.5px] text-muted-foreground/70 tabular-nums">
+                    <span className="font-mono text-[11px] text-muted-foreground/70 tabular-nums">
                       {formatBytes(a.size_bytes)}
                     </span>
                   </button>
@@ -274,7 +257,7 @@ function ReportRunHistory({ reportId, refreshKey }: { reportId: string; refreshK
   if (loading) {
     return (
       <div className="flex items-center gap-2 px-4 py-4 text-[11px] text-muted-foreground">
-        <LoadingIcon className="w-3.5 h-3.5" />
+        <LoadingIcon variant="stripes" className="w-3.5 h-3.5" />
         Loading run history…
       </div>
     );
@@ -289,17 +272,17 @@ function ReportRunHistory({ reportId, refreshKey }: { reportId: string; refreshK
   }
 
   return (
-    <div className="border-t border-border bg-card/30">
+    <div className="pb-3 pl-9">
       <table className="w-full">
         <thead>
           <tr className="border-b border-border">
             <th className="w-6 px-3 py-2" />
-            <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24">Status</th>
-            <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-56">Started</th>
-            <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24">Duration</th>
-            <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24">Rows</th>
-            <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24">Trigger</th>
-            <th className="text-left px-3 py-2 text-[11px] text-muted-foreground">Flags</th>
+            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Status</th>
+            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-56">Started</th>
+            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Duration</th>
+            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Rows</th>
+            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Trigger</th>
+            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Flags</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-border/60">
@@ -473,19 +456,19 @@ export function Reports() {
   };
 
   return (
-    <div className="flex-1 overflow-auto p-4 flex flex-col gap-4">
+    <div className="flex w-full flex-col gap-4 px-6 pt-5 pb-6">
       {/* Page header */}
       <PageHeader
         title={<Term id="scheduled-report">Reports</Term>}
         description="Schedule recurring CSV and HTML exports from saved searches and dashboards."
         actions={
           <>
-            <Button variant="outline" size="sm" className="h-[30px]" onClick={() => load()}>
+            <Button variant="outline" size="sm" className="h-8" onClick={() => load()}>
               <RefreshCw className="w-[12px] h-[12px]" />
               Refresh
             </Button>
             {canExecuteSearch && (
-              <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
+              <Button size="sm" className="h-8" onClick={() => setCreateOpen(true)}>
                 <Plus className="w-[12px] h-[12px]" />
                 New report
               </Button>
@@ -497,65 +480,47 @@ export function Reports() {
       {/* Filter tabs (All is admin-only) */}
       {isAdmin && (
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="inline-flex items-center p-0.5 rounded-md border border-border bg-foreground/[0.03]">
-            {([
-              { id: 'mine' as const, label: 'My reports', icon: UserIcon },
-              { id: 'all' as const, label: 'All', icon: Globe },
-            ]).map((t) => {
-              const active = filter === t.id;
-              const I = t.icon;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setFilter(t.id)}
-                  className={cn(
-                    'h-[26px] px-2.5 rounded-[4px] flex items-center gap-1.5 text-[12px] font-medium transition-colors',
-                    active ? 'bg-card text-foreground' : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  <I className={cn('w-[12px] h-[12px]', active && 'text-primary')} />
-                  <span>{t.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <FilterTabs
+            aria-label="Reports shown"
+            value={filter}
+            onValueChange={setFilter}
+            options={[
+              { value: 'mine', label: 'My reports' },
+              { value: 'all', label: 'All' },
+            ]}
+          />
         </div>
       )}
 
       {/* Body */}
       {loading ? (
         <div className="flex items-center justify-center py-16">
-          <LoadingIcon className="w-6 h-6 text-primary" />
+          <LoadingIcon variant="stripes" className="w-6 h-6 text-primary" />
         </div>
       ) : error ? (
-        <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-[12px] text-destructive">
-          {error}
-        </div>
+        <LoadErrorBanner what="reports" error={error} onRetry={() => load()} />
       ) : reports.length === 0 ? (
-        <div className="flex flex-col items-center gap-4 py-14 text-center">
-          <CalendarClock className="w-10 h-10 text-muted-foreground/40" />
-          <div className="text-[13px] text-foreground font-medium">No scheduled reports yet</div>
+        <Empty className="py-14" title="No scheduled reports yet">
           {canExecuteSearch && (
-            <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
+            <Button size="sm" className="h-8" onClick={() => setCreateOpen(true)}>
               <Plus className="w-[12px] h-[12px]" />
               New report
             </Button>
           )}
-        </div>
+        </Empty>
       ) : (
-        <div className="rounded-lg border border-border overflow-hidden">
+        <div className="overflow-x-auto">
           <table className="w-full">
             <thead>
-              <tr className="border-b border-border bg-card/50">
+              <tr className="border-b border-border">
                 <th className="w-6 px-3 py-2" />
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground">Name</th>
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24">Source</th>
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-40">Schedule</th>
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-56">Last run</th>
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-32">Owner</th>
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-20">Enabled</th>
-                <th className="text-left px-3 py-2 text-[11px] text-muted-foreground w-24"></th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Name</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Source</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-40">Schedule</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-56">Last run</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-32">Owner</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-20">Enabled</th>
+                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
@@ -567,7 +532,7 @@ export function Reports() {
                   <Fragment key={r.id}>
                     <tr
                       className={cn(
-                        'hover:bg-foreground/[0.025] cursor-pointer transition-colors',
+                        'hover:bg-card/50 cursor-pointer transition-colors',
                         isHighlighted && 'bg-primary/[0.06]',
                       )}
                       onClick={() => setExpandedId(isExpanded ? null : r.id)}
@@ -580,33 +545,33 @@ export function Reports() {
                         )}
                       </td>
                       <td className="px-3 py-1.5">
-                        <div className="text-[12.5px] text-foreground font-medium truncate max-w-[280px]">
+                        <div className="text-[12.5px] text-foreground font-medium break-words">
                           {r.name}
                         </div>
-                        <div className="font-mono text-[10px] text-muted-foreground/70">{r.id}</div>
+                        <div className="font-mono text-[11px] text-muted-foreground/70">{r.id}</div>
                       </td>
                       <td className="px-3 py-1.5">
-                        <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border border-border bg-muted/40 text-muted-foreground">
+                        <span className="text-[12px] text-muted-foreground">
                           {r.source_type}
                         </span>
                       </td>
                       <td className="px-3 py-1.5">
-                        <span className="font-mono text-[10.5px] text-foreground tabular-nums">
+                        <span className="font-mono text-[11px] text-foreground tabular-nums">
                           {formatSchedule(r.cron_expression)}
                         </span>
                       </td>
                       <td className="px-3 py-1.5">
                         <div className="flex items-center gap-2">
-                          <StatusPill status={r.last_run_status} />
+                          <RunStatus status={r.last_run_status} />
                           {r.last_run_at && (
-                            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                               {formatUTC(r.last_run_at)}
                             </span>
                           )}
                         </div>
                         {r.last_run_error && (
                           <div
-                            className="mt-1 truncate max-w-[240px] font-mono text-[10px] text-red-600 dark:text-red-400"
+                            className="mt-1 truncate max-w-[240px] font-mono text-[11px] text-destructive"
                             title={r.last_run_error}
                           >
                             {r.last_run_error}
@@ -614,8 +579,8 @@ export function Reports() {
                         )}
                       </td>
                       <td className="px-3 py-1.5">
-                        <span className="font-mono text-[10.5px] text-muted-foreground truncate max-w-[110px] inline-block align-bottom">
-                          {r.owner_name || '—'}
+                        <span className="font-mono text-[11px] text-muted-foreground truncate max-w-[110px] inline-block align-bottom">
+                          {r.owner_name || '-'}
                         </span>
                       </td>
                       <td className="px-3 py-1.5" onClick={(e) => e.stopPropagation()}>
@@ -639,7 +604,7 @@ export function Reports() {
                               aria-label="Run now"
                             >
                               {busyId === r.id ? (
-                                <LoadingIcon className="w-[13px] h-[13px]" />
+                                <LoadingIcon variant="stripes" className="w-[13px] h-[13px]" />
                               ) : (
                                 <Play className="w-[13px] h-[13px]" />
                               )}
@@ -651,28 +616,25 @@ export function Reports() {
                                   className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
                                   aria-label="More actions"
                                 >
-                                  <ChevronDown className="w-[13px] h-[13px]" />
+                                  <MoreHorizontal className="w-[13px] h-[13px]" strokeWidth={1.5} />
                                 </button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="end" className="bg-popover border-border">
                                 <DropdownMenuItem
-                                  onClick={() => setEditTarget(r)}
-                                  className="text-[12px] cursor-pointer"
+                                  onClick={() => setEditTarget(r)} className="cursor-pointer"
                                 >
                                   <Pencil className="w-[12px] h-[12px] mr-2" />
                                   Edit
                                 </DropdownMenuItem>
                                 <DropdownMenuItem
-                                  onClick={() => handleToggleEnabled(r)}
-                                  className="text-[12px] cursor-pointer"
+                                  onClick={() => handleToggleEnabled(r)} className="cursor-pointer"
                                 >
                                   <RefreshCw className="w-[12px] h-[12px] mr-2" />
                                   {r.enabled ? 'Disable' : 'Enable'}
                                 </DropdownMenuItem>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem
-                                  onClick={() => setDeleteTarget(r)}
-                                  className="text-rose-600 dark:text-rose-400 focus:text-rose-600 dark:focus:text-rose-400 focus:bg-rose-500/10 text-[12px] cursor-pointer"
+                                  onClick={() => setDeleteTarget(r)} className="text-destructive focus:text-destructive focus:bg-destructive/10 cursor-pointer"
                                 >
                                   <Trash2 className="w-[12px] h-[12px] mr-2" />
                                   Delete

@@ -27,13 +27,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { DetailSheet } from '@/components/ui/detail-sheet';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import {
   RefreshCw,
@@ -53,6 +47,9 @@ import {
   ExternalLink,
   BarChart3,
   Search,
+  Layers,
+  GitBranch,
+  Workflow,
 } from 'lucide-react';
 import { formatRelativeUTC } from '@/lib/date-utils';
 import type { PanelConfig, VisualizationType } from '@/lib/api';
@@ -171,6 +168,10 @@ function getVisualizationIcon(type: VisualizationType) {
     case 'table': return <Table className={cls} />;
     case 'single_value': return <Hash className={cls} />;
     case 'timeline': return <Activity className={cls} />;
+    case 'ranked_bar': return <BarChart3 className={cls} />;
+    case 'transaction': return <Layers className={cls} />;
+    case 'tree': return <GitBranch className={cls} />;
+    case 'flow': return <Workflow className={cls} />;
     case 'obs_metric': return <Activity className={cls} />;
     default: return <ChartColumn className={cls} />;
   }
@@ -215,6 +216,8 @@ export function Panel({
   const [panelEl, setPanelEl] = useState<HTMLDivElement | null>(null);
   const inView = useInView(panelEl, { root: scrollRoot ?? null });
   const prevInView = useRef(false);
+  const onVisibilityChangeRef = useRef(onVisibilityChange);
+  onVisibilityChangeRef.current = onVisibilityChange;
   useEffect(() => {
     // Report only real visibility transitions — skip the initial `false` and
     // re-runs caused purely by `onVisibilityChange` identity changes, which
@@ -223,6 +226,15 @@ export function Panel({
     prevInView.current = inView;
     onVisibilityChange?.(config.id, inView);
   }, [inView, config.id, onVisibilityChange]);
+  useEffect(() => {
+    const id = config.id;
+    return () => {
+      if (prevInView.current) {
+        prevInView.current = false;
+        onVisibilityChangeRef.current?.(id, false);
+      }
+    };
+  }, [config.id]);
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
@@ -232,8 +244,13 @@ export function Panel({
     setTimeout(() => setIsRefreshing(false), 500);
   };
 
+  const displayedQuery =
+    resolvedQuery && resolvedQuery.trim().length > 0 ? resolvedQuery : config.query;
+  const hasTemplateDifference =
+    Boolean(resolvedQuery && resolvedQuery.trim().length > 0 && resolvedQuery !== config.query);
+
   const handleCopyQuery = () => {
-    navigator.clipboard.writeText(config.query);
+    navigator.clipboard.writeText(displayedQuery);
   };
 
   const { hasPermission } = useAuth();
@@ -288,7 +305,7 @@ export function Panel({
           </span>
           <div className="flex-1" />
           <div
-            className={`flex items-center gap-0.5 transition-opacity ${
+            className={`flex items-center gap-0.5 transition-opacity focus-within:opacity-100 group-hover:opacity-100 ${
               isHovered || isEditing ? 'opacity-100' : 'opacity-0'
             }`}
           >
@@ -325,20 +342,19 @@ export function Panel({
                 className="bg-popover border-border w-44"
               >
                 {isEditing && onEdit && (
-                  <DropdownMenuItem onClick={onEdit} className="text-[12px] cursor-pointer">
+                  <DropdownMenuItem onClick={onEdit} className="cursor-pointer">
                     <Pencil className="w-[12px] h-[12px] mr-2" />
                     Edit panel
                   </DropdownMenuItem>
                 )}
                 {isEditing && onDuplicate && (
-                  <DropdownMenuItem onClick={onDuplicate} className="text-[12px] cursor-pointer">
+                  <DropdownMenuItem onClick={onDuplicate} className="cursor-pointer">
                     <Copy className="w-[12px] h-[12px] mr-2" />
                     Duplicate
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem
-                  onClick={() => setShowQueryDialog(true)}
-                  className="text-[12px] cursor-pointer"
+                  onClick={() => setShowQueryDialog(true)} className="cursor-pointer"
                 >
                   <Code className="w-[12px] h-[12px] mr-2" />
                   View query
@@ -347,8 +363,7 @@ export function Panel({
                   <>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
-                      onClick={() => setShowDeleteConfirm(true)}
-                      className="text-[12px] text-rose-700 dark:text-rose-400 focus:bg-rose-500/10 focus:text-rose-700 dark:focus:text-rose-400 cursor-pointer"
+                      onClick={() => setShowDeleteConfirm(true)} className="text-destructive focus:bg-destructive/10 focus:text-destructive cursor-pointer"
                     >
                       <Trash2 className="w-[12px] h-[12px] mr-2" />
                       Delete
@@ -374,7 +389,7 @@ export function Panel({
 
         {/* Footer — cache transparency (DSH8), updated stamp, truncation (DSH40) */}
         {(cached || data?.lastRefresh || isTruncated) && (
-          <div className="px-3 h-[20px] shrink-0 border-t border-border flex items-center gap-2 text-[9.5px] font-mono uppercase tracking-[0.1em] text-muted-foreground/70">
+          <div className="px-3 h-[20px] shrink-0 border-t border-border flex items-center gap-2 text-[11px] text-muted-foreground">
             {cached ? (
               // DSH8: never show "Updated just now" for a cache hit — surface the
               // cache age with an explicit refresh (bypasses cache) affordance.
@@ -382,9 +397,9 @@ export function Panel({
                 type="button"
                 onClick={() => onRefresh(true)}
                 title="These results were saved from an earlier run. Click to run the search again."
-                className="normal-case tracking-normal text-amber-500 dark:text-amber-400 hover:underline cursor-pointer"
+                className="text-warning hover:underline cursor-pointer"
               >
-                cached {formatCacheAge(cacheAgeSecs)} ago · refresh
+                Cached {formatCacheAge(cacheAgeSecs)} ago, refresh
               </button>
             ) : data?.lastRefresh ? (
               <span>Updated {formatRelativeUTC(data.lastRefresh)}</span>
@@ -393,14 +408,14 @@ export function Panel({
               <>
                 <span className="flex-1" />
                 <span
-                  className="normal-case tracking-normal text-amber-500 dark:text-amber-400"
+                  className="text-warning"
                   title={
                     totalCount != null
-                      ? `Showing ${shownRows.toLocaleString()} of ${totalCount.toLocaleString()} matching rows — results truncated at the panel cap`
+                      ? `Showing ${shownRows.toLocaleString()} of ${totalCount.toLocaleString()} matching rows. Results truncated at the panel cap`
                       : 'Results truncated at the panel row cap'
                   }
                 >
-                  truncated{totalCount != null ? ` · ${shownRows.toLocaleString()}/${totalCount.toLocaleString()}` : ''}
+                  Truncated{totalCount != null ? ` (${shownRows.toLocaleString()} of ${totalCount.toLocaleString()})` : ''}
                 </span>
               </>
             )}
@@ -409,67 +424,56 @@ export function Panel({
       </div>
 
       {/* View Query — right flyout */}
-      <Sheet open={showQueryDialog} onOpenChange={setShowQueryDialog}>
-        <SheetContent
-          side="right"
-          className="w-[560px] max-w-[min(560px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
-        >
-          <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-            <Code className="w-[13px] h-[13px] text-primary" />
-            <div className="flex-1 min-w-0">
-              <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-                Panel query
-              </div>
-              <div className="text-[11px] text-muted-foreground mt-0.5">
-                {config.queryMode === 'piped' ? 'Piped query' : 'SQL query'}
-              </div>
-            </div>
-          </div>
-          <SheetHeader className="hidden">
-            <SheetTitle>Panel query</SheetTitle>
-            <SheetDescription>
-              {config.queryMode === 'piped' ? 'Piped query' : 'SQL query'}
-            </SheetDescription>
-          </SheetHeader>
-          <div className="flex-1 min-h-0 overflow-y-auto p-4">
-            <div className="rounded-md border border-border bg-foreground/[0.03] p-3 font-mono text-[12px] text-foreground">
-              <pre className="whitespace-pre-wrap break-words leading-[1.5]">{config.query}</pre>
-            </div>
-          </div>
-          <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2 shrink-0">
-            <Button variant="ghost" size="sm" className="h-[28px]" onClick={() => setShowQueryDialog(false)}>
+      <DetailSheet
+        open={showQueryDialog}
+        onOpenChange={setShowQueryDialog}
+        size="md"
+        title="Panel query"
+        description={config.queryMode === 'piped' ? 'Piped query' : 'SQL query'}
+        footer={
+          <>
+            <Button variant="ghost" size="sm" className="h-8" onClick={() => setShowQueryDialog(false)}>
               Close
             </Button>
-            <Button variant="outline" size="sm" className="h-[28px] gap-1.5" onClick={handleCopyQuery}>
+            <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={handleCopyQuery}>
               <Copy className="w-[12px] h-[12px]" />
               Copy query
             </Button>
             {canOpenInSearch && (
-              <Button size="sm" className="h-[28px] gap-1.5" onClick={handleOpenInSearch}>
+              <Button size="sm" className="h-8 gap-1.5" onClick={handleOpenInSearch}>
                 <ExternalLink className="w-[12px] h-[12px]" />
                 Open in Search
               </Button>
             )}
-          </div>
-        </SheetContent>
-      </Sheet>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <pre className="whitespace-pre-wrap break-words rounded-md border border-border bg-muted/40 p-3 font-mono text-[12px] leading-[1.5] text-foreground">{displayedQuery}</pre>
+          {hasTemplateDifference && (
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-muted-foreground">Template query</span>
+              <pre className="whitespace-pre-wrap break-words rounded-md border border-border/70 bg-muted/20 p-2.5 font-mono text-[11px] leading-[1.45] text-muted-foreground">{config.query}</pre>
+            </div>
+          )}
+        </div>
+      </DetailSheet>
 
       {/* Fullscreen Dialog */}
       <Dialog open={showFullscreen} onOpenChange={setShowFullscreen}>
         <DialogContent className="bg-card border-border max-w-[95vw] max-h-[95vh] w-[95vw] h-[95vh] p-0 overflow-hidden flex flex-col gap-0">
-          <div className="h-[46px] shrink-0 px-4 flex items-center gap-3 border-b border-border">
+          <div className="min-h-[46px] py-1.5 shrink-0 pl-4 pr-12 flex flex-wrap items-center gap-2 border-b border-border">
             <span className="text-muted-foreground shrink-0">
               {getVisualizationIcon(config.visualizationType)}
             </span>
             <div className="flex items-baseline gap-2 min-w-0">
-              <DialogTitle className="text-[13.5px] font-semibold text-foreground truncate max-w-[420px]">
+              <DialogTitle className="text-[13.5px] font-semibold text-foreground truncate">
                 {config.title}
               </DialogTitle>
-              <span className="text-[10.5px] font-mono text-muted-foreground/60">·</span>
-              <DialogDescription className="text-[10.5px] font-mono text-muted-foreground">
-                {config.queryMode === 'piped' ? 'piped' : 'sql'}
+              <DialogDescription className="flex gap-3 text-[11px] text-muted-foreground">
+                {config.queryMode === 'piped' ? 'Piped query' : 'SQL query'}
                 {data?.lastRefresh && (
-                  <span className="ml-2">· updated {formatRelativeUTC(data.lastRefresh)}</span>
+                  <span>Updated {formatRelativeUTC(data.lastRefresh)}</span>
                 )}
               </DialogDescription>
             </div>
@@ -477,7 +481,7 @@ export function Panel({
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] gap-1.5"
+              className="h-8 gap-1.5"
               onClick={handleRefresh}
               disabled={isRefreshing || data?.status === 'loading'}
             >
@@ -487,7 +491,7 @@ export function Panel({
             <Button
               variant="outline"
               size="sm"
-              className="h-[28px] gap-1.5"
+              className="h-8 gap-1.5"
               onClick={() => setShowQueryDialog(true)}
             >
               <Code className="w-[12px] h-[12px]" />
@@ -497,7 +501,7 @@ export function Panel({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-[28px] gap-1.5"
+                className="h-8 gap-1.5"
                 onClick={handleOpenInSearch}
               >
                 <ExternalLink className="w-[12px] h-[12px]" />
@@ -518,7 +522,7 @@ export function Panel({
           </div>
 
           {data?.status === 'success' && data.data && (
-            <div className="shrink-0 h-[24px] px-4 border-t border-border flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground bg-card/40">
+            <div className="shrink-0 h-[24px] px-4 border-t border-border flex items-center gap-3 text-[11px] text-muted-foreground bg-card/40">
               <span className="tabular-nums">
                 {isTruncated && totalCount != null
                   ? `${shownRows.toLocaleString()} of ${totalCount.toLocaleString()} rows`
@@ -526,33 +530,30 @@ export function Panel({
               </span>
               {isTruncated && (
                 <>
-                  <span className="text-muted-foreground/50">·</span>
-                  <span className="text-amber-700 dark:text-amber-400">truncated at panel cap</span>
+                  <span className="text-warning">Truncated at panel cap</span>
                 </>
               )}
               {cached && (
                 <>
-                  <span className="text-muted-foreground/50">·</span>
                   <button
                     type="button"
                     onClick={() => onRefresh(true)}
                     title="These results were saved from an earlier run. Click to run the search again."
-                    className="text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                    className="text-warning hover:underline cursor-pointer"
                   >
-                    cached {formatCacheAge(cacheAgeSecs)} ago · refresh
+                    Cached {formatCacheAge(cacheAgeSecs)} ago, refresh
                   </button>
                 </>
               )}
               {config.timeRangeMode === 'custom' && (
                 <>
-                  <span className="text-muted-foreground/50">·</span>
-                  <span className="text-primary">custom time range</span>
+                  <span className="text-primary">Custom time range</span>
                 </>
               )}
               <span className="flex-1" />
-              {config.drilldownEnabled !== false && (
-                <span className="text-emerald-700 dark:text-emerald-400">
-                  click data points to <Term id="drilldown">drill down</Term>
+              {config.drilldownEnabled !== false && config.queryMode !== 'sql' && config.visualizationType !== 'obs_metric' && (
+                <span>
+                  Click data points to <Term id="drilldown">drill down</Term>
                 </span>
               )}
             </div>
@@ -642,14 +643,20 @@ function SingleValueSkeleton() {
   );
 }
 
+// Deterministic bar heights so TimelineSkeleton stays pure across re-renders.
+const TIMELINE_SKELETON_HEIGHTS = [
+  28, 42, 35, 58, 72, 46, 32, 64, 78, 52, 38, 44,
+  68, 80, 56, 40, 30, 50, 66, 48, 36, 60, 74, 42,
+] as const;
+
 function TimelineSkeleton() {
   return (
     <div className="h-full flex items-end justify-around gap-1 px-4 pb-4">
-      {[...Array(24)].map((_, i) => (
+      {TIMELINE_SKELETON_HEIGHTS.map((height, i) => (
         <div
           key={i}
           className="flex-1 bg-muted/40 rounded-t animate-pulse"
-          style={{ height: `${20 + Math.random() * 60}%` }}
+          style={{ height: `${height}%` }}
         />
       ))}
     </div>
@@ -714,7 +721,7 @@ function PanelContent({ data, config, hasRunOnce, children }: PanelContentProps)
         : [];
     return (
       <div className="h-full flex flex-col items-center justify-center text-center px-4 gap-1.5">
-        <Search className="w-5 h-5 text-amber-700 dark:text-amber-400 mb-0.5" />
+        <Search className="w-5 h-5 text-warning mb-0.5" />
         <p className="text-[12px] font-semibold text-foreground">Apply a filter to load this panel</p>
         <p className="text-[11px] text-muted-foreground max-w-md leading-[1.45]">
           <code className="font-mono text-foreground">| prevalence</code> needs a scope. Set{' '}
@@ -738,10 +745,10 @@ function PanelContent({ data, config, hasRunOnce, children }: PanelContentProps)
   if (data.status === 'error') {
     return (
       <div className="h-full flex flex-col items-center justify-center text-center px-3">
-        <CircleAlert className="w-5 h-5 text-rose-700 dark:text-rose-400 mb-1.5" />
-        <p data-testid="panel-error" className="text-[12px] font-semibold text-rose-700 dark:text-rose-400">Failed to load data</p>
+        <CircleAlert className="w-5 h-5 text-destructive mb-1.5" />
+        <p data-testid="panel-error" className="text-[12px] font-semibold text-destructive">Failed to load data</p>
         {data.error && (
-          <p data-testid="panel-error-message" className="font-mono text-[10.5px] text-muted-foreground mt-1.5 max-w-full break-words leading-[1.45]">
+          <p data-testid="panel-error-message" className="font-mono text-[11px] text-muted-foreground mt-1.5 max-w-full break-words leading-[1.45]">
             {data.error}
           </p>
         )}
@@ -754,10 +761,10 @@ function PanelContent({ data, config, hasRunOnce, children }: PanelContentProps)
     return (
       <div className="h-full flex flex-col items-center justify-center text-center px-3">
         <BarChart3 className="w-5 h-5 text-muted-foreground/50 mb-1.5" />
-        <p data-testid="panel-empty" className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground/80 font-semibold">
+        <p data-testid="panel-empty" className="text-[11px] text-muted-foreground font-medium">
           No panel data
         </p>
-        <p className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground/60 mt-1">
+        <p className="text-[11px] text-muted-foreground mt-1">
           Adjust time range or refine query
         </p>
       </div>
@@ -794,7 +801,7 @@ function FullscreenPanelContent({ data, config, hasRunOnce, children }: Fullscre
   // Loading state - show skeleton based on visualization type
   if (!data || data.status === 'loading') {
     return (
-      <div className="h-full scale-150 origin-center">
+      <div className="h-full">
         {getSkeletonForType(config.visualizationType)}
       </div>
     );
@@ -811,8 +818,8 @@ function FullscreenPanelContent({ data, config, hasRunOnce, children }: Fullscre
         : [];
     return (
       <div className="h-full flex flex-col items-center justify-center text-center p-8 gap-2">
-        <Search className="w-8 h-8 text-amber-700 dark:text-amber-400 mb-1.5" />
-        <p className="text-[14px] font-semibold text-foreground">
+        <Search className="w-8 h-8 text-warning mb-1.5" />
+        <p className="text-[12.5px] font-semibold text-foreground">
           Apply a filter to load this panel
         </p>
         <p className="text-[12px] text-muted-foreground max-w-md leading-[1.5]">
@@ -835,8 +842,8 @@ function FullscreenPanelContent({ data, config, hasRunOnce, children }: Fullscre
   if (data.status === 'error') {
     return (
       <div className="h-full flex flex-col items-center justify-center text-center p-8">
-        <CircleAlert className="w-8 h-8 text-rose-700 dark:text-rose-400 mb-3" />
-        <p className="text-[14px] font-semibold text-rose-700 dark:text-rose-400 mb-1.5">Failed to load data</p>
+        <CircleAlert className="w-8 h-8 text-destructive mb-3" />
+        <p className="text-[12.5px] font-semibold text-destructive mb-1.5">Failed to load data</p>
         {data.error && (
           <p className="font-mono text-[12px] text-muted-foreground max-w-md leading-[1.5]">{data.error}</p>
         )}
@@ -849,10 +856,10 @@ function FullscreenPanelContent({ data, config, hasRunOnce, children }: Fullscre
     return (
       <div className="h-full flex flex-col items-center justify-center text-center p-8">
         <BarChart3 className="w-8 h-8 text-muted-foreground/50 mb-3" />
-        <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-muted-foreground/80 font-semibold">
+        <p className="text-[11px] text-muted-foreground font-medium">
           No panel data
         </p>
-        <p className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-muted-foreground/60 mt-1.5">
+        <p className="text-[11px] text-muted-foreground mt-1.5">
           Adjust time range or refine query
         </p>
       </div>

@@ -25,6 +25,8 @@ import {
   Database,
   ArrowLeft,
   Check,
+  ChevronRight,
+  Copy,
   Undo2,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -32,6 +34,7 @@ import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
+import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
 import type { TestDetectionResult, TimeRange } from '@/lib/api/types';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
@@ -47,7 +50,10 @@ import {
   extractTestEventTime,
   formatTestValue,
   formatUtc,
+  formatUtcRange,
   getFieldValue,
+  groupTestEvents,
+  type TestEventGroup,
 } from './test-drawer-format';
 // Reuse the Matches extractors so rows + detail pane pick the same canonical
 // fields (action / entity / src_ip / region / timestamp) as `/rules/:id/matches`.
@@ -87,6 +93,26 @@ function rangeSpanDays(range: TimeRange): number {
   const end = new Date(range.end).getTime();
   if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return 7;
   return Math.max(1, Math.ceil((end - start) / 86400000));
+}
+
+/**
+ * Derive a stable identity for a sampled event row so unchanged-scope live
+ * refreshes can keep selection and detail-pane toggle state anchored to the
+ * same event even when new rows are prepended or indices shift.
+ */
+function stableEventIdentity(event: Record<string, unknown>): string | null {
+  for (const field of ['id', '_id', 'metadata.uid'] as const) {
+    const v = event[field];
+    if (typeof v === 'string' && v.trim().length > 0) return `id:${v.trim()}`;
+    if (typeof v === 'number' && Number.isFinite(v)) return `id:${v}`;
+  }
+  const meta = event.metadata;
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    const uid = (meta as Record<string, unknown>).uid;
+    if (typeof uid === 'string' && uid.trim().length > 0) return `id:${uid.trim()}`;
+    if (typeof uid === 'number' && Number.isFinite(uid)) return `id:${uid}`;
+  }
+  return null;
 }
 
 interface TestDrawerProps {
@@ -152,6 +178,8 @@ export function TestDrawer({
   const [run, setRun] = useState<TestDetectionResult | null>(null);
   const [running, setRunning] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [viewMode, setViewMode] = useState<'grouped' | 'events'>('grouped');
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [liveMode, setLiveMode] = useState(false);
   const [lastRunAt, setLastRunAt] = useState<Date | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
@@ -163,8 +191,11 @@ export function TestDrawer({
   const [forkBase, setForkBase] = useState<string | null>(null);
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
   const workingQuery = panelQuery ?? query;
-  const runRef = useRef<() => Promise<void>>(null);
+  const runRef = useRef<(() => Promise<void>) | null>(null);
+  const prevEventsRef = useRef<Record<string, unknown>[]>([]);
   const wasOpenRef = useRef(false);
+  const lastScopeKeyRef = useRef<string | null>(null);
+  const [detailResetSeq, setDetailResetSeq] = useState(0);
 
   // Drawer height as a percentage of the editor row. Resets to 64% on each
   // open — persistence is a follow-up. Drag handle at the top edge mutates
@@ -252,6 +283,21 @@ export function TestDrawer({
     (new Date(apiRange.end).getTime() - new Date(apiRange.start).getTime()) / 86400000;
   const rangeTooLong = rangeDays > MAX_TEST_RANGE_DAYS;
 
+  const scopeKey = useMemo(() => {
+    const rangePart =
+      timeRange.type === 'preset'
+        ? `preset:${timeRange.preset ?? ''}`
+        : `custom:${timeRange.start?.getTime() ?? ''}:${timeRange.end?.getTime() ?? ''}`;
+    return [
+      workingQuery.trim(),
+      ruleId ?? '',
+      dataset ?? '',
+      scheduleCron ?? '',
+      lookbackMinutes ?? '',
+      rangePart,
+    ].join('\0');
+  }, [workingQuery, ruleId, dataset, scheduleCron, lookbackMinutes, timeRange]);
+
   const runOnce = useCallback(async () => {
     if (!workingQuery.trim()) return;
     if (rangeTooLong) return;
@@ -274,12 +320,53 @@ export function TestDrawer({
             scheduleCron,
             lookbackMinutes,
           });
+      const prevEvents = prevEventsRef.current;
+      prevEventsRef.current = result.sample_events;
       setRun(result);
       setLastRunAt(new Date());
-      if (selectedIndex !== null && result.sample_events[selectedIndex] == null) {
-        setSelectedIndex(result.sample_events.length > 0 ? 0 : null);
-      } else if (selectedIndex === null && result.sample_events.length > 0) {
-        setSelectedIndex(0);
+      const nextGroups = groupTestEvents(result.sample_events);
+      const isFirstLoad = lastScopeKeyRef.current === null;
+      const scopeChanged = lastScopeKeyRef.current !== scopeKey;
+      lastScopeKeyRef.current = scopeKey;
+
+      // Preserve the analyst's open groups, anchored event selection, and detail
+      // pane toggles across unchanged-scope refreshes (including 20s live polls);
+      // reset cleanly on first load or whenever the rule, query, dataset,
+      // schedule, or time range changed (even if picked up by a live poll).
+      const shouldResetView = isFirstLoad || scopeChanged;
+      if (shouldResetView) {
+        setDetailResetSeq((seq) => seq + 1);
+      }
+
+      setExpandedGroups((prev) => {
+        if (nextGroups.length === 0) return new Set();
+        if (shouldResetView) {
+          return new Set([nextGroups[0].key]);
+        }
+        const nextKeys = new Set(nextGroups.map((g) => g.key));
+        const kept = new Set(Array.from(prev).filter((k) => nextKeys.has(k)));
+        if (kept.size > 0 || prev.size === 0) return kept;
+        return new Set([nextGroups[0].key]);
+      });
+
+      if (result.sample_events.length === 0) {
+        setSelectedIndex(null);
+      } else {
+        const fallbackIndex = nextGroups[0]?.items[0]?.index ?? 0;
+        setSelectedIndex((cur) => {
+          if (shouldResetView || cur === null) return fallbackIndex;
+          const prevEvent = prevEvents[cur];
+          if (prevEvent) {
+            const prevId = stableEventIdentity(prevEvent);
+            if (prevId !== null) {
+              const matchedIdx = result.sample_events.findIndex(
+                (ev) => stableEventIdentity(ev) === prevId,
+              );
+              return matchedIdx >= 0 ? matchedIdx : fallbackIndex;
+            }
+          }
+          return result.sample_events[cur] != null ? cur : fallbackIndex;
+        });
       }
     } catch (err) {
       // Keep the drawer chrome intact for a retry, but say what failed —
@@ -294,9 +381,9 @@ export function TestDrawer({
     queryDirty,
     apiRange,
     rangeTooLong,
+    scopeKey,
     runSavedTest,
     runUnsavedTest,
-    selectedIndex,
     dataset,
     scheduleCron,
     lookbackMinutes,
@@ -331,8 +418,30 @@ export function TestDrawer({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, confirmApplyOpen, onClose]);
 
-  const events = run?.sample_events || [];
+  const events = useMemo(() => run?.sample_events ?? [], [run]);
+  const groups = useMemo(() => groupTestEvents(events), [events]);
   const selected = selectedIndex != null ? events[selectedIndex] : null;
+  const selectedIdentity = selected ? stableEventIdentity(selected) : null;
+
+  const toggleGroup = useCallback((group: TestEventGroup, wasExpanded: boolean) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(group.key)) {
+        next.delete(group.key);
+      } else {
+        next.add(group.key);
+      }
+      return next;
+    });
+    // Only select the group's first event when expanding it — collapsing a
+    // group must never jump the detail pane to a row that was just hidden.
+    if (!wasExpanded) {
+      setSelectedIndex((cur) => {
+        const inGroup = group.items.some((item) => item.index === cur);
+        return inGroup ? cur : group.items[0]?.index ?? cur;
+      });
+    }
+  }, []);
 
   return (
     <>
@@ -344,14 +453,10 @@ export function TestDrawer({
       <div
         className={cn(
           'absolute left-0 right-0 bottom-0 z-50 flex flex-col bg-[var(--panel)] transition-transform duration-300 ease-out',
-          // Border-t and shadow are both gated on `open`: the 2px primary
-          // border is the drawer's visual "lip" and would peek above the
-          // BottomTray as a random green stripe when offscreen, and the
-          // upward shadow on a translated element renders at the translated
-          // position — leaking a dark fringe above the editor row in light
-          // theme (NAN-621).
+          // The border is gated on `open`: it would peek above the
+          // BottomTray when offscreen (NAN-621).
           open
-            ? 'translate-y-0 border-t-2 border-[var(--primary)]/60 shadow-[0_-2px_8px_-4px_rgba(0,0,0,0.12)]'
+            ? 'translate-y-0 border-t border-border'
             : 'translate-y-full pointer-events-none border-t-0',
         )}
         style={{ height: `${heightPct}%` }}
@@ -416,13 +521,13 @@ export function TestDrawer({
       >
         <div className="grid grid-cols-2 gap-2" data-testid="apply-query-diff">
           <div className="min-w-0">
-            <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-1">
+            <div className="text-[11px] text-muted-foreground mb-1">
               Editor (current)
             </div>
             <CodeBlock language="npl" code={query} maxHeightClassName="max-h-48" />
           </div>
           <div className="min-w-0">
-            <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-1">
+            <div className="text-[11px] text-muted-foreground mb-1">
               Test panel (will replace)
             </div>
             <CodeBlock language="npl" code={workingQuery} maxHeightClassName="max-h-48" />
@@ -455,9 +560,52 @@ export function TestDrawer({
 
       <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 border-r border-border flex flex-col min-h-0">
-          <div className="px-3 py-1.5 border-b border-border text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-            Matched events
-            {events.length > 0 && <span className="normal-case tracking-normal ml-2">· {events.length} shown</span>}
+          <div className="px-3 py-1.5 border-b border-border flex items-center justify-between gap-2 text-[11px] text-muted-foreground shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-medium text-foreground/90">Matched events</span>
+              {events.length > 0 && (
+                <span className="tabular-nums">{events.length} shown</span>
+              )}
+              {viewMode === 'grouped' && groups.length > 0 && (
+                <span className="tabular-nums text-muted-foreground/80">
+                  {groups.length} {groups.length === 1 ? 'group' : 'groups'}
+                </span>
+              )}
+            </div>
+            <div
+              className="inline-flex items-center rounded-sm border border-border bg-background p-0.5 shrink-0"
+              role="group"
+              aria-label="Matched events view"
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('grouped')}
+                aria-pressed={viewMode === 'grouped'}
+                data-testid="test-view-grouped"
+                className={cn(
+                  'h-5 px-2 rounded-[2px] text-[11px] font-medium transition-colors',
+                  viewMode === 'grouped'
+                    ? 'bg-muted text-foreground'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                Grouped
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('events')}
+                aria-pressed={viewMode === 'events'}
+                data-testid="test-view-events"
+                className={cn(
+                  'h-5 px-2 rounded-[2px] text-[11px] font-medium transition-colors',
+                  viewMode === 'events'
+                    ? 'bg-muted text-foreground'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                Events
+              </button>
+            </div>
           </div>
           <ScrollArea className="flex-1 min-h-0">
             {running && !run ? (
@@ -472,6 +620,20 @@ export function TestDrawer({
                     ? 'No matches in this window.'
                     : 'Run a test to see events.'}
               </div>
+            ) : viewMode === 'grouped' ? (
+              groups.map((group) => {
+                const isExpanded = expandedGroups.has(group.key);
+                return (
+                  <EventGroupSection
+                    key={group.key}
+                    group={group}
+                    expanded={isExpanded}
+                    selectedIndex={selectedIndex}
+                    onToggle={() => toggleGroup(group, isExpanded)}
+                    onSelectEvent={setSelectedIndex}
+                  />
+                );
+              })
             ) : (
               events.map((e, i) => (
                 <EventRow
@@ -486,12 +648,17 @@ export function TestDrawer({
           </ScrollArea>
         </div>
 
-        <div className="w-[420px] shrink-0 flex flex-col min-h-0 bg-background/40">
-          <div className="px-3 py-1.5 border-b border-border text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+        <div className="w-[460px] max-w-[50%] shrink-0 flex flex-col min-h-0 bg-background/40">
+          <div className="px-3 py-1.5 border-b border-border text-[11px] font-medium text-foreground/90 shrink-0">
             Event detail
           </div>
           <ScrollArea className="flex-1 min-h-0">
-            {selected ? <EventDetail event={selected} /> : (
+            {selected ? (
+              <EventDetail
+                key={`${detailResetSeq}:${selectedIdentity ?? selectedIndex ?? 'selected'}`}
+                event={selected}
+              />
+            ) : (
               <div className="p-6 text-[11.5px] text-muted-foreground text-center">
                 {events.length > 0 ? 'Pick an event on the left.' : 'No event selected.'}
               </div>
@@ -527,7 +694,7 @@ function QueryPane({
 }) {
   return (
     <div className="border-b border-border bg-background shrink-0">
-      <div className="h-7 px-3 flex items-center gap-2 border-b border-border/60 text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+      <div className="h-7 px-3 flex items-center gap-2 border-b border-border/60 text-[11px] text-muted-foreground">
         <ArrowLeft className="w-3 h-3 rotate-[-90deg]" strokeWidth={1.75} />
         {dirty ? 'Test query' : 'Working query'}
         {dirty ? (
@@ -536,19 +703,19 @@ function QueryPane({
             className="normal-case tracking-normal text-[var(--warning)] flex items-center gap-1"
           >
             {editorChanged
-              ? '· edited in this panel — testing this, not the rule (rule changed since)'
-              : '· edited in this panel — testing this, not the rule'}
+              ? 'Edited in this panel: testing this, not the rule (rule changed since)'
+              : 'Edited in this panel: testing this, not the rule'}
           </span>
         ) : (
           <span
             data-testid="test-query-status"
             className="normal-case tracking-normal text-muted-foreground/70"
           >
-            · synced with editor
+            synced with editor
           </span>
         )}
         <div className="flex-1" />
-        <span className="normal-case tracking-normal text-muted-foreground/70">⌘↵ run</span>
+        <span className="normal-case tracking-normal text-muted-foreground/70">⌘↵ to run</span>
         {onReset && (
           <button
             type="button"
@@ -557,7 +724,7 @@ function QueryPane({
             title="Discard the panel edit and test the editor's current query"
           >
             <Undo2 className="w-2.5 h-2.5" strokeWidth={1.75} />
-            use rule query
+            Use rule query
           </button>
         )}
         {onApply && (
@@ -566,7 +733,7 @@ function QueryPane({
             onClick={onApply}
             disabled={running}
             className={cn(
-              'inline-flex items-center gap-1 h-5 px-2 rounded-[3px] text-[10px] font-mono font-semibold uppercase tracking-[0.08em] border transition-colors',
+              'inline-flex items-center gap-1 h-5 px-2 rounded-[3px] text-[11px] font-medium border transition-colors',
               'border-[var(--primary)]/40 bg-[color-mix(in_srgb,var(--primary)_12%,transparent)] text-[var(--primary)] hover:bg-[color-mix(in_srgb,var(--primary)_20%,transparent)]',
               running && 'opacity-60 cursor-not-allowed',
             )}
@@ -577,7 +744,7 @@ function QueryPane({
           </button>
         )}
       </div>
-      <div className="max-h-[160px] overflow-auto">
+      <div className="max-h-[160px] overflow-y-auto overflow-x-hidden">
         <QueryEditor
           value={value}
           onChange={onChange}
@@ -585,6 +752,8 @@ function QueryPane({
           minHeight={60}
           maxHeight={160}
           fontSize={11.5}
+          lineWrapping
+          className="border-0 rounded-none resize-none"
           placeholder="// write or paste a detection query"
         />
       </div>
@@ -630,17 +799,15 @@ function TestDrawerHeader({
     <div className="h-10 shrink-0 flex items-center px-4 gap-3 border-b border-border bg-[var(--panel)]">
       <div className="flex items-center gap-2 shrink-0">
         <Terminal className="w-3.5 h-3.5 text-[var(--primary)]" strokeWidth={1.75} />
-        <span className="text-[11.5px] font-mono font-semibold uppercase tracking-[0.12em] text-foreground">
+        <span className="text-[11.5px] font-semibold text-foreground">
           Test rule
         </span>
         {queryDirty && (
           <span
-            className="inline-flex items-center gap-1 h-5 px-1.5 rounded-[3px] text-[9.5px] font-mono font-semibold tracking-[0.08em] uppercase text-[var(--warning)]"
-            style={{ background: 'color-mix(in srgb, var(--warning) 15%, transparent)' }}
+            className="text-[11px] font-medium text-warning"
             title="Testing a query edited in this panel, not the rule in the editor"
           >
-            <span className="w-1 h-1 rounded-full bg-[var(--warning)]" />
-            panel query
+            Panel query
           </span>
         )}
       </div>
@@ -662,7 +829,7 @@ function TestDrawerHeader({
         onClick={onRerun}
         disabled={running}
         data-testid="test-rule-run"
-        className="h-6 text-[10.5px] px-2 gap-1 font-mono"
+        className="h-7 text-[11.5px] px-2.5 gap-1"
       >
         {running ? (
           <LoadingIcon className="w-3 h-3" strokeWidth={1.75} />
@@ -686,26 +853,24 @@ function TestDrawerHeader({
         <span
           className={cn(
             'w-1.5 h-1.5 rounded-full',
-            liveMode ? 'bg-[var(--success)] animate-pulse' : 'bg-muted-foreground',
+            liveMode ? 'bg-[var(--success)]' : 'bg-muted-foreground',
           )}
         />
-        <span className="text-[10.5px] font-mono uppercase tracking-[0.08em] font-semibold">Live</span>
+        <span className="text-[11px] font-medium">Live</span>
       </button>
 
       <div className="flex-1 min-w-0" />
 
-      <div className="flex items-center gap-3 text-[11px] font-mono text-muted-foreground overflow-hidden min-w-0">
+      <div className="flex items-center gap-3 text-[11px] tabular-nums text-muted-foreground overflow-hidden min-w-0">
         {failedWindows > 0 && (
           <span
-            className="inline-flex items-center gap-1 h-5 px-1.5 rounded-[3px] text-[9.5px] font-mono font-semibold tracking-[0.08em] uppercase text-[var(--warning)] whitespace-nowrap"
-            style={{ background: 'color-mix(in srgb, var(--warning) 15%, transparent)' }}
+            className="whitespace-nowrap text-[11px] font-medium text-warning"
             title={
               errorSample
-                ? `Query errored in ${failedWindows} window(s) — counts undercount. e.g. ${errorSample}`
-                : `Query errored in ${failedWindows} window(s) — counts undercount`
+                ? `Query errored in ${failedWindows} window(s); counts are too low. e.g. ${errorSample}`
+                : `Query errored in ${failedWindows} window(s); counts are too low`
             }
           >
-            <span className="w-1 h-1 rounded-full bg-[var(--warning)]" />
             {failedWindows.toLocaleString()} errored
           </span>
         )}
@@ -897,7 +1062,7 @@ function TestSparkline({ result }: { result: TestDetectionResult | null }) {
   return (
     <div className="border-b border-border px-4 py-2 shrink-0">
       <div className="flex items-center gap-3 mb-1.5">
-        <span className="text-[9.5px] font-mono text-muted-foreground uppercase tracking-[0.12em]">
+        <span className="text-[11px] text-muted-foreground">
           {headerLabel}
         </span>
         {buckets.length > 0 && (
@@ -911,7 +1076,7 @@ function TestSparkline({ result }: { result: TestDetectionResult | null }) {
       <div className="relative h-10 flex items-stretch gap-[2px]">
         {buckets.length === 0 ? (
           <div className="w-full flex items-center justify-center text-[10.5px] font-mono text-muted-foreground/70">
-            {result ? 'no matches in window' : '—'}
+            {result ? 'No matches in window' : '-'}
           </div>
         ) : (
           buckets.map((b, i) => (
@@ -920,11 +1085,11 @@ function TestSparkline({ result }: { result: TestDetectionResult | null }) {
                 className="absolute bottom-0 left-0 right-0 rounded-[1px] bg-[var(--destructive)]/80"
                 style={{ height: `${Math.max(b.ratio * 100, 2)}%` }}
               />
-              <div className="absolute -top-6 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 pointer-events-none px-1.5 py-0.5 rounded-sm bg-card border border-border text-[10px] font-mono whitespace-nowrap z-10 shadow-lg">
+              <div className="absolute -top-6 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 pointer-events-none px-1.5 py-0.5 rounded-sm bg-card border border-border text-[10px] font-mono whitespace-nowrap z-10">
                 <span className="text-[var(--destructive)]">
                   {b.count} match{b.count === 1 ? '' : 'es'}
                 </span>
-                <span className="text-muted-foreground"> · {b.label}</span>
+                <span className="ml-2 text-muted-foreground">{b.label}</span>
               </div>
             </div>
           ))
@@ -955,16 +1120,106 @@ function EventEntityGlyph({ type }: { type: ReturnType<typeof extractEntity>['ty
   );
 }
 
+function EventGroupSection({
+  group,
+  expanded,
+  selectedIndex,
+  onToggle,
+  onSelectEvent,
+}: {
+  group: TestEventGroup;
+  expanded: boolean;
+  selectedIndex: number | null;
+  onToggle: () => void;
+  onSelectEvent: (index: number) => void;
+}) {
+  const containsSelected = group.items.some((item) => item.index === selectedIndex);
+  const timeSpan = formatUtcRange(group.earliestTime, group.latestTime);
+
+  return (
+    <div className="border-b border-border/70">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        data-testid="test-event-group"
+        className={cn(
+          'w-full text-left px-3 py-2 flex items-center gap-2 min-w-0 transition-colors',
+          containsSelected ? 'bg-muted/45 hover:bg-muted/65' : 'hover:bg-card/60',
+        )}
+      >
+        <ChevronRight
+          className={cn(
+            'w-3.5 h-3.5 text-muted-foreground shrink-0 transition-transform duration-150',
+            expanded && 'rotate-90 text-foreground',
+          )}
+          strokeWidth={1.5}
+        />
+        <EventEntityGlyph type={group.entity.type} />
+        <div className="flex-1 min-w-0 flex items-baseline gap-2 overflow-hidden">
+          {group.groupField && (
+            <span className="font-mono text-[10.5px] text-muted-foreground shrink-0">
+              {group.groupField}:
+            </span>
+          )}
+          <span
+            className="font-mono text-[11.5px] font-medium text-foreground truncate max-w-[55%]"
+            title={group.entity.raw ?? group.entity.label}
+          >
+            {group.entity.label}
+          </span>
+          {group.actionSummary && (
+            <span
+              className="text-[11px] text-muted-foreground truncate min-w-0"
+              title={group.actionSummary}
+            >
+              {group.actionSummary}
+            </span>
+          )}
+        </div>
+        <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+          <span className="font-mono text-[10.5px] font-medium text-foreground">
+            {group.count}
+          </span>{' '}
+          {group.count === 1 ? 'event' : 'events'}
+        </span>
+        {timeSpan && (
+          <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/80 tabular-nums">
+            {timeSpan}
+          </span>
+        )}
+      </button>
+
+      {expanded && (
+        <div className="bg-background/35 border-t border-border/50">
+          {group.items.map((item) => (
+            <EventRow
+              key={item.index}
+              event={item.event}
+              selected={item.index === selectedIndex}
+              onSelect={() => onSelectEvent(item.index)}
+              index={item.index}
+              indented
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function EventRow({
   event,
   selected,
   onSelect,
   index,
+  indented = false,
 }: {
   event: Record<string, unknown>;
   selected: boolean;
   onSelect: () => void;
   index: number;
+  indented?: boolean;
 }) {
   const fieldMap = useSchemaFieldMap();
   const previewKeys = useMemo(() => buildPreviewKeys(fieldMap.isOcsf), [fieldMap.isOcsf]);
@@ -972,7 +1227,7 @@ function EventRow({
   const entity = extractEntity([event]);
 
   // Same PREVIEW_KEYS walk the Matches EventViewer does — picks the first N
-  // non-empty UDM fields so rows read the same across log sources.
+  // non-empty fields so rows read the same across log sources.
   // Aggregates carry mostly aliased columns: fill the empty slots with those.
   const previewPairs = useMemo(() => {
     const standardPairs: Array<[string, string]> = [];
@@ -989,37 +1244,40 @@ function EventRow({
       type="button"
       onClick={onSelect}
       className={cn(
-        'w-full text-left px-3 py-2 border-l-2 border-b border-border/60 transition-colors',
-        selected
-          ? 'bg-[color-mix(in_srgb,var(--primary)_6%,transparent)] border-l-[var(--primary)]'
-          : 'border-l-transparent hover:bg-[color-mix(in_srgb,var(--foreground)_2.5%,transparent)]',
+        'w-full text-left py-1.5 pr-3 border-b border-border/50 last:border-b-0 transition-colors overflow-hidden',
+        indented ? 'pl-8' : 'px-3',
+        selected ? 'bg-muted' : 'hover:bg-card/50',
       )}
     >
-      <div className="flex items-start gap-2">
-        <span className="w-[6px] h-[6px] rounded-full bg-[var(--destructive)] shrink-0 mt-[5px]" />
-        <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums w-[28px] shrink-0 pt-[1px]">
+      <div className={cn('flex items-start gap-2 min-w-0', indented && 'border-l border-border/60 pl-2.5')}>
+        <span className="w-[5px] h-[5px] rounded-full bg-[var(--destructive)] shrink-0 mt-[5px]" />
+        <span className="font-mono text-[10px] text-muted-foreground/75 tabular-nums w-[26px] shrink-0 pt-[1px]">
           #{index + 1}
         </span>
-        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums w-[200px] shrink-0 pt-[1px]">
-          {time ? formatUtc(time) : '—'}
+        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums w-[156px] shrink-0 pt-[1px] truncate">
+          {time ? formatUtc(time) : '-'}
         </span>
-        <div className="shrink-0 pt-[1px]">
-          <EventEntityGlyph type={entity.type} />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 font-mono text-[10.5px] leading-[1.45]">
+        {!indented && (
+          <div className="shrink-0 pt-[1px]">
+            <EventEntityGlyph type={entity.type} />
+          </div>
+        )}
+        <div className="flex-1 min-w-0 overflow-hidden">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 font-mono text-[10.5px] leading-[1.45] min-w-0">
             {previewPairs.length === 0 ? (
               <span className="text-muted-foreground/60">no key fields</span>
             ) : (
               previewPairs.map(([k, v]) => (
-                <span key={k} className="inline-flex items-baseline gap-1 min-w-0">
+                <span key={k} className="inline-flex items-baseline gap-1 min-w-0 max-w-full">
                   <FieldName
                     name={k}
                     suffix=":"
                     isOcsf={fieldMap.isOcsf}
                     className="text-muted-foreground/80 shrink-0"
                   />
-                  <span className="text-foreground truncate max-w-[220px]">{v}</span>
+                  <span className="text-foreground truncate max-w-[200px]" title={v}>
+                    {v}
+                  </span>
                 </span>
               ))
             )}
@@ -1030,14 +1288,115 @@ function EventRow({
   );
 }
 
+const UNMAPPED_AUTO_COLLAPSE_THRESHOLD = 6;
+
+function DetailFieldTable({
+  section,
+  rows,
+  isOcsf,
+  copiedKey,
+  onCopy,
+  showHeader = true,
+  keyColWidthClass = 'w-[172px]',
+}: {
+  section: string;
+  rows: Array<[string, unknown]>;
+  isOcsf: boolean;
+  copiedKey: string | null;
+  onCopy: (copyId: string, value: string) => void;
+  showHeader?: boolean;
+  keyColWidthClass?: string;
+}) {
+  return (
+    <table className="table-fixed w-full border-collapse text-[11px]">
+      {showHeader && (
+        <thead>
+          <tr className="border-b border-border/80 bg-panel text-left text-[11px] font-medium text-muted-foreground">
+            <th className={cn(keyColWidthClass, 'px-2.5 py-1 font-medium')}>Field</th>
+            <th className="px-2.5 py-1 font-medium">Value</th>
+          </tr>
+        </thead>
+      )}
+      <tbody className="divide-y divide-border/50">
+        {rows.map(([k, v]) => {
+          const formatted = formatTestValue(v, k);
+          const copyId = `${section}:${k}`;
+          return (
+            <tr
+              key={k}
+              className="group/row hover:bg-[color-mix(in_srgb,var(--primary)_6%,transparent)] transition-colors align-top"
+            >
+              <td className={cn(keyColWidthClass, 'px-2.5 py-1 font-mono text-[10.5px] text-muted-foreground align-top break-words [overflow-wrap:anywhere]')}>
+                <FieldName
+                  name={k}
+                  isOcsf={isOcsf}
+                  nameClassName="break-words [overflow-wrap:anywhere] leading-snug"
+                  className="min-w-0 max-w-full"
+                />
+              </td>
+              <td className="px-2.5 py-1 font-mono text-[11px] text-foreground align-top min-w-0 break-words [overflow-wrap:anywhere]">
+                <div className="flex items-start justify-between gap-1.5 min-w-0">
+                  <span className="min-w-0 break-words [overflow-wrap:anywhere] leading-snug">
+                    {formatted}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onCopy(copyId, formatted)}
+                    className="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 transition-opacity shrink-0 mt-0.5 text-muted-foreground hover:text-foreground"
+                    title={`Copy ${k} value`}
+                    aria-label={`Copy ${k} value`}
+                  >
+                    {copiedKey === copyId ? (
+                      <Check className="w-3 h-3 text-[var(--success)]" strokeWidth={1.5} />
+                    ) : (
+                      <Copy className="w-3 h-3" strokeWidth={1.5} />
+                    )}
+                  </button>
+                </div>
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
 function EventDetail({ event }: { event: Record<string, unknown> }) {
   const fieldMap = useSchemaFieldMap();
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback((key: string, value: string) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    void copyText(value).then((ok) => {
+      if (ok) {
+        setCopiedKey(key);
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedKey((prev) => (prev === key ? null : prev));
+          copyTimerRef.current = null;
+        }, 1500);
+      }
+    });
+  }, []);
+
   // Canonical match fields — same set the Matches page surfaces on each row.
   const time = extractTestEventTime(event) ?? extractEventTime(event);
   const action = extractAction(event);
   const entity = extractEntity([event]);
   const ip = extractIp(event);
   const region = extractRegion(event);
+
   // NAN-5326: label each summary value with the active profile's column, not
   // the UDM names (`event_type`, `user`) that read as fields under OCSF.
   const entityLabel = (() => {
@@ -1046,87 +1405,156 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
     if (entity.type === 'ip') return fieldMap.field('srcIp');
     return entity.type === 'other' ? 'entity' : entity.type;
   })();
-  const canonical: Array<[string, string | undefined]> = [
+  const canonicalCandidates: Array<[string, string | undefined]> = [
     ['timestamp', time ? formatUtc(time) : undefined],
     [fieldMap.isOcsf ? 'activity_name' : 'event_type', action],
     [entityLabel, entity.label !== 'unknown' ? entity.label : undefined],
     [fieldMap.field('srcIp'), ip],
     ['region', region],
-  ].filter((pair): pair is [string, string] => typeof pair[1] === 'string' && pair[1].length > 0);
+  ];
+  const canonical: Array<[string, string]> = [];
+  const seenCanonicalKeys = new Set<string>();
+  for (const [k, v] of canonicalCandidates) {
+    if (typeof v !== 'string' || v.length === 0 || seenCanonicalKeys.has(k)) continue;
+    seenCanonicalKeys.add(k);
+    canonical.push([k, v]);
+  }
 
   // Expand `unmapped` (and `ext` / raw `event` under OCSF) into leaf entries,
   // drop empty containers (`{}` / `"{}"` / `[]`) and internal bookkeeping keys,
-  // and split into top-level vs nested lists.
-  const { flat, nested } = useMemo(
+  // and cleanly separate OCSF fields from vendor `unmapped.*` fields and nested objects.
+  const { ocsfFlat, unmappedFlat, nested } = useMemo(
     () => expandTestDetailEntries(eventDetailEntries(event, fieldMap.isOcsf), fieldMap.isOcsf),
     [event, fieldMap.isOcsf],
   );
 
+  // Collapse large vendor `unmapped.*` walls by default when standard OCSF fields exist;
+  // expand by default when compact (<= 6) or when the event has only unmapped fields.
+  const [unmappedOpen, setUnmappedOpen] = useState(
+    () => unmappedFlat.length <= UNMAPPED_AUTO_COLLAPSE_THRESHOLD || ocsfFlat.length === 0,
+  );
+  const [rawJsonOpen, setRawJsonOpen] = useState(false);
+
   return (
-    <div className="p-3 space-y-3">
+    <div className="p-3 space-y-3 min-w-0">
       {canonical.length > 0 && (
-        <>
-          <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.12em] text-[var(--primary)]">
-            <Check className="w-3 h-3" strokeWidth={1.75} />
-            Match fields
-            <span className="ml-auto normal-case tracking-normal text-muted-foreground/70">summary</span>
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground/90">
+            <Check className="w-3 h-3 text-[var(--primary)]" strokeWidth={1.75} />
+            <span>Match fields</span>
           </div>
-          <dl
-            className="space-y-1 font-mono text-[11px] p-2 rounded border"
-            style={{
-              borderColor: 'color-mix(in srgb, var(--primary) 30%, transparent)',
-              background: 'color-mix(in srgb, var(--primary) 6%, transparent)',
-            }}
-          >
-            {canonical.map(([k, v]) => (
-              <div key={k} className="flex items-baseline gap-2">
-                <dt className="text-muted-foreground shrink-0 min-w-[90px] truncate">{k}</dt>
-                <dd className="text-foreground break-all">{v}</dd>
-              </div>
-            ))}
-          </dl>
-        </>
+          <div className="rounded-sm border border-border overflow-hidden bg-card/40">
+            <DetailFieldTable
+              section="match"
+              rows={canonical}
+              isOcsf={fieldMap.isOcsf}
+              copiedKey={copiedKey}
+              onCopy={handleCopy}
+              showHeader={false}
+              keyColWidthClass="w-[148px]"
+            />
+          </div>
+        </div>
       )}
 
-      <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-        <Database className="w-3 h-3" strokeWidth={1.75} />
-        All top-level fields
-        <span className="ml-auto normal-case tracking-normal">{flat.length}</span>
-      </div>
-      <dl className="space-y-1 font-mono text-[11px]">
-        {flat.map(([k, v]) => (
-          <div key={k} className="flex items-baseline gap-2">
-            <dt className="flex items-center shrink-0 min-w-[120px] max-w-[200px] overflow-hidden">
-              <FieldName
-                name={k}
-                isOcsf={fieldMap.isOcsf}
-                truncate
-                className="text-muted-foreground min-w-0 max-w-full"
-              />
-            </dt>
-            <dd className="text-foreground break-all">{formatTestValue(v, k)}</dd>
+      {ocsfFlat.length > 0 && (
+        <div className="space-y-1.5 min-w-0" data-testid="test-detail-ocsf-section">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+            <Database className="w-3 h-3" strokeWidth={1.5} />
+            <span>{fieldMap.isOcsf ? 'OCSF fields' : 'Event fields'}</span>
+            <span className="tabular-nums font-normal">{ocsfFlat.length}</span>
           </div>
-        ))}
-      </dl>
+          <div className="rounded-sm border border-border overflow-hidden bg-card/25">
+            <DetailFieldTable
+              section="ocsf"
+              rows={ocsfFlat}
+              isOcsf={fieldMap.isOcsf}
+              copiedKey={copiedKey}
+              onCopy={handleCopy}
+            />
+          </div>
+        </div>
+      )}
+
+      {unmappedFlat.length > 0 && (
+        <div
+          className="rounded-sm border border-border overflow-hidden bg-card/20 min-w-0"
+          data-testid="test-detail-unmapped-section"
+        >
+          <button
+            type="button"
+            onClick={() => setUnmappedOpen((v) => !v)}
+            aria-expanded={unmappedOpen}
+            data-testid="test-unmapped-toggle"
+            className="w-full px-2.5 py-1.5 flex items-center gap-1.5 text-left text-[11px] text-foreground/90 hover:bg-muted/40 transition-colors"
+          >
+            <ChevronRight
+              className={cn(
+                'w-3 h-3 text-muted-foreground shrink-0 transition-transform duration-150',
+                unmappedOpen && 'rotate-90 text-foreground',
+              )}
+              strokeWidth={1.5}
+            />
+            <span className="font-medium">Unmapped vendor fields</span>
+            <span className="tabular-nums text-muted-foreground">{unmappedFlat.length}</span>
+            <span className="ml-auto font-mono text-[10px] text-muted-foreground/75 truncate">
+              unmapped.*
+            </span>
+          </button>
+          {unmappedOpen && (
+            <div className="border-t border-border">
+              <DetailFieldTable
+                section="unmapped"
+                rows={unmappedFlat}
+                isOcsf={fieldMap.isOcsf}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {nested.length > 0 && (
-        <>
-          <Separator />
-          <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-            Nested
-            <span className="ml-auto normal-case tracking-normal">{nested.length}</span>
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+            <span>Nested</span>
+            <span className="tabular-nums font-normal">{nested.length}</span>
           </div>
           {nested.map(([k, v]) => (
-            <div key={k}>
+            <div key={k} className="min-w-0">
               <div className="text-[10.5px] font-mono text-muted-foreground mb-1">
                 <FieldName name={k} isOcsf={fieldMap.isOcsf} className="text-muted-foreground" />
               </div>
-              <CodeBlock language="json" value={v} copyable maxHeightClassName="max-h-[240px]" />
+              <CodeBlock language="json" value={v} copyable maxHeightClassName="max-h-[220px]" />
             </div>
           ))}
-        </>
+        </div>
       )}
 
+      <div className="rounded-sm border border-border overflow-hidden bg-card/20 min-w-0">
+        <button
+          type="button"
+          onClick={() => setRawJsonOpen((v) => !v)}
+          aria-expanded={rawJsonOpen}
+          data-testid="test-raw-json-toggle"
+          className="w-full px-2.5 py-1.5 flex items-center gap-1.5 text-left text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/40 transition-colors"
+        >
+          <ChevronRight
+            className={cn(
+              'w-3 h-3 shrink-0 transition-transform duration-150',
+              rawJsonOpen && 'rotate-90 text-foreground',
+            )}
+            strokeWidth={1.5}
+          />
+          <span className="font-medium">Raw JSON</span>
+        </button>
+        {rawJsonOpen && (
+          <div className="border-t border-border p-2">
+            <CodeBlock language="json" value={event} copyable maxHeightClassName="max-h-[260px]" />
+          </div>
+        )}
+      </div>
     </div>
   );
 }

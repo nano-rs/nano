@@ -3,9 +3,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
-  AlertTriangle, Check, CheckCircle, Code as CodeIcon, Copy, Download,
-  Eye, EyeOff, FileDown, Info, KeyRound, Layers, Lock, Plug, RefreshCw, Save,
-  Settings as SettingsIcon, Trash2, Zap,
+  AlertTriangle,
+  Check,
+  CheckCircle,
+  Code as CodeIcon,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  FileDown,
+  Info,
+  KeyRound,
+  Lock,
+  Plug,
+  RefreshCw,
+  Save,
+  Settings as SettingsIcon,
+  Trash2,
+  Zap,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Link } from 'react-router-dom';
@@ -13,7 +28,6 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
-import { Sheet, SheetContent } from '@/components/ui/sheet';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { PreviewModal } from './PreviewModal';
 import { useAuth } from '@/contexts/AuthContext';
@@ -30,7 +44,6 @@ import {
   isIpInfoEntry,
 } from '@/lib/api/marketplace';
 import { ConnectionsTab } from './ConnectionsTab';
-import { MonoSwatch, getCategoryTone } from './MonoSwatch';
 import { executionBackendLabel, humanizeEnum } from '@/lib/marketplace-labels';
 import { VaultConnectionSelect } from '@/components/credentials/VaultConnectionSelect';
 import { StateBadge, getIntegrationState, IpInfoCredit } from './IntegrationCard';
@@ -39,6 +52,9 @@ import { openPlatformFeedsImport } from './MarketplaceShell';
 import { bundleProvisions, platformFeedForEntry, type BundleProvision } from '@/lib/api/marketplace-inventory';
 import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
 import { Term } from '@/components/ui/term';
+import { DetailSheet } from '@/components/ui/detail-sheet';
+import { FilterTabs } from '@/components/ui/filter-tabs';
+import { copyText } from '@/lib/clipboard';
 
 const TABS = [
   { id: 'about',  label: 'About',       icon: Info },
@@ -550,24 +566,60 @@ export function MarketplaceDrawer({
     }
   };
 
+  const ready = loading ? null : entry;
+
   return (
     <>
-      <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent
-          className="!w-[600px] !max-w-[600px] sm:!max-w-[600px] p-0 flex flex-col overflow-hidden"
-          style={{ background: 'var(--color-inspector, var(--card))' }}
-        >
-          {loading || !entry ? (
-            <div className="flex-1 flex items-center justify-center">
+      <DetailSheet
+        open={open}
+        onOpenChange={onOpenChange}
+        size="lg"
+        breadcrumb={['Marketplace']}
+        title={ready ? ready.name : 'Integration'}
+        description={ready ? <span className="line-clamp-2">{ready.description}</span> : undefined}
+        metaFont="sans"
+        meta={ready ? (
+          <>
+            <StateBadge state={getIntegrationState(ready)} />
+            <span>{humanizeEnum(ready.category)}</span>
+            {ready.execution_backend === 'bulk_feed' && (
+              <span data-testid="drawer-bulk-feed-badge">{executionBackendLabel('bulk_feed')}</span>
+            )}
+            <span className="font-mono">{ready.author || 'core-enrichments'}@v{ready.installed_version ?? ready.manifest_version}</span>
+          </>
+        ) : undefined}
+        subheader={ready ? (
+          <DrawerTabs
+            entry={ready}
+            tab={tab}
+            setTab={setTab}
+            canViewCode={canViewCode}
+            canViewConnections={canViewConnections}
+            canPreview={canPreview}
+            sandboxAvailable={sandboxAvailable}
+            onOpenPreview={() => setPreviewOpen(true)}
+          />
+        ) : undefined}
+        footer={ready ? (
+          <div className="flex w-full items-center justify-between gap-3 text-[11px] text-muted-foreground">
+            <span className="flex gap-3">
+              <span>Esc to close</span>
+              {credsDirty && <span>⌘↵ to apply</span>}
+            </span>
+            <span className="font-mono">{ready.slug}@v{ready.manifest_version}</span>
+          </div>
+        ) : undefined}
+      >
+          {!ready ? (
+            <div className="flex h-full items-center justify-center">
               <LoadingIcon className="w-6 h-6 text-muted-foreground" />
             </div>
           ) : (
             <DrawerInner
-              entry={entry}
+              entry={ready}
               canViewCode={canViewCode}
               airGap={airGap}
               tab={tab}
-              setTab={setTab}
               credentials={credentials}
               setCredentials={setCredentials}
               credsDirty={credsDirty}
@@ -599,16 +651,14 @@ export function MarketplaceDrawer({
               savingCreds={savingCreds}
               canPreview={canPreview}
               sandboxAvailable={sandboxAvailable}
-              onOpenPreview={() => setPreviewOpen(true)}
-              bundleProvision={platformFeedForEntry(entry) ? bundleProvisions(feedBundle.data).get(platformFeedForEntry(entry) ?? entry.slug) ?? null : null}
+              bundleProvision={platformFeedForEntry(ready) ? bundleProvisions(feedBundle.data).get(platformFeedForEntry(ready) ?? ready.slug) ?? null : null}
             />
           )}
-        </SheetContent>
-      </Sheet>
+      </DetailSheet>
       <ConfirmDialog
         open={confirmReplaceSlotOpen}
         onOpenChange={setConfirmReplaceSlotOpen}
-        icon={<AlertTriangle className="h-4 w-4 text-amber-500" strokeWidth={1.5} />}
+        icon={<AlertTriangle className="h-4 w-4 text-warning" strokeWidth={1.5} />}
         title={
           bulkReplaceIpGeo
             ? 'Replace default IP geolocation?'
@@ -684,12 +734,57 @@ export function MarketplaceDrawer({
   );
 }
 
+interface DrawerTabsProps {
+  entry: MarketplaceCatalogEntry;
+  tab: TabId;
+  setTab: (t: TabId) => void;
+  canViewCode: boolean;
+  canViewConnections: boolean;
+  canPreview: boolean;
+  sandboxAvailable: boolean;
+  onOpenPreview: () => void;
+}
+
+function DrawerTabs({ entry, tab, setTab, canViewCode, canViewConnections, canPreview, sandboxAvailable, onOpenPreview }: DrawerTabsProps) {
+  return (
+    <div className="flex items-center gap-3">
+      <FilterTabs
+        aria-label="Integration details"
+        value={tab}
+        onValueChange={setTab}
+        options={TABS
+          .filter(t => t.id !== 'code' || canViewCode)
+          .filter(t => t.id !== 'connections' || (entry.execution_backend === 'collector' && sandboxAvailable && canViewConnections))
+          .map(t => ({ value: t.id, label: t.label }))}
+      />
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="ml-auto h-8 text-[12px] text-muted-foreground"
+        onClick={onOpenPreview}
+        disabled={!entry.installed || !canPreview || !sandboxAvailable}
+        title={
+          !sandboxAvailable
+            ? 'Requires the Enterprise edition'
+            : !canPreview
+            ? 'Requires permission to configure enrichments'
+            : entry.installed
+              ? 'Run the enrichment against a sample artifact'
+              : 'Install first to preview'
+        }
+      >
+        Preview output
+      </Button>
+    </div>
+  );
+}
+
 interface DrawerInnerProps {
   entry: MarketplaceCatalogEntry;
   canViewCode: boolean;
   airGap: boolean;
   tab: TabId;
-  setTab: (t: TabId) => void;
   credentials: Record<string, string>;
   setCredentials: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   credsDirty: boolean;
@@ -722,14 +817,13 @@ interface DrawerInnerProps {
   canPreview: boolean;
   /** Enterprise sandbox surfaces (collector connections, preview) are available. */
   sandboxAvailable: boolean;
-  onOpenPreview: () => void;
   /** NAN-4959: the bundle status of a bundle-only feed (IPinfo Lite); null when unknown. */
   bundleProvision: BundleProvision | null;
 }
 
 function DrawerInner(props: DrawerInnerProps) {
   const {
-    entry, canViewCode, airGap, tab, setTab,
+    entry, canViewCode, airGap, tab,
     credentials, setCredentials, credsDirty, markCredsDirty,
     showSecrets, setShowSecrets, generateToken,
     handleToggleEnabled, handleSync, onImportBundle, onRequestUninstall, prepareCustomCollectorDelete,
@@ -738,89 +832,13 @@ function DrawerInner(props: DrawerInnerProps) {
     bulkConfigDirty, savingBulkConfig, handleSaveBulkFeedConfig,
     syncing, updating, exporting, savingCreds,
     canPreview, canDeleteCustomCollector, canViewConnections, checkingDelete, sandboxAvailable,
-    onOpenPreview, bundleProvision,
+    bundleProvision,
   } = props;
 
-  const state = getIntegrationState(entry);
-  const tone = getCategoryTone(entry.category);
-  const monogram = (entry.name?.trim()?.[0] || '?').toUpperCase();
   const hasUpdate = entry.installed && entry.manifest_version > (entry.installed_version ?? 0);
 
   return (
     <>
-      {/* Header */}
-      <div className="px-5 py-4 border-b border-border flex items-start gap-3 bg-muted/20">
-        <MonoSwatch ch={monogram} tone={tone} size={42} />
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <h3 className="text-[16px] font-semibold text-foreground">{entry.name}</h3>
-            <StateBadge state={state} />
-          </div>
-          <div className="text-[11.5px] text-muted-foreground mt-1 line-clamp-2" style={{ textWrap: 'pretty' }}>
-            {entry.description}
-          </div>
-          <div className="mt-2 flex items-center gap-1.5 text-[10px] font-mono text-muted-foreground flex-wrap">
-            <span className="px-1.5 py-px rounded bg-muted/40 border border-border/60 uppercase tracking-[0.08em]">
-              {humanizeEnum(entry.category)}
-            </span>
-            {entry.execution_backend === 'bulk_feed' && (
-              <span
-                data-testid="drawer-bulk-feed-badge"
-                className="inline-flex items-center gap-1 px-1.5 py-px rounded bg-primary/10 border border-primary/30 text-primary"
-              >
-                <Layers className="w-2.5 h-2.5" strokeWidth={1.75} />
-                {executionBackendLabel('bulk_feed')}
-              </span>
-            )}
-            <span>·</span>
-            <span>{entry.author || 'core-enrichments'}@v{entry.installed_version ?? entry.manifest_version}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Tabs */}
-      <div className="border-b border-border flex items-center px-2 bg-muted/20">
-        {TABS
-          .filter(t => t.id !== 'code' || canViewCode)
-          .filter(t => t.id !== 'connections' || (entry.execution_backend === 'collector' && sandboxAvailable && canViewConnections))
-          .map(t => {
-          const Tg = t.icon;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={cn(
-                'h-9 px-3 inline-flex items-center gap-1.5 text-[12px] border-b-2 -mb-px',
-                tab === t.id ? 'text-foreground border-primary' : 'text-muted-foreground border-transparent hover:text-foreground',
-              )}
-            >
-              <Tg className="w-[12px] h-[12px]" /> {t.label}
-            </button>
-          );
-        })}
-        <div className="flex-1" />
-        <button
-          type="button"
-          onClick={onOpenPreview}
-          disabled={!entry.installed || !canPreview || !sandboxAvailable}
-          title={
-            !sandboxAvailable
-              ? 'Requires the Enterprise edition'
-              : !canPreview
-              ? 'Requires permission to configure enrichments'
-              : entry.installed
-                ? 'Run the enrichment against a sample artifact'
-                : 'Install first to preview'
-          }
-          className="h-7 px-2 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/40 disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1 font-mono"
-        >
-          <Eye className="w-[11px] h-[11px]" /> preview output
-        </button>
-      </div>
-
-      {/* Body */}
-      <div className="flex-1 overflow-y-auto scrollbar-thin">
         {tab === 'about' && <AboutTab entry={entry} />}
         {tab === 'config' && platformFeedForEntry(entry) && (
           <BundleOnlyConfig provision={bundleProvision} ipinfo={isIpInfoEntry(entry)} />
@@ -866,12 +884,6 @@ function DrawerInner(props: DrawerInnerProps) {
           <CodeTab entry={entry} handleExport={handleExport} exporting={exporting} />
         )}
         {tab === 'perms' && <PermissionsTab entry={entry} />}
-      </div>
-
-      <div className="px-5 py-2.5 border-t border-border flex items-center justify-between text-[10.5px] font-mono text-muted-foreground bg-muted/20">
-        <span>esc to close{credsDirty ? ' · ⌘↵ to apply' : ''}</span>
-        <span>{entry.slug}@v{entry.manifest_version}</span>
-      </div>
     </>
   );
 }
@@ -883,8 +895,8 @@ function DrawerInner(props: DrawerInnerProps) {
  */
 function BundleOnlyConfig({ provision, ipinfo }: { provision: BundleProvision | null; ipinfo: boolean }) {
   return (
-    <div className="p-5 space-y-4" data-testid="bundle-only-config">
-      <Eyebrow>Provided by nano · signed bundle</Eyebrow>
+    <div className="space-y-4" data-testid="bundle-only-config">
+      <Eyebrow>Provided by nano, signed bundle</Eyebrow>
       {provision ? (
         <BundleFeedStatus provision={provision} />
       ) : (
@@ -900,7 +912,7 @@ function BundleOnlyConfig({ provision, ipinfo }: { provision: BundleProvision | 
 
 function Eyebrow({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn('font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground', className)}>
+    <div className={cn('text-[11px] font-medium text-muted-foreground', className)}>
       {children}
     </div>
   );
@@ -930,27 +942,27 @@ function AboutTab({ entry }: { entry: MarketplaceCatalogEntry }) {
           : 'Runs on demand during alert triage and artifact lookups for supported indicator types.';
 
   return (
-    <div className="p-5 space-y-5 text-[13px] leading-[1.55] text-muted-foreground" style={{ textWrap: 'pretty' }}>
+    <div className="space-y-5 text-[12.5px] leading-[1.55] text-muted-foreground" style={{ textWrap: 'pretty' }}>
       <p className="text-foreground">{entry.description || 'No description.'}</p>
-      <div className="grid grid-cols-2 gap-3">
+      <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-[12px]">
         {[
-          ['version', `v${installedVersion}`],
-          manifestLicense ? ['license', manifestLicense] : ['runtime', runtimeLabel],
-          ['publisher', entry.author || 'core-enrichments'],
-          ['source', entry.source_type],
+          ['Version', `v${installedVersion}`],
+          manifestLicense ? ['License', manifestLicense] : ['Runtime', runtimeLabel],
+          ['Publisher', entry.author || 'core-enrichments'],
+          ['Source', entry.source_type],
         ].map(([k, v]) => (
-          <div key={k} className="rounded border border-border/60 bg-card px-3 py-2">
-            <div className="font-mono text-[10px] text-muted-foreground uppercase tracking-[0.1em]">{k}</div>
-            <div className="text-[13px] text-foreground mt-0.5 font-mono">{v}</div>
+          <div key={k} className="contents">
+            <dt>{k}</dt>
+            <dd className="font-mono text-foreground break-all">{v}</dd>
           </div>
         ))}
-      </div>
+      </dl>
       {entry.tags?.length > 0 && (
         <div>
           <Eyebrow className="mb-2">Tags</Eyebrow>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
             {entry.tags.map(t => (
-              <span key={t} className="font-mono text-[11px] text-foreground px-2 py-1 rounded bg-muted/40 border border-border/60">
+              <span key={t} className="font-mono text-[11px] text-foreground">
                 {t}
               </span>
             ))}
@@ -1031,20 +1043,20 @@ function ConfigTab(props: ConfigTabProps) {
   const egressBlocked = airGap && (entry.requires_network ?? false);
 
   return (
-    <div className="p-5 space-y-5">
+    <div className="space-y-5">
       {/* Update banner */}
       {hasUpdate && (
-        <div className="flex items-start justify-between gap-3 p-2.5 bg-primary/10 rounded-lg border border-primary/30">
-          <div className="min-w-0">
-            <p className="text-[12px] font-medium text-primary">Update available</p>
-            <p className="text-[11px] text-primary/80 font-mono mt-0.5">
+        <div className="flex items-start gap-3 border-b border-border pb-4">
+          <div className="min-w-0 flex-1">
+            <p className="text-[12px] font-medium text-foreground">Update available</p>
+            <p className="text-[11px] text-muted-foreground font-mono mt-0.5">
               v{entry.installed_version ?? 0} → v{entry.manifest_version}
             </p>
             {entry.changelog && (
               <p className="text-[11px] text-muted-foreground mt-1" style={{ textWrap: 'pretty' }}>{entry.changelog}</p>
             )}
           </div>
-          <Button size="sm" className="h-7 rounded-md flex-shrink-0" onClick={handleUpdate} disabled={!canConfigure || updating}>
+          <Button size="sm" className="h-8 flex-shrink-0" onClick={handleUpdate} disabled={!canConfigure || updating}>
             {updating ? <LoadingIcon className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}
             Update
           </Button>
@@ -1053,7 +1065,7 @@ function ConfigTab(props: ConfigTabProps) {
 
       {/* Enable toggle */}
       {entry.installed && (
-        <div className="flex items-center justify-between rounded-md border border-border/60 bg-card px-3 py-2">
+        <div className="flex items-center gap-4 py-1">
           <div>
             <Label className="text-[12px] text-foreground">Enabled</Label>
             <div className="text-[11px] text-muted-foreground">When off, the enrichment is installed but not invoked.</div>
@@ -1064,9 +1076,9 @@ function ConfigTab(props: ConfigTabProps) {
 
       {/* Status + record_count + last_sync + last_error */}
       {entry.installed && (isDataFeed(entry) || displayLastSyncAt || displayLastError) && (
-        <div className="rounded-md border border-border/60 bg-card divide-y divide-border/60">
+        <div className="divide-y divide-border/60 border-y border-border">
           {isDataFeed(entry) && displayRecordCount > 0 && (
-            <div className="px-3 py-2.5 flex items-center justify-between">
+            <div className="py-2 grid grid-cols-[110px_1fr] items-center gap-3">
               <span className="text-[12px] text-muted-foreground">Records</span>
               <span className="font-mono text-[12px] text-foreground" data-testid="drawer-record-count">
                 {formatNumber(displayRecordCount)}
@@ -1074,20 +1086,20 @@ function ConfigTab(props: ConfigTabProps) {
             </div>
           )}
           {displayLastSyncAt && (
-            <div className="px-3 py-2.5 flex items-center justify-between">
+            <div className="py-2 grid grid-cols-[110px_1fr] items-center gap-3">
               <span className="text-[12px] text-muted-foreground">Last sync</span>
               <span
                 className="inline-flex items-center gap-1.5 font-mono text-[11px] text-foreground"
                 data-testid="drawer-last-sync"
               >
-                {displayLastSyncStatus === 'success' && <CheckCircle className="w-3.5 h-3.5 text-emerald-500" />}
-                {displayLastSyncStatus === 'failed' && <AlertTriangle className="w-3.5 h-3.5 text-red-500" />}
+                {displayLastSyncStatus === 'success' && <CheckCircle className="w-3.5 h-3.5 text-success" />}
+                {displayLastSyncStatus === 'failed' && <AlertTriangle className="w-3.5 h-3.5 text-destructive" />}
                 {formatUTCCompact(displayLastSyncAt)}
               </span>
             </div>
           )}
           {displayLastError && (
-            <div className="px-3 py-2.5 text-[11px] text-red-500 font-mono whitespace-pre-wrap break-words">
+            <div className="py-2 text-[11px] text-destructive font-mono whitespace-pre-wrap break-words">
               {displayLastError}
             </div>
           )}
@@ -1098,28 +1110,27 @@ function ConfigTab(props: ConfigTabProps) {
       {entry.installed && isBulkFeed && (
         <div className="space-y-3" data-testid="bulk-feed-config-section">
           <div className="flex items-center gap-2">
-            <Layers className="w-[12px] h-[12px] text-primary" strokeWidth={1.75} />
             <Eyebrow>Declarative Bulk Feed</Eyebrow>
             {(bulkInstall?.slot || bulkFeedSpec?.slot) && (
-              <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                slot: <span className="text-foreground">{bulkInstall?.slot || bulkFeedSpec?.slot}</span>
+              <span className="text-[11px] text-muted-foreground">
+                Slot <span className="font-mono text-foreground">{bulkInstall?.slot || bulkFeedSpec?.slot}</span>
               </span>
             )}
           </div>
-          <div className="rounded-md border border-border/60 bg-card p-3 space-y-3">
+          <div className="space-y-3">
             <VaultConnectionSelect
               label="Connection (optional)"
               value={bulkConnectionId}
               onChange={setBulkConnectionId}
               disabled={!canConfigure}
-              noneLabel="None — use feed credentials below (or public feed)"
+              noneLabel="None: use feed credentials below (or public feed)"
               testId="bulk-feed-config-connection-select"
               helpText="Bind a saved HTTP/SaaS vault credential for outbound feed fetches."
             />
 
             {supportsIpGeoReplace && (
               <div className="space-y-2">
-                <div className="flex items-start justify-between gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+                <div className="flex items-start gap-4">
                   <div className="min-w-0 space-y-0.5">
                     <Label
                       htmlFor="drawer-replace-ip-geo"
@@ -1128,8 +1139,8 @@ function ConfigTab(props: ConfigTabProps) {
                       Replace default IP geolocation (IPinfo Lite)
                     </Label>
                     <p className="text-[11px] text-muted-foreground leading-snug">
-                      Overrides <code className="font-mono text-[10.5px]">ip_geo</code> with this feed
-                      (<code className="font-mono text-[10.5px]">replaces_slot: &quot;ip_geo&quot;</code>).
+                      Overrides <code className="font-mono text-[11px]">ip_geo</code> with this feed
+                      (<code className="font-mono text-[11px]">replaces_slot: &quot;ip_geo&quot;</code>).
                     </p>
                   </div>
                   <Switch
@@ -1143,7 +1154,7 @@ function ConfigTab(props: ConfigTabProps) {
                 {bulkReplaceIpGeo && (
                   <div
                     data-testid="bulk-feed-config-ip-geo-warning"
-                    className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+                    className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-2 text-[11px] text-warning"
                   >
                     <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
                     <span>
@@ -1174,24 +1185,23 @@ function ConfigTab(props: ConfigTabProps) {
       {entry.installed && needsCreds && (
         <div>
           <div className="flex items-center gap-2 mb-2">
-            <Lock className="w-[12px] h-[12px] text-muted-foreground" />
             <Eyebrow>
               Credentials {entry.has_credentials && (
-                <span className="ml-1 inline-flex items-center gap-1 px-1.5 py-px rounded font-mono text-[9.5px] uppercase tracking-[0.1em] border bg-emerald-500/10 border-emerald-500/30 text-emerald-500">
-                  configured
+                <span className="ml-1.5 text-success">
+                  Configured
                 </span>
               )}
             </Eyebrow>
           </div>
-          <div className="rounded-md border border-border/60 bg-card overflow-hidden divide-y divide-border/60">
+          <div className="divide-y divide-border/60 border-y border-border">
             {credentialFields.map(field => (
-              <div key={field.name} className="px-3 py-2.5 flex items-center gap-3">
+              <div key={field.name} className="py-2 flex items-center gap-3">
                 <div className="w-[110px] shrink-0">
                   <div className="text-[12px] text-foreground">
                     {field.label}
-                    {field.required && <span className="text-red-500 ml-1">*</span>}
+                    {field.required && <span className="text-destructive ml-1">*</span>}
                   </div>
-                  <div className="font-mono text-[10px] text-muted-foreground uppercase tracking-[0.08em]">
+                  <div className="text-[11px] text-muted-foreground">
                     {field.field_type}
                   </div>
                 </div>
@@ -1234,15 +1244,15 @@ function ConfigTab(props: ConfigTabProps) {
           </div>
           {credentialFields.find(f => f.name === 'collector_token') && (
             <div className="mt-2 flex items-center gap-2">
-              <Button variant="outline" size="sm" className="h-7 rounded-md text-[11px]" onClick={generateToken}>
+              <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={generateToken}>
                 <KeyRound className="w-3 h-3" /> Generate token
               </Button>
               {credentials.collector_token && (
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-7 rounded-md text-[11px]"
-                  onClick={() => navigator.clipboard.writeText(credentials.collector_token)}
+                  className="h-8 text-[12px]"
+                  onClick={() => void copyText(credentials.collector_token)}
                 >
                   <Copy className="w-3 h-3" /> Copy
                 </Button>
@@ -1267,9 +1277,9 @@ function ConfigTab(props: ConfigTabProps) {
       {entry.tags?.length > 0 && (
         <div>
           <Eyebrow className="mb-2">Artifact types</Eyebrow>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
             {entry.tags.map(a => (
-              <span key={a} className="font-mono text-[11px] text-foreground px-2 py-1 rounded bg-muted/40 border border-border/60">
+              <span key={a} className="font-mono text-[11px] text-foreground">
                 {a}
               </span>
             ))}
@@ -1283,11 +1293,11 @@ function ConfigTab(props: ConfigTabProps) {
           <Eyebrow className="mb-2">Requires</Eyebrow>
           <ul className="space-y-1.5">
             <li className="flex items-center gap-2 text-[12px] text-foreground">
-              <Check className="w-[12px] h-[12px] text-emerald-500" /> outbound HTTPS
+              <Check className="w-[12px] h-[12px] text-success" /> Outbound HTTPS
             </li>
             {entry.requires_credential === 'required' && (
               <li className="flex items-center gap-2 text-[12px] text-foreground">
-                <Check className="w-[12px] h-[12px] text-emerald-500" /> API credentials
+                <Check className="w-[12px] h-[12px] text-success" /> API credentials
               </li>
             )}
           </ul>
@@ -1359,7 +1369,7 @@ function ConfigTab(props: ConfigTabProps) {
           <Button
             variant="ghost"
             size="sm"
-            className="h-8 rounded-md text-muted-foreground hover:text-red-500"
+            className="h-8 rounded-md text-muted-foreground hover:text-destructive"
             onClick={() => void prepareCustomCollectorDelete()}
             disabled={!canDeleteCustomCollector || checkingDelete}
             title={
@@ -1377,7 +1387,7 @@ function ConfigTab(props: ConfigTabProps) {
           <Button
             variant="ghost"
             size="sm"
-            className="h-8 rounded-md text-muted-foreground hover:text-red-500"
+            className="h-8 rounded-md text-muted-foreground hover:text-destructive"
             onClick={onRequestUninstall}
           >
             <Trash2 className="w-3.5 h-3.5" /> Uninstall
@@ -1406,7 +1416,7 @@ function CodeTab({ entry, handleExport, exporting }: CodeTabProps) {
 
   return (
     <div className="p-0">
-      <div className="px-5 py-2 border-b border-border flex items-center gap-2 bg-muted/20">
+      <div className="pb-2 border-b border-border flex items-center gap-2">
         <span className="font-mono text-[11px] text-muted-foreground">
           {entry.execution_backend === 'bulk_feed'
             ? 'bulk_feed.yaml'
@@ -1418,40 +1428,40 @@ function CodeTab({ entry, handleExport, exporting }: CodeTabProps) {
         {entry.execution_backend === 'deno' && entry.custom_enrichment_id && (
           <Link
             to={`/enrichments/custom/${entry.custom_enrichment_id}`}
-            className="text-[11px] text-primary hover:underline font-mono"
+            className="text-[12px] text-primary hover:underline"
           >
-            edit in wizard →
+            Edit in wizard
           </Link>
         )}
         {entry.execution_backend === 'collector' && entry.source_type === 'custom' && (
           <Link
             to={`/integrations/custom/${entry.id}`}
-            className="text-[11px] text-primary hover:underline font-mono"
+            className="text-[12px] text-primary hover:underline"
           >
-            edit in wizard →
+            Edit in wizard
           </Link>
         )}
         {entry.execution_backend === 'deno' && (
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 rounded-md text-[11px]"
+            className="h-8 text-[12px]"
             onClick={handleExport}
             disabled={exporting}
           >
             {exporting ? <LoadingIcon className="w-3 h-3" /> : <Download className="w-3 h-3" />}
-            export
+            Export
           </Button>
         )}
         <button
           className="h-7 w-7 rounded-md hover:bg-muted/40 text-muted-foreground hover:text-foreground inline-flex items-center justify-center"
-          onClick={() => navigator.clipboard.writeText(code)}
+          onClick={() => void copyText(code)}
           title="Copy code"
         >
           <Copy className="w-[11px] h-[11px]" />
         </button>
       </div>
-      <pre className="px-5 py-4 font-mono text-[12px] text-foreground/90 leading-[1.6] overflow-x-auto whitespace-pre">
+      <pre className="py-3 font-mono text-[12px] text-foreground/90 leading-[1.6] overflow-x-auto whitespace-pre">
         <code>{code}</code>
       </pre>
     </div>
@@ -1460,17 +1470,17 @@ function CodeTab({ entry, handleExport, exporting }: CodeTabProps) {
 
 function PermissionsTab({ entry }: { entry: MarketplaceCatalogEntry }) {
   return (
-    <div className="p-5 space-y-4">
+    <div className="space-y-4">
       <div>
         <Eyebrow className="mb-2">Network egress</Eyebrow>
         {entry.allowed_domains?.length > 0 ? (
-          <div className="rounded-md border border-border/60 bg-card divide-y divide-border/60">
+          <div className="divide-y divide-border/60 border-y border-border">
             {entry.allowed_domains.map(d => (
-              <div key={d} className="px-3 py-2.5 text-[12px] text-foreground font-mono">{d}</div>
+              <div key={d} className="py-1.5 text-[12px] text-foreground font-mono">{d}</div>
             ))}
           </div>
         ) : (
-          <div className="rounded-md border border-border/60 bg-card px-3 py-2.5 text-[12px] text-muted-foreground font-mono">
+          <div className="text-[12px] text-muted-foreground">
             No outbound network access required
           </div>
         )}
@@ -1479,11 +1489,11 @@ function PermissionsTab({ entry }: { entry: MarketplaceCatalogEntry }) {
       <div>
         <Eyebrow className="mb-2">Secrets read</Eyebrow>
         {entry.requires_credential !== 'none' ? (
-          <div className="rounded-md border border-border/60 bg-card px-3 py-2.5 text-[12px] text-foreground font-mono">
+          <div className="text-[12px] text-foreground font-mono">
             vault://providers/{entry.slug}/credentials
           </div>
         ) : (
-          <div className="rounded-md border border-border/60 bg-card px-3 py-2.5 text-[12px] text-muted-foreground font-mono">
+          <div className="text-[12px] text-muted-foreground">
             No secrets required
           </div>
         )}
@@ -1499,7 +1509,7 @@ function PermissionsTab({ entry }: { entry: MarketplaceCatalogEntry }) {
             !isDataFeed(entry) && entry.category !== 'identity' ? 'invoke detection-rule.context.*' : null,
           ].filter((p): p is string => !!p).map(p => (
             <div key={p} className="flex items-center gap-2 text-[12px] text-foreground">
-              <Check className="w-[12px] h-[12px] text-emerald-500" /> <span className="font-mono">{p}</span>
+              <Check className="w-[12px] h-[12px] text-success" /> <span className="font-mono">{p}</span>
             </div>
           ))}
         </div>

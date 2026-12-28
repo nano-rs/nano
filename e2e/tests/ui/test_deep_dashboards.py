@@ -281,14 +281,14 @@ def test_time_range_refresh_autorefresh_and_drilldown(analyst, soc: SocData, tim
     eventually(lambda: page.requests_containing("/api/dashboards/panel/query", since_ms=since), timeout=30,
                interval=0.5, desc="Refresh to re-query", ok=lambda r: len(r) >= 2)
     page.choose({"testid": "dashboard-autorefresh"}, "30 seconds")
-    page.wait_text(uilib.rx(r"live\s*·\s*30 seconds"), timeout_ms=10_000)
+    page.wait_text(uilib.rx(r"live\s*\(30 seconds\)"), timeout_ms=10_000)
     # It really re-queries on its own, then stops once turned off (so the
     # drill-down below cannot race a background refresh).
     since = page.now_ms()
     eventually(lambda: page.requests_containing("/api/dashboards/panel/query", since_ms=since), timeout=50,
                interval=1, desc="an auto-refresh re-query within 30 s", ok=lambda r: len(r) >= 2)
     page.choose({"testid": "dashboard-autorefresh"}, "Off")
-    page.wait_text(uilib.rx(r"live\s*·"), timeout_ms=10_000, gone=True)
+    page.wait_text(uilib.rx(r"live\s*\("), timeout_ms=10_000, gone=True)
 
     # Back to 7 days, then drill from a table row into Search.
     since = page.now_ms()

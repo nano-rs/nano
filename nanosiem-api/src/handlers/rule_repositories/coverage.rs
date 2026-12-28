@@ -5,7 +5,7 @@ use axum::{
     Extension, Json,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::{CoverageAnalysis, CoverageFilter};
+use nanosiem_rules::{CoverageAnalysis, CoverageFilter};
 
 use super::get_rule_repo_service;
 use super::types::CoverageQuery;

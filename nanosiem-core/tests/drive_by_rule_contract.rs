@@ -12,7 +12,7 @@
 //!   --test drive_by_rule_contract -- --nocapture`
 
 use nanosiem_core::query::{parse_query, ClickHouseSqlGenerator, TimeRange};
-use nanosiem_core::rule_repository::parse_npl;
+use nanosiem_core::npl_parser::parse_npl;
 use serde_json::Value;
 
 const SAMPLE_SHA256: &str = "3e120cc23a568678151b2bc258291511e3fa0b5983f7cf301aac95e4c0d2a44c";

@@ -6,6 +6,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useQuery as useReactQuery } from '@tanstack/react-query';
 import { useAuth } from '@/contexts/AuthContext';
 import { AI_AVAILABILITY_READ_PERMISSIONS } from '@/lib/shell-permissions';
 import { meaningfulAuditEntries, RECENT_CHANGES_FETCH_LIMIT } from '@/lib/audit-feed';
@@ -89,6 +90,48 @@ function useQuery<T>(
 
   return { data, loading, error, refetch: fetch };
 }
+
+/**
+ * Like `useQuery` above, for data several mounted components read at once (the
+ * shell, the page, pivt): one request and one cached answer per key (NAN-6183).
+ * SessionQueryCacheGuard and the enclave reset clear that cache when the user or
+ * the enclave changes.
+ *
+ * `staleTime` is how long a cached answer serves a new mount without a request.
+ * At 0 a new mount shows the cached answer and refetches behind it.
+ */
+function useSharedQuery<T>(
+  queryKey: readonly unknown[],
+  queryFn: () => Promise<T>,
+  { skip = false, staleTime }: UseQueryOptions & { staleTime: number },
+): UseQueryResult<T> {
+  const { data, isLoading, error, refetch } = useReactQuery<T | null>({
+    queryKey,
+    queryFn: async () => (await queryFn()) ?? null,
+    enabled: !skip,
+    staleTime,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const refetchUnlessSkipped = useCallback(async () => {
+    if (!skip) await refetch();
+  }, [skip, refetch]);
+
+  return {
+    // A disabled query still returns what is cached; a role that may not read
+    // this must not see it.
+    data: skip ? null : data ?? null,
+    loading: isLoading,
+    error: error && !skip ? (error instanceof ApiClientError ? error : new ApiClientError(String(error), 'UNKNOWN_ERROR')) : null,
+    refetch: refetchUnlessSkipped,
+  };
+}
+
+/** For slow-moving status the shell shows on every page. */
+export const SHELL_STALE_MS = 60_000;
+
+/** Shared with the SIEM Health page and the nav, which refresh it. */
+export const SIEM_HEALTH_LATEST_KEY = ['siem-health', 'latest'] as const;
 
 // Generic hook for mutations
 function useMutation<TData, TVariables>(
@@ -619,6 +662,8 @@ export function fromApiAlert(alert: Alert) {
     // AI Triage status
     triageStatus: alert.triage_status,
     triageVerdict: alert.triage_verdict,
+    caseId: alert.case_id,
+    caseNumber: alert.case_number,
     // NAN-1541 alert-spine: discriminator + producer id. `detection` for rule
     // alerts; metric_monitor/slo/synthetic for observability monitor alerts.
     kind: alert.kind ?? 'detection',
@@ -628,8 +673,8 @@ export function fromApiAlert(alert: Alert) {
 
 
 // Log Source hooks
-export function useLogSources() {
-  return useQuery(() => api.listLogSources(), []);
+export function useLogSources(options?: UseQueryOptions) {
+  return useQuery(() => api.listLogSources(), [], options);
 }
 
 export function useLogSource(id: string | undefined) {
@@ -692,8 +737,19 @@ export function useTestLogSourceVrl() {
 
 export function useTestLogSourceVrlLive() {
   return useMutation(
-    ({ vrlCode, sourceType, currentVrl, limit }: { vrlCode: string; sourceType: string; currentVrl?: string; limit?: number }) =>
-      api.testLogSourceVrlLive(vrlCode, sourceType, currentVrl, limit)
+    ({
+      vrlCode,
+      sourceType,
+      currentVrl,
+      limit,
+      unmatchedOnly,
+    }: {
+      vrlCode: string;
+      sourceType: string;
+      currentVrl?: string;
+      limit?: number;
+      unmatchedOnly?: boolean;
+    }) => api.testLogSourceVrlLive(vrlCode, sourceType, currentVrl, limit, unmatchedOnly)
   );
 }
 
@@ -821,7 +877,10 @@ export function useDeleteCredential() {
 export function useMelodStatus(options?: UseQueryOptions) {
   const { hasPermission } = useAuth();
   const canRead = AI_AVAILABILITY_READ_PERMISSIONS.some((p) => hasPermission(p));
-  return useQuery(() => api.getAiAvailability(), [], { ...options, skip: options?.skip || !canRead });
+  return useSharedQuery(['ai-availability'], () => api.getAiAvailability(), {
+    skip: options?.skip || !canRead,
+    staleTime: SHELL_STALE_MS,
+  });
 }
 
 // Organizational Context hooks
@@ -903,7 +962,9 @@ export function useClearEntityRisk() {
 }
 
 export function useClearAllRiskScores() {
-  return useMutation((_: void) => api.clearAllRiskScores());
+  return useMutation<Awaited<ReturnType<typeof api.clearAllRiskScores>>, void>(() =>
+    api.clearAllRiskScores()
+  );
 }
 
 export function useEntityRiskActivity(entities: { entity: string; entity_type: string }[]) {
@@ -1442,11 +1503,11 @@ export function useGdprRequests(limit: number = 50, offset: number = 0) {
 // ============================================================================
 
 export function useOnboardingProgress(options?: UseQueryOptions) {
-  return useQuery(
-    () => api.onboarding.getProgress(),
-    [],
-    options
-  );
+  // Steps complete on other pages, so every new mount checks again.
+  return useSharedQuery(['onboarding', 'progress'], () => api.onboarding.getProgress(), {
+    ...options,
+    staleTime: 0,
+  });
 }
 
 export function useOnboardingStatus(options?: UseQueryOptions) {
@@ -1470,11 +1531,15 @@ export function useSkipOnboardingStep() {
 }
 
 export function useDismissOnboarding() {
-  return useMutation((_?: void) => api.onboarding.dismiss());
+  return useMutation<Awaited<ReturnType<typeof api.onboarding.dismiss>>, void>(() =>
+    api.onboarding.dismiss()
+  );
 }
 
 export function useResetOnboarding() {
-  return useMutation((_?: void) => api.onboarding.reset());
+  return useMutation<Awaited<ReturnType<typeof api.onboarding.reset>>, void>(() =>
+    api.onboarding.reset()
+  );
 }
 
 export function useUpdateOnboardingProgress() {
@@ -1530,7 +1595,8 @@ export function useNoisyRules(limit: number = 5, options?: UseQueryOptions) {
 
 /** Current user's open cases for the Home "My work" column. */
 export function useMyCases(limit: number = 10, options?: UseQueryOptions) {
-  return useQuery(() => api.getMyCases(limit), [limit], options);
+  // Under ['cases'], which every case change invalidates.
+  return useSharedQuery(['cases', 'my', limit], () => api.getMyCases(limit), { ...options, staleTime: 0 });
 }
 
 /** Unassigned triage queue for the Home "Unassigned" list.
@@ -1568,7 +1634,10 @@ export function useRecentNotebooks(limit: number = 5, options?: UseQueryOptions)
 /** Latest SIEM health report — feeds the Home "Ingest" and "Detection health" pulses. */
 /** Needs settings:system server-side — pass `skip` for roles without it. */
 export function useSiemHealthLatest(options?: UseQueryOptions) {
-  return useQuery(() => api.getSiemHealthLatest(), [], options);
+  return useSharedQuery(SIEM_HEALTH_LATEST_KEY, () => api.getSiemHealthLatest(), {
+    ...options,
+    staleTime: SHELL_STALE_MS,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,6 +1741,7 @@ export function useRecentAuditChanges(
     async () => {
       const page = await api.queryAuditLogs({
         start_time: query.start_time,
+        exclude_routine: true,
         limit: Math.max(RECENT_CHANGES_FETCH_LIMIT, query.limit),
       });
       return { ...page, logs: meaningfulAuditEntries(page.logs ?? [], query.limit) };

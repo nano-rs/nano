@@ -49,11 +49,13 @@ import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { useIsOcsfOptional } from '@/hooks/useSchemaFieldMap';
 import { useToast } from '@/hooks/use-toast';
 
 import { api } from '@/lib/api';
 import { CONNECT_STATUS_QUERY_KEY, connectDetailQueryKey } from '@/lib/api/log-source-connect';
 import {
+  fetchForgeLiveSamples,
   formatForgeProviderSummary,
   isBackparseJobActive,
   logSourceBackparseQueryKey,
@@ -66,6 +68,14 @@ import {
   type ForgeSynthResponse,
   type ForgeVerificationReport,
 } from '@/lib/api/parsers-forge';
+import {
+  FORGE_LIVE_SAMPLES_LIMIT,
+  MAX_ETCH_SAMPLE_BYTES,
+  MAX_ETCH_TOTAL_BYTES,
+  boundEtchSamples,
+  isAbortError,
+  mergeEtchSampleBatches,
+} from '@/lib/fetch-source-samples';
 import { formatTimeUTC } from '@/lib/date-utils';
 import { nplFieldEquals } from '@/lib/npl-quote';
 import {
@@ -81,6 +91,7 @@ import {
   type TroubleshootingHint,
 } from '@/lib/first-event';
 import { cn } from '@/lib/utils';
+import { extractRawLogSample } from '@/lib/raw-log-sample';
 
 /** Stop polling a credential nobody has sent to after this long (resume with the button). */
 const MAX_WAIT_MS = 30 * 60 * 1000;
@@ -97,22 +108,7 @@ const FORGE_SAMPLE_FIELDS =
   'raw_data, message, class_uid, class_name, metadata.log_source, metadata.product.name';
 
 function rawEventSample(event: Record<string, unknown>): string {
-  for (const key of ['raw_data', 'message', 'raw_content', 'raw_log']) {
-    const val = event[key];
-    if (typeof val === 'string' && val.trim()) return val;
-  }
-  const nested = event.event;
-  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-    for (const key of ['raw_data', 'message', 'raw_content', 'raw_log']) {
-      const val = (nested as Record<string, unknown>)[key];
-      if (typeof val === 'string' && val.trim()) return val;
-    }
-  }
-  // Never feed an already-parsed NanoStore OCSF row back into Forge as a raw wire log.
-  if (typeof event.class_uid === 'number' && event.class_uid > 0 && 'source_type' in event) {
-    return '';
-  }
-  return JSON.stringify(event);
+  return extractRawLogSample(event);
 }
 
 function pct(ratio: number): string {
@@ -274,7 +270,7 @@ function StepIcon({ step }: { step: FirstEventStep }) {
       </span>
     );
   }
-  if (step.state === 'active') return <LoadingIcon className="w-4 h-4 text-primary" strokeWidth={1.5} />;
+  if (step.state === 'active') return <LoadingIcon variant="parse" className="w-4 h-4 text-primary" strokeWidth={1.5} />;
   return <Circle className="w-4 h-4 text-muted-foreground/40" strokeWidth={1.5} />;
 }
 
@@ -293,7 +289,7 @@ function RowStatusIcon({ state }: { state: 'done' | 'active' | 'pending' | 'warn
       </span>
     );
   }
-  if (state === 'active') return <LoadingIcon className="w-4 h-4 text-primary" strokeWidth={1.5} />;
+  if (state === 'active') return <LoadingIcon variant="parse" className="w-4 h-4 text-primary" strokeWidth={1.5} />;
   return <Circle className="w-4 h-4 text-muted-foreground/40" strokeWidth={1.5} />;
 }
 
@@ -352,7 +348,7 @@ function CompactVerificationBox({
             data-testid="first-event-target-class-badge"
             title={
               onlyBaseClass
-                ? 'Events mapped to OCSF Base Event (class 0) — review target class before promoting'
+                ? 'Events mapped to OCSF Base Event (class 0). Review target class before promoting'
                 : `Target OCSF class${targetClasses.length === 1 ? '' : 'es'}: ${targetClasses.map((c) => c.label).join(', ')}`
             }
             className={cn(
@@ -407,7 +403,7 @@ function CompactVerificationBox({
               >
                 [{warn.gate} / {warn.code}] {warn.attribute_path ? `${warn.attribute_path}: ` : ''}
                 {warn.message}
-                {warn.suggestion ? ` — ${warn.suggestion}` : ''}
+                {warn.suggestion ? ` (${warn.suggestion})` : ''}
               </li>
             ))}
           </ul>
@@ -424,7 +420,7 @@ function CompactVerificationBox({
               <li key={`${err.code}-${i}`} className="font-mono text-[10.5px] text-destructive leading-snug">
                 [{err.gate} / {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
                 {err.message}
-                {err.suggestion ? ` — ${err.suggestion}` : ''}
+                {err.suggestion ? ` (${err.suggestion})` : ''}
               </li>
             ))}
           </ul>
@@ -516,6 +512,8 @@ export function FirstEventPanel({
   const { toast } = useToast();
   const canUseParserAi = capabilities.melod && hasPermission('melod:parser');
   const canSearch = hasPermission('search:execute');
+  const canViewParsers = hasPermission('parsers:view');
+  const isOcsf = useIsOcsfOptional();
 
   const [now, setNow] = useState(() => Date.now());
   const [waitFrom, setWaitFrom] = useState(() => new Date(issuedAt).getTime());
@@ -559,10 +557,14 @@ export function FirstEventPanel({
   const [cancellingSlowBackparse, setCancellingSlowBackparse] = useState(false);
 
   const mountedRef = useRef(true);
+  const unmountAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
     mountedRef.current = true;
+    const ctrl = new AbortController();
+    unmountAbortRef.current = ctrl;
     return () => {
       mountedRef.current = false;
+      ctrl.abort();
     };
   }, []);
   const autoTriggeredRef = useRef(false);
@@ -624,12 +626,54 @@ export function FirstEventPanel({
     setNow(Date.now());
 
     try {
-      let samples: string[];
+      let samples: string[] = [];
+      let boundedStratified: string[] = [];
+      if (isOcsf && canViewParsers && typeof api.parsersForge?.samples === 'function') {
+        try {
+          const liveShapes = await fetchForgeLiveSamples(
+            {
+              source_type: firstSource,
+              log_source_id: logSourceId,
+              mode: 'all',
+              limit: FORGE_LIVE_SAMPLES_LIMIT,
+            },
+            { signal: unmountAbortRef.current?.signal },
+          );
+          if (!mountedRef.current || runIdRef.current !== myRun) return;
+          if (liveShapes && Array.isArray(liveShapes.samples) && liveShapes.samples.length > 0) {
+            boundedStratified = boundEtchSamples(liveShapes.samples, {
+              maxSamples: FORGE_LIVE_SAMPLES_LIMIT,
+              maxSampleBytes: MAX_ETCH_SAMPLE_BYTES,
+              maxTotalBytes: MAX_ETCH_TOTAL_BYTES,
+            });
+          }
+        } catch (err) {
+          if (!mountedRef.current || runIdRef.current !== myRun || isAbortError(err)) return;
+          // Fall through gracefully to overrideSamples or raw search fallback below.
+        }
+      }
+
       if (overrideSamples && overrideSamples.length > 0) {
-        samples = selectDiverseSamples(
-          overrideSamples.filter((s) => s.trim().length > 0),
-          AUTO_PARSE_SAMPLE_LIMIT,
-        );
+        const cleanedOverride = overrideSamples.filter((s) => s.trim().length > 0);
+        if (boundedStratified.length > 0) {
+          samples = mergeEtchSampleBatches({
+            problemSamples: cleanedOverride,
+            matchedSamples: [],
+            stratifiedSamples: boundedStratified,
+            maxSamples: FORGE_LIVE_SAMPLES_LIMIT,
+            maxSampleBytes: MAX_ETCH_SAMPLE_BYTES,
+            maxTotalBytes: MAX_ETCH_TOTAL_BYTES,
+          });
+        } else {
+          const boundedOverride = boundEtchSamples(cleanedOverride, {
+            maxSamples: FORGE_LIVE_SAMPLES_LIMIT,
+            maxSampleBytes: MAX_ETCH_SAMPLE_BYTES,
+            maxTotalBytes: MAX_ETCH_TOTAL_BYTES,
+          });
+          samples = selectDiverseSamples(boundedOverride, AUTO_PARSE_SAMPLE_LIMIT);
+        }
+      } else if (boundedStratified.length > 0) {
+        samples = boundedStratified;
       } else {
         if (!canSearch) {
           setForgePhase('error');
@@ -650,12 +694,17 @@ export function FirstEventPanel({
         const rawPool = (searchRes.results ?? [])
           .map((row) => rawEventSample(row as Record<string, unknown>))
           .filter((s) => s.trim().length > 0);
-        samples = selectDiverseSamples(rawPool, AUTO_PARSE_SAMPLE_LIMIT);
+        const boundedRaw = boundEtchSamples(rawPool, {
+          maxSamples: FORGE_LIVE_SAMPLES_LIMIT,
+          maxSampleBytes: MAX_ETCH_SAMPLE_BYTES,
+          maxTotalBytes: MAX_ETCH_TOTAL_BYTES,
+        });
+        samples = selectDiverseSamples(boundedRaw, AUTO_PARSE_SAMPLE_LIMIT);
       }
 
       if (samples.length === 0) {
         setForgePhase('error');
-        setForgeError('No raw events indexed yet — wait a moment and click Re-run auto-parse.');
+        setForgeError('No raw events indexed yet. Wait a moment and click Re-run auto-parse.');
         return;
       }
       setCapturedSamples(samples);
@@ -691,13 +740,16 @@ export function FirstEventPanel({
         // gate results, coverage, and canonical OCSF parsed output immediately.
         let offlinePreview: ForgeSynthResponse | null = null;
         try {
-          offlinePreview = await api.parsersForge.synth({
-            samples,
-            source_hint: firstSource,
-            log_source_id: logSourceId,
-            promote: false,
-            provider: 'offline',
-          });
+          offlinePreview = await api.parsersForge.synth(
+            {
+              samples,
+              source_hint: firstSource,
+              log_source_id: logSourceId,
+              promote: false,
+              provider: 'offline',
+            },
+            { signal: unmountAbortRef.current?.signal },
+          );
           if (!mountedRef.current || runIdRef.current !== myRun) return;
           setSynthResult(offlinePreview);
         } catch {
@@ -712,19 +764,22 @@ export function FirstEventPanel({
           const pct = `${(res.verification.entity_coverage_score * 100).toFixed(1)}%`;
           setUsedAiMode(false);
           setAiFallbackNotice(
-            `Deterministic offline parser hit ${pct} coverage (5/5 gates) — skipped automatic pivt LLM run. Click "Refine with pivt" if you want AI to inspect remaining fields.`,
+            `Deterministic offline parser hit ${pct} coverage (5/5 gates). Skipped automatic pivt run. Click "Refine with pivt" if you want pivt to inspect remaining fields.`,
           );
         } else {
           // Stage 2: upgrade in place via live pivt synthesis while keeping the
           // verified deterministic preview visible and interactive.
           setAiUpgrading(true);
           try {
-            res = await api.parsersForge.synth({
-              samples,
-              source_hint: firstSource,
-              log_source_id: logSourceId,
-              promote: false,
-            });
+            res = await api.parsersForge.synth(
+              {
+                samples,
+                source_hint: firstSource,
+                log_source_id: logSourceId,
+                promote: false,
+              },
+              { signal: unmountAbortRef.current?.signal },
+            );
           } catch (aiErr) {
             if (!mountedRef.current || runIdRef.current !== myRun) return;
             setAiUpgrading(false);
@@ -735,23 +790,26 @@ export function FirstEventPanel({
             if (offlinePreview) {
               setAiFallbackNotice(
                 isTimeout
-                  ? `pivt synthesis timed out (${detailMsg}) — keeping deterministic offline draft.`
-                  : `pivt synthesis error (${detailMsg}) — keeping deterministic offline draft.`,
+                  ? `pivt synthesis timed out (${detailMsg}). Keeping deterministic offline draft.`
+                  : `pivt synthesis error (${detailMsg}). Keeping deterministic offline draft.`,
               );
               res = offlinePreview;
             } else {
               setAiFallbackNotice(
                 isTimeout
-                  ? `pivt synthesis timed out (${detailMsg}) — generated deterministic offline draft instead.`
-                  : `pivt synthesis error (${detailMsg}) — generated deterministic offline draft instead.`,
+                  ? `pivt synthesis timed out (${detailMsg}). Generated deterministic offline draft instead.`
+                  : `pivt synthesis error (${detailMsg}). Generated deterministic offline draft instead.`,
               );
-              res = await api.parsersForge.synth({
-                samples,
-                source_hint: firstSource,
-                log_source_id: logSourceId,
-                promote: false,
-                provider: 'offline',
-              });
+              res = await api.parsersForge.synth(
+                {
+                  samples,
+                  source_hint: firstSource,
+                  log_source_id: logSourceId,
+                  promote: false,
+                  provider: 'offline',
+                },
+                { signal: unmountAbortRef.current?.signal },
+              );
             }
           }
           if (!mountedRef.current || runIdRef.current !== myRun) return;
@@ -778,13 +836,16 @@ export function FirstEventPanel({
           }
         }
       } else {
-        res = await api.parsersForge.synth({
-          samples,
-          source_hint: firstSource,
-          log_source_id: logSourceId,
-          promote: false,
-          provider: 'offline',
-        });
+        res = await api.parsersForge.synth(
+          {
+            samples,
+            source_hint: firstSource,
+            log_source_id: logSourceId,
+            promote: false,
+            provider: 'offline',
+          },
+          { signal: unmountAbortRef.current?.signal },
+        );
       }
       if (!mountedRef.current || runIdRef.current !== myRun) return;
 
@@ -840,7 +901,7 @@ export function FirstEventPanel({
         } catch (promoErr) {
           if (!mountedRef.current || runIdRef.current !== myRun) return;
           const msg = promoErr instanceof Error ? promoErr.message : 'Auto-promotion failed';
-          toast({ title: 'Draft ready — auto-promote failed', description: msg, variant: 'destructive' });
+          toast({ title: 'Draft ready, auto-promote failed', description: msg, variant: 'destructive' });
         } finally {
           if (mountedRef.current && runIdRef.current === myRun) setPromoting(false);
         }
@@ -852,7 +913,7 @@ export function FirstEventPanel({
       setForgePhase('error');
       setForgeError(msg);
     }
-  }, [autoParse, canSearch, canUseParserAi, facts, firstSource, logSourceId, queryClient, searchField, toast]);
+  }, [autoParse, canSearch, canUseParserAi, canViewParsers, facts, firstSource, isOcsf, logSourceId, queryClient, searchField, toast]);
 
   // Non-destructive peek-and-forge for Cloud Pull sources: grabs live samples
   // straight from the queue/subscription via `test-pull` and immediately feeds
@@ -875,7 +936,7 @@ export function FirstEventPanel({
       }
       if (res.samples.length === 0) {
         toast({
-          title: 'Connected — queue is currently empty',
+          title: 'Connected, queue is currently empty',
           description: res.hint || 'Publish a test event to the queue/subscription and try again.',
         });
         return;
@@ -958,12 +1019,15 @@ export function FirstEventPanel({
     setAiFallbackNotice(null);
     setForgeError(null);
     try {
-      const aiRes = await api.parsersForge.synth({
-        samples: capturedSamples,
-        source_hint: firstSource,
-        log_source_id: logSourceId,
-        promote: false,
-      });
+      const aiRes = await api.parsersForge.synth(
+        {
+          samples: capturedSamples,
+          source_hint: firstSource,
+          log_source_id: logSourceId,
+          promote: false,
+        },
+        { signal: unmountAbortRef.current?.signal },
+      );
       if (!mountedRef.current || runIdRef.current !== myRun) return;
       const selection = selectBestForgeDraft(baseline, aiRes);
       if (selection.keptOffline) {
@@ -1013,7 +1077,7 @@ export function FirstEventPanel({
       const detailMsg = err instanceof Error ? err.message : 'request failed';
       setSynthResult(baseline);
       setUsedAiMode(false);
-      setAiFallbackNotice(`pivt refinement error (${detailMsg}) — keeping deterministic offline parser.`);
+      setAiFallbackNotice(`pivt refinement error (${detailMsg}). Keeping deterministic offline parser.`);
     } finally {
       if (mountedRef.current && runIdRef.current === myRun) setAiUpgrading(false);
     }
@@ -1150,18 +1214,18 @@ export function FirstEventPanel({
   const headerPrefix = searchable ? 'Events arriving' : isCloudPull ? 'Pulled samples' : 'Events arriving';
   const headerTitle = isParserLive
     ? searchable
-      ? 'Events arriving — parser live'
+      ? 'Events arriving, parser live'
       : isCloudPull
-        ? 'Cloud pull — parser live'
-        : 'Events arriving — parser live'
+        ? 'Cloud pull, parser live'
+        : 'Events arriving, parser live'
     : aiUpgrading && synthResult
-      ? `${headerPrefix} — instant preview ready`
+      ? `${headerPrefix}, instant preview ready`
       : forgeRunning
-        ? `${headerPrefix} — auto-parsing with etch`
+        ? `${headerPrefix}, auto-parsing with etch`
         : synthResult && isDeterministicNoAi
-          ? `${headerPrefix} — deterministic draft ready`
+          ? `${headerPrefix}, deterministic draft ready`
           : synthResult
-            ? `${headerPrefix} — parser draft ready`
+            ? `${headerPrefix}, parser draft ready`
             : searchable
               ? 'First event is searchable'
               : isCloudPull
@@ -1184,7 +1248,7 @@ export function FirstEventPanel({
       usedAiMode === false &&
       capturedSamples.length > 0,
   );
-  const pivtBusyTip = 'pivt is still upgrading this parser — wait for it to finish';
+  const pivtBusyTip = 'pivt is still upgrading this parser. Wait for it to finish';
 
   return (
     <div className="rounded-md border border-border" data-testid="first-event-panel" role="region" aria-label="First event">
@@ -1297,7 +1361,7 @@ export function FirstEventPanel({
                 {forgeRunning && !aiUpgrading && !synthResult ? (
                   <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground truncate">
                     <span className="truncate">
-                      Deterministic offline — running 5-Gate check…
+                      Deterministic offline, running 5-Gate check…
                     </span>
                   </span>
                 ) : usedAiMode === false && !aiUpgrading ? (
@@ -1439,7 +1503,7 @@ export function FirstEventPanel({
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded border bg-primary/10 text-primary border-primary/25">
-                    <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
+                    <LoadingIcon variant="parse" className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
                     5-Gate check
                   </span>
                   {(['G1', 'G2', 'G3', 'G4', 'G5'] as const).map((g) => (
@@ -1469,12 +1533,12 @@ export function FirstEventPanel({
                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]"
                   >
                     <PivtIcon className="w-2.5 h-2.5 shrink-0 animate-spin" />
-                    Instant preview — upgrading with pivt…
+                    Instant preview, upgrading with pivt…
                   </span>
                 )}
                 {promoting && !isParserLive && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]">
-                    <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
+                    <LoadingIcon variant="parse" className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
                     Promoting live…
                   </span>
                 )}
@@ -1551,7 +1615,7 @@ export function FirstEventPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background/60 px-2.5 py-2"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <LoadingIcon className="w-3.5 h-3.5 text-primary shrink-0" strokeWidth={1.5} />
+                  <LoadingIcon variant="parse" className="w-3.5 h-3.5 text-primary shrink-0" strokeWidth={1.5} />
                   <MetaRow className="gap-x-3 text-[11px] text-foreground tabular-nums">
                     <span>Slow-lane back-parse running</span>
                     <span className="font-mono text-muted-foreground">
@@ -1634,7 +1698,7 @@ export function FirstEventPanel({
                     onClick={() => void handleStartSlowBackparse()}
                   >
                     {startingSlowBackparse ? (
-                      <LoadingIcon className="w-3 h-3" strokeWidth={1.5} />
+                      <LoadingIcon variant="parse" className="w-3 h-3" strokeWidth={1.5} />
                     ) : (
                       <History className="w-3 h-3" strokeWidth={1.5} />
                     )}
@@ -1667,7 +1731,7 @@ export function FirstEventPanel({
                   onClick={() => void handleStartSlowBackparse()}
                 >
                   {startingSlowBackparse ? (
-                    <LoadingIcon className="w-3 h-3" strokeWidth={1.5} />
+                    <LoadingIcon variant="parse" className="w-3 h-3" strokeWidth={1.5} />
                   ) : (
                     <History className="w-3 h-3" strokeWidth={1.5} />
                   )}
@@ -1700,7 +1764,7 @@ export function FirstEventPanel({
                       disabled={!activeVerification?.passed || promoting || actionsLockedByAi}
                       onClick={() => void handlePromoteDraft()}
                     >
-                      {promoting ? <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} /> : <Rocket className="w-3.5 h-3.5" strokeWidth={1.5} />}
+                      {promoting ? <LoadingIcon variant="parse" className="w-3.5 h-3.5" strokeWidth={1.5} /> : <Rocket className="w-3.5 h-3.5" strokeWidth={1.5} />}
                       {promoting ? 'Promoting…' : 'Promote draft'}
                     </Button>
                   </span>
@@ -1763,7 +1827,7 @@ export function FirstEventPanel({
                     title={
                       actionsLockedByAi
                         ? pivtBusyTip
-                        : 'Optionally run pivt AI to map remaining unmapped fields (only replaces the current parser if pivt scores higher)'
+                        : 'Optionally run pivt to map remaining unmapped fields (only replaces the current parser if pivt scores higher)'
                     }
                   >
                     <Button
@@ -1846,7 +1910,7 @@ export function FirstEventPanel({
                   className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground"
                 >
                   <PivtIcon className="w-3 h-3 shrink-0 text-primary animate-spin" />
-                  <span>pivt is still running — actions unlock when it finishes.</span>
+                  <span>pivt is still running. Actions unlock when it finishes.</span>
                 </div>
               )}
             </div>

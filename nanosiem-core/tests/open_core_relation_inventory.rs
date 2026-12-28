@@ -466,7 +466,11 @@ fn collect_items(
 
 fn runtime_literals(workspace: &Path) -> (Vec<LiteralSource>, Vec<LiteralSource>) {
     let roots = [
+        "nanosiem-query/src/lib.rs",
         "nanosiem-core/src/lib.rs",
+        "nanosiem-behavior/src/lib.rs",
+        "nanosiem-rules/src/lib.rs",
+        "nanosiem-parsers/src/lib.rs",
         "nanosiem-api-lib/src/lib.rs",
         "nanosiem-api/src/lib.rs",
         "nanosiem-api/src/main.rs",

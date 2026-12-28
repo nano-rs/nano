@@ -78,27 +78,23 @@ async fn an_unrestricted_caller_gets_the_query_verbatim() {
     assert!(!sql.contains("NOT IN"), "{sql}");
 }
 
-#[test]
-fn no_caller_turns_a_scope_enforcement_error_into_an_unscoped_query() {
-    // Tripwire over every non-test source file in the crate: an
-    // `enforce_source_scope(..)` result must be propagated, never defaulted.
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && !path.to_string_lossy().contains("test")
-            {
-                out.push(path);
-            }
+fn collect_non_test_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_non_test_rs_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && !path.to_string_lossy().contains("test")
+        {
+            out.push(path);
         }
     }
-    let mut files = Vec::new();
-    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+}
+
+fn scan_swallowed_scope_errors(files: &[std::path::PathBuf]) -> Vec<String> {
     let mut offenders = Vec::new();
     for file in files {
-        let src = std::fs::read_to_string(&file).unwrap();
+        let src = std::fs::read_to_string(file).unwrap();
         for (idx, _) in src.match_indices("enforce_source_scope(") {
             let window: String = src[idx..].chars().take(240).collect();
             let call = window.split(';').next().unwrap_or_default();
@@ -108,11 +104,92 @@ fn no_caller_turns_a_scope_enforcement_error_into_an_unscoped_query() {
             }
         }
     }
+    offenders
+}
+
+#[test]
+fn no_caller_turns_a_scope_enforcement_error_into_an_unscoped_query() {
+    // Tripwire over every non-test source file in core, rules, parsers, and relocated
+    // enterprise trees (`nanosiem-hunts/src`, `nanosiem-enterprise/src/playbook_repository`):
+    // an `enforce_source_scope(..)` result must be propagated, never defaulted.
+    let mut files = Vec::new();
+    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    collect_non_test_rs_files(&core.join("../nanosiem-query/src"), &mut files);
+    collect_non_test_rs_files(&core.join("src"), &mut files);
+    collect_non_test_rs_files(&core.join("../nanosiem-behavior/src"), &mut files);
+    collect_non_test_rs_files(&core.join("../nanosiem-rules/src"), &mut files);
+    collect_non_test_rs_files(&core.join("../nanosiem-parsers/src"), &mut files);
+
+    // In the enterprise repo (`nanosiem-enterprise/` present), both relocated
+    // trees must exist and contribute source files; in the stripped open-core
+    // mirror, `nanosiem-enterprise/` and `nanosiem-hunts/` are absent.
+    let enterprise_repo = core.join("../nanosiem-enterprise").is_dir();
+    for relocated in [
+        core.join("../nanosiem-hunts/src"),
+        core.join("../nanosiem-soar/src"),
+        core.join("../nanosiem-risk/src"),
+        core.join("../nanosiem-melod/src"),
+        core.join("../nanosiem-enterprise/src/playbook_repository"),
+    ] {
+        if enterprise_repo || relocated.is_dir() {
+            assert!(
+                relocated.is_dir(),
+                "expected relocated enterprise tree {} to exist when nanosiem-enterprise is present",
+                relocated.display()
+            );
+            let before = files.len();
+            collect_non_test_rs_files(&relocated, &mut files);
+            assert!(
+                files.len() > before,
+                "expected relocated tree {} to contribute Rust sources to scope guard",
+                relocated.display()
+            );
+        }
+    }
+
+    let offenders = scan_swallowed_scope_errors(&files);
     assert!(
         offenders.is_empty(),
         "source-scope enforcement errors swallowed (NAN-5021):\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn relocated_hunts_and_playbook_repository_trees_catch_swallowed_scope_errors() {
+    let root = std::env::temp_dir().join(format!(
+        "cloud_scope_construction_relocated_fixture_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let hunts = root.join("nanosiem-hunts/src");
+    let playbook_repo = root.join("nanosiem-enterprise/src/playbook_repository/service");
+    std::fs::create_dir_all(&hunts).unwrap();
+    std::fs::create_dir_all(&playbook_repo).unwrap();
+    std::fs::write(
+        hunts.join("bad_hunt.rs"),
+        "fn f() { let _ = enforce_source_scope(q, s).unwrap_or_default(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        playbook_repo.join("bad_sync.rs"),
+        "fn g() { let _ = enforce_source_scope(q, s).ok(); }\n",
+    )
+    .unwrap();
+
+    let mut files = Vec::new();
+    collect_non_test_rs_files(&hunts, &mut files);
+    collect_non_test_rs_files(&playbook_repo, &mut files);
+    let offenders = scan_swallowed_scope_errors(&files);
+    assert!(
+        offenders.iter().any(|o| o.contains("bad_hunt.rs")),
+        "expected hunts fixture hit, got {offenders:#?}"
+    );
+    assert!(
+        offenders.iter().any(|o| o.contains("bad_sync.rs")),
+        "expected playbook_repository fixture hit, got {offenders:#?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// NAN-5793 review (P1): the `| resolve_identity` ASOF build side reads

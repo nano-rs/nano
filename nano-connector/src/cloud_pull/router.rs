@@ -386,7 +386,7 @@ struct AzureTruncationMarker {
 
 /// Split an Azure Event Hubs message (`{"records": [...]}` or bare JSON array)
 /// into one event string per record, matching `AZURE_RECORDS_SPLIT_VRL` in
-/// `nanosiem-core/src/source_configs/azure_event_hubs.rs`.
+/// `nanosiem-parsers/src/source_configs/azure_event_hubs.rs`.
 ///
 /// Semantics:
 /// - `{"records": [...]}` or bare `[...]`: 1 string per record, capped at

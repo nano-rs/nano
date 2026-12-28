@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-516 / NAN-5850 — the unified MITRE ATT&CK coverage page.
-// One matrix, one technique list, three layers per technique: detection
-// (rules by mode), hunt (enterprise: hunted, findings, rule ideas) and
-// telemetry (required data and its live readiness). Tabs: Matrix, Gaps,
-// Telemetry. Every filter lives in the URL (design 4.4) so a view is a link.
-// AppLayout owns the breadcrumb; this page renders title, meta row, content.
+// NAN-516 / NAN-5850 / NAN-6152: unified MITRE ATT&CK coverage page.
+// Kill-Chain Rows default view (tactic accordion + inline Technique Inspector
+// Card), Gaps queue, and Plan sources / Telemetry planner. Every filter stays
+// synced in the URL so any view is shareable, and `?tab=matrix` remains a
+// supported alias for the Kill-Chain Rows default tab.
 //
-// Open core: no hunt layer. The Hunts / Both views and the hunted filter are
-// not rendered, and the combined classes degrade to detected / telemetry, no
-// rule / blind / unmapped. The headline % is live-rule coverage only.
+// Open core: no hunt layer. Hunts / Both views, hunt window, Start a hunt, and
+// Run recon are hidden via capability + permission gates.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronDown, Search as SearchIcon, SlidersHorizontal } from 'lucide-react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  ChevronDown,
+  Download,
+  Search as SearchIcon,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { catalogEmptyPhase } from '@/components/mitre/catalog-phase';
 
@@ -21,6 +27,7 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { api } from '@/lib/api';
 import {
   useMitreCoverage,
   useMitreData,
@@ -29,61 +36,72 @@ import {
   type MitreSyncState,
 } from '@/hooks/useMitreData';
 import { Button } from '@/components/ui/button';
-import { InfoTip } from '@/components/ui/info-tip';
-import { MetaRow, PageHeader } from '@/components/ui/page-header';
-import { Term } from '@/components/ui/term';
-import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
 import { Card, CardContent } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
+  DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { InfoTip } from '@/components/ui/info-tip';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { SectionLabel } from '@/components/ui/section-label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Term } from '@/components/ui/term';
 import { cn } from '@/lib/utils';
 
-import { CoverageMatrix, orderTactics } from '@/components/mitre/CoverageMatrix';
+import { orderTactics } from '@/lib/mitre-tactics';
+import { KillChainRows } from '@/components/mitre/KillChainRows';
+import { buildTenantFeeds } from '@/components/mitre/coverage-planner-model';
 import { TechniqueDetailSheet } from '@/components/mitre/TechniqueDetailSheet';
 import { GapsTable } from '@/components/mitre/GapsTable';
-import { Legend } from '@/components/mitre/Legend';
 import { TelemetryTab } from '@/components/mitre/TelemetryTab';
 import {
-  type Density,
+  buildAttackNavigatorLayer,
+  buildTechniqueCsv,
+  downloadTextFile,
+  printCoverageReport,
+} from '@/components/mitre/mitre-export';
+import {
   type TechniqueCoverage,
   ALL_RULE_MODES,
   countRulesByStatus,
   summarizeTechniqueCoverage,
 } from '@/components/mitre/types';
 import {
-  type ClassCounts,
-  type CoverageClass,
   type CoverageTab,
   type CoverageView,
   type GapKind,
   type HuntWindow,
+  type KillChainGroup,
   type TechniqueLayers,
   type UnifiedCoverageState,
-  COVERAGE_CLASSES,
-  COVERAGE_COLOR,
+  DEFAULT_HUNT_WINDOW,
   GAP_KINDS,
   HUNT_WINDOWS,
   RULE_MODES,
-  classLabel,
+  RULE_SEVERITIES,
+  activeKillChainGroup,
+  classesForGroup,
   countClasses,
   effectiveView,
+  filterKey,
   gapLabel,
   hasNarrowingFilters,
   inGapQueue,
   isDimmed,
   matchesUnifiedFilters,
   parseCoverageParams,
-  techniqueLayers,
-  filterKey,
   searchHaystack,
+  techniqueLayers,
   techniqueSourceTypes,
   viewFellBack,
   writeCoverageParams,
@@ -102,10 +120,6 @@ import { openPivtPanel } from '@/enterprise/components/pivt/commands/router';
 
 // ----------------------------------------------------------------------------
 // Unmapped-rules banner (NAN-1918).
-//
-// Coverage counts only live mappings, so a rule whose mapping a catalog sync
-// dropped stops contributing, and the percentage rises. Without this the
-// number on this page looks better precisely because detection got worse.
 // ----------------------------------------------------------------------------
 
 function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping[] }) {
@@ -113,9 +127,12 @@ function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping
   if (mappings.length === 0) return null;
 
   return (
-    <div className="mx-4 mt-2 border border-amber-500/30 bg-amber-500/10 rounded-md">
+    <div
+      className="mx-4 sm:mx-5 mt-3 border border-warning/35 bg-warning/10 rounded-md"
+      data-testid="dropped-mappings-banner"
+    >
       <div className="flex items-start gap-2 px-3 py-2">
-        <AlertTriangle className="w-4 h-4 mt-[1px] shrink-0 text-amber-500" strokeWidth={1.5} />
+        <AlertTriangle className="w-4 h-4 mt-[1px] shrink-0 text-warning" strokeWidth={1.5} />
         <div className="min-w-0 flex-1">
           <p className="text-[12px] leading-snug">
             <span className="font-medium">
@@ -123,8 +140,9 @@ function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping
               mapping
             </span>
             <span className="text-muted-foreground">
-              {': '}an ATT&amp;CK catalog update removed {mappings.length === 1 ? 'its tag' : 'their tags'}, so the coverage figure below leaves{' '}
-              {mappings.length === 1 ? 'it' : 'them'} out.
+              {': '}an ATT&amp;CK catalog update removed{' '}
+              {mappings.length === 1 ? 'its tag' : 'their tags'}, so the coverage figure below
+              leaves {mappings.length === 1 ? 'it' : 'them'} out.
             </span>
           </p>
           <button
@@ -135,9 +153,12 @@ function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping
             {expanded ? 'Hide' : 'Show'} affected rules
           </button>
           {expanded && (
-            <ul className="mt-2 space-y-1 border-t border-amber-500/20 pt-2">
+            <ul className="mt-2 space-y-1 border-t border-warning/25 pt-2">
               {mappings.map((mapping) => (
-                <li key={mapping.id} className="flex flex-wrap items-baseline gap-x-2 text-[11px]">
+                <li
+                  key={mapping.id}
+                  className="flex flex-wrap items-baseline gap-x-2.5 text-[11px]"
+                >
                   <span className="font-mono text-[10.5px]">
                     {mapping.rule_name ?? mapping.rule_id}
                   </span>
@@ -145,7 +166,7 @@ function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping
                   <span className="font-mono text-[10.5px] text-muted-foreground">
                     {[...mapping.original_tactics, ...mapping.original_techniques].join(' ') || '-'}
                   </span>
-                  <span className="text-muted-foreground">· {mapping.reason}</span>
+                  <span className="text-muted-foreground">{mapping.reason}</span>
                 </li>
               ))}
             </ul>
@@ -157,73 +178,7 @@ function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping
 }
 
 // ----------------------------------------------------------------------------
-// Summary strip (design 4.8).
-// ----------------------------------------------------------------------------
-
-interface SummaryStripProps {
-  pct: number;
-  covered: number;
-  total: number;
-  counts: ClassCounts;
-  huntLayer: boolean;
-  days: number;
-  huntedCount: number;
-  findingsCount: number;
-  ideasReady: number;
-}
-
-function SummaryStrip({ pct, covered, total, counts, huntLayer, days, huntedCount, findingsCount, ideasReady }: SummaryStripProps) {
-  const classes = COVERAGE_CLASSES.filter((c) => huntLayer || (c !== 'both' && c !== 'hunted'));
-  const denom = Math.max(total, 1);
-  return (
-    <div className="shrink-0 flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2.5 border-b border-border" data-testid="coverage-summary">
-      <div className="flex items-baseline gap-1.5">
-        <span className="font-mono text-[20px] font-medium tabular-nums" data-testid="coverage-pct">{pct}%</span>
-        <span className="text-[11px] text-muted-foreground"><Term id="live-rule-coverage">live-rule coverage</Term></span>
-      </div>
-      <div className="flex-1 min-w-[280px] max-w-[520px]">
-        <div className="flex h-1.5 border border-border rounded-[2px] overflow-hidden">
-          {classes.map((c) => (
-            <span
-              key={c}
-              title={`${classLabel(c, huntLayer)} ${counts[c]}`}
-              style={{
-                width: `${(counts[c] / denom) * 100}%`,
-                background: c === 'unmapped' ? 'var(--border)' : COVERAGE_COLOR[c],
-                opacity: c === 'blind' ? 0.6 : 1,
-              }}
-            />
-          ))}
-        </div>
-        <div className="mt-1 flex justify-between gap-3 whitespace-nowrap font-mono text-[10px] text-muted-foreground">
-          <span>{covered} of {total} <Term id="technique">techniques</Term> have a live rule</span>
-          <span>
-            {counts.huntable}{' '}
-            {huntLayer ? <EnterpriseTerm id="cov-huntable">huntable, no rule</EnterpriseTerm> : <Term id="cov-telemetry-no-rule">with telemetry, no rule</Term>}
-          </span>
-        </div>
-      </div>
-      <div className="flex gap-4 text-[11px] text-muted-foreground">
-        {huntLayer && (
-          <>
-            <div><span className="block font-mono text-[12px] text-foreground tabular-nums" data-testid="coverage-stat-hunted">{huntedCount}</span>hunted in {days}d</div>
-            <div><span className="block font-mono text-[12px] text-foreground tabular-nums" data-testid="coverage-stat-findings">{findingsCount}</span>findings in {days}d</div>
-            <div><span className="block font-mono text-[12px] text-foreground tabular-nums" data-testid="coverage-stat-ideas">{ideasReady}</span><EnterpriseTerm id="rule-idea">rule ideas</EnterpriseTerm> ready</div>
-          </>
-        )}
-        <div>
-          <span className="block font-mono text-[12px] tabular-nums" style={{ color: COVERAGE_COLOR.warn }} data-testid="coverage-stat-no-telemetry">
-            {counts.noTelemetry}
-          </span>
-          <Term id="rule-no-telemetry">rule, no telemetry</Term>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ----------------------------------------------------------------------------
-// Filter row (design 4.4).
+// Toolbar search + filters popover + export menu.
 // ----------------------------------------------------------------------------
 
 const VIEW_LABEL: Record<CoverageView, string> = {
@@ -233,47 +188,30 @@ const VIEW_LABEL: Record<CoverageView, string> = {
   gaps: 'Highlight gaps',
 };
 
-const DENSITY_OPTIONS: ReadonlyArray<{ value: Density; label: string }> = [
-  { value: 'compact', label: 'Compact' },
-  { value: 'default', label: 'Default' },
-  { value: 'roomy', label: 'Relaxed' },
-];
+const CHIP =
+  'h-7 px-2.5 rounded-md border text-[11.5px] inline-flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
-const CHIP = 'h-[22px] px-[7px] rounded-[3px] border font-mono text-[10.5px] inline-flex items-center gap-1 transition-colors';
-const SELECT = 'h-6 rounded-[4px] border border-border bg-card px-1.5 text-[11.5px] text-foreground focus:outline-none focus:border-primary/50';
-
-interface FilterRowProps {
-  tab: CoverageTab;
-  state: UnifiedCoverageState;
-  view: CoverageView;
-  huntLayer: boolean;
-  tactics: { id: string; name: string }[];
-  sourceTypes: string[];
-  density: Density;
-  onDensity: (d: Density) => void;
-  showIds: boolean;
-  onShowIds: (v: boolean) => void;
-  subsOpen: boolean;
-  onSubsOpen: (v: boolean) => void;
-  update: (patch: Partial<UnifiedCoverageState>) => void;
-}
-
-/**
- * Search keeps its own keystroke state and commits to the URL after a short
- * pause, so typing never refilters ~900 cells per character.
- */
 const SEARCH_DEBOUNCE_MS = 200;
 
-function SearchInput({ value, onCommit, placeholder }: { value: string; onCommit: (q: string) => void; placeholder: string }) {
+function SearchInput({
+  value,
+  onCommit,
+  placeholder,
+}: {
+  value: string;
+  onCommit: (q: string) => void;
+  placeholder: string;
+}) {
   const [text, setText] = useState(value);
   const committed = useRef(value);
-  // Follow outside changes (back / forward, a cleared filter).
+
   useEffect(() => {
     if (value !== committed.current) {
       committed.current = value;
       setText(value);
     }
   }, [value]);
+
   useEffect(() => {
     if (text === committed.current) return undefined;
     const t = window.setTimeout(() => {
@@ -282,15 +220,37 @@ function SearchInput({ value, onCommit, placeholder }: { value: string; onCommit
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(t);
   }, [text, onCommit]);
+
   return (
-    <input
-      value={text}
-      onChange={(e) => setText(e.target.value)}
-      placeholder={placeholder}
-      aria-label="Search techniques"
-      data-testid="coverage-filter-q"
-      className={cn(SELECT, 'w-full pl-6 placeholder:text-muted-foreground')}
-    />
+    <div className="relative flex items-center w-full sm:w-[250px] h-[34px] rounded-md border border-input-border bg-input px-2.5 gap-2 focus-within:border-primary/60 focus-within:ring-1 focus-within:ring-ring">
+      <SearchIcon
+        className="w-3.5 h-3.5 shrink-0 text-muted-foreground"
+        strokeWidth={1.5}
+        aria-hidden="true"
+      />
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder={placeholder}
+        aria-label="Find a technique"
+        data-testid="coverage-filter-q"
+        className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[12.5px] text-foreground placeholder:text-muted-foreground"
+      />
+      {text && (
+        <button
+          type="button"
+          aria-label="Clear search"
+          onClick={() => {
+            setText('');
+            committed.current = '';
+            onCommit('');
+          }}
+          className="text-muted-foreground hover:text-foreground rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -301,213 +261,308 @@ function toggled<T>(set: Set<T>, value: T): Set<T> {
   return next;
 }
 
-function FilterRow({ tab, state, view, huntLayer, tactics, sourceTypes, density, onDensity, showIds, onShowIds, subsOpen, onSubsOpen, update }: FilterRowProps) {
-  const views: CoverageView[] = huntLayer ? ['detections', 'hunts', 'both', 'gaps'] : ['detections', 'gaps'];
+interface FiltersPopoverProps {
+  tab: CoverageTab;
+  state: UnifiedCoverageState;
+  view: CoverageView;
+  huntLayer: boolean;
+  tactics: { id: string; name: string }[];
+  sourceTypes: string[];
+  activeFilterCount: number;
+  update: (patch: Partial<UnifiedCoverageState>) => void;
+  onResetFilters: () => void;
+}
+
+function FiltersPopover({
+  tab,
+  state,
+  view,
+  huntLayer,
+  tactics,
+  sourceTypes,
+  activeFilterCount,
+  update,
+  onResetFilters,
+}: FiltersPopoverProps) {
+  const views: CoverageView[] = huntLayer
+    ? ['detections', 'hunts', 'both', 'gaps']
+    : ['detections', 'gaps'];
   const isGapsTab = tab === 'gaps';
+
   return (
-    <div className="shrink-0 flex flex-wrap items-center gap-2 px-4 py-2 border-b border-border" data-testid="coverage-filters">
-      {!isGapsTab && (
-        <>
-          <span className="text-[10px] uppercase tracking-wider text-muted-foreground">View</span>
-          <div className="inline-flex h-6 border border-border rounded-[4px] overflow-hidden" role="radiogroup" aria-label="Coverage view">
-            {views.map((v) => (
-              <button
-                key={v}
-                type="button"
-                role="radio"
-                aria-checked={view === v}
-                data-testid={`coverage-view-${v}`}
-                onClick={() => update({ view: v })}
-                className={cn(
-                  'px-2.5 text-[11.5px] border-r border-border last:border-r-0',
-                  view === v ? 'bg-secondary text-foreground' : 'text-foreground/70 hover:text-foreground',
-                )}
-              >
-                {VIEW_LABEL[v]}
-              </button>
-            ))}
-          </div>
-
-          <span className="w-px h-[18px] bg-border" />
-        </>
-      )}
-      <span className="text-[10px] uppercase tracking-wider text-muted-foreground">Mode</span>
-      <div className="inline-flex gap-1" data-testid="coverage-filter-mode" role="group" aria-label="Rule mode">
-        {RULE_MODES.map((m) => {
-          const on = state.modes.has(m);
-          return (
-            <button
-              key={m}
-              type="button"
-              aria-pressed={on}
-              data-testid={`coverage-filter-mode-${m}`}
-              onClick={() => update({ modes: toggled(state.modes, m) })}
-              className={cn(CHIP, on ? 'border-primary/60 text-foreground bg-primary/10' : 'border-border text-foreground/70 hover:text-foreground')}
-            >
-              {m}
-            </button>
-          );
-        })}
-      </div>
-
-      <span className="w-px h-[18px] bg-border" />
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            data-testid="coverage-filter-source"
-            aria-label="Data source"
-            className={cn(SELECT, 'inline-flex items-center gap-1 font-mono text-[10.5px]', state.sources.size > 0 && 'border-primary/60')}
-          >
-            {state.sources.size === 0
-              ? 'All data sources'
-              : state.sources.size === 1
-                ? [...state.sources][0]
-                : `${state.sources.size} sources`}
-            <ChevronDown className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="max-h-[320px] overflow-y-auto">
-          {sourceTypes.length === 0 ? (
-            <div className="px-2 py-1.5 text-[11px] text-muted-foreground">No source types reported</div>
-          ) : (
-            sourceTypes.map((s) => (
-              <DropdownMenuCheckboxItem
-                key={s}
-                checked={state.sources.has(s)}
-                onSelect={(e) => e.preventDefault()}
-                onCheckedChange={() => update({ sources: toggled(state.sources, s) })}
-                className="font-mono text-[11px]"
-              >
-                {s}
-              </DropdownMenuCheckboxItem>
-            ))
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="coverage-filters-trigger"
+          className={cn(
+            'h-[34px] px-3 text-[12.5px] gap-1.5',
+            activeFilterCount > 0 && 'border-primary/60',
           )}
-        </DropdownMenuContent>
-      </DropdownMenu>
-
-      <select
-        data-testid="coverage-filter-tactic"
-        aria-label="Tactic"
-        className={SELECT}
-        value={state.tactic ?? ''}
-        onChange={(e) => update({ tactic: e.target.value || null })}
-      >
-        <option value="">All tactics</option>
-        {tactics.map((t) => (
-          <option key={t.id} value={t.id}>{t.id} {t.name}</option>
-        ))}
-      </select>
-
-      {huntLayer && (
-        <select
-          data-testid="coverage-filter-hunted"
-          aria-label="Hunted in last"
-          className={SELECT}
-          value={state.hunted}
-          onChange={(e) => update({ hunted: Number(e.target.value) as HuntWindow })}
         >
-          {HUNT_WINDOWS.map((d) => <option key={d} value={d}>Hunted in {d}d</option>)}
-        </select>
-      )}
+          <SlidersHorizontal className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+          <span>Filters</span>
+          {activeFilterCount > 0 && (
+            <span
+              className="font-mono text-[11px] text-primary tabular-nums"
+              data-testid="coverage-filters-count"
+            >
+              {activeFilterCount}
+            </span>
+          )}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        className="w-[340px] max-w-[calc(100vw-2rem)] p-3.5 space-y-3.5"
+        data-testid="coverage-filters"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12.5px] font-semibold text-foreground">Filter coverage</span>
+          {activeFilterCount > 0 && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              data-testid="coverage-filters-reset"
+              className="text-[11.5px] text-primary hover:underline"
+            >
+              Reset all
+            </button>
+          )}
+        </div>
 
-      <div className="relative w-[200px]">
-        <SearchIcon className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" strokeWidth={1.5} />
-        <SearchInput
-          value={state.q}
-          onCommit={(q) => update({ q })}
-          placeholder={huntLayer ? 'T1059, PowerShell, rule, hunt' : 'T1059, PowerShell, rule'}
-        />
-      </div>
-
-      {(isGapsTab || view === 'gaps') && (
-        <>
-          <span className="w-px h-[18px] bg-border" />
-          <div className="inline-flex gap-1" role="group" aria-label="Gap kind">
-            {GAP_KINDS.map((g) => {
-              const on = state.gaps.has(g);
+        {/* Rule mode */}
+        <div className="space-y-1.5">
+          <SectionLabel as="div">Rule mode</SectionLabel>
+          <div
+            className="flex flex-wrap gap-1.5"
+            data-testid="coverage-filter-mode"
+            role="group"
+            aria-label="Rule mode"
+          >
+            {RULE_MODES.map((m) => {
+              const on = state.modes.has(m);
               return (
                 <button
-                  key={g}
+                  key={m}
                   type="button"
                   aria-pressed={on}
-                  data-testid={`coverage-gap-chip-${g}`}
-                  onClick={() => update({ gaps: toggled(state.gaps, g as GapKind) })}
-                  className={cn(CHIP, on ? 'border-amber-500/60 bg-amber-500/10 text-foreground' : 'border-border text-foreground/70 hover:text-foreground')}
+                  data-testid={`coverage-filter-mode-${m}`}
+                  onClick={() => update({ modes: toggled(state.modes, m) })}
+                  className={cn(
+                    CHIP,
+                    'font-mono text-[11px]',
+                    on
+                      ? 'border-primary/60 bg-primary/10 text-foreground'
+                      : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60',
+                  )}
                 >
-                  {gapLabel(g, huntLayer)}
+                  {m}
                 </button>
               );
             })}
           </div>
-        </>
-      )}
+        </div>
 
-      {!isGapsTab && (
-        <>
-          <div className="flex-1 min-w-[8px]" />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                data-testid="coverage-display-menu"
-                aria-label="Display options"
-                className={cn(SELECT, 'inline-flex items-center gap-1.5 text-[11.5px]')}
-              >
-                <SlidersHorizontal className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
-                <span>Display</span>
-                <ChevronDown className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-[200px]">
-              <DropdownMenuLabel density="compact">Density</DropdownMenuLabel>
-              <DropdownMenuRadioGroup value={density} onValueChange={(v) => onDensity(v as Density)}>
-                {DENSITY_OPTIONS.map((opt) => (
-                  <DropdownMenuRadioItem
-                    key={opt.value}
-                    value={opt.value}
-                    data-testid={`coverage-density-${opt.value}`}
-                    onSelect={(e) => e.preventDefault()}
-                    className="text-[12px]"
+        {/* Severity */}
+        <div className="space-y-1.5">
+          <SectionLabel as="div">Rule severity</SectionLabel>
+          <div
+            className="flex flex-wrap gap-1.5"
+            data-testid="coverage-filter-severity"
+            role="group"
+            aria-label="Rule severity"
+          >
+            {RULE_SEVERITIES.map((sev) => {
+              const on = state.severities.has(sev);
+              return (
+                <button
+                  key={sev}
+                  type="button"
+                  aria-pressed={on}
+                  data-testid={`coverage-filter-severity-${sev}`}
+                  onClick={() => update({ severities: toggled(state.severities, sev) })}
+                  className={cn(
+                    CHIP,
+                    'capitalize',
+                    on
+                      ? 'border-primary/60 bg-primary/10 text-foreground'
+                      : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60',
+                  )}
+                >
+                  {sev}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Coverage view (matrix/kill-chain only) */}
+        {!isGapsTab && (
+          <div className="space-y-1.5">
+            <SectionLabel as="div">View mode</SectionLabel>
+            <div
+              className="flex flex-wrap gap-1.5"
+              role="radiogroup"
+              aria-label="Coverage view"
+            >
+              {views.map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  role="radio"
+                  aria-checked={view === v}
+                  data-testid={`coverage-view-${v}`}
+                  onClick={() => update({ view: v })}
+                  className={cn(
+                    CHIP,
+                    view === v
+                      ? 'border-primary/60 bg-secondary text-foreground font-medium'
+                      : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60',
+                  )}
+                >
+                  {VIEW_LABEL[v]}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Gap kinds (when highlighting gaps or on Gaps tab) */}
+        {(isGapsTab || view === 'gaps') && (
+          <div className="space-y-1.5">
+            <SectionLabel as="div">Gap kind</SectionLabel>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Gap kind">
+              {GAP_KINDS.map((g) => {
+                const on = state.gaps.has(g);
+                return (
+                  <button
+                    key={g}
+                    type="button"
+                    aria-pressed={on}
+                    data-testid={`coverage-gap-chip-${g}`}
+                    onClick={() => update({ gaps: toggled(state.gaps, g as GapKind) })}
+                    className={cn(
+                      CHIP,
+                      on
+                        ? 'border-warning/60 bg-warning/10 text-foreground'
+                        : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60',
+                    )}
                   >
-                    {opt.label}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel density="compact">Cells</DropdownMenuLabel>
-              <DropdownMenuCheckboxItem
-                checked={showIds}
-                data-testid="coverage-display-ids"
-                onSelect={(e) => e.preventDefault()}
-                onCheckedChange={() => onShowIds(!showIds)}
-                className="text-[12px]"
-              >
-                Show IDs
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={subsOpen}
-                data-testid="coverage-display-subs"
-                onSelect={(e) => e.preventDefault()}
-                onCheckedChange={() => onSubsOpen(!subsOpen)}
-                className="text-[12px]"
-              >
-                Expand <Term id="sub-technique">sub-techniques</Term>
-              </DropdownMenuCheckboxItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </>
-      )}
-    </div>
+                    {gapLabel(g, huntLayer)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Hunt window (enterprise only) */}
+        {huntLayer && (
+          <div className="space-y-1.5">
+            <SectionLabel as="div">Hunt window</SectionLabel>
+            <div
+              className="flex flex-wrap gap-1.5"
+              role="radiogroup"
+              aria-label="Hunted in last"
+              data-testid="coverage-filter-hunted"
+            >
+              {HUNT_WINDOWS.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  role="radio"
+                  aria-checked={state.hunted === d}
+                  data-testid={`coverage-filter-hunted-${d}`}
+                  onClick={() => update({ hunted: d as HuntWindow })}
+                  className={cn(
+                    CHIP,
+                    'font-mono text-[11px]',
+                    state.hunted === d
+                      ? 'border-primary/60 bg-secondary text-foreground font-medium'
+                      : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60',
+                  )}
+                >
+                  Last {d}d
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Tactic */}
+        <div className="space-y-1.5">
+          <SectionLabel as="div">Tactic</SectionLabel>
+          <Select
+            value={state.tactic ?? '__all__'}
+            onValueChange={(val) => update({ tactic: val === '__all__' ? null : val })}
+          >
+            <SelectTrigger
+              className="h-8 text-[12px]"
+              aria-label="Tactic"
+              data-testid="coverage-filter-tactic"
+            >
+              <SelectValue placeholder="All tactics" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__all__">All tactics</SelectItem>
+              {tactics.map((t) => (
+                <SelectItem key={t.id} value={t.id}>
+                  {t.id} {t.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        {/* Log source */}
+        <div className="space-y-1.5">
+          <SectionLabel as="div">
+            Log source{' '}
+            {state.sources.size > 0 && (
+              <span className="font-mono text-[10.5px] text-primary">
+                ({state.sources.size})
+              </span>
+            )}
+          </SectionLabel>
+          <div
+            className="max-h-[160px] overflow-y-auto overscroll-contain rounded-md border border-border bg-background/60 p-1.5 space-y-1"
+            data-testid="coverage-filter-source"
+          >
+            {sourceTypes.length === 0 ? (
+              <div className="px-2 py-1 text-[11.5px] text-muted-foreground">
+                No source types reported
+              </div>
+            ) : (
+              sourceTypes.map((s) => {
+                const checked = state.sources.has(s);
+                return (
+                  <label
+                    key={s}
+                    className="flex items-center gap-2 px-1.5 py-1 rounded-sm hover:bg-secondary/60 cursor-pointer"
+                  >
+                    <Checkbox
+                      checked={checked}
+                      onCheckedChange={() => update({ sources: toggled(state.sources, s) })}
+                    />
+                    <span className="font-mono text-[11px] text-foreground truncate">{s}</span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
 // ----------------------------------------------------------------------------
-// Boot / seed window: the pinned ATT&CK catalog hasn't populated yet, so the
-// matrix would render a phantom 0-of-0 grid (NAN-1766 / D5).
+// Boot / seed window empty state.
 // ----------------------------------------------------------------------------
 
-/** While the catalog is syncing, re-check this often instead of spinning forever. */
 const CATALOG_SYNC_POLL_MS = 10_000;
 
 function CatalogEmptyState({
@@ -529,17 +584,21 @@ function CatalogEmptyState({
       <div className="max-w-[460px] text-center flex flex-col items-center gap-3">
         {syncing ? (
           <>
-            <LoadingIcon className="w-8 h-8 text-muted-foreground" />
-            <div className="text-[14px] font-semibold text-foreground">ATT&amp;CK catalog syncing…</div>
+            <LoadingIcon variant="sweep" className="w-8 h-8 text-muted-foreground" />
+            <div className="text-[14px] font-semibold text-foreground">
+              ATT&amp;CK catalog syncing…
+            </div>
             <div className="text-[11.5px] text-muted-foreground leading-relaxed">
               Usually under a minute on first boot.
             </div>
           </>
         ) : (
           <>
-            <AlertTriangle className="w-8 h-8 text-amber-500" strokeWidth={1.5} />
+            <AlertTriangle className="w-8 h-8 text-warning" strokeWidth={1.5} />
             <div className="text-[14px] font-semibold text-foreground">
-              {phase === 'error' ? 'Could not load the ATT&CK catalog' : 'ATT&CK catalog unavailable'}
+              {phase === 'error'
+                ? 'Could not load the ATT&CK catalog'
+                : 'ATT&CK catalog unavailable'}
             </div>
             <div className="text-[11.5px] text-muted-foreground leading-relaxed">
               {phase === 'error'
@@ -547,7 +606,10 @@ function CatalogEmptyState({
                 : 'Not populated yet. Air-gapped or egress-restricted deployments must seed it first.'}
             </div>
             {catalogError || syncState?.last_error ? (
-              <div role="alert" className="text-[10.5px] font-mono text-rose-500/90 break-words max-w-full">
+              <div
+                role="alert"
+                className="text-[10.5px] font-mono text-destructive break-words max-w-full"
+              >
                 {catalogError ?? syncState?.last_error}
               </div>
             ) : null}
@@ -565,11 +627,13 @@ function CatalogEmptyState({
 // Page.
 // ----------------------------------------------------------------------------
 
-// Stable identity so the coverage query key does not churn per render.
-// NAN-5717: request every mode so staging / paused rules reach the page.
 const ALL_MODES_FILTERS = { severity: [] as string[], mode: [...ALL_RULE_MODES] };
 
-const TAB_LABEL: Record<CoverageTab, string> = { matrix: 'Matrix', gaps: 'Gaps', telemetry: 'Telemetry' };
+const TAB_LABEL: Record<CoverageTab, string> = {
+  matrix: 'Kill chain',
+  gaps: 'Gaps',
+  telemetry: 'Sources',
+};
 
 export function MitreCoverage() {
   return (
@@ -581,29 +645,34 @@ export function MitreCoverage() {
 
 function MitreCoverageBody() {
   useDocumentTitle('MITRE ATT&CK Coverage');
+  const navigate = useNavigate();
   const { hasPermission } = useAuth();
   const { capabilities } = useCapabilities();
-  // The hunt layer: hunts capability AND hunts:view (design 6).
   const huntLayer = Boolean(capabilities.hunts) && hasPermission('hunts:view');
+
+  const canCreateRule = hasPermission('detections:create');
+  const canViewSources = hasPermission('log_sources:view');
+  const canOnboard = hasPermission('log_sources:create');
 
   const [params, setParams] = useSearchParams();
   const state = useMemo(() => parseCoverageParams(params), [params]);
   const view = effectiveView(state.view, huntLayer);
   const fellBack = viewFellBack(state.view, huntLayer);
-  // `setParams` changes identity on every URL change; a ref keeps `update`
-  // (and every handler built on it) stable so memoized cells do not re-render.
+
   const setParamsRef = useRef(setParams);
   setParamsRef.current = setParams;
   const update = useCallback((patch: Partial<UnifiedCoverageState>) => {
-    setParamsRef.current((prev) => writeCoverageParams({ ...parseCoverageParams(prev), ...patch }, prev), { replace: true });
+    setParamsRef.current(
+      (prev) => writeCoverageParams({ ...parseCoverageParams(prev), ...patch }, prev),
+      { replace: true },
+    );
   }, []);
-  // Filtering keys on the filter params only; `tech` / `tab` changes reuse it.
-  const filterParams = filterKey(state);
-  const filterState = useMemo(() => parseCoverageParams(new URLSearchParams(filterParams)), [filterParams]);
 
-  const [density, setDensity] = useState<Density>('default');
-  const [showIds, setShowIds] = useState(true);
-  const [subsOpen, setSubsOpen] = useState(true);
+  const filterParams = filterKey(state);
+  const filterState = useMemo(
+    () => parseCoverageParams(new URLSearchParams(filterParams)),
+    [filterParams],
+  );
 
   const { data, loading, error, refetch: refetchCoverage } = useMitreCoverage(ALL_MODES_FILTERS);
   const {
@@ -616,6 +685,7 @@ function MitreCoverageBody() {
     void refetchCoverage?.();
     void refetchCatalog?.();
   }, [refetchCoverage, refetchCatalog]);
+
   const { mappings: quarantined } = useMitreQuarantine();
   const droppedMappings = useMemo(
     () => quarantined.filter((mapping) => mapping.repaired_at === null),
@@ -624,16 +694,72 @@ function MitreCoverageBody() {
   const hunts = useHuntTechniqueCoverage(state.hunted, huntLayer);
   const huntActions = useCoverageHuntActions();
 
+  // Actual onboarded log sources + active onboarding feeds for Kill chain, Gaps, and Sources.
+  const canFetchLogSources = canViewSources && typeof api.listLogSources === 'function';
+  const logSourcesQuery = useQuery({
+    queryKey: ['mitre-coverage', 'log-sources'],
+    queryFn: async () => {
+      try {
+        return await api.listLogSources();
+      } catch {
+        return [];
+      }
+    },
+    enabled: canFetchLogSources,
+    staleTime: 60_000,
+  });
+
+  const canFetchOnboarding =
+    canViewSources && typeof api.sourceOnboarding?.list === 'function';
+  const onboardingQuery = useQuery({
+    queryKey: ['mitre-coverage', 'source-onboarding'],
+    queryFn: async () => {
+      try {
+        return await api.sourceOnboarding.list();
+      } catch {
+        return null;
+      }
+    },
+    enabled: canFetchOnboarding,
+    staleTime: 60_000,
+  });
+
+  const tenantFeeds = useMemo(
+    () =>
+      buildTenantFeeds({
+        logSources: logSourcesQuery.data ?? [],
+        onboardingItems: onboardingQuery.data?.items ?? [],
+      }),
+    [logSourcesQuery.data, onboardingQuery.data?.items],
+  );
+
+  const onboardedFeedCount = useMemo(
+    () => tenantFeeds.filter((f) => f.origin === 'onboarded').length,
+    [tenantFeeds],
+  );
+  const onboardingFeedCount = tenantFeeds.length - onboardedFeedCount;
+
   const techniques = useMemo(() => data?.techniques ?? [], [data?.techniques]);
   const tactics = useMemo(() => data?.tactics ?? [], [data?.tactics]);
-  const techniqueById = useMemo(() => new Map(techniques.map((t) => [t.technique_id, t])), [techniques]);
+  const techniqueById = useMemo(
+    () => new Map(techniques.map((t) => [t.technique_id, t])),
+    [techniques],
+  );
   const tacticsById = useMemo(() => new Map(tactics.map((t) => [t.tactic_id, t])), [tactics]);
 
   const factsById = useMemo(() => {
     const now = Date.now();
     const map = new Map<string, TechniqueLayers>();
     techniques.forEach((t) => {
-      map.set(t.technique_id, techniqueLayers(t, huntLayer ? hunts.data?.get(t.technique_id) ?? null : null, state.hunted, now));
+      map.set(
+        t.technique_id,
+        techniqueLayers(
+          t,
+          huntLayer ? hunts.data?.get(t.technique_id) ?? null : null,
+          state.hunted,
+          now,
+        ),
+      );
     });
     return map;
   }, [techniques, huntLayer, hunts.data, state.hunted]);
@@ -650,11 +776,18 @@ function MitreCoverageBody() {
     return map;
   }, [techniques]);
 
-  // Headline: live-rule coverage, unchanged math (design Q7).
   const coverageStats = useMemo(() => summarizeTechniqueCoverage(techniques), [techniques]);
   const ruleStatusCounts = useMemo(() => countRulesByStatus(techniques), [techniques]);
   const counts = useMemo(() => countClasses(factsById.values()), [factsById]);
   const total = data?.summary.total_techniques ?? coverageStats.total;
+
+  const coveredTechniqueIds = useMemo(() => {
+    const set = new Set<string>();
+    factsById.forEach((f, id) => {
+      if (f.live > 0) set.add(id.toUpperCase());
+    });
+    return set;
+  }, [factsById]);
 
   const huntStats = useMemo(() => {
     let hunted = 0;
@@ -668,12 +801,14 @@ function MitreCoverageBody() {
     return { hunted, findings, ideas };
   }, [factsById]);
 
-  // Per-technique source types and search text, once per data load.
   const searchIndex = useMemo(() => {
     const map = new Map<string, { sourceTypes: string[]; haystack: string }>();
     techniques.forEach((t) => {
       const layer = huntLayer ? hunts.data?.get(t.technique_id) ?? null : null;
-      map.set(t.technique_id, { sourceTypes: techniqueSourceTypes(t), haystack: searchHaystack(t, layer) });
+      map.set(t.technique_id, {
+        sourceTypes: techniqueSourceTypes(t),
+        haystack: searchHaystack(t, layer),
+      });
     });
     return map;
   }, [techniques, huntLayer, hunts.data]);
@@ -683,6 +818,7 @@ function MitreCoverageBody() {
     searchIndex.forEach((entry) => entry.sourceTypes.forEach((s) => set.add(s)));
     return set;
   }, [searchIndex]);
+
   const sourceTypes = useMemo(
     () => [...new Set([...allSourceTypes, ...filterState.sources])].sort(),
     [allSourceTypes, filterState.sources],
@@ -693,28 +829,41 @@ function MitreCoverageBody() {
     [tactics],
   );
 
-  const matches = useCallback((t: TechniqueCoverage) => {
-    const facts = factsById.get(t.technique_id);
-    if (!facts) return false;
-    // The matrix shows the tactic column itself; the tactic filter only
-    // narrows the Gaps table.
-    return matchesUnifiedFilters(t, { ...filterState, tactic: null }, { layer: facts.layer, facts, ...searchIndex.get(t.technique_id) });
-  }, [factsById, filterState, searchIndex]);
-  const dimmed = useCallback((f: TechniqueLayers) => isDimmed(view, filterState.gaps, f), [view, filterState.gaps]);
+  const matches = useCallback(
+    (t: TechniqueCoverage) => {
+      const facts = factsById.get(t.technique_id);
+      if (!facts) return false;
+      return matchesUnifiedFilters(
+        t,
+        { ...filterState, tactic: null },
+        { layer: facts.layer, facts, ...searchIndex.get(t.technique_id) },
+      );
+    },
+    [factsById, filterState, searchIndex],
+  );
+
+  const dimmed = useCallback(
+    (f: TechniqueLayers) => isDimmed(view, filterState.gaps, f),
+    [view, filterState.gaps],
+  );
 
   const gapRows = useMemo(
-    () => techniques
-      .map((technique) => ({ technique, facts: factsById.get(technique.technique_id)! }))
-      .filter(({ technique, facts }) => facts
-        && matchesUnifiedFilters(technique, filterState, { layer: facts.layer, facts, ...searchIndex.get(technique.technique_id) })
-        && inGapQueue(filterState.gaps, facts)),
+    () =>
+      techniques
+        .map((technique) => ({ technique, facts: factsById.get(technique.technique_id)! }))
+        .filter(
+          ({ technique, facts }) =>
+            facts &&
+            matchesUnifiedFilters(technique, filterState, {
+              layer: facts.layer,
+              facts,
+              ...searchIndex.get(technique.technique_id),
+            }) &&
+            inGapQueue(filterState.gaps, facts),
+        ),
     [techniques, factsById, filterState, searchIndex],
   );
 
-  // Destination permissions for panel and Gaps-table actions.
-  const canCreateRule = hasPermission('detections:create');
-  const canViewSources = hasPermission('log_sources:view');
-  const canOnboard = hasPermission('log_sources:create');
   const actionPerms = useMemo(
     () => ({ createRule: canCreateRule, viewSources: canViewSources, onboard: canOnboard }),
     [canCreateRule, canViewSources, canOnboard],
@@ -725,28 +874,109 @@ function MitreCoverageBody() {
   );
 
   const selected = state.tech ? techniqueById.get(state.tech) ?? null : null;
-  const parentOfSelected = selected?.is_subtechnique && selected.parent_id ? techniqueById.get(selected.parent_id) ?? null : null;
+  const parentOfSelected =
+    selected?.is_subtechnique && selected.parent_id
+      ? techniqueById.get(selected.parent_id) ?? null
+      : null;
   const panelSubs = subsByParent.get((parentOfSelected ?? selected)?.technique_id ?? '') ?? [];
   const selectedFacts = selected ? factsById.get(selected.technique_id) : undefined;
 
-  const openTechnique = useCallback((_tacticId: string, techniqueId: string) => update({ tech: techniqueId }), [update]);
-  const closePanel = useCallback((open: boolean) => {
-    if (!open) update({ tech: null });
-  }, [update]);
-  const toggleClass = useCallback(
-    (cls: CoverageClass) => update({ classes: toggled(filterState.classes, cls) }),
-    [filterState.classes, update],
+  const openTechnique = useCallback(
+    (_tacticId: string, techniqueId: string) => update({ tech: techniqueId }),
+    [update],
   );
+  const closePanel = useCallback(
+    (open: boolean) => {
+      if (!open) update({ tech: null });
+    },
+    [update],
+  );
+
+  const activeGroup = useMemo(
+    () => activeKillChainGroup(state.classes, huntLayer),
+    [state.classes, huntLayer],
+  );
+
+  const handleToggleGroup = useCallback(
+    (group: KillChainGroup) => {
+      if (activeGroup === group) {
+        update({ classes: new Set() });
+      } else {
+        update({ classes: new Set(classesForGroup(group, huntLayer)) });
+      }
+    },
+    [activeGroup, huntLayer, update],
+  );
+
+  const activeFilterCount =
+    state.modes.size +
+    state.severities.size +
+    state.sources.size +
+    state.gaps.size +
+    (state.tactic ? 1 : 0) +
+    (state.view ? 1 : 0) +
+    (huntLayer && state.hunted !== DEFAULT_HUNT_WINDOW ? 1 : 0);
+
+  const handleResetFilters = useCallback(() => {
+    update({
+      view: null,
+      modes: new Set(),
+      severities: new Set(),
+      sources: new Set(),
+      tactic: null,
+      hunted: DEFAULT_HUNT_WINDOW,
+      gaps: new Set(),
+      classes: new Set(),
+    });
+  }, [update]);
+
+  const version =
+    catalogData?.sync_state?.release_version ?? catalogData?.last_sync?.version ?? null;
+
+  const handleExportNavigator = useCallback(() => {
+    const layer = buildAttackNavigatorLayer({
+      techniques,
+      factsById,
+      tacticsById,
+      huntLayer,
+      version,
+    });
+    downloadTextFile(
+      'nano-mitre-attack-navigator.json',
+      JSON.stringify(layer, null, 2),
+      'application/json',
+    );
+  }, [techniques, factsById, tacticsById, huntLayer, version]);
+
+  const handleExportCsv = useCallback(() => {
+    const csv = buildTechniqueCsv({
+      techniques,
+      factsById,
+      tacticsById,
+      huntLayer,
+      version,
+    });
+    downloadTextFile('nano-mitre-techniques.csv', csv, 'text/csv;charset=utf-8');
+  }, [techniques, factsById, tacticsById, huntLayer, version]);
 
   const pivtActions = useMemo(
     () => [
       definePivtAction<{ tab?: CoverageTab; view?: CoverageView; search?: string }>({
         name: 'mitre.filter',
-        description: 'Switch the MITRE coverage tab (matrix, gaps, telemetry), layer view, or search query.',
+        description:
+          'Switch the MITRE coverage tab (matrix, gaps, telemetry), layer view, or search query.',
         params: {
           tab: { type: 'enum', description: 'Coverage tab', values: ['matrix', 'gaps', 'telemetry'] },
-          view: { type: 'enum', description: 'Coverage layer view', values: huntLayer ? ['detections', 'hunts', 'both', 'gaps'] : ['detections', 'gaps'] },
-          search: { type: 'string', description: 'Technique/tactic/source search text (empty clears)', maxLength: 200 },
+          view: {
+            type: 'enum',
+            description: 'Coverage layer view',
+            values: huntLayer ? ['detections', 'hunts', 'both', 'gaps'] : ['detections', 'gaps'],
+          },
+          search: {
+            type: 'string',
+            description: 'Technique/tactic/source search text (empty clears)',
+            maxLength: 200,
+          },
         },
         permission: 'detections:view',
         mutates: false,
@@ -767,13 +997,25 @@ function MitreCoverageBody() {
     icon: 'Grid',
     getContext: () => ({
       pageKey: 'mitre-coverage',
-      title: selected ? `MITRE · ${selected.technique_id} ${selected.technique_name}` : 'MITRE ATT&CK Coverage',
-      entity: selected ? { kind: 'mitre_technique', id: selected.technique_id, name: selected.technique_name } : undefined,
+      title: selected
+        ? `MITRE ${selected.technique_id} ${selected.technique_name}`
+        : 'MITRE ATT&CK Coverage',
+      entity: selected
+        ? { kind: 'mitre_technique', id: selected.technique_id, name: selected.technique_name }
+        : undefined,
       facts: [
-        { label: 'coverage', value: `${coverageStats.percentage}% (${coverageStats.covered}/${total} techniques)` },
-        { label: 'view', value: `${TAB_LABEL[state.tab]} · ${VIEW_LABEL[view]}` },
-        { label: 'gaps', value: `${counts.huntable} telemetry-no-rule · ${counts.noTelemetry} rule-no-telemetry` },
-        ...(selected ? [{ label: 'selected', value: `${selected.technique_id} ${selected.technique_name}` }] : []),
+        {
+          label: 'coverage',
+          value: `${coverageStats.percentage}% (${coverageStats.covered}/${total} techniques)`,
+        },
+        { label: 'view', value: `${TAB_LABEL[state.tab]} (${VIEW_LABEL[view]})` },
+        {
+          label: 'gaps',
+          value: `${counts.huntable} ready without rule, ${counts.noTelemetry} rule without telemetry`,
+        },
+        ...(selected
+          ? [{ label: 'selected', value: `${selected.technique_id} ${selected.technique_name}` }]
+          : []),
       ],
       data: {
         tab: state.tab,
@@ -806,12 +1048,16 @@ function MitreCoverageBody() {
     }),
     actions: pivtActions,
     suggestions: selected
-      ? [`Draft a detection for ${selected.technique_id} (${selected.technique_name})`, 'What telemetry do we need for this technique?']
-      : ["What's my highest-impact coverage gap?", 'Which rules have no telemetry backing them?'],
+      ? [
+          `Draft a detection for ${selected.technique_id} (${selected.technique_name})`,
+          'What telemetry do we need for this technique?',
+        ]
+      : [
+          "What's my highest-impact coverage gap?",
+          'Which rules have no telemetry backing them?',
+        ],
   });
 
-  // Empty catalog while it syncs: re-check periodically so the page leaves
-  // the "syncing" state on its own once the first sync lands.
   const catalogSyncing =
     !error &&
     !loading &&
@@ -825,9 +1071,9 @@ function MitreCoverageBody() {
 
   if (error) {
     return (
-      <Card className="border-rose-500/20 bg-rose-500/10">
+      <Card className="border-destructive/30 bg-destructive/10">
         <CardContent className="p-6" role="alert">
-          <p className="text-rose-500">Failed to load MITRE coverage data: {error}</p>
+          <p className="text-destructive">Failed to load MITRE coverage data: {error}</p>
           <Button onClick={retryLoad} className="mt-4">
             Retry
           </Button>
@@ -849,47 +1095,185 @@ function MitreCoverageBody() {
     );
   }
 
-  const version = catalogData?.sync_state?.release_version ?? catalogData?.last_sync?.version ?? null;
   const tab = state.tab;
 
   return (
-    <div className="flex h-full min-h-0 -m-3" data-testid="mitre-coverage-page" data-view={view} data-hunt-layer={huntLayer ? 'on' : 'off'}>
+    <div
+      className="flex h-full min-h-0 -m-3"
+      data-testid="mitre-coverage-page"
+      data-view={view}
+      data-hunt-layer={huntLayer ? 'on' : 'off'}
+    >
       <section className="flex-1 min-w-0 flex flex-col overflow-hidden">
-        {/* Title + description + meta row */}
-        <div className="shrink-0 px-4 pt-3">
+        {/* Header + calm toolbar */}
+        <div className="shrink-0 px-4 sm:px-5 pt-4">
           <PageHeader
-            title={<><Term id="mitre-attack">MITRE ATT&amp;CK</Term> coverage</>}
-            description="Map detection rules, hunt sweeps, and telemetry readiness against MITRE ATT&CK techniques."
-            actions={huntLayer ? <RunReconButton /> : undefined}
+            title={
+              <>
+                <Term id="mitre-attack">MITRE ATT&amp;CK</Term> coverage
+              </>
+            }
             meta={
-              <MetaRow className="gap-x-3.5 font-mono text-[10.5px]" data-testid="coverage-meta">
-                {version && <span>ATT&amp;CK <span className="text-foreground/80">{version}</span></span>}
-                <span><span className="text-foreground/80">{total}</span> <Term id="technique">techniques</Term></span>
-                {data?.summary.total_rules_with_mitre != null && (
-                  <span><span className="text-foreground/80">{data.summary.total_rules_with_mitre}</span> rules mapped</span>
+              <MetaRow className="gap-x-3.5 text-[11px]" data-testid="coverage-meta">
+                {version && <span className="font-mono text-foreground/80">{version}</span>}
+                {canFetchLogSources && logSourcesQuery.isSuccess && (
+                  <span>
+                    <span className="font-mono text-foreground/80 tabular-nums">
+                      {onboardedFeedCount}
+                    </span>{' '}
+                    {onboardedFeedCount === 1 ? 'source' : 'sources'} connected
+                  </span>
                 )}
-                <span data-testid="mitre-rule-status-counts" className="inline-flex items-center gap-2">
-                  <span data-testid="mitre-review-count">{ruleStatusCounts.review} in review</span>
-                  <span data-testid="mitre-disabled-count">{ruleStatusCounts.disabled} disabled</span>
+                {onboardingFeedCount > 0 && (
+                  <span>
+                    <span className="font-mono text-foreground/80 tabular-nums">
+                      {onboardingFeedCount}
+                    </span>{' '}
+                    onboarding
+                  </span>
+                )}
+                {data?.summary.total_rules_with_mitre != null && (
+                  <span>
+                    <span className="font-mono text-foreground/80 tabular-nums">
+                      {data.summary.total_rules_with_mitre}
+                    </span>{' '}
+                    rules mapped
+                  </span>
+                )}
+                <span data-testid="mitre-rule-status-counts" className="inline-flex items-center gap-2.5">
+                  <span data-testid="mitre-review-count" className="tabular-nums">
+                    {ruleStatusCounts.review} in review
+                  </span>
+                  <span data-testid="mitre-disabled-count" className="tabular-nums">
+                    {ruleStatusCounts.disabled} disabled
+                  </span>
                   <InfoTip label="About in review and disabled" variant="inline">
-                    In review counts rules in Staging mode. Disabled counts paused rules. Neither counts toward coverage.
+                    In review counts rules in Staging mode. Disabled counts paused rules. Neither
+                    counts toward coverage.
                   </InfoTip>
                 </span>
-                {huntLayer && <span>hunt window <span className="text-foreground/80">{state.hunted}d</span></span>}
+                {huntLayer && (
+                  <span>
+                    hunts in last{' '}
+                    <span className="font-mono text-foreground/80 tabular-nums">
+                      {state.hunted}d
+                    </span>
+                  </span>
+                )}
                 {huntLayer && <ReconMeta recon={hunts.recon} />}
-                {huntLayer && hunts.error && <span className="text-amber-500">hunt layer unavailable</span>}
+                {huntLayer && hunts.error && (
+                  <span className="text-warning">hunt layer unavailable</span>
+                )}
               </MetaRow>
+            }
+            actions={
+              <div
+                className="flex flex-wrap items-center gap-2"
+                data-mitre-print-hide="true"
+              >
+                {tab !== 'telemetry' && (
+                  <>
+                    <SearchInput
+                      value={state.q}
+                      onCommit={(q) => update({ q })}
+                      placeholder="Find T1059, PowerShell..."
+                    />
+                    <FiltersPopover
+                      tab={tab}
+                      state={state}
+                      view={view}
+                      huntLayer={huntLayer}
+                      tactics={tacticOptions}
+                      sourceTypes={sourceTypes}
+                      activeFilterCount={activeFilterCount}
+                      update={update}
+                      onResetFilters={handleResetFilters}
+                    />
+                  </>
+                )}
+
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="coverage-export-menu"
+                      className="h-[34px] px-3 text-[12.5px] gap-1.5"
+                    >
+                      <Download
+                        className="w-3.5 h-3.5 text-muted-foreground"
+                        strokeWidth={1.5}
+                        aria-hidden="true"
+                      />
+                      <span>Export</span>
+                      <ChevronDown
+                        className="w-3.5 h-3.5 text-muted-foreground"
+                        strokeWidth={1.5}
+                        aria-hidden="true"
+                      />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-[264px] p-1.5">
+                    <DropdownMenuItem
+                      data-testid="coverage-export-navigator"
+                      onSelect={handleExportNavigator}
+                      className="flex flex-col items-start gap-0.5 py-2 px-2.5 cursor-pointer"
+                    >
+                      <span className="text-[12.5px] font-medium text-foreground">
+                        ATT&amp;CK Navigator layer
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        JSON, opens in MITRE&apos;s Navigator
+                      </span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      data-testid="coverage-export-csv"
+                      onSelect={handleExportCsv}
+                      className="flex flex-col items-start gap-0.5 py-2 px-2.5 cursor-pointer"
+                    >
+                      <span className="text-[12.5px] font-medium text-foreground">
+                        Technique list
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        CSV with status and log sources
+                      </span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      data-testid="coverage-export-print"
+                      onSelect={printCoverageReport}
+                      className="flex flex-col items-start gap-0.5 py-2 px-2.5 cursor-pointer"
+                    >
+                      <span className="text-[12.5px] font-medium text-foreground">
+                        Print / PDF view
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        Print-friendly coverage report
+                      </span>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                {huntLayer ? <RunReconButton /> : null}
+              </div>
             }
           />
           {fellBack && (
-            <div className="mt-1.5 text-[11px] text-muted-foreground" data-testid="coverage-view-fallback">
+            <div
+              className="mt-1.5 text-[11px] text-muted-foreground"
+              data-testid="coverage-view-fallback"
+            >
               Hunt coverage needs Hunts access. Showing detections.
             </div>
           )}
         </div>
 
-        {/* Tabs */}
-        <div className="shrink-0 mt-2.5 flex gap-0.5 border-b border-border px-4" role="tablist">
+        {/* Navigation tabs */}
+        <div
+          className="shrink-0 mt-3 flex items-center gap-1 border-b border-border px-4 sm:px-5"
+          role="tablist"
+          data-mitre-print-hide="true"
+        >
           {(['matrix', 'gaps', 'telemetry'] as CoverageTab[]).map((t) => (
             <button
               key={t}
@@ -899,72 +1283,81 @@ function MitreCoverageBody() {
               data-testid={`coverage-tab-${t}`}
               onClick={() => update({ tab: t })}
               className={cn(
-                'h-[30px] px-2.5 -mb-px text-[12px] border-b',
-                tab === t ? 'text-foreground border-foreground' : 'text-foreground/70 border-transparent hover:text-foreground',
+                'h-8 px-3 -mb-px text-[12.5px] border-b-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                tab === t
+                  ? 'text-foreground border-primary font-medium'
+                  : 'text-muted-foreground border-transparent hover:text-foreground',
               )}
             >
               {TAB_LABEL[t]}
-              {t === 'gaps' && <span className="ml-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">{gapRows.length}</span>}
+              {t === 'gaps' && (
+                <span className="ml-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {gapRows.length}
+                </span>
+              )}
             </button>
           ))}
         </div>
 
         <DroppedMappingsBanner mappings={droppedMappings} />
 
-        {tab !== 'telemetry' && (
-          <>
-            <SummaryStrip
-              pct={coverageStats.percentage}
-              covered={coverageStats.covered}
-              total={coverageStats.total}
-              counts={counts}
-              huntLayer={huntLayer}
-              days={state.hunted}
-              huntedCount={huntStats.hunted}
-              findingsCount={huntStats.findings}
-              ideasReady={huntStats.ideas}
-            />
-            <FilterRow
-              tab={tab}
-              state={state}
-              view={view}
-              huntLayer={huntLayer}
-              tactics={tacticOptions}
-              sourceTypes={sourceTypes}
-              density={density}
-              onDensity={setDensity}
-              showIds={showIds}
-              onShowIds={setShowIds}
-              subsOpen={subsOpen}
-              onSubsOpen={setSubsOpen}
-              update={update}
-            />
-            <Legend counts={counts} huntLayer={huntLayer} selected={state.classes} onToggle={toggleClass} />
-          </>
+        {/* Gaps tab quick gap-kind strip */}
+        {tab === 'gaps' && (
+          <div
+            className="shrink-0 flex flex-wrap items-center gap-2 px-4 sm:px-5 py-2.5 border-b border-border"
+            role="group"
+            aria-label="Gap kind"
+          >
+            {GAP_KINDS.map((g) => {
+              const on = state.gaps.has(g);
+              return (
+                <button
+                  key={g}
+                  type="button"
+                  aria-pressed={on}
+                  data-testid={`coverage-gap-chip-${g}`}
+                  onClick={() => update({ gaps: toggled(state.gaps, g as GapKind) })}
+                  className={cn(
+                    CHIP,
+                    on
+                      ? 'border-warning/60 bg-warning/10 text-foreground'
+                      : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60',
+                  )}
+                >
+                  {gapLabel(g, huntLayer)}
+                </button>
+              );
+            })}
+          </div>
         )}
 
         {loading ? (
           <div className="flex-1 flex items-center justify-center">
-            <LoadingIcon className="w-8 h-8 text-muted-foreground" />
+            <LoadingIcon variant="sweep" className="w-8 h-8 text-muted-foreground" />
           </div>
         ) : tab === 'matrix' ? (
-          <CoverageMatrix
+          <KillChainRows
             tactics={tactics}
             techniques={techniques}
             factsById={factsById}
-            view={view}
+            counts={counts}
+            coveragePct={coverageStats.percentage}
+            coveredCount={coverageStats.covered}
+            totalCount={total}
+            activeGroup={activeGroup}
+            onToggleGroup={handleToggleGroup}
             matches={matches}
             filtersActive={hasNarrowingFilters(filterState)}
-            isDimmed={dimmed}
+            searchQuery={state.q}
             tacticFilter={state.tactic}
+            isDimmed={dimmed}
             huntLayer={huntLayer}
-            days={state.hunted}
             selectedId={state.tech}
             regressed={regressed}
-            density={density}
-            showIds={showIds}
-            subsOpen={subsOpen}
-            onOpenTechnique={openTechnique}
+            feeds={tenantFeeds}
+            actionPerms={actionPerms}
+            onOpenFullDetails={openTechnique}
+            onStartHunt={huntLayer ? huntActions.huntFirst : null}
           />
         ) : tab === 'gaps' ? (
           <GapsTable
@@ -972,16 +1365,24 @@ function MitreCoverageBody() {
             huntLayer={huntLayer}
             days={state.hunted}
             selectedId={state.tech}
+            feeds={tenantFeeds}
             actionPerms={actionPerms}
             regressed={regressed}
             onOpenTechnique={openTechnique}
           />
         ) : (
           <TelemetryTab
+            tactics={tactics}
             techniques={techniques}
-            factsById={factsById}
+            feeds={tenantFeeds}
+            coveredTechniqueIds={coveredTechniqueIds}
+            canOnboard={canOnboard}
+            onConnectFeed={(feed) =>
+              navigate(
+                `/ingestion/log-sources/new?source=${encodeURIComponent(feed.onboardingSourceKey)}`,
+              )
+            }
             enterpriseSection={huntLayer ? <CoverageTelemetryEnterprise /> : null}
-            onSourceFilter={(s) => update({ sources: new Set([s]), tab: 'matrix' })}
           />
         )}
       </section>
@@ -998,26 +1399,44 @@ function MitreCoverageBody() {
         onSelectTechnique={(id) => update({ tech: id })}
         actionPerms={actionPerms}
         regressed={selected ? regressed.has(selected.technique_id) : false}
-        huntsSection={selected && huntLayer ? (
-          <CoverageHuntsSection
-            technique={selected}
-            layer={selectedFacts?.layer ?? null}
-            days={state.hunted}
-            onNewHunt={huntActions.huntFirst}
-          />
-        ) : null}
-        telemetryExtra={selected && huntLayer ? (
-          <CoverageTechniqueBindings
-            sourceTypes={[...new Set((selected.data_sources ?? []).flatMap((d) => d.source_types ?? []))]}
-          />
-        ) : null}
-        onDraftFromFindings={selected && huntActions.draftFromFindings
-          ? () => huntActions.draftFromFindings?.(selected, selectedFacts?.layer ?? null, state.hunted)
-          : null}
+        huntsSection={
+          selected && huntLayer ? (
+            <CoverageHuntsSection
+              technique={selected}
+              layer={selectedFacts?.layer ?? null}
+              days={state.hunted}
+              onNewHunt={huntActions.huntFirst}
+            />
+          ) : null
+        }
+        telemetryExtra={
+          selected && huntLayer ? (
+            <CoverageTechniqueBindings
+              sourceTypes={[
+                ...new Set((selected.data_sources ?? []).flatMap((d) => d.source_types ?? [])),
+              ]}
+            />
+          ) : null
+        }
+        onDraftFromFindings={
+          selected && huntActions.draftFromFindings
+            ? () =>
+                huntActions.draftFromFindings?.(
+                  selected,
+                  selectedFacts?.layer ?? null,
+                  state.hunted,
+                )
+            : null
+        }
         onHuntFirst={huntActions.huntFirst}
-        onGenerateAi={selected && capabilities.melod && hasPermission('melod:detection')
-          ? () => openPivtPanel(`@detection A rule for ATT&CK ${selected.technique_id} ${selected.technique_name}.`)
-          : null}
+        onGenerateAi={
+          selected && capabilities.melod && hasPermission('melod:detection')
+            ? () =>
+                openPivtPanel(
+                  `@detection A rule for ATT&CK ${selected.technique_id} ${selected.technique_name}.`,
+                )
+            : null
+        }
       />
       {huntActions.dialogs}
     </div>

@@ -23,9 +23,9 @@ struct Rule {
 
 /// Where nPL / detection SQL is generated.
 const CODEGEN: &[&str] = &[
-    "nanosiem-core/src/query/clickhouse_sql_gen",
+    "nanosiem-query/src/query/clickhouse_sql_gen",
     "nanosiem-core/src/search/service",
-    "nanosiem-core/src/detection/materialized_view.rs",
+    "nanosiem-rules/src/detection/materialized_view.rs",
 ];
 
 const RULES: &[Rule] = &[
@@ -59,14 +59,15 @@ const RULES: &[Rule] = &[
         name: "raw-ddl-object-name",
         pattern: r#""(DROP|CREATE|ALTER|RENAME|TRUNCATE|OPTIMIZE|EXCHANGE)\b[^"]*\{"#,
         why: "DDL object names must be derived or validated, never read raw (NAN-5018)",
-        scope: &["nanosiem-core/src/detection", "nanosiem-enterprise/src/tuning"],
+        scope: &["nanosiem-core/src/detection", "nanosiem-rules/src", "nanosiem-enterprise/src/tuning"],
     },
 ];
 
-/// Directories scanned, relative to the workspace root. Missing directories
-/// (the enterprise crate in the open-core mirror) are skipped.
+/// Directories scanned, relative to the workspace root. Only the enterprise
+/// crates (`nanosiem-enterprise`, `nanosiem-cases`, `nanosiem-hunts`,
+/// `nanosiem-soar`, `nanosiem-risk`, `nanosiem-melod`) may be missing (the open-core mirror strips them).
 const SCANNED: &[&str] = &[
-    "nanosiem-core/src/query",
+    "nanosiem-query/src",
     "nanosiem-core/src/search",
     "nanosiem-core/src/detection",
     "nanosiem-core/src/prevalence",
@@ -76,8 +77,16 @@ const SCANNED: &[&str] = &[
     "nanosiem-core/src/settings",
     "nanosiem-core/src/platform_enrichment",
     "nanosiem-core/src/log_sources",
+    "nanosiem-behavior/src",
+    "nanosiem-rules/src",
+    "nanosiem-parsers/src",
     "nanosiem-search/src",
     "nanosiem-api/src/handlers",
+    "nanosiem-cases/src",
+    "nanosiem-hunts/src",
+    "nanosiem-soar/src",
+    "nanosiem-risk/src",
+    "nanosiem-melod/src",
     "nanosiem-enterprise/src",
 ];
 
@@ -122,6 +131,18 @@ fn generated_sql_never_uses_raw_interpolation_shapes() {
         .collect();
 
     let mut files = Vec::new();
+    for dir in SCANNED.iter().chain(RULES.iter().flat_map(|r| r.scope)) {
+        assert!(
+            root.join(dir).exists()
+                || dir.starts_with("nanosiem-enterprise/")
+                || dir.starts_with("nanosiem-cases/")
+                || dir.starts_with("nanosiem-hunts/")
+                || dir.starts_with("nanosiem-soar/")
+                || dir.starts_with("nanosiem-risk/")
+                || dir.starts_with("nanosiem-melod/"),
+            "lint path {dir} does not exist; update it if the code moved"
+        );
+    }
     for dir in SCANNED {
         rust_files(&root.join(dir), &mut files);
     }
@@ -130,6 +151,10 @@ fn generated_sql_never_uses_raw_interpolation_shapes() {
     let mut violations = Vec::new();
     for file in &files {
         let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().into_owned();
+        if rel == "nanosiem-query/src/sql_hygiene.rs" {
+            // Canonical escaping/quoting implementation that every lint rule points callers to.
+            continue;
+        }
         let src = std::fs::read_to_string(file).expect("read source");
         let lines = non_test_lines(&src);
         for (i, line) in lines.iter().enumerate() {

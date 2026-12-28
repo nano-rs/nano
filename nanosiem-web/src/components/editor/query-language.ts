@@ -6,6 +6,7 @@
  */
 import { StreamLanguage, StringStream } from '@codemirror/language';
 import { tags, Tag } from '@lezer/highlight';
+import { withSchemaHighlightFields } from '@/lib/schema-highlight-fields';
 import { UDM_COLUMNS } from '@/lib/udm-fields';
 import {
   PIPE_COMMANDS_SET,
@@ -21,7 +22,9 @@ import {
 
 // Combined known field names (includes OCSF enriched, computed, and aliases)
 // Mutable — dynamic/OCSF fields discovered at runtime are added here
-const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
+const UDM_FIELD_NAMES = withSchemaHighlightFields(
+  new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]),
+);
 
 /**
  * Register additional field names for syntax highlighting (e.g. ext fields

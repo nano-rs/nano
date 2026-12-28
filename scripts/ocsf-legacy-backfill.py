@@ -77,7 +77,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # (NAN-5559, deploy/release/bundle-manifest.txt; test_ocsf_legacy_backfill.py
 # checks the copy). The first directory holding a file name wins. --contract
 # overrides both.
-CONTRACT_DIRS = (ROOT / "nanosiem-core/src/schema/ocsf_contracts", ROOT / "scripts/lib/ocsf_contracts")
+CONTRACT_DIRS = (ROOT / "nanosiem-query/src/schema/ocsf_contracts", ROOT / "scripts/lib/ocsf_contracts")
 CONTRACTS: list[pathlib.Path] = []
 
 

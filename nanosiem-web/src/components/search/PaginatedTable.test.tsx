@@ -119,6 +119,28 @@ describe('PaginatedTable pagination (server-paged results)', () => {
     );
     expect(bodyRows()[0].textContent).toContain('r50');
   });
+
+  it('changes page size via the styled Radix Rows per page select (NAN-6258)', async () => {
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    const onPageSizeChange = vi.fn();
+    render(
+      <PaginatedTable
+        results={rows(0, 50) as never}
+        totalCount={250}
+        currentPage={0}
+        pageSize={50}
+        onPageSizeChange={onPageSizeChange}
+        columnOrder={['row', 'src_endpoint.ip']}
+      />,
+    );
+
+    const trigger = screen.getByRole('combobox', { name: 'Rows per page' });
+    expect(trigger.textContent).toContain('50');
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    const opt100 = await screen.findByRole('option', { name: '100' });
+    fireEvent.click(opt100);
+    expect(onPageSizeChange).toHaveBeenCalledWith(100);
+  });
 });
 
 

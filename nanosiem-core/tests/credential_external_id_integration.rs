@@ -18,7 +18,7 @@
 
 mod common;
 
-use nanosiem_core::parsers::{
+use nanosiem_core::credentials::{
     CreateCloudCredential, CredentialRepository, RollbackCloudCredential, RotateCloudCredential,
 };
 

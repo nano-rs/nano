@@ -1,0 +1,46 @@
+[package]
+name = "nanosiem-behavior"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Continuous behavioral modeling, canonicalization, statistical scoring, starter packs, temporal/sequence signals, calibration, and rank-blind triage evidence packets for NanoSIEM"
+
+[lib]
+name = "nanosiem_behavior"
+path = "src/lib.rs"
+
+# Strict open-core Layer-2 crate (NAN-6172):
+# nanosiem-query (0) <- nanosiem-core (1) <- nanosiem-behavior (2)
+# <- nanosiem-rules / nanosiem-cases (3) <- nanosiem-hunts / nanosiem-soar (4)
+# <- nanosiem-api-lib (5) <- nanosiem-enterprise (6) <- nanosiem-search (7) <- nanosiem-api (8).
+# `nanosiem-behavior` may depend ONLY on `nanosiem-core` (reaching `nanosiem-query`
+# and `nano-budget` transitively), must declare ZERO `enterprise` features, and must
+# never reach `nanosiem-rules`, `nanosiem-parsers`, `nanosiem-cases`, `nanosiem-hunts`,
+# `nanosiem-soar`, `nanosiem-api-lib`, `nanosiem-enterprise`, `nanosiem-search`,
+# `nanosiem-api`, `nano-spool`, or `nano-mssp`. Enforced by tests/dependency_direction.rs.
+[dependencies]
+nanosiem-core = { path = "../nanosiem-core" }
+chrono.workspace = true
+hex = "0.4"
+once_cell = "1.20"
+regex = "1.12"
+reqwest = { version = "0.13", features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2 = "0.11"
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+wiremock = "0.6"
+# AST-level source hygiene scanner in `tests/dependency_direction.rs`.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "parsing", "visit"] }

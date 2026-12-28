@@ -306,10 +306,65 @@ parser_vrl: |
           rule_desc = string(p.Description) ?? ""
           if rule_desc == "" { rule_desc = string(p.WAFRuleMessage) ?? "" }
 
-          for_each(["SecurityLevel", "BotScoreSrc", "JA3Hash", "JA4", "JA4Signals", "ClientSSLProtocol", "ClientSSLCipher", "CacheCacheStatus", "ZoneName", "EdgeColoCode", "ClientDeviceType", "ClientIPClass", "Source", "Kind", "WAFProfile"]) -> |_i, key| {
-              raw_v = get(p, [key]) ?? null
-              v = if is_object(raw_v) || is_array(raw_v) { encode_json(raw_v) } else { to_string(raw_v) ?? "" }
-              if v != "" { unmapped = set!(unmapped, [downcase(key)], v) }
+          if p.SecurityLevel != null {
+              v = if is_object(p.SecurityLevel) || is_array(p.SecurityLevel) { encode_json(p.SecurityLevel) } else { to_string(p.SecurityLevel) ?? "" }
+              if v != "" { unmapped.securitylevel = v }
+          }
+          if p.BotScoreSrc != null {
+              v = if is_object(p.BotScoreSrc) || is_array(p.BotScoreSrc) { encode_json(p.BotScoreSrc) } else { to_string(p.BotScoreSrc) ?? "" }
+              if v != "" { unmapped.botscoresrc = v }
+          }
+          if p.JA3Hash != null {
+              v = if is_object(p.JA3Hash) || is_array(p.JA3Hash) { encode_json(p.JA3Hash) } else { to_string(p.JA3Hash) ?? "" }
+              if v != "" { unmapped.ja3hash = v }
+          }
+          if p.JA4 != null {
+              v = if is_object(p.JA4) || is_array(p.JA4) { encode_json(p.JA4) } else { to_string(p.JA4) ?? "" }
+              if v != "" { unmapped.ja4 = v }
+          }
+          if p.JA4Signals != null {
+              v = if is_object(p.JA4Signals) || is_array(p.JA4Signals) { encode_json(p.JA4Signals) } else { to_string(p.JA4Signals) ?? "" }
+              if v != "" { unmapped.ja4signals = v }
+          }
+          if p.ClientSSLProtocol != null {
+              v = if is_object(p.ClientSSLProtocol) || is_array(p.ClientSSLProtocol) { encode_json(p.ClientSSLProtocol) } else { to_string(p.ClientSSLProtocol) ?? "" }
+              if v != "" { unmapped.clientsslprotocol = v }
+          }
+          if p.ClientSSLCipher != null {
+              v = if is_object(p.ClientSSLCipher) || is_array(p.ClientSSLCipher) { encode_json(p.ClientSSLCipher) } else { to_string(p.ClientSSLCipher) ?? "" }
+              if v != "" { unmapped.clientsslcipher = v }
+          }
+          if p.CacheCacheStatus != null {
+              v = if is_object(p.CacheCacheStatus) || is_array(p.CacheCacheStatus) { encode_json(p.CacheCacheStatus) } else { to_string(p.CacheCacheStatus) ?? "" }
+              if v != "" { unmapped.cachecachestatus = v }
+          }
+          if p.ZoneName != null {
+              v = if is_object(p.ZoneName) || is_array(p.ZoneName) { encode_json(p.ZoneName) } else { to_string(p.ZoneName) ?? "" }
+              if v != "" { unmapped.zonename = v }
+          }
+          if p.EdgeColoCode != null {
+              v = if is_object(p.EdgeColoCode) || is_array(p.EdgeColoCode) { encode_json(p.EdgeColoCode) } else { to_string(p.EdgeColoCode) ?? "" }
+              if v != "" { unmapped.edgecolocode = v }
+          }
+          if p.ClientDeviceType != null {
+              v = if is_object(p.ClientDeviceType) || is_array(p.ClientDeviceType) { encode_json(p.ClientDeviceType) } else { to_string(p.ClientDeviceType) ?? "" }
+              if v != "" { unmapped.clientdevicetype = v }
+          }
+          if p.ClientIPClass != null {
+              v = if is_object(p.ClientIPClass) || is_array(p.ClientIPClass) { encode_json(p.ClientIPClass) } else { to_string(p.ClientIPClass) ?? "" }
+              if v != "" { unmapped.clientipclass = v }
+          }
+          if p.Source != null {
+              v = if is_object(p.Source) || is_array(p.Source) { encode_json(p.Source) } else { to_string(p.Source) ?? "" }
+              if v != "" { unmapped.source = v }
+          }
+          if p.Kind != null {
+              v = if is_object(p.Kind) || is_array(p.Kind) { encode_json(p.Kind) } else { to_string(p.Kind) ?? "" }
+              if v != "" { unmapped.kind = v }
+          }
+          if p.WAFProfile != null {
+              v = if is_object(p.WAFProfile) || is_array(p.WAFProfile) { encode_json(p.WAFProfile) } else { to_string(p.WAFProfile) ?? "" }
+              if v != "" { unmapped.wafprofile = v }
           }
           ort = to_int(p.OriginResponseTime) ?? 0
           if ort != 0 { unmapped.origin_response_time_ns = ort }

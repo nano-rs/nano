@@ -19,11 +19,11 @@ use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use nanosiem_core::db::DualPool;
-use nanosiem_core::detection::findings::FindingLogger;
+use nanosiem_rules::detection::findings::FindingLogger;
 use nanosiem_core::nanostore_control_plane::{is_undefined_column_error, is_undefined_table_error};
 #[cfg(feature = "enterprise")]
-use nanosiem_core::risk::signal_emit::{build_hunt_lead_risk_signal_spec, HuntLeadRiskInput};
-use nanosiem_core::risk::signal_emit::{
+use nanosiem_rules::risk::signal_emit::{build_hunt_lead_risk_signal_spec, HuntLeadRiskInput};
+use nanosiem_rules::risk::signal_emit::{
     build_baseline_risk_signal_spec, build_clickhouse_finding_event,
     drain_risk_signal_outbox_with, enqueue_risk_signal_outbox, post_nano_ocsf_2004_finding,
     resolve_risk_signal_ingest_urls, BaselineEpisodeRiskInput, RiskSignalFindingSpec,
@@ -501,13 +501,13 @@ mod tests {
     };
     use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
     use nanosiem_core::auth::{ScopeSet, UNRESOLVED_SOURCE_SENTINEL};
-    use nanosiem_core::behavior::FORBIDDEN_BASELINE_CLASS_UIDS;
+    use nanosiem_behavior::FORBIDDEN_BASELINE_CLASS_UIDS;
     use nanosiem_core::risk::score_weights::EntityScoreWeights;
-    use nanosiem_core::risk::signal_emit::{
+    use nanosiem_rules::risk::signal_emit::{
         build_nano_ocsf_2004_payload, compute_non_derived_entity_risk_context,
     };
     #[cfg(feature = "enterprise")]
-    use nanosiem_core::risk::signal_emit::{build_hunt_lead_risk_signal_spec, HuntLeadRiskInput};
+    use nanosiem_rules::risk::signal_emit::{build_hunt_lead_risk_signal_spec, HuntLeadRiskInput};
     use nanosiem_core::risk::{RiskDecayConfig, RiskFilter, RiskTimeWindow};
     use nanosiem_core::search::{SearchRequest, TimeRangeInput};
     use nanosiem_search::NanoOcsfBackend;
@@ -786,7 +786,7 @@ mod tests {
     #[cfg(feature = "enterprise")]
     #[test]
     fn watchlist_tenant_uuid_matches_enterprise_watchlist_rules_exactly() {
-        use nanosiem_core::risk::signal_emit::{
+        use nanosiem_rules::risk::signal_emit::{
             risk_watchlist_tenant_uuid, RISK_WATCHLIST_DEDICATED_TENANT_ID,
         };
         use nanosiem_enterprise::risk::watchlist_rules::{
@@ -1074,8 +1074,8 @@ mod tests {
     #[test]
     fn enterprise_ai_triage_high_risk_anti_suppression_guardrail_and_fencing() {
         use chrono::Duration;
-        use nanosiem_core::behavior::{BenignCheckKind, BenignCheckOutcome, ServerBenignCheck};
-        use nanosiem_core::risk::signal_emit::LiveEntityRiskContext;
+        use nanosiem_behavior::{BenignCheckKind, BenignCheckOutcome, ServerBenignCheck};
+        use nanosiem_rules::risk::signal_emit::LiveEntityRiskContext;
         use nanosiem_enterprise::hunts_agent::baseline_trips::{
             apply_triage_guardrails_with_entity_risk, is_auto_suppression_audit_sampled,
             is_blind_audit_sampled, is_solely_risk_guardrail_escalated,

@@ -1,0 +1,314 @@
+use crate::compiler::prelude::*;
+
+static DEFAULT_COUNT: Value = Value::Integer(-1);
+
+const PARAMETERS: &[Parameter] = &[
+    Parameter::required("value", kind::BYTES, "The original string."),
+    Parameter::required(
+        "pattern",
+        kind::BYTES | kind::REGEX,
+        "Replace all matches of this pattern. Can be a static string or a regular expression.",
+    ),
+    Parameter::required(
+        "with",
+        kind::BYTES,
+        "The string that the matches are replaced with.",
+    ),
+    Parameter::optional(
+        "count",
+        kind::INTEGER,
+        "The maximum number of replacements to perform. `-1` means replace all matches.",
+    )
+    .default(&DEFAULT_COUNT),
+];
+
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // TODO consider removal options
+fn replace(value: &Value, with_value: &Value, count: Value, pattern: Value) -> Resolved {
+    let value = value.try_bytes_utf8_lossy()?;
+    let with = with_value.try_bytes_utf8_lossy()?;
+    let count = count.try_integer()?;
+    match pattern {
+        pattern @ (Value::Bytes(_) | Value::String(_)) => {
+            let pattern = pattern
+                .to_str_lossy()
+                .expect("bytes and string have a text view");
+            Ok(replace_str(&value, &pattern, &with, count).into())
+        }
+        Value::Regex(regex) => {
+            let replaced = match count {
+                i if i > 0 => regex.replacen(&value, i as usize, with.as_ref()).into(),
+                i if i < 0 => regex.replace_all(&value, with.as_ref()).into(),
+                _ => value.into(),
+            };
+
+            Ok(replaced)
+        }
+        value => Err(ValueError::Expected {
+            got: value.kind(),
+            expected: Kind::regex() | Kind::bytes(),
+        }
+        .into()),
+    }
+}
+
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // TODO consider removal options
+fn replace_str(value: &str, pattern: &str, with: &str, count: i64) -> String {
+    match count {
+        i if i > 0 => value.replacen(pattern, with, i as usize),
+        i if i < 0 => value.replace(pattern, with),
+        _ => value.to_owned(),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Replace;
+
+impl Function for Replace {
+    fn identifier(&self) -> &'static str {
+        "replace"
+    }
+
+    fn usage(&self) -> &'static str {
+        indoc! {"
+            Replaces all matching instances of `pattern` in `value`.
+
+            The `pattern` argument accepts regular expression capture groups.
+
+            **Note when using capture groups**:
+            - You will need to escape the `$` by using `$$` to avoid Vector interpreting it as an
+              [environment variable when loading configuration](/docs/reference/environment_variables/#escaping)
+            - If you want a literal `$` in the replacement pattern, you will also need to escape this
+              with `$$`. When combined with environment variable interpolation in config files this
+              means you will need to use `$$$$` to have a literal `$` in the replacement pattern.
+        "}
+    }
+
+    fn category(&self) -> &'static str {
+        Category::String.as_ref()
+    }
+
+    fn return_kind(&self) -> u16 {
+        kind::BYTES
+    }
+
+    fn parameters(&self) -> &'static [Parameter] {
+        PARAMETERS
+    }
+
+    fn examples(&self) -> &'static [Example] {
+        &[
+            example! {
+                title: "Replace literal text",
+                source: r#"replace("Apples and Bananas", "and", "not")"#,
+                result: Ok("Apples not Bananas"),
+            },
+            example! {
+                title: "Replace using regular expression",
+                source: r#"replace("Apples and Bananas", r'(?i)bananas', "Pineapples")"#,
+                result: Ok("Apples and Pineapples"),
+            },
+            example! {
+                title: "Replace first instance",
+                source: r#"replace("Bananas and Bananas", "Bananas", "Pineapples", count: 1)"#,
+                result: Ok("Pineapples and Bananas"),
+            },
+            example! {
+                title: "Replace with capture groups",
+                source: indoc! {r#"
+                    # Note that in the context of Vector configuration files, an extra `$` escape character is required
+                    # (i.e. `$$num`) to avoid interpreting `num` as an environment variable.
+                    replace("foo123bar", r'foo(?P<num>\d+)bar', "$num")
+                "#},
+                result: Ok(r#""123""#),
+            },
+            example! {
+                title: "Replace all",
+                source: r#"replace("foobar", "o", "i")"#,
+                result: Ok("fiibar"),
+            },
+        ]
+    }
+
+    fn compile(
+        &self,
+        _state: &state::TypeState,
+        _ctx: &mut FunctionCompileContext,
+        arguments: ArgumentList,
+    ) -> Compiled {
+        let value = arguments.required("value");
+        let pattern = arguments.required("pattern");
+        let with = arguments.required("with");
+        let count = arguments.optional("count");
+
+        Ok(ReplaceFn {
+            value,
+            pattern,
+            with,
+            count,
+        }
+        .as_expr())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReplaceFn {
+    value: Box<dyn Expression>,
+    pattern: Box<dyn Expression>,
+    with: Box<dyn Expression>,
+    count: Option<Box<dyn Expression>>,
+}
+
+impl FunctionExpression for ReplaceFn {
+    fn resolve(&self, ctx: &mut Context) -> Resolved {
+        let value = self.value.resolve(ctx)?;
+        let with_value = self.with.resolve(ctx)?;
+        let count = self
+            .count
+            .map_resolve_with_default(ctx, || DEFAULT_COUNT.clone())?;
+        let pattern = self.pattern.resolve(ctx)?;
+
+        replace(&value, &with_value, count, pattern)
+    }
+
+    fn type_def(&self, _: &state::TypeState) -> TypeDef {
+        TypeDef::bytes().infallible()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::trivial_regex)]
+mod test {
+    use super::*;
+
+    test_function![
+        replace => Replace;
+
+        replace_string1 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: "a",
+                              with: "o"
+             ],
+             want: Ok("I like opples ond bononos"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_string2 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: "a",
+                              with: "o",
+                              count: -1
+             ],
+             want: Ok("I like opples ond bononos"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_string3 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: "a",
+                              with: "o",
+                              count: 0
+             ],
+             want: Ok("I like apples and bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_string4 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: "a",
+                              with: "o",
+                              count: 1
+             ],
+             want: Ok("I like opples and bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_string5 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: "a",
+                              with: "o",
+                              count: 2
+             ],
+             want: Ok("I like opples ond bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+
+        replace_regex1 {
+             args: func_args![value: "I like opples ond bananas",
+                              pattern: regex::Regex::new("a").unwrap(),
+                              with: "o"
+             ],
+             want: Ok("I like opples ond bononos"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+
+        replace_regex2 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: regex::Regex::new("a").unwrap(),
+                              with: "o",
+                              count: -1
+             ],
+             want: Ok("I like opples ond bononos"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_regex3 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: regex::Regex::new("a").unwrap(),
+                              with: "o",
+                              count: 0
+             ],
+             want: Ok("I like apples and bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_regex4 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: regex::Regex::new("a").unwrap(),
+                              with: "o",
+                              count: 1
+             ],
+             want: Ok("I like opples and bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_regex5 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: regex::Regex::new("a").unwrap(),
+                              with: "o",
+                              count: 2
+             ],
+             want: Ok("I like opples ond bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_other {
+            args: func_args![value: "I like apples and bananas",
+                             pattern: "apples",
+                             with: "biscuits"
+            ],
+             want: Ok( "I like biscuits and bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_other2 {
+             args: func_args![value: "I like apples and bananas",
+                              pattern: regex::Regex::new("a").unwrap(),
+                              with: "o",
+                              count: 1
+             ],
+             want: Ok("I like opples and bananas"),
+             tdef: TypeDef::bytes().infallible(),
+         }
+
+        replace_other3 {
+            args: func_args![value: "I like [apples] and bananas",
+                             pattern: regex::Regex::new("\\[apples\\]").unwrap(),
+                             with: "biscuits"
+            ],
+            want: Ok("I like biscuits and bananas"),
+            tdef: TypeDef::bytes().infallible(),
+        }
+    ];
+}

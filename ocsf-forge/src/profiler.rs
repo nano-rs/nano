@@ -4,6 +4,7 @@
 //! Template Miner, and Conditional Key Mutual Information Multi-Event Sub-Splitter.
 //! Owned by Worker 2 (`NAN-6004`).
 
+use crate::ir::DiscriminatorNormalize;
 use crate::types::{
     ClassCandidate, DetectedFormat, EnvelopeKind, FeedProfile, FieldShapeProfile,
     SubClusterProfile, TextTemplate,
@@ -323,6 +324,7 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
                         format: DetectedFormat::UnstructuredText,
                         total_samples: samples.len(),
                         discriminator_path: None,
+                        discriminator_normalize: None,
                         discriminator_mutual_info: 0.0,
                         sub_clusters: vec![SubClusterProfile {
                             cluster_id: "default".to_string(),
@@ -370,6 +372,7 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
                 || matches!(
                     format,
                     DetectedFormat::Json
+                        | DetectedFormat::NativeOcsf
                         | DetectedFormat::JsonOrKv
                         | DetectedFormat::Xml
                         | DetectedFormat::Cef
@@ -378,11 +381,12 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
                         | DetectedFormat::SectionKv
                         | DetectedFormat::Csv { .. }
                 );
-            let (disc_path, disc_mi, groups) = if allow_split && parsed_rows.len() >= 2 {
-                discover_discriminator_and_split(&parsed_rows, &data_indices)
-            } else {
-                (None, 0.0, vec![(None, data_indices.clone())])
-            };
+            let (disc_path, disc_norm, disc_mi, groups) =
+                if allow_split && parsed_rows.len() >= 2 {
+                    discover_discriminator_and_split(&parsed_rows, &data_indices)
+                } else {
+                    (None, None, 0.0, vec![(None, data_indices.clone())])
+                };
 
             let clusters = build_sub_clusters(
                 samples,
@@ -399,6 +403,7 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
                 format,
                 total_samples: samples.len(),
                 discriminator_path: disc_path,
+                discriminator_normalize: disc_norm,
                 discriminator_mutual_info: disc_mi,
                 sub_clusters: clusters,
                 unwrapped_samples,
@@ -412,6 +417,7 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
         format,
         total_samples: samples.len(),
         discriminator_path: None,
+        discriminator_normalize: None,
         discriminator_mutual_info: 0.0,
         sub_clusters,
         unwrapped_samples,
@@ -1848,7 +1854,7 @@ fn parse_single_line_for_format(
 ) -> Option<JsonMap<String, JsonValue>> {
     let probes = vrl_probes();
     match format {
-        DetectedFormat::Json => {
+        DetectedFormat::Json | DetectedFormat::NativeOcsf => {
             if !trimmed.starts_with('{') {
                 return None;
             }
@@ -7391,14 +7397,68 @@ fn is_uuid(s: &str) -> bool {
 // 5. Conditional Key Mutual Information Multi-Event Discriminator Discovery
 // ============================================================================
 
+/// Detect an O(1) structural normalizer for candidate discriminator values (e.g. GCP Cloud Logging
+/// `projects/<id>/logs/<log>`, AWS ARNs, or HTTP URLs) when `>= 80%` of values match a known family.
+pub fn detect_discriminator_normalizer(raw_values: &[&str]) -> Option<DiscriminatorNormalize> {
+    if raw_values.is_empty() {
+        return None;
+    }
+    static GCP_LOG_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    static AWS_ARN_RE: OnceLock<Regex> = OnceLock::new();
+    static HTTP_URL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let gcp_re = GCP_LOG_NAME_RE.get_or_init(|| {
+        Regex::new(r"^(?:projects|organizations|folders|billingAccounts)/[^/]+/logs/.+")
+            .expect("valid static GCP logName regex")
+    });
+    let arn_re = AWS_ARN_RE.get_or_init(|| {
+        Regex::new(r"^arn:aws[a-z-]*:[^:]+:[^:]*:[^:]*:.+$")
+            .expect("valid static AWS ARN regex")
+    });
+    let url_re = HTTP_URL_RE.get_or_init(|| {
+        Regex::new(r"(?i)^https?://[^/]+/").expect("valid static URL prefix regex")
+    });
+
+    let total = raw_values.len();
+    let mut gcp_hits = 0usize;
+    let mut arn_hits = 0usize;
+    let mut url_hits = 0usize;
+    for &v in raw_values {
+        if gcp_re.is_match(v) {
+            gcp_hits += 1;
+        } else if arn_re.is_match(v) {
+            arn_hits += 1;
+        } else if url_re.is_match(v) {
+            url_hits += 1;
+        }
+    }
+    if gcp_hits * 5 >= total * 4 {
+        return Some(DiscriminatorNormalize::AfterDelimiter {
+            delimiter: "/logs/".to_string(),
+        });
+    }
+    if arn_hits * 5 >= total * 4 {
+        return Some(DiscriminatorNormalize::AwsArnResource);
+    }
+    if url_hits * 5 >= total * 4 {
+        return Some(DiscriminatorNormalize::UrlPath);
+    }
+    None
+}
+
 #[allow(clippy::type_complexity)]
 fn discover_discriminator_and_split(
     parsed_rows: &[JsonMap<String, JsonValue>],
     data_indices: &[usize],
-) -> (Option<Vec<String>>, f64, Vec<(Option<String>, Vec<usize>)>) {
+) -> (
+    Option<Vec<String>>,
+    Option<DiscriminatorNormalize>,
+    f64,
+    Vec<(Option<String>, Vec<usize>)>,
+) {
     let n = parsed_rows.len();
     if n < 2 {
-        return (None, 0.0, vec![(None, data_indices.to_vec())]);
+        return (None, None, 0.0, vec![(None, data_indices.to_vec())]);
     }
 
     // Collect non-null leaf key presence sets and scalar value maps per sample.
@@ -7443,7 +7503,7 @@ fn discover_discriminator_and_split(
         varying_keys.len() as f64 / total_keys as f64
     };
 
-    let mut best: Option<(Vec<String>, f64, f64)> = None; // (path_segments, raw_avg_mi, ranked_score)
+    let mut best: Option<(Vec<String>, Option<DiscriminatorNormalize>, f64, f64)> = None; // (path_segments, normalizer, raw_avg_mi, ranked_score)
 
     if varying_keys.len() >= 3 && total_keys > 0 && frac_varying >= DISCRIMINATOR_MIN_VARYING_FRAC {
         for (path, segs) in &path_segments_map {
@@ -7485,7 +7545,27 @@ fn discover_discriminator_and_split(
             if has_case_sibling && shape.non_empty_count * 100 < n * 85 {
                 continue;
             }
-            if is_disallowed_discriminator_shape(shape) {
+            // Gather raw scalar values across rows first so structural normalizers (GCP `logName`,
+            // AWS ARNs, URLs) can be detected before length/URL-shape filtering.
+            let mut raw_values_opt: Vec<Option<&str>> = Vec::with_capacity(n);
+            let mut raw_present: Vec<&str> = Vec::with_capacity(n);
+            let mut raw_max_len = 0usize;
+            for scalar_map in &row_scalars {
+                if let Some(val) = scalar_map.get(path) {
+                    raw_max_len = raw_max_len.max(val.len());
+                    raw_present.push(val.as_str());
+                    raw_values_opt.push(Some(val.as_str()));
+                } else {
+                    raw_values_opt.push(None);
+                }
+            }
+            let present_cnt = raw_present.len();
+            if present_cnt < min_present {
+                continue;
+            }
+            let normalizer = detect_discriminator_normalizer(&raw_present);
+            let allow_url_shape = matches!(normalizer, Some(DiscriminatorNormalize::UrlPath));
+            if is_disallowed_discriminator_shape_with_url_opt(shape, allow_url_shape) {
                 continue;
             }
             // Reject firewall/proxy outcome `action` fields (e.g. accept/deny/close/timeout) while
@@ -7524,41 +7604,51 @@ fn discover_discriminator_and_split(
                 continue;
             }
 
-            // Gather scalar values across rows.
-            let mut values: Vec<Option<&str>> = Vec::with_capacity(n);
+            if normalizer.is_some() && raw_max_len > 256 {
+                continue;
+            }
+
+            // Compute normalized values (when a normalizer was detected) and evaluate cardinality,
+            // length, and Conditional Key Mutual Information on the normalized keys so multi-tenant
+            // prefixes (e.g. GCP projects/<id>/logs/...) collapse cleanly across tenants.
+            let norm_owned: Vec<Option<String>> = match &normalizer {
+                Some(norm) => raw_values_opt
+                    .iter()
+                    .map(|opt| opt.map(|v| norm.apply(v)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let values: Vec<Option<&str>> = if normalizer.is_some() {
+                norm_owned.iter().map(|opt| opt.as_deref()).collect()
+            } else {
+                raw_values_opt
+            };
+
             let mut distinct: HashSet<&str> = HashSet::new();
             let mut max_val_len = 0usize;
             let mut total_val_len = 0usize;
             let mut space_hits = 0usize;
             let mut uuid_hits = 0usize;
             let mut hex32_hits = 0usize;
-            let mut present_cnt = 0usize;
-
-            for scalar_map in &row_scalars {
-                if let Some(val) = scalar_map.get(path) {
-                    present_cnt += 1;
-                    max_val_len = max_val_len.max(val.len());
-                    total_val_len += val.len();
-                    if val.contains(' ') {
-                        space_hits += 1;
-                    }
-                    if is_uuid(val) {
-                        uuid_hits += 1;
-                    }
-                    if is_hex_32_id(val) {
-                        hex32_hits += 1;
-                    }
-                    distinct.insert(val.as_str());
-                    values.push(Some(val.as_str()));
-                } else {
-                    values.push(None);
+            for val in values.iter().flatten() {
+                max_val_len = max_val_len.max(val.len());
+                total_val_len += val.len();
+                if val.contains(' ') {
+                    space_hits += 1;
                 }
+                if is_uuid(val) {
+                    uuid_hits += 1;
+                }
+                if is_hex_32_id(val) {
+                    hex32_hits += 1;
+                }
+                distinct.insert(*val);
             }
 
-            if present_cnt < min_present
-                || distinct.len() < 2
+            let max_len_cap = if normalizer.is_some() { 96 } else { 64 };
+            if distinct.len() < 2
                 || distinct.len() > DISCRIMINATOR_MAX_DISTINCT
-                || max_val_len > 64
+                || max_val_len > max_len_cap
                 || uuid_hits * 2 >= present_cnt.max(1)
                 || hex32_hits * 2 >= present_cnt.max(1)
             {
@@ -7589,11 +7679,15 @@ fn discover_discriminator_and_split(
             }
 
             let avg_len = total_val_len as f64 / present_cnt.max(1) as f64;
+            if normalizer.is_some() && avg_len > 64.0 {
+                continue;
+            }
             let space_frac = space_hits as f64 / present_cnt.max(1) as f64;
             let short_multiword_label = name_bonus > 0.0 && avg_len <= 28.0 && max_val_len <= 36;
             // Spaceless structured identifiers (e.g. `pack/incident-response/process_events`,
             // `com.vendor.service.event_type`) are categorical keys, not free-text prose.
-            let is_spaceless_ident = space_frac == 0.0 && avg_len <= 56.0;
+            let spaceless_avg_cap = if normalizer.is_some() { 64.0 } else { 56.0 };
+            let is_spaceless_ident = space_frac == 0.0 && avg_len <= spaceless_avg_cap;
             let is_prose = (!is_spaceless_ident && avg_len > 36.0)
                 || (space_frac > 0.40 && !short_multiword_label);
             if is_prose && name_bonus == 0.0 {
@@ -7634,13 +7728,13 @@ fn discover_discriminator_and_split(
 
             let better = match &best {
                 None => true,
-                Some((best_segs, _, best_score)) => {
+                Some((best_segs, _, _, best_score)) => {
                     score > *best_score + 1e-9
                         || ((score - *best_score).abs() <= 1e-9 && segs < best_segs)
                 }
             };
             if better {
-                best = Some((segs.clone(), avg_mi, score));
+                best = Some((segs.clone(), normalizer, avg_mi, score));
             }
         }
     }
@@ -7654,7 +7748,7 @@ fn discover_discriminator_and_split(
             .filter(|k| k.starts_with("col_"))
             .count()
             >= 4;
-        let mut best_sem: Option<(Vec<String>, usize, f64)> = None;
+        let mut best_sem: Option<(Vec<String>, Option<DiscriminatorNormalize>, usize, f64)> = None;
         for (path, segs) in &path_segments_map {
             if segs.is_empty() || segs.len() > 2 {
                 continue;
@@ -7722,10 +7816,7 @@ fn discover_discriminator_and_split(
             let Some(shape) = batch_fields.get(path) else {
                 continue;
             };
-            if shape.is_array
-                || shape.non_empty_count < min_present
-                || is_disallowed_discriminator_shape(shape)
-            {
+            if shape.is_array || shape.non_empty_count < min_present {
                 continue;
             }
             let has_case_sibling = path_segments_map
@@ -7754,29 +7845,53 @@ fn discover_discriminator_and_split(
                 continue;
             }
 
-            let mut by_val: BTreeMap<&str, Vec<&JsonMap<String, JsonValue>>> = BTreeMap::new();
-            let mut total_len = 0usize;
-            let mut space_hits = 0usize;
-            let mut present_cnt = 0usize;
-            for (row_idx, scalar_map) in row_scalars.iter().enumerate() {
+            let mut raw_present: Vec<&str> = Vec::with_capacity(n);
+            let mut raw_max_len = 0usize;
+            for scalar_map in &row_scalars {
                 if let Some(val) = scalar_map.get(path) {
-                    present_cnt += 1;
-                    total_len += val.len();
-                    if val.contains(' ') {
-                        space_hits += 1;
-                    }
-                    by_val.entry(val.as_str()).or_default().push(&parsed_rows[row_idx]);
+                    raw_max_len = raw_max_len.max(val.len());
+                    raw_present.push(val.as_str());
                 }
             }
-            if present_cnt < min_present
-                || by_val.len() < 2
-                || by_val.len() > DISCRIMINATOR_MAX_DISTINCT
-            {
+            let present_cnt = raw_present.len();
+            if present_cnt < min_present {
+                continue;
+            }
+            let normalizer = detect_discriminator_normalizer(&raw_present);
+            let allow_url_shape = matches!(normalizer, Some(DiscriminatorNormalize::UrlPath));
+            if is_disallowed_discriminator_shape_with_url_opt(shape, allow_url_shape) {
+                continue;
+            }
+            if normalizer.is_some() && raw_max_len > 256 {
+                continue;
+            }
+
+            let mut by_val: BTreeMap<String, Vec<&JsonMap<String, JsonValue>>> = BTreeMap::new();
+            let mut max_val_len = 0usize;
+            let mut total_len = 0usize;
+            let mut space_hits = 0usize;
+            for (row_idx, scalar_map) in row_scalars.iter().enumerate() {
+                if let Some(raw_val) = scalar_map.get(path) {
+                    let norm_val = match &normalizer {
+                        Some(norm) => norm.apply(raw_val),
+                        None => raw_val.clone(),
+                    };
+                    max_val_len = max_val_len.max(norm_val.len());
+                    total_len += norm_val.len();
+                    if norm_val.contains(' ') {
+                        space_hits += 1;
+                    }
+                    by_val.entry(norm_val).or_default().push(&parsed_rows[row_idx]);
+                }
+            }
+            if by_val.len() < 2 || by_val.len() > DISCRIMINATOR_MAX_DISTINCT {
                 continue;
             }
             let avg_len = total_len as f64 / present_cnt.max(1) as f64;
             let space_frac = space_hits as f64 / present_cnt.max(1) as f64;
-            if avg_len > 48.0 || space_frac > 0.40 {
+            let avg_len_cap = if normalizer.is_some() { 64.0 } else { 48.0 };
+            let max_len_cap = if normalizer.is_some() { 96 } else { usize::MAX };
+            if max_val_len > max_len_cap || avg_len > avg_len_cap || space_frac > 0.40 {
                 continue;
             }
 
@@ -7794,7 +7909,7 @@ fn discover_discriminator_and_split(
                 let bonus = discriminator_name_bonus(&leaf);
                 let better = match &best_sem {
                     None => true,
-                    Some((prev_segs, prev_cnt, prev_bonus)) => {
+                    Some((prev_segs, _, prev_cnt, prev_bonus)) => {
                         distinct_classes.len() > *prev_cnt
                             || (distinct_classes.len() == *prev_cnt && bonus > *prev_bonus + 1e-9)
                             || (distinct_classes.len() == *prev_cnt
@@ -7803,17 +7918,17 @@ fn discover_discriminator_and_split(
                     }
                 };
                 if better {
-                    best_sem = Some((segs.clone(), distinct_classes.len(), bonus));
+                    best_sem = Some((segs.clone(), normalizer, distinct_classes.len(), bonus));
                 }
             }
         }
-        if let Some((segs, _, bonus)) = best_sem {
-            best = Some((segs, 0.0, bonus));
+        if let Some((segs, norm, _, bonus)) = best_sem {
+            best = Some((segs, norm, 0.0, bonus));
         }
     }
 
-    let Some((disc_segs, disc_mi, _)) = best else {
-        return (None, 0.0, vec![(None, data_indices.to_vec())]);
+    let Some((disc_segs, disc_norm, disc_mi, _)) = best else {
+        return (None, None, 0.0, vec![(None, data_indices.to_vec())]);
     };
 
     let disc_key = disc_segs.join(".");
@@ -7821,7 +7936,10 @@ fn discover_discriminator_and_split(
     for (row_idx, &orig_idx) in data_indices.iter().enumerate() {
         let val = row_scalars[row_idx]
             .get(&disc_key)
-            .cloned()
+            .map(|raw| match &disc_norm {
+                Some(norm) => norm.apply(raw),
+                None => raw.clone(),
+            })
             .unwrap_or_else(|| "__other__".to_string());
         grouped.entry(val).or_default().push(orig_idx);
     }
@@ -7838,7 +7956,7 @@ fn discover_discriminator_and_split(
         .map(|(val, idxs)| (Some(val), idxs))
         .collect();
 
-    (Some(disc_segs), disc_mi, groups)
+    (Some(disc_segs), disc_norm, disc_mi, groups)
 }
 
 fn collect_row_keys_and_scalars(
@@ -8267,7 +8385,10 @@ fn is_disallowed_discriminator_name(leaf: &str) -> bool {
     )
 }
 
-fn is_disallowed_discriminator_shape(shape: &FieldShapeProfile) -> bool {
+fn is_disallowed_discriminator_shape_with_url_opt(
+    shape: &FieldShapeProfile,
+    allow_url_normalizer: bool,
+) -> bool {
     let is_named_event_disc = discriminator_name_bonus(&shape.leaf_name) > 0.0;
     let hex32_disallowed = !shape.sample_values.is_empty()
         && shape
@@ -8298,7 +8419,7 @@ fn is_disallowed_discriminator_shape(shape: &FieldShapeProfile) -> bool {
         || shape.time_only_ratio >= 0.5
         || shape.ip_ratio >= 0.5
         || shape.ip_port_ratio >= 0.5
-        || shape.url_ratio >= 0.5
+        || (!allow_url_normalizer && shape.url_ratio >= 0.5)
         || shape.email_ratio >= 0.5
         || (shape.domain_ratio >= 0.5 && !is_named_event_disc)
         || shape.domain_user_ratio >= 0.5
@@ -8612,6 +8733,7 @@ fn rank_structured_candidates(
     let mut c5003 = ClassScore::new(5003, "User Inventory Info");
     let mut c5021 = ClassScore::new(5021, "OSINT Inventory Info");
     let mut c5023 = ClassScore::new(5023, "Cloud Resources Inventory Info");
+    let mut c6002 = ClassScore::new(6002, "Application Lifecycle");
     let mut c6003 = ClassScore::new(6003, "API Activity");
     let mut c6005 = ClassScore::new(6005, "Datastore Activity");
     let mut c6006 = ClassScore::new(6006, "File Hosting Activity");
@@ -10020,7 +10142,6 @@ fn rank_structured_candidates(
                     | "vulnerability_id"
                     | "cve"
                     | "cve_id"
-                    | "sig"
                     | "signature_name"
                     | "confidencelevel"
                     | "malware_family"
@@ -11703,11 +11824,92 @@ fn rank_structured_candidates(
         c6003.add(14.0, "Positional CSV hypervisor/enterprise audit event (domain\\user + IP)");
     }
 
+    // Serverless / Edge Worker execution traces (e.g., Cloudflare Workers Tail/Trace events:
+    // ScriptName, EventType="scheduled"/"fetch", Outcome, CPUTimeMs, WallTimeMs, EventTimestampMs,
+    // DispatchNamespace, Entrypoint, Exceptions) -> 6002 Application Lifecycle.
+    let has_worker_trace = active.iter().any(|f| {
+        matches!(
+            f.leaf_name.as_str(),
+            "scriptname" | "script_name" | "dispatchnamespace" | "walltimems" | "cputimems"
+        )
+    }) && active.iter().any(|f| {
+        matches!(
+            f.leaf_name.as_str(),
+            "outcome"
+                | "eventtype"
+                | "event_type"
+                | "eventtimestampms"
+                | "entrypoint"
+                | "exceptions"
+                | "scriptname"
+        )
+    });
+    if has_worker_trace && !has_alert_core && !has_http_core {
+        c6002.add(24.0, "Serverless / edge worker execution trace telemetry");
+    }
+
+    // Container / Kubernetes / Cloud Run runtime stdout/stderr application logs (e.g., GCP
+    // Cloud Logging `resource.type == "k8s_container"` with `textPayload`, `pod_name`,
+    // `container_name`, `namespace_name`) -> 6002 Application Lifecycle (never Base Event 0).
+    let has_k8s_container_log = (active.iter().any(|f| {
+        f.path.eq_ignore_ascii_case("resource.type")
+            && f.sample_values.iter().any(|v| {
+                let vl = v.to_ascii_lowercase();
+                vl.contains("k8s_container")
+                    || vl.contains("cloud_run")
+                    || vl.contains("ecs_task")
+                    || vl.contains("container")
+                    || vl.contains("gae_app")
+            })
+    }) || (active
+        .iter()
+        .any(|f| matches!(f.leaf_name.as_str(), "pod_name" | "podname" | "container_name" | "containername"))
+        && active.iter().any(|f| {
+            matches!(
+                f.leaf_name.as_str(),
+                "textpayload" | "message" | "log" | "stream" | "namespace_name" | "cluster_name"
+            )
+        })))
+        && !has_k8s_audit
+        && !has_gcp_audit
+        && !has_alert_core
+        && !has_http_core
+        && !has_auth_core
+        && !active.iter().any(|f| {
+            f.path.to_ascii_lowercase().contains("nat_flows")
+                || matches!(
+                    f.leaf_name.as_str(),
+                    "src_ip" | "dest_ip" | "dst_ip" | "srcip" | "dstip" | "connection"
+                )
+        });
+    if has_k8s_container_log {
+        c6002.add(22.0, "Kubernetes / container runtime application stdout/stderr log");
+    }
+
+    // GitHub / GitLab / CI-CD Webhook payloads (`github_event`, `github_delivery`, `workflow_run`,
+    // or `repository` + `sender` + `action`) -> 6003 API Activity.
+    let has_webhook_payload = active.iter().any(|f| {
+        matches!(
+            f.leaf_name.as_str(),
+            "github_event" | "github_delivery" | "workflow_id" | "check_suite_id"
+        ) || f.path.to_ascii_lowercase().starts_with("workflow_run.")
+            || f.path.to_ascii_lowercase().starts_with("workflow_job.")
+    }) || (active
+        .iter()
+        .any(|f| f.path.to_ascii_lowercase().starts_with("repository."))
+        && active
+            .iter()
+            .any(|f| f.path.to_ascii_lowercase().starts_with("sender."))
+        && active.iter().any(|f| f.leaf_name == "action"));
+    if has_webhook_payload && !has_alert_core {
+        c6003.add(22.0, "Structured SCM / CI-CD webhook activity event");
+    }
+
     let mut all_scores = vec![
         c1001, c1005, c1006, c1007, c1008, c1009, c2002, c2004, c3001, c3002, c3003, c3006, c4001,
         c4002, c4003, c4004, c4005, c4006, c4007, c4008, c4009, c4010, c4011, c4012, c4013, c4014,
-        c4015, c5001, c5003, c5021, c5023, c6003, c6005, c6006, c6007, c6008, c201001, c201002,
-        c201003, c201004,
+        c4015, c5001, c5003, c5021, c5023, c6002, c6003, c6005, c6006, c6007, c6008, c201001,
+        c201002, c201003, c201004,
     ];
 
     // Generic structured fallback ONLY when no specialized class scored (>= 4.0), so feeds that
@@ -11834,6 +12036,35 @@ fn rank_structured_candidates(
         }) {
             if let Some(c3002_slot) = all_scores.iter_mut().find(|c| c.class_uid == 3002) {
                 c3002_slot.add(6.0, "structured JSON event carrying authentication prose message");
+            }
+        } else if active.len() >= 3
+            && active.iter().any(|f| {
+                matches!(
+                    f.leaf_name.as_str(),
+                    "scriptname"
+                        | "script_name"
+                        | "service"
+                        | "service_name"
+                        | "app"
+                        | "app_name"
+                        | "appname"
+                        | "container_name"
+                        | "pod_name"
+                        | "function_name"
+                        | "component"
+                        | "logger"
+                        | "worker"
+                        | "textpayload"
+                        | "outcome"
+                        | "entrypoint"
+                )
+            })
+        {
+            if let Some(c6002_slot) = all_scores.iter_mut().find(|c| c.class_uid == 6002) {
+                c6002_slot.add(
+                    5.5,
+                    "structured application / worker / container telemetry (avoid Base Event 0)",
+                );
             }
         }
     }

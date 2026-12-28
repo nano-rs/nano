@@ -196,7 +196,7 @@ export function DateTimeRangePicker({ value, onChange, className, variant = 'def
     if (value.type === 'preset' && !value.preset) return undefined;
     if (value.type === 'custom' && !(value.start && value.end)) return undefined;
     try {
-      return formatTimeWindowLabel(value, toApiTimeRange(value), undefined, new Date(titleNow));
+      return formatTimeWindowLabel(value, toApiTimeRange(value), 'UTC', new Date(titleNow));
     } catch {
       return undefined;
     }

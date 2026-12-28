@@ -443,7 +443,33 @@ impl HealthScheduler {
             }
         }
 
-        let statuses = self.feed_monitor.check_all_feeds().await;
+        // NAN-6187 P2-3 / P2-10: hand over cleanly for sources managed by
+        // `log_source_health_alerts.silent_enabled = true` — resolve any already-open
+        // legacy stale alert instead of stranding it, and skip probing/re-opening it.
+        let managed_by_health_alerts = self.feed_monitor.list_silent_enabled_source_ids().await;
+        let data_feed_issue_type = HealthIssueType::DataFeed.to_string();
+        for &source_id in &managed_by_health_alerts {
+            let _ = self
+                .health_repo
+                .resolve_issue(&data_feed_issue_type, &source_id.to_string())
+                .await;
+            if let Err(error) = self
+                .system_health_repo
+                .resolve_by_dedup_key(&Self::feed_stale_dedup_key(source_id))
+                .await
+            {
+                warn!(
+                    feed_id = %source_id,
+                    %error,
+                    "Failed to resolve handed-over legacy stale-feed system health event"
+                );
+            }
+        }
+
+        let statuses = self
+            .feed_monitor
+            .check_all_feeds_excluding(&managed_by_health_alerts)
+            .await;
 
         for status in statuses {
             let issue_key = status.feed_id.to_string();

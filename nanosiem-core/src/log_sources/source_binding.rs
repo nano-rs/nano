@@ -11,8 +11,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::ingest_transport::{canonical, dispatch_compatible};
-use crate::parsers::is_fetch_source_type;
+use super::ingest_transport::{canonical, dispatch_compatible, is_fetch as is_fetch_source_type};
 
 /// Why a binding is refused. Always about `dispatch_source_config_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]

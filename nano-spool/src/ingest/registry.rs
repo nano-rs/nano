@@ -11,10 +11,12 @@
 //! - Self-routing RFC 9562 `UUIDv8` minting on every emitted [`OcsfRecord`]
 
 use crate::ingest::fingerprint::{
-    classify_raw, is_direct_ocsf_json, normalize_quarantine_source_hint, structural_fingerprint,
-    unwrap_shipper_envelope, unwrap_single_message_envelope, UnknownQuarantine, DEFAULT_TENANT_ID,
-    MAX_QUARANTINE_SAMPLE_BYTES,
+    classify_raw, classify_raw_inner, is_direct_ocsf_json, normalize_quarantine_source_hint,
+    structural_fingerprint, structural_fingerprint_inner, unwrap_transport, UnknownQuarantine,
+    DEFAULT_TENANT_ID,
 };
+pub use crate::ingest::residual_spill::{CompiledResidualSpill, CompiledVrlProgram};
+use crate::ingest::shape_catalog::{ShapeCatalogBatch, SourceShapeCatalog};
 use crate::types::{mint_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -23,7 +25,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use vrl::compiler::runtime::Runtime as VrlRuntime;
 use vrl::compiler::{Function, Program, TargetValue, TimeZone};
@@ -604,8 +606,56 @@ impl SlidingDriftWindows {
         (total, fallbacks, spikes)
     }
 
+    /// Add another copy's counts. In each slot the newer bucket wins, as in [`Self::record`].
+    fn merge(&mut self, other: &Self) {
+        self.last_observed_ms = self.last_observed_ms.max(other.last_observed_ms);
+        let mine = self.buckets_1h.iter_mut().chain(&mut self.buckets_24h);
+        for (a, b) in mine.zip(other.buckets_1h.iter().chain(&other.buckets_24h)) {
+            if b.bucket_id > a.bucket_id {
+                *a = *b;
+            } else if b.bucket_id == a.bucket_id {
+                a.total = a.total.saturating_add(b.total);
+                a.fallbacks = a.fallbacks.saturating_add(b.fallbacks);
+                a.spikes = a.spikes.saturating_add(b.spikes);
+            }
+        }
+    }
+
     fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+/// [`SlidingDriftWindows`] split by thread (NAN-6178): every parsed event updates it, and one lock
+/// for all of them was the most contended in the server. Merged when read, so the totals are
+/// exactly those of a single copy.
+#[derive(Default)]
+struct StripedDriftWindows([Mutex<SlidingDriftWindows>; 4]);
+
+impl StripedDriftWindows {
+    fn record(&self, ts_ms: i64, total_inc: u64, fallback_inc: u64, spike_inc: u64) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static STRIPE: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0[STRIPE.with(|s| s % self.0.len())]
+            .lock()
+            .expect("drift windows lock poisoned")
+            .record(ts_ms, total_inc, fallback_inc, spike_inc);
+    }
+
+    fn merged(&self) -> SlidingDriftWindows {
+        let mut all = SlidingDriftWindows::default();
+        for stripe in &self.0 {
+            all.merge(&stripe.lock().expect("drift windows lock poisoned"));
+        }
+        all
+    }
+
+    fn reset(&self) {
+        for stripe in &self.0 {
+            stripe.lock().expect("drift windows lock poisoned").reset();
+        }
     }
 }
 
@@ -665,12 +715,47 @@ impl WarmupReservoir {
     }
 }
 
+fn is_truthy_parse_fallback_marker(val: &JsonValue) -> bool {
+    match val {
+        JsonValue::Bool(b) => *b,
+        JsonValue::Number(n) => n
+            .as_i64()
+            .map(|i| i != 0)
+            .or_else(|| n.as_u64().map(|u| u != 0))
+            .or_else(|| n.as_f64().map(|f| f != 0.0 && !f.is_nan()))
+            .unwrap_or(false),
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("null")
+                && trimmed != "0"
+        }
+        _ => false,
+    }
+}
+
+fn has_truthy_parse_fallback(payload: &JsonValue) -> bool {
+    if payload
+        .get("unmapped")
+        .and_then(JsonValue::as_object)
+        .and_then(|u| u.get("parse_fallback"))
+        .is_some_and(is_truthy_parse_fallback_marker)
+    {
+        return true;
+    }
+    payload
+        .get("unmapped.parse_fallback")
+        .is_some_and(is_truthy_parse_fallback_marker)
+}
+
 /// Distinguish a genuine parse failure / fallback from an intentional OCSF Base Event
 /// (`class_uid == 0`) emitted cleanly by a parser for non-security operational logs.
 ///
 /// Built-in parsers (`nano-platform-api_ocsf`, `nano_operational`, `syslog`, etc.) intentionally
 /// emit `class_uid == 0` with e.g. `metadata.event_code == "application_log"` and reserve
-/// `metadata.event_code == "unparsed"` (or VRL error / `payload.is_none()`) for real fallbacks.
+/// `unmapped.parse_fallback`, `metadata.event_code == "unparsed"`, VRL error, or `payload.is_none()`
+/// for real fallbacks.
 fn is_base_event_parse_fallback(
     class_uid: u32,
     payload: Option<&JsonValue>,
@@ -679,6 +764,11 @@ fn is_base_event_parse_fallback(
     let Some(p) = payload else {
         return true;
     };
+    // Explicit `unmapped.parse_fallback` marker ALWAYS wins (even when class_uid != 0 or
+    // router fallback preserved real event time via `_hoisted_time_ms`).
+    if has_truthy_parse_fallback(p) {
+        return true;
+    }
     if class_uid != 0 {
         return false;
     }
@@ -863,11 +953,18 @@ struct ParserDriftCounters {
     baseline_warmup_count: AtomicUsize,
     warmup_target: usize,
     warmup_reservoir: Mutex<WarmupReservoir>,
-    windows: Mutex<SlidingDriftWindows>,
-    baseline_unmapped_keys: RwLock<HashSet<String>>,
+    windows: StripedDriftWindows,
+    /// Wait-free lock-free snapshot of baseline unmapped keys for hot-path reads (`NAN-6235`).
+    baseline_unmapped_keys: ArcSwap<HashSet<String>>,
+    /// Serializes cold-path baseline mutations (`warmup`, `set_baseline`, `scrub_for_gdpr`).
+    baseline_write_lock: Mutex<()>,
     novel_unmapped_keys: RwLock<BTreeSet<String>>,
     unmapped_samples: Mutex<VecDeque<String>>,
     fallback_samples: Mutex<VecDeque<String>>,
+    /// Rate-limit timestamp (epoch ms) for replacing already-full drift sample rings so
+    /// drifting oversized-JSON streams do not re-compact every event on the hot path (`Fable P1-4`).
+    last_unmapped_replace_ms: AtomicI64,
+    last_fallback_replace_ms: AtomicI64,
     budget: Arc<DriftSampleBudget>,
     own_sample_bytes: AtomicUsize,
     queued_for_eviction: AtomicBool,
@@ -878,6 +975,12 @@ impl Drop for ParserDriftCounters {
         let rem = self.own_sample_bytes.swap(0, Ordering::AcqRel);
         self.budget.release(rem);
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DriftRecordOutcome {
+    fallback: bool,
+    unmapped_spike: bool,
 }
 
 impl ParserDriftCounters {
@@ -931,11 +1034,14 @@ impl ParserDriftCounters {
             baseline_warmup_count: AtomicUsize::new(if initialized { target } else { 0 }),
             warmup_target: target,
             warmup_reservoir: Mutex::new(WarmupReservoir::new()),
-            windows: Mutex::new(SlidingDriftWindows::default()),
-            baseline_unmapped_keys: RwLock::new(keys),
+            windows: StripedDriftWindows::default(),
+            baseline_unmapped_keys: ArcSwap::from_pointee(keys),
+            baseline_write_lock: Mutex::new(()),
             novel_unmapped_keys: RwLock::new(BTreeSet::new()),
             unmapped_samples: Mutex::new(VecDeque::with_capacity(MAX_DRIFT_SAMPLES)),
             fallback_samples: Mutex::new(VecDeque::with_capacity(MAX_DRIFT_SAMPLES)),
+            last_unmapped_replace_ms: AtomicI64::new(0),
+            last_fallback_replace_ms: AtomicI64::new(0),
             budget,
             own_sample_bytes: AtomicUsize::new(0),
             queued_for_eviction: AtomicBool::new(false),
@@ -943,74 +1049,113 @@ impl ParserDriftCounters {
     }
 
     #[cfg(test)]
-    fn record_outcome(&self, raw: &str, class_uid: u32, payload: Option<&JsonValue>, ts_ms: i64) {
-        self.record_outcome_inner(Some(raw), None, class_uid, payload, ts_ms);
+    fn record_outcome(&self, raw: &str, class_uid: u32, payload: Option<&JsonValue>, ts_ms: i64) -> DriftRecordOutcome {
+        self.record_outcome_inner(Some(raw), None, class_uid, payload, ts_ms)
     }
 
-    fn record_outcome_arc(
-        this: &Arc<Self>,
-        raw: &str,
-        class_uid: u32,
-        payload: Option<&JsonValue>,
+    fn insert_baseline_keys<I>(&self, keys: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let _write = self
+            .baseline_write_lock
+            .lock()
+            .expect("drift baseline lock poisoned");
+        let current = self.baseline_unmapped_keys.load();
+        if current.len() >= MAX_TRACKED_BASELINE_KEYS {
+            return;
+        }
+        let mut to_add: Vec<String> = Vec::new();
+        for k in keys {
+            if current.len() + to_add.len() >= MAX_TRACKED_BASELINE_KEYS {
+                break;
+            }
+            if !current.contains(&k) && !to_add.contains(&k) {
+                to_add.push(k);
+            }
+        }
+        if to_add.is_empty() {
+            return;
+        }
+        let mut next = (**current).clone();
+        for k in to_add {
+            if next.len() >= MAX_TRACKED_BASELINE_KEYS {
+                break;
+            }
+            next.insert(k);
+        }
+        self.baseline_unmapped_keys.store(Arc::new(next));
+    }
+
+    fn record_novel_keys_and_sample(
+        &self,
+        novel: Vec<String>,
+        raw_line: &str,
         ts_ms: i64,
+        self_arc: Option<&Arc<Self>>,
     ) {
-        this.record_outcome_inner(Some(raw), Some(this), class_uid, payload, ts_ms);
+        {
+            let mut seen = self
+                .novel_unmapped_keys
+                .write()
+                .expect("drift novel keys lock poisoned");
+            for k in novel {
+                if seen.len() >= MAX_TRACKED_NOVEL_KEYS {
+                    break;
+                }
+                seen.insert(k);
+            }
+        }
+        self.push_unmapped_sample(raw_line, ts_ms, self_arc);
     }
 
     /// Update strictly numeric counters and sliding windows WITHOUT learning tenant payload keys
     /// into `baseline_unmapped_keys`/`warmup_reservoir` and WITHOUT storing raw lines or novel
     /// keys (`P0-08`: shared global built-in parsers must NEVER retain tenant-derived strings).
-    fn record_outcome_counters_only(
+    fn record_outcome_counters_only_prechecked(
         &self,
-        class_uid: u32,
-        payload: Option<&JsonValue>,
+        is_fallback: bool,
+        unmapped_obj: Option<&Map<String, JsonValue>>,
         ts_ms: i64,
-    ) {
+    ) -> DriftRecordOutcome {
         self.total_events.fetch_add(1, Ordering::Relaxed);
-        let allows_base = self.allows_base_event.load(Ordering::Relaxed);
-        if is_base_event_parse_fallback(class_uid, payload, allows_base) {
+        if is_fallback {
             self.base_event_fallbacks.fetch_add(1, Ordering::Relaxed);
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 1, 0);
-            return;
+            self.windows.record(ts_ms, 1, 1, 0);
+            return DriftRecordOutcome {
+                fallback: true,
+                unmapped_spike: false,
+            };
         }
         // Only evaluate numeric unmapped-key spikes against STATIC parser metadata baseline
         // (never learn payload keys from live tenant traffic into shared global state!).
         let has_novel = if self.baseline_initialized.load(Ordering::Acquire) {
-            payload
-                .and_then(|p| p.get("unmapped"))
-                .and_then(JsonValue::as_object)
-                .is_some_and(|map| {
-                    if map.is_empty() {
-                        return false;
-                    }
-                    let base = self
-                        .baseline_unmapped_keys
-                        .read()
-                        .expect("drift baseline lock poisoned");
-                    map.keys()
-                        .any(|k| !k.starts_with('_') && !base.contains(truncate_drift_key_str(k)))
-                })
+            unmapped_obj.is_some_and(|map| {
+                if map.is_empty() {
+                    return false;
+                }
+                let base = self.baseline_unmapped_keys.load();
+                map.keys()
+                    .any(|k| !k.starts_with('_') && !base.contains(truncate_drift_key_str(k)))
+            })
         } else {
             false
         };
         if has_novel {
             self.unmapped_key_spike_events
                 .fetch_add(1, Ordering::Relaxed);
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 1);
+            self.windows.record(ts_ms, 1, 0, 1);
+            DriftRecordOutcome {
+                fallback: false,
+                unmapped_spike: true,
+            }
         } else {
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 0);
+            self.windows.record(ts_ms, 1, 0, 0);
+            DriftRecordOutcome::default()
         }
     }
 
+    #[cfg(test)]
     fn record_outcome_inner(
         &self,
         raw: Option<&str>,
@@ -1018,24 +1163,39 @@ impl ParserDriftCounters {
         class_uid: u32,
         payload: Option<&JsonValue>,
         ts_ms: i64,
-    ) {
-        self.total_events.fetch_add(1, Ordering::Relaxed);
+    ) -> DriftRecordOutcome {
         let allows_base = self.allows_base_event.load(Ordering::Relaxed);
-        if is_base_event_parse_fallback(class_uid, payload, allows_base) {
-            self.base_event_fallbacks.fetch_add(1, Ordering::Relaxed);
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 1, 0);
-            if let Some(raw_line) = raw {
-                self.push_fallback_sample(raw_line, self_arc);
-            }
-            return;
-        }
+        let is_fallback = is_base_event_parse_fallback(class_uid, payload, allows_base);
+        let unmapped_obj = (!is_fallback)
+            .then(|| {
+                payload
+                    .and_then(|p| p.get("unmapped"))
+                    .and_then(JsonValue::as_object)
+            })
+            .flatten();
+        self.record_outcome_inner_prechecked(raw, self_arc, is_fallback, unmapped_obj, ts_ms)
+    }
 
-        let unmapped_obj = payload
-            .and_then(|p| p.get("unmapped"))
-            .and_then(JsonValue::as_object);
+    fn record_outcome_inner_prechecked(
+        &self,
+        raw: Option<&str>,
+        self_arc: Option<&Arc<Self>>,
+        is_fallback: bool,
+        unmapped_obj: Option<&Map<String, JsonValue>>,
+        ts_ms: i64,
+    ) -> DriftRecordOutcome {
+        self.total_events.fetch_add(1, Ordering::Relaxed);
+        if is_fallback {
+            self.base_event_fallbacks.fetch_add(1, Ordering::Relaxed);
+            self.windows.record(ts_ms, 1, 1, 0);
+            if let Some(raw_line) = raw {
+                self.push_fallback_sample(raw_line, ts_ms, self_arc);
+            }
+            return DriftRecordOutcome {
+                fallback: true,
+                unmapped_spike: false,
+            };
+        }
 
         if !self.baseline_initialized.load(Ordering::Acquire) {
             let event_keys: Vec<String> = unmapped_obj
@@ -1055,98 +1215,58 @@ impl ParserDriftCounters {
             reservoir.observe(event_keys.clone());
 
             if !event_keys.is_empty() {
-                let mut base = self
-                    .baseline_unmapped_keys
-                    .write()
-                    .expect("drift baseline lock poisoned");
-                for k in &event_keys {
-                    if base.len() >= MAX_TRACKED_BASELINE_KEYS {
-                        break;
-                    }
-                    base.insert(k.clone());
-                }
+                self.insert_baseline_keys(event_keys);
             }
 
             let seen = self.baseline_warmup_count.fetch_add(1, Ordering::AcqRel) + 1;
             if seen >= self.warmup_target {
                 let sampled_keys = reservoir.drain_union_keys();
                 drop(reservoir);
-                let mut base = self
-                    .baseline_unmapped_keys
-                    .write()
-                    .expect("drift baseline lock poisoned");
-                for k in sampled_keys {
-                    if base.len() >= MAX_TRACKED_BASELINE_KEYS {
-                        break;
-                    }
-                    base.insert(k);
+                if !sampled_keys.is_empty() {
+                    self.insert_baseline_keys(sampled_keys);
                 }
-                drop(base);
                 self.baseline_initialized.store(true, Ordering::Release);
             }
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 0);
-            return;
+            self.windows.record(ts_ms, 1, 0, 0);
+            return DriftRecordOutcome::default();
         }
 
         let Some(map) = unmapped_obj else {
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 0);
-            return;
+            self.windows.record(ts_ms, 1, 0, 0);
+            return DriftRecordOutcome::default();
         };
         if map.is_empty() {
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 0);
-            return;
+            self.windows.record(ts_ms, 1, 0, 0);
+            return DriftRecordOutcome::default();
         }
 
-        let novel: Vec<String> = {
-            let base = self
-                .baseline_unmapped_keys
-                .read()
-                .expect("drift baseline lock poisoned");
-            map.keys()
-                .filter(|k| !k.starts_with('_'))
-                .map(|k| truncate_drift_key_str(k))
-                .filter(|k| !base.contains(*k))
-                .take(MAX_TRACKED_NOVEL_KEYS)
-                .map(str::to_owned)
-                .collect()
-        };
+        let base = self.baseline_unmapped_keys.load();
+        let has_novel = map
+            .keys()
+            .any(|k| !k.starts_with('_') && !base.contains(truncate_drift_key_str(k)));
 
-        if !novel.is_empty() {
+        if has_novel {
             self.unmapped_key_spike_events
                 .fetch_add(1, Ordering::Relaxed);
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 1);
+            self.windows.record(ts_ms, 1, 0, 1);
             if let Some(raw_line) = raw {
-                {
-                    let mut seen = self
-                        .novel_unmapped_keys
-                        .write()
-                        .expect("drift novel keys lock poisoned");
-                    for k in novel {
-                        if seen.len() >= MAX_TRACKED_NOVEL_KEYS {
-                            break;
-                        }
-                        seen.insert(k);
-                    }
-                }
-                self.push_unmapped_sample(raw_line, self_arc);
+                let novel: Vec<String> = map
+                    .keys()
+                    .filter(|k| !k.starts_with('_'))
+                    .map(|k| truncate_drift_key_str(k))
+                    .filter(|k| !base.contains(*k))
+                    .take(MAX_TRACKED_NOVEL_KEYS)
+                    .map(str::to_owned)
+                    .collect();
+                self.record_novel_keys_and_sample(novel, raw_line, ts_ms, self_arc);
+            }
+            DriftRecordOutcome {
+                fallback: false,
+                unmapped_spike: true,
             }
         } else {
-            self.windows
-                .lock()
-                .expect("drift windows lock poisoned")
-                .record(ts_ms, 1, 0, 0);
+            self.windows.record(ts_ms, 1, 0, 0);
+            DriftRecordOutcome::default()
         }
     }
 
@@ -1156,10 +1276,7 @@ impl ParserDriftCounters {
             .fetch_add(fallbacks, Ordering::Relaxed);
         self.unmapped_key_spike_events
             .fetch_add(spikes, Ordering::Relaxed);
-        self.windows
-            .lock()
-            .expect("drift windows lock poisoned")
-            .record(ts_ms, total, fallbacks, spikes);
+        self.windows.record(ts_ms, total, fallbacks, spikes);
     }
 
     fn evict_one_oldest_sample(&self) -> (usize, bool) {
@@ -1187,30 +1304,113 @@ impl ParserDriftCounters {
     fn push_sample_into(
         &self,
         ring: &Mutex<VecDeque<String>>,
+        last_replace_ms: &AtomicI64,
+        ts_ms: i64,
         raw: &str,
         self_arc: Option<&Arc<Self>>,
     ) {
+        /// Minimum interval between replacing entries in an already-full drift sample ring
+        /// so high-rate drifting streams do not re-compact oversized JSON on every event (`Fable P1-4`).
+        const DRIFT_SAMPLE_REPLACE_INTERVAL_MS: i64 = 5_000;
+
+        // Fable P1-4 + R2 P3: rate-limit whenever the ring is already full OR after a recent
+        // budget reservation failure (`last_replace_ms > 0`) so high-rate drifting streams do
+        // not re-compact oversized JSON on every event.
+        let (ring_full, oldest_len) = {
+            let buf = ring.lock().expect("drift samples lock poisoned");
+            (
+                buf.len() >= MAX_DRIFT_SAMPLES,
+                buf.front().map(String::len).unwrap_or(0),
+            )
+        };
+        let prev = last_replace_ms.load(Ordering::Acquire);
+        if prev > 0 && ts_ms.saturating_sub(prev) < DRIFT_SAMPLE_REPLACE_INTERVAL_MS {
+            return;
+        }
+        if ring_full {
+            if last_replace_ms
+                .compare_exchange(prev, ts_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        }
+
         let sample = truncate_drift_sample(raw);
         let new_len = sample.len();
         if new_len > self.budget.max_bytes() {
+            last_replace_ms.store(ts_ms.max(1), Ordering::Release);
             return;
         }
-        // Release oldest entry from this ring first if already at per-ring capacity.
+
+        // Reserve any incremental bytes BEFORE popping the oldest sample so a failed
+        // reserve never loses an existing buffered drift sample (`Fable R2 P3`).
+        let mut pre_reserved = 0usize;
+        if ring_full {
+            if new_len > oldest_len {
+                let delta = new_len - oldest_len;
+                if !self.budget.reserve_or_evict(delta) {
+                    last_replace_ms.store(ts_ms.max(1), Ordering::Release);
+                    return;
+                }
+                pre_reserved = delta;
+            }
+        } else if !self.budget.reserve_or_evict(new_len) {
+            last_replace_ms.store(ts_ms.max(1), Ordering::Release);
+            return;
+        } else {
+            pre_reserved = new_len;
+        }
+
+        let mut need_full_reserve: Option<String> = None;
         {
             let mut buf = ring.lock().expect("drift samples lock poisoned");
             if buf.len() >= MAX_DRIFT_SAMPLES {
-                if let Some(old) = buf.pop_front() {
-                    let old_len = old.len();
-                    atomic_saturating_sub(&self.own_sample_bytes, old_len);
-                    self.budget.release(old_len);
+                let actual_old_len = buf.front().map(String::len).unwrap_or(0);
+                if actual_old_len.saturating_add(pre_reserved) >= new_len {
+                    if let Some(old) = buf.pop_front() {
+                        let old_len = old.len();
+                        let excess = old_len.saturating_add(pre_reserved) - new_len;
+                        if excess > 0 {
+                            self.budget.release(excess);
+                        }
+                        if new_len >= old_len {
+                            self.own_sample_bytes
+                                .fetch_add(new_len - old_len, Ordering::AcqRel);
+                        } else {
+                            atomic_saturating_sub(&self.own_sample_bytes, old_len - new_len);
+                        }
+                        buf.push_back(sample);
+                    }
+                } else {
+                    // Concurrent eviction replaced `front` with a smaller sample while we
+                    // dropped the lock; release our partial delta and preserve existing samples.
+                    if pre_reserved > 0 {
+                        self.budget.release(pre_reserved);
+                    }
+                    last_replace_ms.store(ts_ms.max(1), Ordering::Release);
+                    return;
                 }
+            } else if pre_reserved >= new_len {
+                if pre_reserved > new_len {
+                    self.budget.release(pre_reserved - new_len);
+                }
+                buf.push_back(sample);
+                self.own_sample_bytes.fetch_add(new_len, Ordering::AcqRel);
+            } else {
+                // Ring shrank concurrently while we only held `delta < new_len`.
+                if pre_reserved > 0 {
+                    self.budget.release(pre_reserved);
+                }
+                need_full_reserve = Some(sample);
             }
         }
-        // Reserve within global retained-bytes budget WITHOUT holding `ring` mutex.
-        if !self.budget.reserve_or_evict(new_len) {
-            return;
-        }
-        {
+
+        if let Some(sample) = need_full_reserve {
+            if !self.budget.reserve_or_evict(new_len) {
+                last_replace_ms.store(ts_ms.max(1), Ordering::Release);
+                return;
+            }
             let mut buf = ring.lock().expect("drift samples lock poisoned");
             while buf.len() >= MAX_DRIFT_SAMPLES {
                 if let Some(old) = buf.pop_front() {
@@ -1227,12 +1427,24 @@ impl ParserDriftCounters {
         }
     }
 
-    fn push_unmapped_sample(&self, raw: &str, self_arc: Option<&Arc<Self>>) {
-        self.push_sample_into(&self.unmapped_samples, raw, self_arc);
+    fn push_unmapped_sample(&self, raw: &str, ts_ms: i64, self_arc: Option<&Arc<Self>>) {
+        self.push_sample_into(
+            &self.unmapped_samples,
+            &self.last_unmapped_replace_ms,
+            ts_ms,
+            raw,
+            self_arc,
+        );
     }
 
-    fn push_fallback_sample(&self, raw: &str, self_arc: Option<&Arc<Self>>) {
-        self.push_sample_into(&self.fallback_samples, raw, self_arc);
+    fn push_fallback_sample(&self, raw: &str, ts_ms: i64, self_arc: Option<&Arc<Self>>) {
+        self.push_sample_into(
+            &self.fallback_samples,
+            &self.last_fallback_replace_ms,
+            ts_ms,
+            raw,
+            self_arc,
+        );
     }
 
     fn scrub_for_gdpr(
@@ -1277,15 +1489,21 @@ impl ParserDriftCounters {
             *novel = updated;
             let _ = changed;
         }
-        if let Ok(mut base) = self.baseline_unmapped_keys.write() {
+        if let Ok(_write) = self.baseline_write_lock.lock() {
+            let base = self.baseline_unmapped_keys.load();
             let mut updated = HashSet::with_capacity(base.len());
-            for mut k in std::mem::take(&mut *base) {
-                if scrub(tenant_id, &mut k) {
+            let mut changed = false;
+            for k in base.iter() {
+                let mut cloned = k.clone();
+                if scrub(tenant_id, &mut cloned) {
                     count += 1;
+                    changed = true;
                 }
-                updated.insert(k);
+                updated.insert(cloned);
             }
-            *base = updated;
+            if changed {
+                self.baseline_unmapped_keys.store(Arc::new(updated));
+            }
         }
         if let Ok(mut res) = self.warmup_reservoir.lock() {
             for slot in &mut res.slots {
@@ -1300,20 +1518,22 @@ impl ParserDriftCounters {
     }
 
     fn set_baseline(&self, keys: HashSet<String>) {
-        let mut base = self
-            .baseline_unmapped_keys
-            .write()
-            .expect("drift baseline lock poisoned");
-        base.clear();
+        let mut next = HashSet::new();
         for k in keys
             .into_iter()
             .filter(|k| !k.starts_with('_'))
             .take(MAX_TRACKED_BASELINE_KEYS)
             .map(|k| truncate_drift_key(&k))
         {
-            base.insert(k);
+            next.insert(k);
         }
-        drop(base);
+        {
+            let _write = self
+                .baseline_write_lock
+                .lock()
+                .expect("drift baseline lock poisoned");
+            self.baseline_unmapped_keys.store(Arc::new(next));
+        }
         self.warmup_reservoir
             .lock()
             .expect("drift warmup reservoir lock poisoned")
@@ -1327,10 +1547,7 @@ impl ParserDriftCounters {
         self.total_events.store(0, Ordering::Relaxed);
         self.base_event_fallbacks.store(0, Ordering::Relaxed);
         self.unmapped_key_spike_events.store(0, Ordering::Relaxed);
-        self.windows
-            .lock()
-            .expect("drift windows lock poisoned")
-            .reset();
+        self.windows.reset();
         self.novel_unmapped_keys
             .write()
             .expect("drift novel keys lock poisoned")
@@ -1369,7 +1586,7 @@ impl ParserDriftCounters {
             w24h_spikes,
             last_observed_ms,
         ) = {
-            let win = self.windows.lock().expect("drift windows lock poisoned");
+            let win = self.windows.merged();
             let (t1, f1, s1) = win.totals_1h(now_ms);
             let (t24, f24, s24) = win.totals_24h(now_ms);
             let last_obs = (win.last_observed_ms != i64::MIN).then_some(win.last_observed_ms);
@@ -1500,10 +1717,7 @@ impl ParserDriftCounters {
 
         let mut baseline_keys: Vec<String> = Vec::new();
         {
-            let guard = self
-                .baseline_unmapped_keys
-                .read()
-                .expect("drift baseline lock poisoned");
+            let guard = self.baseline_unmapped_keys.load();
             let mut key_refs: Vec<&str> = guard
                 .iter()
                 .map(String::as_str)
@@ -1660,11 +1874,7 @@ impl ParserDriftCounters {
 const MAX_GLOBAL_BUILTIN_TENANT_DRIFT: usize = 256;
 
 fn truncate_drift_sample(raw: &str) -> String {
-    if raw.len() <= MAX_QUARANTINE_SAMPLE_BYTES {
-        return raw.to_string();
-    }
-    let cut = raw.floor_char_boundary(MAX_QUARANTINE_SAMPLE_BYTES);
-    raw[..cut].to_string()
+    super::fingerprint::truncate_sample(raw)
 }
 
 struct CompiledParser {
@@ -1672,7 +1882,7 @@ struct CompiledParser {
     ocsf_version: OcsfVersion,
     default_tz_offset: Option<IngestTimeZone>,
     revision: u64,
-    program: Arc<Program>,
+    program: Arc<CompiledVrlProgram>,
     parsed_count: AtomicU64,
     drift: Arc<ParserDriftCounters>,
     /// Static parser-metadata baseline unmapped keys ONLY (NEVER learned from tenant traffic,
@@ -1735,19 +1945,484 @@ impl CompiledParser {
         class_uid: u32,
         payload: Option<&JsonValue>,
         ts_ms: i64,
-    ) {
+    ) -> DriftRecordOutcome {
+        let allows_base = self.drift.allows_base_event.load(Ordering::Relaxed);
+        let is_fallback = is_base_event_parse_fallback(class_uid, payload, allows_base);
+        let unmapped_obj = (!is_fallback)
+            .then(|| {
+                payload
+                    .and_then(|p| p.get("unmapped"))
+                    .and_then(JsonValue::as_object)
+            })
+            .flatten();
         if self.info.tenant_scope.is_some() {
-            ParserDriftCounters::record_outcome_arc(&self.drift, raw, class_uid, payload, ts_ms);
+            self.drift.record_outcome_inner_prechecked(
+                Some(raw),
+                Some(&self.drift),
+                is_fallback,
+                unmapped_obj,
+                ts_ms,
+            )
         } else {
             // P0-08: global built-in keeps strictly counters-only aggregate telemetry; raw
             // fallback / unmapped-spike samples and learned keys live exclusively in
             // `(tenant_id, parser_name)`.
-            self.drift
-                .record_outcome_counters_only(class_uid, payload, ts_ms);
+            let global_out = self
+                .drift
+                .record_outcome_counters_only_prechecked(is_fallback, unmapped_obj, ts_ms);
             if let Some(td) = self.get_or_create_tenant_drift(tenant_id) {
-                ParserDriftCounters::record_outcome_arc(&td, raw, class_uid, payload, ts_ms);
+                td.record_outcome_inner_prechecked(
+                    Some(raw),
+                    Some(&td),
+                    is_fallback,
+                    unmapped_obj,
+                    ts_ms,
+                )
+            } else {
+                global_out
             }
         }
+    }
+}
+
+/// Per-parser drift accumulator inside [`ParseBatchContext`] (`NAN-6235`).
+///
+/// Resolves `per_tenant_drift` and steady-state baseline `Arc<HashSet<String>>` snapshots ONCE
+/// per parser per batch and flushes `total_events` / `base_event_fallbacks` /
+/// `unmapped_key_spike_events` / `StripedDriftWindows` / `parsed_count` ONCE per batch.
+struct CachedParserDriftBatch {
+    compiled: Arc<CompiledParser>,
+    tenant_drift: Option<Arc<ParserDriftCounters>>,
+    global_baseline: Option<Arc<HashSet<String>>>,
+    tenant_baseline: Option<Arc<HashSet<String>>>,
+    is_tenant_scoped: bool,
+    global_total: u64,
+    global_fallbacks: u64,
+    global_spikes: u64,
+    tenant_total: u64,
+    tenant_fallbacks: u64,
+    tenant_spikes: u64,
+    parsed_count: u64,
+    ts_ms: i64,
+}
+
+impl CachedParserDriftBatch {
+    fn new(compiled: &Arc<CompiledParser>, tenant_id: &str, ts_ms: i64) -> Self {
+        let is_tenant_scoped = compiled.info.tenant_scope.is_some();
+        let tenant_drift = if is_tenant_scoped {
+            None
+        } else {
+            compiled.get_or_create_tenant_drift(tenant_id)
+        };
+        let global_baseline = if compiled.drift.baseline_initialized.load(Ordering::Acquire) {
+            Some(compiled.drift.baseline_unmapped_keys.load_full())
+        } else {
+            None
+        };
+        let tenant_baseline = if is_tenant_scoped {
+            global_baseline.clone()
+        } else {
+            tenant_drift.as_ref().and_then(|td| {
+                td.baseline_initialized
+                    .load(Ordering::Acquire)
+                    .then(|| td.baseline_unmapped_keys.load_full())
+            })
+        };
+        Self {
+            compiled: Arc::clone(compiled),
+            tenant_drift,
+            global_baseline,
+            tenant_baseline,
+            is_tenant_scoped,
+            global_total: 0,
+            global_fallbacks: 0,
+            global_spikes: 0,
+            tenant_total: 0,
+            tenant_fallbacks: 0,
+            tenant_spikes: 0,
+            parsed_count: 0,
+            ts_ms,
+        }
+    }
+
+    fn flush_drift_counts(&mut self) {
+        if self.global_total > 0 {
+            self.compiled.drift.record_historical_bulk(
+                self.global_total,
+                self.global_fallbacks,
+                self.global_spikes,
+                self.ts_ms,
+            );
+            self.global_total = 0;
+            self.global_fallbacks = 0;
+            self.global_spikes = 0;
+        }
+        if self.tenant_total > 0 {
+            if let Some(ref td) = self.tenant_drift {
+                td.record_historical_bulk(
+                    self.tenant_total,
+                    self.tenant_fallbacks,
+                    self.tenant_spikes,
+                    self.ts_ms,
+                );
+            }
+            self.tenant_total = 0;
+            self.tenant_fallbacks = 0;
+            self.tenant_spikes = 0;
+        }
+    }
+
+    fn flush_all(&mut self) {
+        if self.parsed_count > 0 {
+            self.compiled
+                .parsed_count
+                .fetch_add(self.parsed_count, Ordering::Relaxed);
+            self.parsed_count = 0;
+        }
+        self.flush_drift_counts();
+    }
+
+    fn record_drift(
+        &mut self,
+        raw: &str,
+        class_uid: u32,
+        payload: Option<&JsonValue>,
+        ts_ms: i64,
+    ) -> DriftRecordOutcome {
+        if (self.global_total > 0 || self.tenant_total > 0) && self.ts_ms != ts_ms {
+            self.flush_drift_counts();
+        }
+        self.ts_ms = ts_ms;
+
+        let allows_base = self.compiled.drift.allows_base_event.load(Ordering::Relaxed);
+        let is_fallback = is_base_event_parse_fallback(class_uid, payload, allows_base);
+
+        if is_fallback {
+            self.global_total += 1;
+            self.global_fallbacks += 1;
+            if self.is_tenant_scoped {
+                self.compiled.drift.push_fallback_sample(
+                    raw,
+                    ts_ms,
+                    Some(&self.compiled.drift),
+                );
+            } else if let Some(ref td) = self.tenant_drift {
+                self.tenant_total += 1;
+                self.tenant_fallbacks += 1;
+                td.push_fallback_sample(raw, ts_ms, Some(td));
+            }
+            return DriftRecordOutcome {
+                fallback: true,
+                unmapped_spike: false,
+            };
+        }
+
+        let unmapped_obj = payload
+            .and_then(|p| p.get("unmapped"))
+            .and_then(JsonValue::as_object);
+
+        if self.is_tenant_scoped {
+            if self.tenant_baseline.is_none() {
+                if self.compiled.drift.baseline_initialized.load(Ordering::Acquire) {
+                    self.tenant_baseline =
+                        Some(self.compiled.drift.baseline_unmapped_keys.load_full());
+                } else {
+                    self.flush_drift_counts();
+                    return self.compiled.drift.record_outcome_inner_prechecked(
+                        Some(raw),
+                        Some(&self.compiled.drift),
+                        false,
+                        unmapped_obj,
+                        ts_ms,
+                    );
+                }
+            }
+            let base = self.tenant_baseline.as_ref().expect("baseline loaded above");
+            let has_novel = unmapped_obj.is_some_and(|map| {
+                !map.is_empty()
+                    && map
+                        .keys()
+                        .any(|k| !k.starts_with('_') && !base.contains(truncate_drift_key_str(k)))
+            });
+            self.global_total += 1;
+            if has_novel {
+                self.global_spikes += 1;
+                if let Some(map) = unmapped_obj {
+                    let novel: Vec<String> = map
+                        .keys()
+                        .filter(|k| !k.starts_with('_'))
+                        .map(|k| truncate_drift_key_str(k))
+                        .filter(|k| !base.contains(*k))
+                        .take(MAX_TRACKED_NOVEL_KEYS)
+                        .map(str::to_owned)
+                        .collect();
+                    self.compiled.drift.record_novel_keys_and_sample(
+                        novel,
+                        raw,
+                        ts_ms,
+                        Some(&self.compiled.drift),
+                    );
+                }
+                DriftRecordOutcome {
+                    fallback: false,
+                    unmapped_spike: true,
+                }
+            } else {
+                DriftRecordOutcome::default()
+            }
+        } else {
+            // Shared global built-in: counters-only aggregate telemetry on `compiled.drift`
+            // (P0-08: NEVER learns tenant keys), plus full per-tenant drift on `tenant_drift`.
+            if self.global_baseline.is_none()
+                && self.compiled.drift.baseline_initialized.load(Ordering::Acquire)
+            {
+                self.global_baseline =
+                    Some(self.compiled.drift.baseline_unmapped_keys.load_full());
+            }
+            let global_spike = self.global_baseline.as_ref().is_some_and(|base| {
+                unmapped_obj.is_some_and(|map| {
+                    !map.is_empty()
+                        && map.keys().any(|k| {
+                            !k.starts_with('_') && !base.contains(truncate_drift_key_str(k))
+                        })
+                })
+            });
+            self.global_total += 1;
+            if global_spike {
+                self.global_spikes += 1;
+            }
+
+            let Some(ref td) = self.tenant_drift else {
+                return DriftRecordOutcome {
+                    fallback: false,
+                    unmapped_spike: global_spike,
+                };
+            };
+
+            if self.tenant_baseline.is_none() {
+                if td.baseline_initialized.load(Ordering::Acquire) {
+                    self.tenant_baseline = Some(td.baseline_unmapped_keys.load_full());
+                } else {
+                    if self.tenant_total > 0 {
+                        td.record_historical_bulk(
+                            self.tenant_total,
+                            self.tenant_fallbacks,
+                            self.tenant_spikes,
+                            self.ts_ms,
+                        );
+                        self.tenant_total = 0;
+                        self.tenant_fallbacks = 0;
+                        self.tenant_spikes = 0;
+                    }
+                    return td.record_outcome_inner_prechecked(
+                        Some(raw),
+                        Some(td),
+                        false,
+                        unmapped_obj,
+                        ts_ms,
+                    );
+                }
+            }
+
+            let base = self.tenant_baseline.as_ref().expect("baseline loaded above");
+            let has_novel = unmapped_obj.is_some_and(|map| {
+                !map.is_empty()
+                    && map
+                        .keys()
+                        .any(|k| !k.starts_with('_') && !base.contains(truncate_drift_key_str(k)))
+            });
+            self.tenant_total += 1;
+            if has_novel {
+                self.tenant_spikes += 1;
+                if let Some(map) = unmapped_obj {
+                    let novel: Vec<String> = map
+                        .keys()
+                        .filter(|k| !k.starts_with('_'))
+                        .map(|k| truncate_drift_key_str(k))
+                        .filter(|k| !base.contains(*k))
+                        .take(MAX_TRACKED_NOVEL_KEYS)
+                        .map(str::to_owned)
+                        .collect();
+                    td.record_novel_keys_and_sample(novel, raw, ts_ms, Some(td));
+                }
+                DriftRecordOutcome {
+                    fallback: false,
+                    unmapped_spike: true,
+                }
+            } else {
+                DriftRecordOutcome::default()
+            }
+        }
+    }
+}
+
+struct ParseBatchState<'a> {
+    tenant_id: String,
+    shape_batch: ShapeCatalogBatch<'a>,
+    drift_entries: Vec<CachedParserDriftBatch>,
+    total_events: u64,
+    vrl_events: u64,
+    direct_ocsf_events: u64,
+}
+
+impl<'a> ParseBatchState<'a> {
+    fn entry_for(
+        &mut self,
+        compiled: &Arc<CompiledParser>,
+        tenant_id: &str,
+        ts_ms: i64,
+    ) -> &mut CachedParserDriftBatch {
+        debug_assert_eq!(
+            self.tenant_id, tenant_id,
+            "ParseBatchState must never be reused across tenants"
+        );
+        let idx = if let Some(pos) = self
+            .drift_entries
+            .iter()
+            .position(|e| Arc::ptr_eq(&e.compiled, compiled))
+        {
+            pos
+        } else {
+            self.drift_entries
+                .push(CachedParserDriftBatch::new(compiled, &self.tenant_id, ts_ms));
+            self.drift_entries.len() - 1
+        };
+        &mut self.drift_entries[idx]
+    }
+
+    fn flush(&mut self, registry: &ParserRegistry) {
+        self.shape_batch.flush();
+        for entry in &mut self.drift_entries {
+            entry.flush_all();
+        }
+        if self.total_events > 0 {
+            registry
+                .total_events
+                .fetch_add(self.total_events, Ordering::Relaxed);
+            self.total_events = 0;
+        }
+        if self.vrl_events > 0 {
+            registry
+                .vrl_events
+                .fetch_add(self.vrl_events, Ordering::Relaxed);
+            self.vrl_events = 0;
+        }
+        if self.direct_ocsf_events > 0 {
+            registry
+                .direct_ocsf_events
+                .fetch_add(self.direct_ocsf_events, Ordering::Relaxed);
+            self.direct_ocsf_events = 0;
+        }
+    }
+}
+
+/// Batch-scoped parser execution context (`NAN-6235`).
+///
+/// Pins one `Arc<RegistrySnapshot>` and `DirtyDataPolicy` for the batch and accumulates
+/// `SourceShapeCatalog` healthy-event skips, `ParserDriftCounters` numeric/window deltas,
+/// and per-parser/registry counters locally before flushing once at batch completion.
+pub struct ParseBatchContext<'a> {
+    registry: &'a ParserRegistry,
+    tenant_id: String,
+    snap: Arc<RegistrySnapshot>,
+    policy: DirtyDataPolicy,
+    state: ParseBatchState<'a>,
+}
+
+impl<'a> ParseBatchContext<'a> {
+    /// Active [`DirtyDataPolicy`] pinned for this batch.
+    #[inline]
+    pub fn policy(&self) -> DirtyDataPolicy {
+        self.policy
+    }
+
+    /// Trusted batch-scoped equivalent of
+    /// [`ParserRegistry::try_parse_raw_for_tenant_with_envelope_time_outcome`].
+    #[inline]
+    pub fn try_parse_raw_with_envelope_time_outcome(
+        &mut self,
+        source_hint: Option<&str>,
+        raw: &str,
+        envelope_time_ms: Option<i64>,
+        ingest_time_ms: i64,
+        shard_id: u16,
+    ) -> Result<Option<OcsfRecord>, OversizeEventError> {
+        self.try_parse_raw_outcome(
+            source_hint,
+            raw,
+            envelope_time_ms,
+            ingest_time_ms,
+            shard_id,
+            true,
+        )
+    }
+
+    /// Untrusted batch-scoped equivalent of
+    /// [`ParserRegistry::try_parse_raw_for_tenant_untrusted_outcome`].
+    #[inline]
+    pub fn try_parse_raw_untrusted_outcome(
+        &mut self,
+        source_hint: Option<&str>,
+        raw: &str,
+        envelope_time_ms: Option<i64>,
+        ingest_time_ms: i64,
+        shard_id: u16,
+    ) -> Result<Option<OcsfRecord>, OversizeEventError> {
+        self.try_parse_raw_outcome(
+            source_hint,
+            raw,
+            envelope_time_ms,
+            ingest_time_ms,
+            shard_id,
+            false,
+        )
+    }
+
+    #[inline]
+    fn try_parse_raw_outcome(
+        &mut self,
+        source_hint: Option<&str>,
+        raw: &str,
+        envelope_time_ms: Option<i64>,
+        ingest_time_ms: i64,
+        shard_id: u16,
+        allow_direct_ocsf: bool,
+    ) -> Result<Option<OcsfRecord>, OversizeEventError> {
+        if self.policy.max_event_bytes > 0 && raw.len() > self.policy.max_event_bytes {
+            self.registry
+                .oversize_rejected_events
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(OversizeEventError {
+                event_bytes: raw.len(),
+                max_event_bytes: self.policy.max_event_bytes,
+            });
+        }
+        Ok(match self.registry.parse_raw_for_tenant_inner(
+            &self.tenant_id,
+            source_hint,
+            raw,
+            envelope_time_ms,
+            ingest_time_ms,
+            shard_id,
+            &self.policy,
+            allow_direct_ocsf,
+            &self.snap,
+            Some(&mut self.state),
+        ) {
+            PipelineParseOutcome::Record(rec) => Some(rec),
+            PipelineParseOutcome::Dropped => None,
+        })
+    }
+
+    /// Flush all accumulated shape-catalog, parser-drift, and registry counters immediately.
+    pub fn flush(&mut self) {
+        self.state.flush(self.registry);
+    }
+}
+
+impl Drop for ParseBatchContext<'_> {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -2513,6 +3188,7 @@ fn disambiguate_candidates<'a>(
 pub struct ParserRegistry {
     snapshot: Arc<ArcSwap<RegistrySnapshot>>,
     quarantine: Arc<UnknownQuarantine>,
+    shape_catalog: Arc<SourceShapeCatalog>,
     drift_sample_budget: Arc<DriftSampleBudget>,
     dirty_data_policy: ArcSwap<DirtyDataPolicy>,
     baseline_warmup_events: AtomicUsize,
@@ -2548,17 +3224,24 @@ impl ParserRegistry {
         let _ = &*VRL_STDLIB;
         let snapshot = Arc::new(ArcSwap::from_pointee(RegistrySnapshot::new()));
         let quarantine = Arc::new(UnknownQuarantine::default());
+        let shape_catalog = Arc::new(SourceShapeCatalog::from_env());
         let weak_snap = Arc::downgrade(&snapshot);
+        let weak_catalog = Arc::downgrade(&shape_catalog);
         quarantine.set_extra_scrub_hook(Arc::new(move |scrub| {
-            let Some(snap_arc) = weak_snap.upgrade() else {
-                return 0;
-            };
-            let snap = snap_arc.load();
-            scrub_drift_samples_in_snapshot(&snap, scrub)
+            let mut scrubbed = 0usize;
+            if let Some(snap_arc) = weak_snap.upgrade() {
+                let snap = snap_arc.load();
+                scrubbed += scrub_drift_samples_in_snapshot(&snap, scrub);
+            }
+            if let Some(cat_arc) = weak_catalog.upgrade() {
+                scrubbed += cat_arc.scrub_with_mutator(scrub);
+            }
+            scrubbed
         }));
         Self {
             snapshot,
             quarantine,
+            shape_catalog,
             drift_sample_budget: Arc::new(DriftSampleBudget::from_env()),
             dirty_data_policy: ArcSwap::from_pointee(DirtyDataPolicy::default()),
             baseline_warmup_events: AtomicUsize::new(DEFAULT_BASELINE_WARMUP_EVENTS),
@@ -2597,6 +3280,19 @@ impl ParserRegistry {
     pub fn scrub_drift_samples(&self, scrub: &dyn Fn(&str, &mut String) -> bool) -> usize {
         let snap = self.snapshot.load();
         scrub_drift_samples_in_snapshot(&snap, scrub)
+    }
+
+    /// Access the strictly tenant-isolated, bounded live [`SourceShapeCatalog`] (`NAN-6207`).
+    pub fn shape_catalog(&self) -> &Arc<SourceShapeCatalog> {
+        &self.shape_catalog
+    }
+
+    /// Scrub ALL in-memory raw sample stores owned by this registry (unknown quarantine,
+    /// per-tenant drift sample rings, and [`SourceShapeCatalog`]) for GDPR Art. 17 erasure.
+    pub fn scrub_for_gdpr(&self, scrub: &dyn Fn(&str, &mut String) -> bool) -> usize {
+        // `quarantine.scrub_samples` invokes the registered extra hook which also scrubs drift
+        // rings and `shape_catalog`; keeping this unified entrypoint ensures complete erasure.
+        self.quarantine.scrub_samples(scrub)
     }
 
     /// Replace the per-source timezone map (round 3 #13). Every spec is validated first; when
@@ -2776,7 +3472,7 @@ impl ParserRegistry {
         let _ = &*VRL_STDLIB;
 
         enum CompiledOutcome {
-            Ok(Box<(String, ParserYaml, Program)>),
+            Ok(Box<(String, ParserYaml, CompiledVrlProgram)>),
             Err(CompileFailure),
         }
 
@@ -2795,7 +3491,6 @@ impl ParserRegistry {
                     .name("vrl-load-worker".to_string())
                     .stack_size(COMPILE_STACK_BYTES)
                     .spawn_scoped(scope, move || {
-                        let fns = &*VRL_STDLIB;
                         let mut local = Vec::with_capacity(chunk.len());
                         for (dir_stem, yaml_path) in chunk {
                             let content = match std::fs::read_to_string(yaml_path) {
@@ -2820,17 +3515,16 @@ impl ParserRegistry {
                                     continue;
                                 }
                             };
-                            match vrl::compiler::compile(&parsed_yaml.parser_vrl, fns) {
-                                Ok(res) => local.push(CompiledOutcome::Ok(Box::new((
+                            match compile_vrl_program_on_current_thread(&parsed_yaml.parser_vrl) {
+                                Ok(compiled_prog) => local.push(CompiledOutcome::Ok(Box::new((
                                     dir_stem.clone(),
                                     parsed_yaml,
-                                    res.program,
+                                    compiled_prog,
                                 )))),
-                                Err(diags) => local.push(CompiledOutcome::Err(CompileFailure {
+                                Err(err) => local.push(CompiledOutcome::Err(CompileFailure {
                                     path: yaml_path.display().to_string(),
                                     name: parsed_yaml.name,
-                                    error: VrlFormatter::new(&parsed_yaml.parser_vrl, diags)
-                                        .to_string(),
+                                    error: err,
                                 })),
                             }
                         }
@@ -2851,10 +3545,14 @@ impl ParserRegistry {
         next_snap.generation += 1;
 
         let mut compiled_ok = 0usize;
+        let mut native_residual_spill_ok = 0usize;
         for outcome in outcomes {
             match outcome {
                 CompiledOutcome::Ok(boxed) => {
                     let (dir_stem, parsed_yaml, program) = *boxed;
+                    if program.has_native_residual_spill() {
+                        native_residual_spill_ok += 1;
+                    }
                     let name_lc = parsed_yaml.name.to_ascii_lowercase();
                     let source_type_id = next_snap.allocate_pinned_id(&name_lc);
                     let ocsf_version = OcsfVersion::parse(&parsed_yaml.ocsf_version);
@@ -2912,6 +3610,13 @@ impl ParserRegistry {
         }
 
         self.snapshot.store(Arc::new(next_snap));
+        if native_residual_spill_ok > 0 {
+            tracing::debug!(
+                compiled_ok,
+                native_residual_spill_ok,
+                "lowered NAN-2421 residual spill blocks to native Rust executor"
+            );
+        }
 
         Ok(LoadReport {
             total_found,
@@ -2945,7 +3650,7 @@ impl ParserRegistry {
         match_values: &[String],
         promote_fingerprint: Option<&str>,
     ) -> Result<u64, String> {
-        let program = compile_vrl(vrl_src)?;
+        let program = compile_vrl_program(vrl_src)?;
         self.hot_swap_compiled_parser_inner(
             name,
             program,
@@ -2975,7 +3680,7 @@ impl ParserRegistry {
         if tid.is_empty() {
             return Err("tenant_id must not be empty for tenant-scoped parser hot-swap".to_string());
         }
-        let program = compile_vrl(vrl_src)?;
+        let program = compile_vrl_program(vrl_src)?;
         self.hot_swap_compiled_parser_inner(
             name,
             program,
@@ -3022,11 +3727,37 @@ impl ParserRegistry {
         promote_fingerprint: Option<&str>,
         meta: HotSwapParserMetadata,
     ) -> Result<u64, String> {
+        self.try_hot_swap_compiled_vrl_program_with_metadata(
+            name,
+            CompiledVrlProgram::from_raw_program(program),
+            vrl_bytes,
+            None,
+            ocsf_version,
+            match_values,
+            promote_fingerprint,
+            meta,
+        )
+    }
+
+    /// Variant of [`Self::try_hot_swap_compiled_parser_with_metadata`] accepting a lowered
+    /// [`CompiledVrlProgram`] (with optional native Rust `# NAN-2421` residual spill).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_hot_swap_compiled_vrl_program_with_metadata(
+        &self,
+        name: &str,
+        program: CompiledVrlProgram,
+        vrl_bytes: usize,
+        vrl_source_bytes: Option<&[u8]>,
+        ocsf_version: &str,
+        match_values: &[String],
+        promote_fingerprint: Option<&str>,
+        meta: HotSwapParserMetadata,
+    ) -> Result<u64, String> {
         self.hot_swap_compiled_parser_inner(
             name,
             program,
             vrl_bytes,
-            None,
+            vrl_source_bytes,
             ocsf_version,
             match_values,
             promote_fingerprint,
@@ -3055,7 +3786,7 @@ impl ParserRegistry {
     ) -> u64 {
         match self.hot_swap_compiled_parser_inner(
             name,
-            program,
+            CompiledVrlProgram::from_raw_program(program),
             vrl_bytes,
             None,
             ocsf_version,
@@ -3085,7 +3816,7 @@ impl ParserRegistry {
     ) -> u64 {
         self.hot_swap_compiled_parser_inner(
             name,
-            program,
+            CompiledVrlProgram::from_raw_program(program),
             vrl_bytes,
             None,
             ocsf_version,
@@ -3119,7 +3850,7 @@ impl ParserRegistry {
         }
         self.hot_swap_compiled_parser_inner(
             name,
-            program,
+            CompiledVrlProgram::from_raw_program(program),
             vrl_bytes,
             None,
             ocsf_version,
@@ -3145,6 +3876,31 @@ impl ParserRegistry {
         tenant_id: &str,
         name: &str,
         program: Program,
+        vrl_bytes: usize,
+        vrl_source_bytes: Option<&[u8]>,
+        ocsf_version: &str,
+        match_values: &[String],
+    ) -> Result<u64, String> {
+        self.hot_swap_pipeline_compiled_parser(
+            tenant_id,
+            name,
+            CompiledVrlProgram::from_raw_program(program),
+            vrl_bytes,
+            vrl_source_bytes,
+            ocsf_version,
+            match_values,
+        )
+    }
+
+    /// Variant of [`Self::hot_swap_pipeline_parser`] accepting a lowered [`CompiledVrlProgram`]
+    /// so tenant-scoped pipelines with `# NAN-2421 residual spill` execute via the native Rust
+    /// residual-spill engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hot_swap_pipeline_compiled_parser(
+        &self,
+        tenant_id: &str,
+        name: &str,
+        program: CompiledVrlProgram,
         vrl_bytes: usize,
         vrl_source_bytes: Option<&[u8]>,
         ocsf_version: &str,
@@ -3193,7 +3949,7 @@ impl ParserRegistry {
         if pname.is_empty() {
             return Err("pipeline name must not be empty".to_string());
         }
-        let noop_program = compile_vrl(". = {}")?;
+        let noop_program = CompiledVrlProgram::from_raw_program(compile_vrl(". = {}")?);
         self.hot_swap_compiled_parser_impl(
             pname,
             noop_program,
@@ -3266,11 +4022,23 @@ impl ParserRegistry {
         out
     }
 
+    /// Count how many active parsers/pipelines in this registry have lowered their `# NAN-2421`
+    /// residual-spill block to the native Rust engine (`NAN-6245`).
+    pub fn native_residual_spill_parser_count(&self) -> usize {
+        let snap = self.snapshot.load();
+        snap.by_name
+            .values()
+            .chain(snap.by_tenant_name.values())
+            .chain(snap.by_tenant_pipeline_name.values())
+            .filter(|p| p.program.has_native_residual_spill())
+            .count()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hot_swap_compiled_parser_inner(
         &self,
         name: &str,
-        program: Program,
+        program: CompiledVrlProgram,
         vrl_bytes: usize,
         vrl_source_bytes: Option<&[u8]>,
         ocsf_version: &str,
@@ -3295,7 +4063,7 @@ impl ParserRegistry {
     fn hot_swap_compiled_parser_impl(
         &self,
         name: &str,
-        program: Program,
+        program: CompiledVrlProgram,
         vrl_bytes: usize,
         vrl_source_bytes: Option<&[u8]>,
         ocsf_version: &str,
@@ -3348,7 +4116,15 @@ impl ParserRegistry {
         let sha8 = match vrl_source_bytes {
             Some(bytes) => sha256_hex_8(bytes),
             None => {
-                let fallback_fp = format!("{name_lc}:{ocsf_version}:{vrl_bytes}:{program:?}");
+                let fallback_fp = format!(
+                    "{name_lc}:{ocsf_version}:{vrl_bytes}:{:?}:{:?}:{:?}",
+                    program.program,
+                    program
+                        .residual_spill
+                        .as_ref()
+                        .map(|s| s.transforms_fingerprint()),
+                    program.post_program,
+                );
                 sha256_hex_8(fallback_fp.as_bytes())
             }
         };
@@ -3608,6 +4384,44 @@ impl ParserRegistry {
                 None => {
                     if fp_distinct_parsers <= 1 {
                         self.quarantine.remove(fp);
+                    }
+                }
+            }
+        }
+
+        if !pipeline_load_failed {
+            // NAN-6208 P1-2: Reset stale `unmatched_count` / `drifted_count` in SourceShapeCatalog
+            // for every canonical slug and `<slug>_ocsf` variant owned by this newly promoted or
+            // replaced parser so Phase 1 rare-shape evolution does not churn hourly on old shapes.
+            let mut reset_keys: HashSet<String> = HashSet::new();
+            let mut push_variants = |raw: &str| {
+                let norm = raw.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    return;
+                }
+                let base = norm.strip_suffix("_ocsf").unwrap_or(&norm);
+                if !base.is_empty() {
+                    reset_keys.insert(base.to_string());
+                    reset_keys.insert(format!("{base}_ocsf"));
+                }
+                reset_keys.insert(norm);
+            };
+            push_variants(&name_lc);
+            for mv in &mv_owned {
+                push_variants(mv);
+            }
+            for hint in &installed_hints {
+                push_variants(hint);
+            }
+            match effective_tenant_scope.as_deref() {
+                Some(tid) => {
+                    for key in &reset_keys {
+                        self.shape_catalog.reset_unmatched_counts(tid, key);
+                    }
+                }
+                None => {
+                    for key in &reset_keys {
+                        self.shape_catalog.reset_unmatched_counts_all_tenants(key);
                     }
                 }
             }
@@ -3920,6 +4734,7 @@ impl ParserRegistry {
         shard_id: u16,
     ) -> OcsfRecord {
         let policy = self.dirty_data_policy();
+        let snap = self.snapshot.load();
         match self.parse_raw_for_tenant_inner(
             tenant_id,
             source_hint,
@@ -3929,6 +4744,8 @@ impl ParserRegistry {
             shard_id,
             &policy,
             true,
+            &snap,
+            None,
         ) {
             PipelineParseOutcome::Record(rec) => rec,
             PipelineParseOutcome::Dropped => panic!(
@@ -4046,6 +4863,7 @@ impl ParserRegistry {
                 max_event_bytes: policy.max_event_bytes,
             });
         }
+        let snap = self.snapshot.load();
         Ok(match self.parse_raw_for_tenant_inner(
             tenant_id,
             source_hint,
@@ -4055,6 +4873,8 @@ impl ParserRegistry {
             shard_id,
             &policy,
             true,
+            &snap,
+            None,
         ) {
             PipelineParseOutcome::Record(rec) => Some(rec),
             PipelineParseOutcome::Dropped => None,
@@ -4109,6 +4929,7 @@ impl ParserRegistry {
                 max_event_bytes: policy.max_event_bytes,
             });
         }
+        let snap = self.snapshot.load();
         Ok(match self.parse_raw_for_tenant_inner(
             tenant_id,
             source_hint,
@@ -4118,10 +4939,32 @@ impl ParserRegistry {
             shard_id,
             &policy,
             false,
+            &snap,
+            None,
         ) {
             PipelineParseOutcome::Record(rec) => Some(rec),
             PipelineParseOutcome::Dropped => None,
         })
+    }
+
+    /// Create a batch-scoped parser execution context that eliminates per-event global locks,
+    /// `ArcSwap` loads, `SourceShapeCatalog` lock/alloc overhead, and per-event drift accounting
+    /// locks across an HTTP/WAL ingest batch (`NAN-6235`).
+    pub fn start_parse_batch(&self, tenant_id: &str) -> ParseBatchContext<'_> {
+        ParseBatchContext {
+            registry: self,
+            tenant_id: tenant_id.to_string(),
+            snap: self.snapshot.load_full(),
+            policy: self.dirty_data_policy(),
+            state: ParseBatchState {
+                tenant_id: tenant_id.to_string(),
+                shape_batch: self.shape_catalog.batch(),
+                drift_entries: Vec::new(),
+                total_events: 0,
+                vrl_events: 0,
+                direct_ocsf_events: 0,
+            },
+        }
     }
 
     /// Apply an active tenant pipeline override (if one matches `rec.source_type`) to an already
@@ -4364,12 +5207,17 @@ impl ParserRegistry {
         shard_id: u16,
         policy: &DirtyDataPolicy,
         allow_direct_ocsf: bool,
+        snap: &RegistrySnapshot,
+        mut batch: Option<&mut ParseBatchState<'_>>,
     ) -> PipelineParseOutcome {
-        self.total_events.fetch_add(1, Ordering::Relaxed);
+        if let Some(b) = batch.as_deref_mut() {
+            b.total_events += 1;
+        } else {
+            self.total_events.fetch_add(1, Ordering::Relaxed);
+        }
         let wire_bytes = raw.len();
         let fallback_time_ms = envelope_time_ms.unwrap_or(ingest_time_ms);
         let clean_hint = source_hint.map(str::trim).filter(|h| !h.is_empty());
-        let snap = self.snapshot.load();
 
         // Helper: if `tenant_id` has an active pipeline override matching `clean_hint` OR the
         // direct-OCSF JSON's `metadata.log_source`/`metadata.log_name`, return that pipeline and
@@ -4421,7 +5269,11 @@ impl ParserRegistry {
                 shard_id,
                 policy,
             ) {
-                self.direct_ocsf_events.fetch_add(1, Ordering::Relaxed);
+                if let Some(b) = batch.as_deref_mut() {
+                    b.direct_ocsf_events += 1;
+                } else {
+                    self.direct_ocsf_events.fetch_add(1, Ordering::Relaxed);
+                }
                 return PipelineParseOutcome::Record(rec);
             }
         }
@@ -4432,19 +5284,14 @@ impl ParserRegistry {
         let effective_raw: Cow<'_, str> = if direct_ocsf_override.is_some() {
             Cow::Borrowed(raw)
         } else {
-            match unwrap_shipper_envelope(raw) {
-                Some(unwrapped) => {
-                    if envelope_time_ms.is_none() {
-                        if let Some(ts) = unwrapped.envelope_time_ms {
-                            fallback_time_ms = ts;
-                        }
+            match unwrap_transport(raw) {
+                Some((inner, wrapper_time_ms)) => {
+                    if let (None, Some(ts)) = (envelope_time_ms, wrapper_time_ms) {
+                        fallback_time_ms = ts;
                     }
-                    Cow::Owned(unwrapped.inner)
+                    Cow::Owned(inner)
                 }
-                None => match unwrap_single_message_envelope(raw) {
-                    Some(inner) => Cow::Owned(inner),
-                    None => Cow::Borrowed(raw),
-                },
+                None => Cow::Borrowed(raw),
             }
         };
 
@@ -4466,7 +5313,11 @@ impl ParserRegistry {
                 policy,
             ) {
                 rec.wire_bytes = wire_bytes;
-                self.direct_ocsf_events.fetch_add(1, Ordering::Relaxed);
+                if let Some(b) = batch.as_deref_mut() {
+                    b.direct_ocsf_events += 1;
+                } else {
+                    self.direct_ocsf_events.fetch_add(1, Ordering::Relaxed);
+                }
                 return PipelineParseOutcome::Record(rec);
             }
         }
@@ -4482,7 +5333,12 @@ impl ParserRegistry {
                     .and_then(|hint| snap.resolve_hint_for_tenant(tenant_id, hint, &effective_raw))
                     .or_else(|| {
                         let explicit_hint = clean_hint.filter(|h| !is_generic_source_hint(h));
-                        if let Some(cls) = classify_raw(&effective_raw) {
+                        // An inner event may be wrapped again; a borrowed line has no wrapper.
+                        let classified = match &effective_raw {
+                            Cow::Borrowed(line) => classify_raw_inner(line),
+                            Cow::Owned(inner) => classify_raw(inner),
+                        };
+                        if let Some(cls) = classified {
                             let cls_key = cls.parser_name.to_ascii_lowercase();
                             let st_key = cls.source_type.to_ascii_lowercase();
                             if let Some(p) = snap
@@ -4520,7 +5376,10 @@ impl ParserRegistry {
                         //   `None` so the genuinely ambiguous event is quarantined deterministically
                         //   (never routed by HashMap iteration order!).
                         if !snap.by_tenant_fingerprint.is_empty() || !snap.by_fingerprint.is_empty() {
-                            let fp = structural_fingerprint(&effective_raw);
+                            let fp = match &effective_raw {
+                                Cow::Borrowed(line) => structural_fingerprint_inner(line),
+                                Cow::Owned(inner) => structural_fingerprint(inner),
+                            };
                             let matches_explicit_hint =
                                 |binding: &FingerprintBinding, p: &Arc<CompiledParser>| -> (bool, bool) {
                                     let Some(h) = explicit_hint else {
@@ -4612,7 +5471,7 @@ impl ParserRegistry {
             };
 
         let Some(compiled) = parser else {
-            return PipelineParseOutcome::Record(self.emit_unknown_quarantine(
+            let rec = self.emit_unknown_quarantine(
                 tenant_id,
                 source_hint,
                 0,
@@ -4623,7 +5482,27 @@ impl ParserRegistry {
                 shard_id,
                 None,
                 policy,
-            ));
+            );
+            if let Some(b) = batch.as_deref_mut() {
+                b.shape_batch.record_event(
+                    tenant_id,
+                    &rec.source_type,
+                    &effective_raw,
+                    true,
+                    false,
+                    ingest_time_ms,
+                );
+            } else {
+                self.shape_catalog.record_event(
+                    tenant_id,
+                    &rec.source_type,
+                    &effective_raw,
+                    true,
+                    false,
+                    ingest_time_ms,
+                );
+            }
+            return PipelineParseOutcome::Record(rec);
         };
 
         // 4. Execute compiled VRL program.
@@ -4684,6 +5563,25 @@ impl ParserRegistry {
             );
             let record_in_unknown_quarantine =
                 !compiled.info.parser_revision.starts_with("builtin:");
+            if let Some(b) = batch.as_deref_mut() {
+                b.shape_batch.record_event(
+                    tenant_id,
+                    &canonical,
+                    &effective_raw,
+                    true,
+                    true,
+                    ingest_time_ms,
+                );
+            } else {
+                self.shape_catalog.record_event(
+                    tenant_id,
+                    &canonical,
+                    &effective_raw,
+                    true,
+                    true,
+                    ingest_time_ms,
+                );
+            }
             return PipelineParseOutcome::Record(self.emit_unknown_quarantine_inner(
                 tenant_id,
                 Some(canonical.as_str()),
@@ -4748,7 +5646,35 @@ impl ParserRegistry {
                         policy,
                     ));
                 }
-                compiled.record_drift_for_tenant(tenant_id, &effective_raw, 0, None, ingest_time_ms);
+                if let Some(b) = batch.as_deref_mut() {
+                    let _ = b
+                        .entry_for(compiled, tenant_id, ingest_time_ms)
+                        .record_drift(&effective_raw, 0, None, ingest_time_ms);
+                    b.shape_batch.record_event(
+                        tenant_id,
+                        &err_canonical,
+                        &effective_raw,
+                        true,
+                        true,
+                        ingest_time_ms,
+                    );
+                } else {
+                    let _ = compiled.record_drift_for_tenant(
+                        tenant_id,
+                        &effective_raw,
+                        0,
+                        None,
+                        ingest_time_ms,
+                    );
+                    self.shape_catalog.record_event(
+                        tenant_id,
+                        &err_canonical,
+                        &effective_raw,
+                        true,
+                        true,
+                        ingest_time_ms,
+                    );
+                }
                 // Built-in parsers already track VRL errors via drift counters (Phase 1); never
                 // insert built-in source slugs into UnknownQuarantine where Phase 2 auto-heal
                 // would repeatedly attempt colliding rev-1 synthesis (422 builtin_collision).
@@ -4769,8 +5695,13 @@ impl ParserRegistry {
                 ))
             }
             Ok(mut payload) => {
-                compiled.parsed_count.fetch_add(1, Ordering::Relaxed);
-                self.vrl_events.fetch_add(1, Ordering::Relaxed);
+                if let Some(b) = batch.as_deref_mut() {
+                    b.vrl_events += 1;
+                    b.entry_for(compiled, tenant_id, ingest_time_ms).parsed_count += 1;
+                } else {
+                    compiled.parsed_count.fetch_add(1, Ordering::Relaxed);
+                    self.vrl_events.fetch_add(1, Ordering::Relaxed);
+                }
 
                 if compiled.info.ocsf_auto_normalize {
                     let contract = if compiled.info.ocsf_version.starts_with("1.9") {
@@ -4810,17 +5741,29 @@ impl ParserRegistry {
                     }
                 }
                 Self::relocate_reserved_deviation_key(&mut payload);
-                // Never push raw unredacted inputs into drift sample buffers for tenant pipelines
-                // (user-authored pipelines are not auto-repaired by Forge and may redact secrets).
-                if !compiled.info.is_pipeline {
-                    compiled.record_drift_for_tenant(
-                        tenant_id,
-                        &effective_raw,
-                        class_uid,
-                        Some(&payload),
-                        ingest_time_ms,
-                    );
-                }
+                // Never push raw unredacted inputs into drift sample buffers or shape catalog for
+                // tenant pipelines (user-authored pipelines are not auto-repaired by Forge and may
+                // redact secrets).
+                let drift_outcome = if !compiled.info.is_pipeline {
+                    if let Some(b) = batch.as_deref_mut() {
+                        b.entry_for(compiled, tenant_id, ingest_time_ms).record_drift(
+                            &effective_raw,
+                            class_uid,
+                            Some(&payload),
+                            ingest_time_ms,
+                        )
+                    } else {
+                        compiled.record_drift_for_tenant(
+                            tenant_id,
+                            &effective_raw,
+                            class_uid,
+                            Some(&payload),
+                            ingest_time_ms,
+                        )
+                    }
+                } else {
+                    DriftRecordOutcome::default()
+                };
                 let mut raw_event_time_ms = extract_and_repair_time_with_offset(
                     &mut payload,
                     fallback_time_ms,
@@ -4860,6 +5803,32 @@ impl ParserRegistry {
                     vrl_log_source.as_deref(),
                 );
                 set_metadata_log_source(&mut payload, &record_source_type);
+
+                if !compiled.info.is_pipeline {
+                    let unmatched = class_uid == 0
+                        || has_truthy_parse_fallback(&payload)
+                        || drift_outcome.fallback;
+                    let drifted = drift_outcome.fallback || drift_outcome.unmapped_spike;
+                    if let Some(b) = batch.as_deref_mut() {
+                        b.shape_batch.record_event(
+                            tenant_id,
+                            &record_source_type,
+                            &effective_raw,
+                            unmatched,
+                            drifted,
+                            ingest_time_ms,
+                        );
+                    } else {
+                        self.shape_catalog.record_event(
+                            tenant_id,
+                            &record_source_type,
+                            &effective_raw,
+                            unmatched,
+                            drifted,
+                            ingest_time_ms,
+                        );
+                    }
+                }
 
                 if let Some(reason) = fallback_reason {
                     if let Some(obj) = payload.as_object_mut() {
@@ -4923,7 +5892,35 @@ impl ParserRegistry {
                         policy,
                     ));
                 }
-                compiled.record_drift_for_tenant(tenant_id, &effective_raw, 0, None, ingest_time_ms);
+                if let Some(b) = batch.as_deref_mut() {
+                    let _ = b
+                        .entry_for(compiled, tenant_id, ingest_time_ms)
+                        .record_drift(&effective_raw, 0, None, ingest_time_ms);
+                    b.shape_batch.record_event(
+                        tenant_id,
+                        &err_canonical,
+                        &effective_raw,
+                        true,
+                        true,
+                        ingest_time_ms,
+                    );
+                } else {
+                    let _ = compiled.record_drift_for_tenant(
+                        tenant_id,
+                        &effective_raw,
+                        0,
+                        None,
+                        ingest_time_ms,
+                    );
+                    self.shape_catalog.record_event(
+                        tenant_id,
+                        &err_canonical,
+                        &effective_raw,
+                        true,
+                        true,
+                        ingest_time_ms,
+                    );
+                }
                 // Fail-closed RBAC: preserve the matched parser's (or custom route's) `source_type_id`
                 // on VRL error so a restricted source can NEVER downgrade into `source_type_id = 0`!
                 // Built-in parsers already record this failure in drift counters; keep their slug
@@ -6119,31 +7116,119 @@ fn json_value_to_vrl_value(value: &JsonValue) -> VrlValue {
     VrlValue::from(value)
 }
 
-/// Compile VRL source against [`ocsf_forge::safe_vrl_functions()`] (blocking `get_env_var`,
-/// `http_request`, `dns_lookup`, etc.), running large programs on a 32 MiB scoped thread stack
-/// so complex real parsers never overflow default stacks.
-pub fn compile_vrl(source: &str) -> Result<Program, String> {
-    let fns = &*VRL_STDLIB;
+/// Compile raw unmodified VRL source against [`ocsf_forge::safe_vrl_functions()`] (blocking
+/// `get_env_var`, `http_request`, `dns_lookup`, etc.), running large programs on a 32 MiB scoped
+/// thread stack so complex real parsers never overflow default stacks.
+pub fn compile_vrl_raw(source: &str) -> Result<Program, String> {
     if source.len() > LARGE_VRL_BYTES {
         std::thread::scope(|scope| {
             let handle = std::thread::Builder::new()
                 .name("vrl-compile".to_string())
                 .stack_size(COMPILE_STACK_BYTES)
-                .spawn_scoped(scope, || {
-                    vrl::compiler::compile(source, fns)
-                        .map(|r| r.program)
-                        .map_err(|diags| VrlFormatter::new(source, diags).to_string())
-                })
+                .spawn_scoped(scope, || compile_vrl_raw_on_current_thread(source))
                 .map_err(|e| format!("spawn vrl compile thread failed: {e}"))?;
             handle
                 .join()
                 .map_err(|_| "vrl compile thread panicked".to_string())?
         })
     } else {
-        vrl::compiler::compile(source, fns)
-            .map(|r| r.program)
-            .map_err(|diags| VrlFormatter::new(source, diags).to_string())
+        compile_vrl_raw_on_current_thread(source)
     }
+}
+
+fn compile_vrl_raw_on_current_thread(source: &str) -> Result<Program, String> {
+    let fns = &*VRL_STDLIB;
+    vrl::compiler::compile(source, fns)
+        .map(|r| r.program)
+        .map_err(|diags| VrlFormatter::new(source, diags).to_string())
+}
+
+/// Compile VRL source against [`ocsf_forge::safe_vrl_functions()`].
+pub fn compile_vrl(source: &str) -> Result<Program, String> {
+    compile_vrl_raw(source)
+}
+
+/// Compile VRL source into a [`CompiledVrlProgram`], automatically lowering a verified
+/// `# NAN-2421 residual spill` block to the native O(N) Rust executor (`NAN-6245`).
+///
+/// **Fail-safe:** If lowering is declined (no marker or unrecognized template/construct) OR if the
+/// lowered `pre_vrl` / `post_vrl` does not compile cleanly standalone, falls back seamlessly to
+/// compiling the original unmodified VRL source (and reports the original source's exact
+/// diagnostics if invalid).
+pub fn compile_vrl_program(source: &str) -> Result<CompiledVrlProgram, String> {
+    if source.len() > LARGE_VRL_BYTES {
+        std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("vrl-compile".to_string())
+                .stack_size(COMPILE_STACK_BYTES)
+                .spawn_scoped(scope, || compile_vrl_program_on_current_thread(source))
+                .map_err(|e| format!("spawn vrl compile thread failed: {e}"))?;
+            handle
+                .join()
+                .map_err(|_| "vrl compile thread panicked".to_string())?
+        })
+    } else {
+        compile_vrl_program_on_current_thread(source)
+    }
+}
+
+fn compile_vrl_program_on_current_thread(source: &str) -> Result<CompiledVrlProgram, String> {
+    if let Some(lowered) = crate::ingest::residual_spill::lower_residual_spill(source) {
+        // Fail-safe: when trailing `extension_vrl` (`post_vrl`) is present, verify the full
+        // combined VRL compiles cleanly FIRST so splitting across the native spill boundary
+        // can never mask cross-boundary VRL type/fallibility errors (e.g. E105 infallible
+        // `!`/`??` or type mismatches against `.class_uid`). Stock parsers have `post_vrl = None`
+        // and incur zero extra compilation.
+        let validated_raw = match lowered.post_vrl.as_deref() {
+            None => None,
+            Some(_) => Some(compile_vrl_raw_on_current_thread(source)?),
+        };
+        if let Ok(pre_prog) = compile_vrl_raw_on_current_thread(&lowered.pre_vrl) {
+            let post_prog = match lowered.post_vrl.as_deref() {
+                None => Some(None),
+                Some(post_src) => compile_vrl_raw_on_current_thread(post_src).ok().map(Some),
+            };
+            if let Some(post_program) = post_prog {
+                return Ok(CompiledVrlProgram {
+                    program: pre_prog,
+                    residual_spill: Some(lowered.spill),
+                    post_program,
+                });
+            }
+        }
+        if let Some(raw_prog) = validated_raw {
+            return Ok(CompiledVrlProgram::from_raw_program(raw_prog));
+        }
+    }
+    compile_vrl_raw_on_current_thread(source).map(CompiledVrlProgram::from_raw_program)
+}
+
+/// Upgrade an already `compile_vrl_safe`-verified [`Program`] with native `# NAN-2421` residual
+/// spill lowering when applicable. Parsers without `# NAN-2421 residual spill.` (e.g. Etch-forged
+/// parsers) return immediately with zero recompilation.
+pub(crate) fn compile_vrl_program_with_safe_fallback(
+    source: &str,
+    safe_program: Program,
+) -> CompiledVrlProgram {
+    let Some(lowered) = crate::ingest::residual_spill::lower_residual_spill(source) else {
+        return CompiledVrlProgram::from_raw_program(safe_program);
+    };
+    if let Ok(pre_compiled) = ocsf_forge::verifier::compile_vrl_safe(&lowered.pre_vrl) {
+        let post_prog = match lowered.post_vrl.as_deref() {
+            None => Some(None),
+            Some(post_src) => ocsf_forge::verifier::compile_vrl_safe(post_src)
+                .ok()
+                .map(|c| Some(c.program)),
+        };
+        if let Some(post_program) = post_prog {
+            return CompiledVrlProgram {
+                program: pre_compiled.program,
+                residual_spill: Some(lowered.spill),
+                post_program,
+            };
+        }
+    }
+    CompiledVrlProgram::from_raw_program(safe_program)
 }
 
 fn utc_timezone() -> &'static TimeZone {
@@ -6151,8 +7236,18 @@ fn utc_timezone() -> &'static TimeZone {
     TZ.get_or_init(|| TimeZone::parse("UTC").expect("UTC timezone"))
 }
 
+/// Execute a [`CompiledVrlProgram`] (including native Rust `# NAN-2421` residual spill when
+/// lowered) against a single raw sample in UTC timezone, matching live ingest output byte-for-byte.
+pub fn execute_vrl_program_on_sample(
+    compiled: &CompiledVrlProgram,
+    raw: &str,
+) -> Result<JsonValue, String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    execute_vrl_program_in_tz(compiled, raw, now_ms, None, None, None)
+}
+
 fn execute_vrl_program_in_tz(
-    program: &Program,
+    compiled: &CompiledVrlProgram,
     raw: &str,
     ingest_time_ms: i64,
     vrl_tz: Option<&TimeZone>,
@@ -6210,48 +7305,60 @@ fn execute_vrl_program_in_tz(
     let resolved = TL_VRL_RUNTIME.with(|rt| {
         let mut runtime = rt.borrow_mut();
         runtime.clear();
-        runtime.resolve(&mut target, program, tz)
+        runtime.resolve(&mut target, &compiled.program, tz)
     });
 
-    match resolved {
-        Ok(_) => {
-            // Strip injected `timestamp` helper BEFORE JSON conversion using exact instant
-            // equality (avoiding `Z` vs `+00:00` RFC3339 string-format drift, P2-7).
-            if let (Some(ts), VrlValue::Object(ref mut vrl_obj)) = (injected_ts, &mut target.value) {
-                if matches!(vrl_obj.get("timestamp"), Some(VrlValue::Timestamp(out_ts)) if *out_ts == ts)
-                {
-                    vrl_obj.remove("timestamp");
-                }
-            }
-            let mut out = vrl_value_to_json(&target.value);
-            // Strip injected input helpers if a parser/pipeline mutated `.` in place instead of
-            // replacing `.` with a fresh OCSF object (Opus low nit: avoid reserved key leak).
-            if let Some(obj) = out.as_object_mut() {
-                if let Some(hint) = injected_hint {
-                    if obj.get("source_type").and_then(|v| v.as_str()) == Some(hint) {
-                        obj.remove("source_type");
-                    }
-                }
-                if injected_raw_message
-                    && obj.get("message").and_then(|v| v.as_str()) == Some(raw)
-                {
-                    obj.remove("message");
-                }
-                if let Some(ts) = injected_ts {
-                    if obj
-                        .get("timestamp")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .is_some_and(|parsed| parsed.with_timezone(&chrono::Utc) == ts)
-                    {
-                        obj.remove("timestamp");
-                    }
-                }
-            }
-            Ok(out)
-        }
-        Err(e) => Err(e.to_string()),
+    if let Err(e) = resolved {
+        return Err(e.to_string());
     }
+
+    if let Some(spill) = &compiled.residual_spill {
+        let applied = spill.apply(&mut target)?;
+        if applied {
+            if let Some(post) = &compiled.post_program {
+                let post_resolved = TL_VRL_RUNTIME.with(|rt| {
+                    let mut runtime = rt.borrow_mut();
+                    runtime.clear();
+                    runtime.resolve(&mut target, post, tz)
+                });
+                if let Err(e) = post_resolved {
+                    return Err(e.to_string());
+                }
+            }
+        }
+    }
+
+    // Strip injected `timestamp` helper BEFORE JSON conversion using exact instant
+    // equality (avoiding `Z` vs `+00:00` RFC3339 string-format drift, P2-7).
+    if let (Some(ts), VrlValue::Object(ref mut vrl_obj)) = (injected_ts, &mut target.value) {
+        if matches!(vrl_obj.get("timestamp"), Some(VrlValue::Timestamp(out_ts)) if *out_ts == ts) {
+            vrl_obj.remove("timestamp");
+        }
+    }
+    let mut out = vrl_into_json(target.value);
+    // Strip injected input helpers if a parser/pipeline mutated `.` in place instead of
+    // replacing `.` with a fresh OCSF object (Opus low nit: avoid reserved key leak).
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(hint) = injected_hint {
+            if obj.get("source_type").and_then(|v| v.as_str()) == Some(hint) {
+                obj.remove("source_type");
+            }
+        }
+        if injected_raw_message && obj.get("message").and_then(|v| v.as_str()) == Some(raw) {
+            obj.remove("message");
+        }
+        if let Some(ts) = injected_ts {
+            if obj
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|parsed| parsed.with_timezone(&chrono::Utc) == ts)
+            {
+                obj.remove("timestamp");
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Parse a fixed timezone offset (`"+02:00"`, `"-05:00"`, `"+0530"`, `"-08"`, `"UTC"`, `"Z"`)
@@ -6599,6 +7706,32 @@ pub fn repair_rfc3164_year_rollover_with_tz(
     let ts_str = format!("{m} {d} {hms}");
     let tz = default_tz.unwrap_or_else(IngestTimeZone::utc);
     parse_rfc3164_with_tz_ms(&ts_str, ingest_time_ms, tz).unwrap_or(event_time_ms)
+}
+
+/// [`vrl_value_to_json`] for a value that is no longer needed: keys and strings are moved.
+fn vrl_into_json(value: VrlValue) -> JsonValue {
+    match value {
+        VrlValue::Bytes(b) => {
+            // Takes over the buffer when nothing else shares it, and copies otherwise.
+            let mut text = String::from_utf8(Vec::from(b))
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            // A short field cut out of a long message must not keep the message's buffer,
+            // while avoiding unconditional jemalloc reallocs on non-exact-capacity strings.
+            if text.capacity() > text.len().saturating_mul(2).saturating_add(64) {
+                text.shrink_to_fit();
+            }
+            JsonValue::String(text)
+        }
+        VrlValue::Array(items) => JsonValue::Array(items.into_iter().map(vrl_into_json).collect()),
+        VrlValue::Object(obj) => {
+            let mut map = Map::with_capacity(obj.len());
+            for (k, v) in obj {
+                map.insert(k.into(), vrl_into_json(v));
+            }
+            JsonValue::Object(map)
+        }
+        scalar => vrl_value_to_json(&scalar),
+    }
 }
 
 /// Convert `vrl::value::Value` (including VRL 0.38's `Value::String`) to `serde_json::Value`.
@@ -7097,6 +8230,66 @@ pub fn deterministic_source_type_id(source_type: &str) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// NAN-6178: moving VRL output gives exactly what copying it did, and a short field cut out of
+    /// a long message does not keep the message's buffer alive.
+    #[test]
+    fn vrl_into_json_equals_the_copying_conversion_and_wastes_no_buffer() {
+        let message = axum::body::Bytes::from("x".repeat(100_000) + "tail");
+        let field = message.slice(100_000..);
+        drop(message);
+        let object = |entries: Vec<(&str, VrlValue)>| {
+            VrlValue::Object(entries.into_iter().map(|(k, v)| (KeyString::from(k), v)).collect())
+        };
+        let value = object(vec![
+            ("field", VrlValue::Bytes(field)),
+            ("invalid", VrlValue::Bytes(axum::body::Bytes::from_static(b"a\xffb"))),
+            ("unicode", VrlValue::from("h\u{e9}llo \u{1f600}")),
+            ("empty", VrlValue::from("")),
+            ("int", VrlValue::Integer(i64::MIN)),
+            ("float", VrlValue::from_f64_or_zero(1.5)),
+            ("null", VrlValue::Null),
+            ("bool", VrlValue::Boolean(true)),
+            ("time", VrlValue::Timestamp(chrono::DateTime::from_timestamp_millis(1_766_570_400_123).unwrap())),
+            ("list", VrlValue::Array(vec![VrlValue::Integer(1), object(vec![("k", VrlValue::from("v"))])])),
+            ("object", object(vec![])),
+        ]);
+        let copied = vrl_value_to_json(&value);
+        let moved = vrl_into_json(value);
+        assert_eq!(moved, copied);
+        let JsonValue::String(field) = &moved["field"] else { panic!("not a string") };
+        assert_eq!((field.as_str(), field.capacity()), ("tail", 4));
+    }
+
+    /// NAN-6178: the per-thread copies of the drift windows add up to what one copy records, also
+    /// for late and out-of-order events.
+    #[test]
+    fn striped_drift_windows_equal_a_single_copy() {
+        let striped = StripedDriftWindows::default();
+        let mut single = SlidingDriftWindows::default();
+        let t0 = 1_766_570_400_000i64;
+        let event = |i: i64| {
+            let ts = t0 + (i * 7_919) % (30 * BUCKET_1H_MS) - (i % 5) * BUCKET_1M_MS;
+            (ts, 1, (i % 7 == 0) as u64, (i % 11 == 0) as u64)
+        };
+        // Threads take turns, so both see the same order.
+        for i in 0..400 {
+            let (ts, n, fallbacks, spikes) = event(i * 31);
+            single.record(ts, n, fallbacks, spikes);
+            std::thread::scope(|s| {
+                s.spawn(|| striped.record(ts, n, fallbacks, spikes));
+            });
+        }
+        let merged = striped.merged();
+        assert!(single.totals_24h(t0).0 > 0);
+        for now in [t0, t0 + 10 * BUCKET_1H_MS, t0 + 29 * BUCKET_1H_MS, t0 + 90 * BUCKET_1H_MS] {
+            assert_eq!(merged.totals_1h(now), single.totals_1h(now));
+            assert_eq!(merged.totals_24h(now), single.totals_24h(now));
+        }
+        striped.reset();
+        assert_eq!(striped.merged().totals_24h(t0), (0, 0, 0));
+    }
 
     /// R2 D7 (Wave 6C): the per-parser slow-VRL breaker opens after
     /// VRL_BREAKER_SLOW_EVENTS slow runs in one window, stays open for the cool-down, and fast
@@ -8578,5 +9771,384 @@ parser_vrl: |
                 .is_none(),
             "generic hint auto-classification must NOT stamp nano_parser_fallback_reason"
         );
+    }
+
+    #[test]
+    fn nan_6205_is_base_event_parse_fallback_marker_parity() {
+        let now_ms = 1_766_758_000_000_i64;
+
+        // 1. Router fallback with real `_hoisted_time_ms` AND `unmapped.parse_fallback = true`
+        //    MUST count as fallback even when `allows_base_event == true`!
+        let fallback_bool = serde_json::json!({
+            "class_uid": 0,
+            "time": now_ms,
+            "message": "unmatched event",
+            "unmapped": { "parse_fallback": true, "logName": "projects/p/logs/novel" }
+        });
+        assert!(is_base_event_parse_fallback(0, Some(&fallback_bool), true));
+
+        // 2. String reason marker (`"unmatched_branch"`) also counts as fallback.
+        let fallback_str = serde_json::json!({
+            "class_uid": 0,
+            "time": now_ms,
+            "unmapped": { "parse_fallback": "unmatched_branch" }
+        });
+        assert!(is_base_event_parse_fallback(0, Some(&fallback_str), true));
+
+        // 3. Flattened top-level `"unmapped.parse_fallback"` key also counts as fallback.
+        let fallback_flat = serde_json::json!({
+            "class_uid": 0,
+            "time": now_ms,
+            "unmapped.parse_fallback": true
+        });
+        assert!(is_base_event_parse_fallback(0, Some(&fallback_flat), true));
+
+        // 4. Intentional Base Event (`allows_base_event = true`, `class_uid = 0`, `time > 0`, NO `parse_fallback`)
+        //    MUST return false!
+        let intentional_base = serde_json::json!({
+            "class_uid": 0,
+            "time": now_ms,
+            "message": "healthy app log",
+            "unmapped": { "service": "web" }
+        });
+        assert!(!is_base_event_parse_fallback(
+            0,
+            Some(&intentional_base),
+            true
+        ));
+
+        // 5. Explicit falsy markers (`false`, `"false"`, `"null"`, `"0"`, `0`, `""`, `null`) do NOT force fallback,
+        //    while numeric `1` DOES count as truthy (matching ClickHouse SQL & Vector health VRL).
+        for falsy in [
+            serde_json::json!(false),
+            serde_json::json!("false"),
+            serde_json::json!("FALSE"),
+            serde_json::json!("null"),
+            serde_json::json!("NULL"),
+            serde_json::json!("0"),
+            serde_json::json!(0),
+            serde_json::json!(""),
+            serde_json::Value::Null,
+        ] {
+            let ev = serde_json::json!({
+                "class_uid": 0,
+                "time": now_ms,
+                "unmapped": { "parse_fallback": falsy }
+            });
+            assert!(
+                !is_base_event_parse_fallback(0, Some(&ev), true),
+                "falsy marker {ev} must not force fallback"
+            );
+        }
+        let fallback_num_one = serde_json::json!({
+            "class_uid": 0,
+            "time": now_ms,
+            "unmapped": { "parse_fallback": 1 }
+        });
+        assert!(is_base_event_parse_fallback(
+            0,
+            Some(&fallback_num_one),
+            true
+        ));
+
+        // 6. Explicit `unmapped.parse_fallback = true` ALWAYS wins even when `class_uid != 0`!
+        let non_base_fallback = serde_json::json!({
+            "class_uid": 4001,
+            "time": now_ms,
+            "unmapped": { "parse_fallback": true }
+        });
+        assert!(is_base_event_parse_fallback(
+            4001,
+            Some(&non_base_fallback),
+            false
+        ));
+        assert!(is_base_event_parse_fallback(
+            4001,
+            Some(&non_base_fallback),
+            true
+        ));
+
+        // 7. Healthy non-base event without `parse_fallback` returns false.
+        let healthy_net = serde_json::json!({
+            "class_uid": 4001,
+            "time": now_ms,
+            "src_endpoint": { "ip": "198.51.100.1" }
+        });
+        assert!(!is_base_event_parse_fallback(4001, Some(&healthy_net), false));
+    }
+
+    #[test]
+    fn nan_6207_registry_populates_shape_catalog_and_scrubs_on_gdpr() {
+        use crate::ingest::SampleMode;
+        let reg = ParserRegistry::new();
+        let now_ms = 1_766_758_000_000_i64;
+
+        // Hot-swap a parser that maps `AllowedAction` -> class_uid 4001 and falls back on everything else.
+        let vrl = r#"
+            parsed = parse_json!(.message)
+            if parsed.action == "allow" {
+                .class_uid = 4001
+                .activity_id = 1
+                .time = 1766758000000
+                .message = string!(parsed.msg)
+            } else {
+                .class_uid = 0
+                .activity_id = 99
+                .time = 1766758000000
+                .unmapped.parse_fallback = true
+            }
+        "#;
+        reg.hot_swap_parser_with_options(
+            "demo_fw_ocsf",
+            vrl,
+            "1.10.0",
+            &["demo_fw".to_string()],
+            None,
+        )
+        .expect("hot_swap_parser_with_options");
+
+        // 1. Healthy parsed event for tenant-a
+        let healthy = r#"{"action":"allow","msg":"ok","email":"alice.gdpr@example.test"}"#;
+        let rec_ok = reg.parse_raw_for_tenant("tenant-a", Some("demo_fw"), healthy, now_ms, 0);
+        assert_eq!(rec_ok.class_uid, 4001);
+
+        // 2. Unmatched/fallback event for tenant-a
+        let fallback = r#"{"action":"mystery","msg":"novel","email":"alice.gdpr@example.test"}"#;
+        let rec_fb = reg.parse_raw_for_tenant("tenant-a", Some("demo_fw"), fallback, now_ms + 1, 0);
+        assert_eq!(rec_fb.class_uid, 0);
+
+        // 3. Unmatched quarantined event (no parser) for tenant-a
+        let unparsed = r#"{"eventType":"BrandNewVendor","user":"alice.gdpr@example.test"}"#;
+        let _ = reg.parse_raw_for_tenant("tenant-a", Some("brand_new_src"), unparsed, now_ms + 2, 0);
+
+        // 4. Separate tenant-b event with identical PII
+        let _ = reg.parse_raw_for_tenant("tenant-b", Some("demo_fw"), healthy, now_ms + 3, 0);
+
+        let all_a = reg
+            .shape_catalog()
+            .sample_stratified("tenant-a", "demo_fw", SampleMode::All, 10);
+        assert_eq!(all_a.total_shapes_seen, 2);
+        assert_eq!(all_a.unmatched_shapes_seen, 1);
+
+        let unmatched_a = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "demo_fw",
+            SampleMode::Unmatched,
+            10,
+        );
+        assert_eq!(unmatched_a.samples.len(), 1);
+        assert!(unmatched_a.samples[0].contains("mystery"));
+
+        let new_src_a = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "brand_new_src",
+            SampleMode::Unmatched,
+            10,
+        );
+        assert_eq!(new_src_a.samples.len(), 1);
+        assert!(new_src_a.samples[0].contains("BrandNewVendor"));
+
+        // Verify GDPR scrub through `quarantine().scrub_samples(...)` (used by HTTP + control_plane_sync)
+        // automatically invokes the wired extra scrub hook on `shape_catalog` for tenant-a only!
+        let _ = reg.quarantine().scrub_samples(&|tenant: &str, sample: &mut String| {
+            if tenant == "tenant-a" && sample.contains("alice.gdpr@example.test") {
+                *sample = sample.replace("alice.gdpr@example.test", "[REDACTED]");
+                true
+            } else {
+                false
+            }
+        });
+
+        let a_after = reg
+            .shape_catalog()
+            .sample_stratified("tenant-a", "demo_fw", SampleMode::All, 10);
+        assert!(
+            a_after.samples.is_empty(),
+            "GDPR scrub must purge matching exemplars from tenant-a shape_catalog: {:?}",
+            a_after.samples
+        );
+        let new_after = reg
+            .shape_catalog()
+            .sample_stratified("tenant-a", "brand_new_src", SampleMode::All, 10);
+        assert!(new_after.samples.is_empty());
+
+        // Tenant-b remains untouched!
+        let b_after = reg
+            .shape_catalog()
+            .sample_stratified("tenant-b", "demo_fw", SampleMode::All, 10);
+        assert_eq!(b_after.samples.len(), 1);
+        assert!(b_after.samples[0].contains("alice.gdpr@example.test"));
+        assert_eq!(
+            reg.shape_catalog().global_bytes(),
+            b_after.samples[0].len()
+        );
+    }
+
+    #[test]
+    fn nan_6208_hot_swap_resets_shape_catalog_unmatched_counts_for_slug_and_ocsf_variants() {
+        use crate::ingest::SampleMode;
+        let reg = ParserRegistry::new();
+        reg.shape_catalog().record_event(
+            "tenant-a",
+            "acme_audit",
+            r#"{"kind":"rare_v1","user":"alice"}"#,
+            true,
+            false,
+            1_000,
+        );
+        reg.shape_catalog().record_event(
+            "tenant-a",
+            "acme_audit_ocsf",
+            r#"{"kind":"rare_v2","user":"bob"}"#,
+            true,
+            true,
+            1_000,
+        );
+        reg.shape_catalog().record_event(
+            "tenant-b",
+            "acme_audit",
+            r#"{"kind":"other_tenant","user":"carol"}"#,
+            true,
+            false,
+            1_000,
+        );
+
+        assert_eq!(
+            reg.shape_catalog()
+                .sample_stratified("tenant-a", "acme_audit", SampleMode::Unmatched, 10)
+                .unmatched_shapes_seen,
+            1
+        );
+        assert_eq!(
+            reg.shape_catalog()
+                .sample_stratified("tenant-a", "acme_audit_ocsf", SampleMode::Unmatched, 10)
+                .unmatched_shapes_seen,
+            1
+        );
+
+        let vrl = r#". = { "class_uid": 6003, "time": 1700000000000 }"#;
+        reg.hot_swap_parser_for_tenant(
+            "tenant-a",
+            "acme_audit_ocsf",
+            vrl,
+            "1.10.0",
+            &["acme_audit".to_string()],
+            None,
+        )
+        .expect("tenant hot_swap_parser_for_tenant");
+
+        assert_eq!(
+            reg.shape_catalog()
+                .sample_stratified("tenant-a", "acme_audit", SampleMode::Unmatched, 10)
+                .unmatched_shapes_seen,
+            0,
+            "promoting acme_audit_ocsf must reset unmatched_shapes_seen for base slug acme_audit"
+        );
+        assert_eq!(
+            reg.shape_catalog()
+                .sample_stratified("tenant-a", "acme_audit_ocsf", SampleMode::Unmatched, 10)
+                .unmatched_shapes_seen,
+            0,
+            "promoting acme_audit_ocsf must reset unmatched_shapes_seen for acme_audit_ocsf"
+        );
+        // Tenant B remains strictly isolated and untouched!
+        assert_eq!(
+            reg.shape_catalog()
+                .sample_stratified("tenant-b", "acme_audit", SampleMode::Unmatched, 10)
+                .unmatched_shapes_seen,
+            1
+        );
+    }
+
+    #[test]
+    fn nan_6235_parse_batch_context_matches_single_event_drift_and_vrl_into_json_shrink_guard() {
+        let reg = ParserRegistry::new();
+        let vrl = r#"
+            parsed, err = parse_json(string!(.message))
+            if err != null {
+                . = { "class_uid": 0, "time": 1700000000000, "unmapped": { "parse_fallback": true } }
+            } else {
+                p = object!(parsed)
+                u = { "base_k": "ok" }
+                if exists(p.extra) { u.novel_k = string!(p.extra) }
+                . = { "class_uid": 6003, "time": 1700000000000, "unmapped": u }
+            }
+        "#;
+        let meta = HotSwapParserMetadata {
+            baseline_unmapped_keys: Some(HashSet::from(["base_k".to_string()])),
+            ..Default::default()
+        };
+        let program = compile_vrl(vrl).expect("compile vrl");
+        reg.hot_swap_compiled_parser_with_metadata(
+            "batch_drift_test",
+            program,
+            vrl.len(),
+            "1.10.0",
+            &["batch_drift_test".to_string()],
+            None,
+            meta,
+        );
+
+        let ts = 1_750_000_000_000i64;
+        {
+            let mut batch = reg.start_parse_batch("tenant-alpha");
+            for i in 0..20 {
+                let raw = format!(r#"{{"seq":{i}}}"#);
+                let rec = batch
+                    .try_parse_raw_untrusted_outcome(Some("batch_drift_test"), &raw, None, ts, 0)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(rec.class_uid, 6003);
+            }
+            for i in 0..3 {
+                let raw = format!(r#"{{"seq":{i},"extra":"spike_{i}"}}"#);
+                let _ = batch
+                    .try_parse_raw_untrusted_outcome(Some("batch_drift_test"), &raw, None, ts, 0)
+                    .unwrap()
+                    .unwrap();
+            }
+            let _ = batch
+                .try_parse_raw_untrusted_outcome(Some("batch_drift_test"), "not-json", None, ts, 0)
+                .unwrap()
+                .unwrap();
+            batch.flush();
+        }
+
+        let stats = reg.stats();
+        assert_eq!(stats.total_events, 24);
+        assert_eq!(stats.vrl_events, 24);
+        assert_eq!(stats.per_parser_counts.get("batch_drift_test"), Some(&24));
+
+        let tenant_snap = reg
+            .drift_snapshot_for_tenant("tenant-alpha", "batch_drift_test")
+            .expect("tenant drift snapshot");
+        assert_eq!(tenant_snap.total_events, 24);
+        assert_eq!(tenant_snap.base_event_fallbacks, 1);
+        assert_eq!(tenant_snap.unmapped_key_spike_events, 3);
+        assert!(tenant_snap.novel_unmapped_keys.contains(&"novel_k".to_string()));
+        assert_eq!(tenant_snap.unmapped_key_spike_samples.len(), 3);
+        assert_eq!(tenant_snap.fallback_samples.len(), 1);
+
+        // P0-08: global snapshot keeps exact aggregate counts with ZERO tenant strings.
+        let global_snap = reg
+            .drift_snapshot("batch_drift_test")
+            .expect("global drift snapshot");
+        assert_eq!(global_snap.total_events, 24);
+        assert_eq!(global_snap.base_event_fallbacks, 1);
+        assert_eq!(global_snap.unmapped_key_spike_events, 3);
+        assert!(global_snap.novel_unmapped_keys.is_empty());
+        assert!(global_snap.unmapped_key_spike_samples.is_empty());
+        assert!(global_snap.fallback_samples.is_empty());
+
+        // Verify `vrl_into_json` still shrinks genuinely oversized slice slack while preserving
+        // normal non-exact-capacity strings without panic or truncation.
+        let mut big = Vec::with_capacity(4096);
+        big.extend_from_slice(b"short");
+        let small_json = vrl_into_json(VrlValue::Bytes(big.into()));
+        let JsonValue::String(s) = small_json else {
+            panic!("expected string");
+        };
+        assert_eq!(s, "short");
+        assert!(s.capacity() < 512, "huge slack should still shrink, cap={}", s.capacity());
     }
 }

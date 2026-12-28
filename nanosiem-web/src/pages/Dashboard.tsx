@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Home page (NAN-370)
+ * Home page (NAN-6166)
  *
- * Real-data SIEM home built on shared primitives (PageHeader, MetaRow,
- * SectionLabel, StatusText, SeverityBadge):
- *  - PageHeader with greeting + single clear visual anchor (PIVT intake or
- *    open-core QuickPivotIntake)
- *  - 4-card pulse strip (label, number, supporting status/fact, and link;
- *    single 1px border level)
- *  - Two columns: My Work (cases, notebooks) + Fleet signal (audit feed,
- *    noisy rules)
- *  - Ingest sparkline + team activity feed
+ * Full-width, decluttered v2.7.4 SIEM home:
+ *  - Calm 22px greeting header + Catch me up action
+ *  - Full-width PIVT intake (or open-core QuickPivotIntake)
+ *  - 4 open borderless typographic stats (For you today, Ingest, Detection health, MITRE coverage)
+ *  - Two-column hairline-divided workspace: My Work (cases, unassigned, notebooks) +
+ *    Platform signal (24h ingest sparkline, noisiest rules, unified recent activity)
  */
 
 import { useState, useRef, useEffect, useMemo, type ComponentType } from 'react';
@@ -19,7 +16,6 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
   ArrowUpRight,
-  ChevronRight,
   Clock,
   Edit3,
   LineChart,
@@ -31,9 +27,7 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { Button } from '@/components/ui/button';
-import { MetaRow, PageHeader } from '@/components/ui/page-header';
-import { SectionLabel } from '@/components/ui/section-label';
-import { SeverityBadge, StatusText, type StatusTone } from '@/components/ui/status-text';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
@@ -110,6 +104,21 @@ function caseStatusTone(status?: string | null): StatusTone {
   }
 }
 
+function severityDisplay(severity?: string | null): { label: string; cls: string } {
+  switch ((severity ?? '').toLowerCase()) {
+    case 'critical':
+      return { label: 'Critical', cls: 'text-destructive font-medium' };
+    case 'high':
+      return { label: 'High', cls: 'text-warning font-medium' };
+    case 'medium':
+      return { label: 'Medium', cls: 'text-fg-2' };
+    case 'low':
+      return { label: 'Low', cls: 'text-muted-foreground' };
+    default:
+      return { label: 'Info', cls: 'text-muted-foreground' };
+  }
+}
+
 function greetingFor() {
   const h = new Date().getHours();
   if (h < 5) return 'Up late';
@@ -119,49 +128,61 @@ function greetingFor() {
 }
 
 // ============================================================================
-// Pulse strip (4 calm single-border summary cards)
+// Open typographic stats strip (borderless, matching /rules & /rules/repositories)
 // ============================================================================
 
 interface Pulse {
   id: string;
   label: string;
   value: string | number;
-  unit?: string;
+  unit?: React.ReactNode;
   summary?: React.ReactNode;
+  toneClass?: string;
   href?: string;
 }
 
-function PulseCard({ p }: { p: Pulse }) {
-  const className = cn(
-    'group flex flex-col gap-1.5 rounded-md border border-border bg-card px-3.5 py-3 transition-colors',
-    p.href && 'hover:border-[var(--border-2)] hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-  );
-  const body = (
+function PulseStat({ p }: { p: Pulse }) {
+  const content = (
     <>
-      <div className="flex items-center justify-between gap-2">
-        <SectionLabel as="div">{p.label}</SectionLabel>
+      <div className="flex items-center gap-1 text-[11.5px] leading-4 text-muted-foreground">
+        <span className={cn(p.href && 'transition-colors group-hover:text-foreground')}>
+          {p.label}
+        </span>
         {p.href && (
           <ArrowUpRight
             aria-hidden="true"
             strokeWidth={1.5}
-            className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60 transition-colors group-hover:text-foreground"
+            className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-80"
           />
         )}
       </div>
-      <div className="flex items-baseline gap-1.5">
-        <span className="font-mono text-[20px] font-semibold leading-tight tracking-tight tabular-nums text-foreground">
+      <div className="mt-0.5 flex items-baseline gap-1.5">
+        <span
+          className={cn(
+            'text-[18px] font-semibold leading-[24px] tracking-tight tabular-nums text-foreground',
+            p.toneClass,
+          )}
+        >
           {p.value}
         </span>
-        {p.unit && <span className="text-[11px] text-muted-foreground">{p.unit}</span>}
+        {p.unit && <span className="text-[12px] leading-4 text-foreground">{p.unit}</span>}
       </div>
       {p.summary && (
-        <div className="text-[11px] leading-4 text-muted-foreground">{p.summary}</div>
+        <div className="mt-0.5 text-[11.5px] leading-4 text-muted-foreground">{p.summary}</div>
       )}
     </>
   );
-  return p.href
-    ? <Link to={p.href} className={className}>{body}</Link>
-    : <div className={className}>{body}</div>;
+
+  const baseCls =
+    'group flex-1 basis-[180px] min-w-[160px] rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+  return p.href ? (
+    <Link to={p.href} className={baseCls}>
+      {content}
+    </Link>
+  ) : (
+    <div className={baseCls}>{content}</div>
+  );
 }
 
 // Stable empty CoverageFilters so useMitreCoverage's effect deps don't churn.
@@ -192,7 +213,10 @@ function PulseStrip() {
   const { data: myCases } = useMyCases(20, { skip: !access.myCases });
   const { data: health } = useDetectionHealthSummary({ skip: !access.detectionHealth });
   const { data: siemHealth } = useSiemHealthLatest({ skip: !access.siemHealth });
-  const { data: coverage } = useMitreCoverage(NO_COVERAGE_FILTERS, { skip: !access.mitreCoverage });
+  const { data: coverage } = useMitreCoverage(NO_COVERAGE_FILTERS, {
+    skip: !access.mitreCoverage,
+    view: 'summary',
+  });
 
   const openMyCases = (myCases ?? []).filter((c) => c.status !== 'resolved' && c.status !== 'closed').length;
   const forYouCount = openMyCases + (health?.needs_tuning ?? 0);
@@ -210,10 +234,16 @@ function PulseStrip() {
     () => (coverage?.tactics ?? []).filter((t) => t.covered_techniques < t.total_techniques),
     [coverage],
   );
-  const uncoveredTechniques = useMemo(
-    () => (coverage?.techniques ?? []).filter((t) => t.rule_count === 0).length,
-    [coverage],
-  );
+  const uncoveredTechniques = useMemo(() => {
+    if (!coverage) return 0;
+    if (Array.isArray(coverage.techniques) && coverage.techniques.length > 0) {
+      return coverage.techniques.filter((t) => t.rule_count === 0).length;
+    }
+    return Math.max(
+      0,
+      (coverage.summary?.total_techniques ?? 0) - (coverage.summary?.covered_techniques ?? 0),
+    );
+  }, [coverage]);
 
   const coverageSummary = !coverage
     ? undefined
@@ -235,20 +265,22 @@ function PulseStrip() {
       visible: true,
       id: 'ingest',
       label: 'Ingest',
-      value: siemHealth ? `${Math.round(siemHealth.ingestion_score)}%` : '—',
-      summary: (
+      value: siemHealth ? `${Math.round(siemHealth.ingestion_score)}%` : '-',
+      unit: (
         <StatusText tone={ingestTone} dot={ingestTone !== 'neutral'}>
           {scoreToLabel(siemHealth?.ingestion_score)}
         </StatusText>
       ),
+      summary: 'Log sources and pipelines',
       href: '/ingestion/log-sources',
     },
     {
       visible: access.detectionHealth,
       id: 'detections',
       label: 'Detection health',
-      value: health ? detTuneCount : '—',
+      value: health ? detTuneCount : '-',
       unit: health ? 'need tuning' : undefined,
+      toneClass: detTuneCount > 0 ? 'text-warning' : undefined,
       summary: health ? `${health.noisy_count} noisy, ${health.silent_count} silent >7d` : undefined,
       href: '/rules/tuning',
     },
@@ -256,7 +288,7 @@ function PulseStrip() {
       visible: access.mitreCoverage,
       id: 'coverage',
       label: 'MITRE coverage',
-      value: coverage ? uncoveredTactics.length : '—',
+      value: coverage ? uncoveredTactics.length : '-',
       unit: coverage
         ? uncoveredTactics.length === 1
           ? 'tactic uncovered'
@@ -267,13 +299,13 @@ function PulseStrip() {
     },
   ];
 
-  // Cards a role cannot read are dropped, not shown as a permanent "—".
+  // Stats a role cannot read are dropped, not shown as permanent blanks.
   const pulses: Pulse[] = allPulses.filter((p) => p.visible);
 
   return (
-    <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+    <div className="flex flex-wrap gap-x-10 gap-y-4">
       {pulses.map((p) => (
-        <PulseCard key={p.id} p={p} />
+        <PulseStat key={p.id} p={p} />
       ))}
     </div>
   );
@@ -331,18 +363,18 @@ function HeroIntake({
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2.5 rounded-md border border-border bg-card px-3 py-2 focus-within:border-primary/50">
+      <div className="flex items-center gap-2.5 rounded-md border border-input-border bg-card px-3 py-1.5 transition-colors focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-ring/30">
         <PivtIcon className="h-4 w-4 shrink-0 text-primary" />
         <textarea
           ref={inputRef}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Ask anything — investigate, search, hunt, detect…"
+          placeholder="Ask pivt or search across events, alerts, cases, or rules..."
           aria-label="Ask pivt or search"
           disabled={isProcessing}
           rows={1}
-          className="min-h-[20px] max-h-[120px] flex-1 resize-none bg-transparent text-[13px] leading-5 text-foreground placeholder:text-muted-foreground/70 outline-none"
+          className="min-h-[20px] max-h-[120px] flex-1 resize-none bg-transparent text-[12.5px] leading-5 text-foreground placeholder:text-muted-foreground outline-none"
           style={{ fieldSizing: 'content' } as React.CSSProperties}
         />
         <Button
@@ -354,7 +386,7 @@ function HeroIntake({
           className="h-7 shrink-0 px-2.5 text-[12px]"
         >
           {isProcessing ? (
-            <LoadingIcon className="h-3.5 w-3.5" />
+            <LoadingIcon variant="stripes" className="h-3.5 w-3.5" />
           ) : (
             <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.5} />
           )}
@@ -363,7 +395,7 @@ function HeroIntake({
       </div>
 
       {suggestions.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {suggestions.map((s) => (
             <button
               key={s}
@@ -372,7 +404,7 @@ function HeroIntake({
                 setInput(s);
                 inputRef.current?.focus();
               }}
-              className="rounded-md border border-border bg-card px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:border-[var(--border-2)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="rounded-md bg-muted/50 px-2 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {s}
             </button>
@@ -384,7 +416,7 @@ function HeroIntake({
 }
 
 // ============================================================================
-// Section header (sentence-case SectionLabel + count + link)
+// Borderless section header (matching /rules, /alerts, Cases)
 // ============================================================================
 
 function SectionHead({
@@ -392,29 +424,29 @@ function SectionHead({
   count,
   action,
   href,
+  rightSlot,
 }: {
   title: string;
   count?: number;
   action?: string;
   href?: string;
+  rightSlot?: React.ReactNode;
 }) {
   return (
-    <div className="mb-2 flex items-center justify-between gap-2">
-      <div className="flex items-center gap-2">
-        <SectionLabel as="h2">{title}</SectionLabel>
+    <div className="flex items-baseline justify-between gap-3 border-b border-border pb-1.5">
+      <div className="flex items-baseline gap-2">
+        <h2 className="m-0 text-[12.5px] font-semibold leading-5 text-foreground">{title}</h2>
         {count != null && (
-          <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-            {count}
-          </span>
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{count}</span>
         )}
       </div>
+      {rightSlot}
       {action && href && (
         <Link
           to={href}
-          className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          className="text-[12px] text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
         >
           {action}
-          <ChevronRight className="h-3 w-3" strokeWidth={1.5} />
         </Link>
       )}
     </div>
@@ -422,45 +454,37 @@ function SectionHead({
 }
 
 // ============================================================================
-// My Work column
+// My Work column (hairline-divided borderless lists)
 // ============================================================================
 
-function CaseRow({ c, dense }: { c: CaseSummary; dense?: boolean }) {
+function CaseRow({ c }: { c: CaseSummary }) {
+  const sev = severityDisplay(c.severity);
   return (
     <Link
       to={`/cases/${c.id}`}
-      className={cn(
-        'group grid grid-cols-[auto_1fr_auto] items-center gap-2.5 px-3 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
-        dense ? 'py-1.5' : 'py-2',
-      )}
+      className="group grid grid-cols-[68px_minmax(0,1fr)_auto] items-baseline gap-2.5 py-2 transition-colors hover:bg-card/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset rounded-sm"
     >
-      <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-        #{c.case_number}
+      <span className="font-mono text-[11.5px] tabular-nums text-muted-foreground">
+        CASE-{c.case_number}
       </span>
       <div className="min-w-0">
-        <div className="truncate text-[12px] font-medium leading-tight text-foreground">
+        <div className="truncate text-[12.5px] font-medium leading-[18px] text-foreground group-hover:text-primary">
           {c.title}
         </div>
-        <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-          <SeverityBadge severity={c.severity} />
+        <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground">
+          <span className={sev.cls}>{sev.label}</span>
           <StatusText tone={caseStatusTone(c.status)} dot={false}>
             {formatCaseStatus(c.status)}
           </StatusText>
           <span>
-            <span className="font-mono tabular-nums">{c.alert_count}</span> alerts
+            <span className="font-mono tabular-nums">{c.alert_count}</span>{' '}
+            {c.alert_count === 1 ? 'alert' : 'alerts'}
           </span>
         </div>
       </div>
-      <div className="flex items-center gap-1.5">
-        <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-          {formatCompactAge(c.last_activity_at || c.created_at)}
-        </span>
-        <ChevronRight
-          aria-hidden="true"
-          strokeWidth={1.5}
-          className="h-3.5 w-3.5 text-muted-foreground/50 transition-colors group-hover:text-foreground"
-        />
-      </div>
+      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+        {formatCompactAge(c.last_activity_at || c.created_at)}
+      </span>
     </Link>
   );
 }
@@ -469,27 +493,21 @@ function NotebookRow({ n }: { n: NotebookSummary }) {
   return (
     <Link
       to={`/notebooks/${n.id}`}
-      className="group flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+      className="group flex items-baseline gap-2.5 py-2 transition-colors hover:bg-card/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset rounded-sm"
     >
-      <BookOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+      <BookOpen className="mt-0.5 h-3.5 w-3.5 shrink-0 self-center text-muted-foreground" strokeWidth={1.5} />
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[12px] font-medium leading-tight text-foreground">
+        <div className="truncate text-[12.5px] font-medium leading-[18px] text-foreground group-hover:text-primary">
           {n.title}
         </div>
-        <div className="mt-0.5 flex items-center gap-x-3 text-[11px] text-muted-foreground">
-          <span>
-            <span className="font-mono tabular-nums">{n.entry_count}</span> entries
-          </span>
-          <span className="font-mono text-[10.5px] tabular-nums">
-            {formatCompactAge(n.updated_at)}
-          </span>
+        <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+          <span className="font-mono tabular-nums">{n.entry_count}</span>{' '}
+          {n.entry_count === 1 ? 'entry' : 'entries'}
         </div>
       </div>
-      <ChevronRight
-        aria-hidden="true"
-        strokeWidth={1.5}
-        className="h-3.5 w-3.5 text-muted-foreground/50 transition-colors group-hover:text-foreground"
-      />
+      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+        {formatCompactAge(n.updated_at)}
+      </span>
     </Link>
   );
 }
@@ -501,27 +519,29 @@ function MyWorkColumn() {
   const canViewCases = access.myCases;
   const canViewNotebooks = access.notebooks;
 
-  const { data: myCases } = useMyCases(5, { skip: !canViewCases });
+  // The same 20 the page header counts, so Home asks once.
+  const { data: myCases } = useMyCases(20, { skip: !canViewCases });
   const { data: unassigned } = useUnassignedCases(5, { skip: !canViewCases });
   const { data: notebooks } = useRecentNotebooks(3, { skip: !canViewNotebooks });
 
-  const myList = (myCases ?? []).filter((c) => c.status !== 'resolved' && c.status !== 'closed');
+  const myList = (myCases ?? []).slice(0, 5).filter((c) => c.status !== 'resolved' && c.status !== 'closed');
   const unassignedList = unassigned ?? [];
 
-  // Open-core builds with neither capability render nothing — drops the
-  // empty column out of the dashboard grid entirely (FleetColumn fills the row).
+  // Open-core builds with neither capability drop this column so PlatformColumn spans full width.
   if (!canViewCases && !canViewNotebooks) return null;
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-7">
       {canViewCases && (
         <section>
           <SectionHead title="My cases" count={myList.length} action="View all" href={INBOX_LINKS.mine} />
           {myList.length === 0 ? (
-            <div className="text-[12px] text-muted-foreground">No active cases assigned.</div>
+            <p className="mt-2.5 text-[12.5px] text-muted-foreground">No active cases assigned.</p>
           ) : (
-            <div className="divide-y divide-border overflow-hidden rounded-md border border-border bg-card">
-              {myList.map((c) => <CaseRow key={c.id} c={c} />)}
+            <div className="divide-y divide-border/70">
+              {myList.map((c) => (
+                <CaseRow key={c.id} c={c} />
+              ))}
             </div>
           )}
         </section>
@@ -529,12 +549,19 @@ function MyWorkColumn() {
 
       {canViewCases && (
         <section>
-          <SectionHead title="Unassigned" count={unassignedList.length} action="Triage queue" href={INBOX_LINKS.triage} />
+          <SectionHead
+            title="Unassigned"
+            count={unassignedList.length}
+            action="Triage queue"
+            href={INBOX_LINKS.triage}
+          />
           {unassignedList.length === 0 ? (
-            <div className="text-[12px] text-muted-foreground">No unassigned cases.</div>
+            <p className="mt-2.5 text-[12.5px] text-muted-foreground">No unassigned cases.</p>
           ) : (
-            <div className="divide-y divide-border overflow-hidden rounded-md border border-border bg-card">
-              {unassignedList.map((c) => <CaseRow key={c.id} c={c} dense />)}
+            <div className="divide-y divide-border/70">
+              {unassignedList.map((c) => (
+                <CaseRow key={c.id} c={c} />
+              ))}
             </div>
           )}
         </section>
@@ -542,12 +569,19 @@ function MyWorkColumn() {
 
       {canViewNotebooks && (
         <section>
-          <SectionHead title="Resume" count={notebooks?.length} action="All notebooks" href="/notebooks" />
+          <SectionHead
+            title="Resume"
+            count={notebooks?.length}
+            action="All notebooks"
+            href="/notebooks"
+          />
           {!notebooks || notebooks.length === 0 ? (
-            <div className="text-[12px] text-muted-foreground">No recent notebooks.</div>
+            <p className="mt-2.5 text-[12.5px] text-muted-foreground">No recent notebooks.</p>
           ) : (
-            <div className="divide-y divide-border overflow-hidden rounded-md border border-border bg-card">
-              {notebooks.map((n) => <NotebookRow key={n.id} n={n} />)}
+            <div className="divide-y divide-border/70">
+              {notebooks.map((n) => (
+                <NotebookRow key={n.id} n={n} />
+              ))}
             </div>
           )}
         </section>
@@ -557,131 +591,35 @@ function MyWorkColumn() {
 }
 
 // ============================================================================
-// Fleet signal column
+// Platform signal column (ingest chart, noisiest rules, unified recent activity)
 // ============================================================================
 
-function fleetKindFor(a: AuditLogEntry): { icon: ComponentType<{ className?: string; strokeWidth?: number }>; tone: string } {
+function activityKindFor(
+  a: AuditLogEntry,
+): { icon: ComponentType<{ className?: string; strokeWidth?: number }>; tone: string } {
   const action = (a.action ?? '').toLowerCase();
   const source = (a.source ?? '').toLowerCase();
   if (source === 'detection' && action.includes('tuning')) {
-    const aiTuning = action.includes('proposal') || action.includes('triggered') || action.includes('auto');
+    const aiTuning =
+      action.includes('proposal') || action.includes('triggered') || action.includes('auto');
     return aiTuning
       ? { icon: PivtIcon, tone: 'text-primary' }
       : { icon: SlidersHorizontal, tone: 'text-muted-foreground' };
   }
-  if (action.includes('silenc') || action.includes('paus')) return { icon: Clock, tone: 'text-warning' };
-  if (action.includes('edit') || action.includes('update')) return { icon: Edit3, tone: 'text-muted-foreground' };
-  if (source === 'coverage' || action.includes('coverage')) return { icon: LineChart, tone: 'text-success' };
-  if (source.includes('repo')) return { icon: GitBranch, tone: 'text-muted-foreground' };
+  if (action.includes('silenc') || action.includes('paus')) {
+    return { icon: Clock, tone: 'text-warning' };
+  }
+  if (action.includes('edit') || action.includes('update')) {
+    return { icon: Edit3, tone: 'text-muted-foreground' };
+  }
+  if (source === 'coverage' || action.includes('coverage')) {
+    return { icon: LineChart, tone: 'text-success' };
+  }
+  if (source.includes('repo')) {
+    return { icon: GitBranch, tone: 'text-muted-foreground' };
+  }
   return { icon: ActivitySquare, tone: 'text-muted-foreground' };
 }
-
-function FleetChangeRow({ a }: { a: AuditLogEntry }) {
-  const { icon: Icon, tone } = fleetKindFor(a);
-  return (
-    <div className="flex items-start gap-2.5 px-3 py-2">
-      <Icon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', tone)} strokeWidth={1.5} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2">
-          <span className="truncate text-[12px] leading-tight text-foreground">
-            {a.resource_name || a.action || 'Activity'}
-          </span>
-          <span className="ml-auto shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground">
-            {formatCompactAge(a.timestamp)}
-          </span>
-        </div>
-        <div className="mt-0.5 flex items-center gap-x-3 truncate text-[11px] text-muted-foreground">
-          <span className="font-mono text-[10.5px]">{a.user_name || a.source || 'system'}</span>
-          {a.action && <span className="truncate">{a.action}</span>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function NoisyRuleRow({ r, canEdit }: { r: NoisyRule; canEdit: boolean }) {
-  const trendUp = r.trend === 'up';
-  return (
-    <Link
-      // Read-only analysts open the matches page; the editor would deny them.
-      to={canEdit ? `/rules/${r.rule_id}` : `/rules/${r.rule_id}/matches`}
-      className="group flex items-center gap-2.5 px-3 py-1.5 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-    >
-      <div className="min-w-0 flex-1">
-        <div className="truncate font-mono text-[12px] text-foreground">{r.rule_name}</div>
-      </div>
-      <div className="flex shrink-0 items-center gap-1.5">
-        <span className="text-[11px] text-muted-foreground">
-          <span className="font-mono tabular-nums text-foreground">{r.match_count.toLocaleString()}</span> matches
-        </span>
-        {trendUp && (
-          <ArrowUpRight
-            aria-label="Trending up"
-            strokeWidth={1.5}
-            className="h-3 w-3 text-warning"
-          />
-        )}
-      </div>
-    </Link>
-  );
-}
-
-function FleetColumn() {
-  const { hasPermission } = useAuth();
-  const { capabilities } = useCapabilities();
-  const canReadAudit = hasPermission(SHELL_READ_PERMISSIONS.audit);
-  const canViewDetections = hasPermission('detections:view');
-  const canEditDetections = hasPermission('detections:edit');
-  const since = useMemo(() => {
-    const d = new Date();
-    d.setHours(d.getHours() - 24);
-    return d.toISOString();
-  }, []);
-  const { data: audit } = useRecentAuditChanges({ start_time: since, limit: 6 }, { skip: !canReadAudit });
-  const { data: noisy } = useNoisyRules(5, { skip: !canViewDetections });
-
-  const changes = audit?.logs ?? [];
-  const rules = noisy?.rules ?? [];
-
-  return (
-    <div className="flex flex-col gap-5">
-      {canReadAudit && (
-        <section>
-          <SectionHead title="Fleet (last 24h)" count={changes.length} action="Activity log" href="/settings/audit" />
-          {changes.length === 0 ? (
-            <div className="text-[12px] text-muted-foreground">No fleet activity in the last 24h.</div>
-          ) : (
-            <div className="divide-y divide-border overflow-hidden rounded-md border border-border bg-card">
-              {changes.map((a) => <FleetChangeRow key={a.id} a={a} />)}
-            </div>
-          )}
-        </section>
-      )}
-
-      {canViewDetections && (
-        <section>
-          <SectionHead
-            title="Noisiest rules"
-            count={rules.length}
-            action={capabilities.melod ? 'Tuning queue' : undefined}
-            href={capabilities.melod ? '/rules/tuning' : undefined}
-          />
-          {rules.length === 0 ? (
-            <div className="text-[12px] text-muted-foreground">No noisy rules right now.</div>
-          ) : (
-            <div className="divide-y divide-border overflow-hidden rounded-md border border-border bg-card">
-              {rules.map((r) => <NoisyRuleRow key={r.rule_id} r={r} canEdit={canEditDetections} />)}
-            </div>
-          )}
-        </section>
-      )}
-    </div>
-  );
-}
-
-// ============================================================================
-// Ingest sparkline
-// ============================================================================
 
 function IngestSpark() {
   const { data: history } = useIngestionHistory(24);
@@ -704,84 +642,184 @@ function IngestSpark() {
   const total = bars.reduce((s, b) => s + b.count, 0);
 
   return (
-    <div className="rounded-md border border-border bg-card px-3 py-2.5">
-      <div className="flex items-baseline justify-between gap-2">
-        <SectionLabel as="h2">Ingest (last 24h)</SectionLabel>
-        <span className="font-mono text-[11px] tabular-nums text-foreground">
-          {Math.round(latest / 60).toLocaleString()}/min
-        </span>
-      </div>
-      <div className="mt-2 flex h-[28px] items-end gap-[2px]">
+    <section>
+      <SectionHead
+        title="Ingest (last 24h)"
+        rightSlot={
+          <span className="font-mono text-[12px] tabular-nums text-foreground">
+            {Math.round(latest / 60).toLocaleString()}/min
+          </span>
+        }
+      />
+      <div className="mt-2.5 flex h-[40px] items-end gap-[3px]">
         {bars.length === 0 ? (
-          <div className="flex-1 text-[11px] text-muted-foreground">No data yet.</div>
+          <div className="flex-1 self-center text-[12px] text-muted-foreground">No ingest data yet.</div>
         ) : (
           bars.map((b) => (
             <div
               key={b.ts}
-              className="min-h-[2px] flex-1 rounded-sm bg-success/70"
-              style={{ height: `${(b.count / max) * 100}%` }}
-              title={`${b.ts} — ${b.count.toLocaleString()} events`}
+              className={cn(
+                'flex-1 rounded-[1px] transition-opacity hover:opacity-100',
+                b.count > 0 ? 'bg-primary/75 opacity-85' : 'bg-input-border',
+              )}
+              style={{
+                height: b.count > 0 ? `${Math.max(6, Math.round((b.count / max) * 100))}%` : '2px',
+              }}
+              title={`${b.ts}: ${b.count.toLocaleString()} events`}
             />
           ))
         )}
       </div>
-      <MetaRow
-        className="mt-2"
-        items={[
-          <span key="window">
-            <span className="font-mono tabular-nums">{bars.length}h</span> window
-          </span>,
-          <span key="total">
-            <span className="font-mono tabular-nums">{total.toLocaleString()}</span> total events
-          </span>,
-        ]}
-      />
-    </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-muted-foreground">
+        <span>
+          <span className="font-mono tabular-nums text-foreground/85">{bars.length}h</span> window
+        </span>
+        <span>
+          <span className="font-mono tabular-nums text-foreground/85">
+            {total.toLocaleString()}
+          </span>{' '}
+          total events
+        </span>
+      </div>
+    </section>
   );
 }
 
-// ============================================================================
-// Activity feed
-// ============================================================================
-
-function ActivityRow({ a }: { a: AuditLogEntry }) {
+function NoisyRuleRow({ r, canEdit }: { r: NoisyRule; canEdit: boolean }) {
+  const trendUp = r.trend === 'up';
   return (
-    <div className="flex items-center gap-2.5 py-1.5 text-[12px]">
-      <span className="w-[38px] shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground">
+    <Link
+      // Read-only analysts open the matches page; the editor would deny them.
+      to={canEdit ? `/rules/${r.rule_id}` : `/rules/${r.rule_id}/matches`}
+      className="group flex items-baseline gap-3 py-1.5 transition-colors hover:bg-card/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset rounded-sm"
+    >
+      <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-foreground group-hover:text-primary">
+        {r.rule_name}
+      </span>
+      <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-muted-foreground">
+        <span className="font-mono tabular-nums text-foreground">
+          {r.match_count.toLocaleString()}
+        </span>{' '}
+        matches
+        {trendUp && (
+          <ArrowUpRight
+            aria-label="Trending up"
+            strokeWidth={1.75}
+            className="h-3 w-3 text-warning"
+          />
+        )}
+      </span>
+    </Link>
+  );
+}
+
+function ActivityRow({ a, canViewParsers }: { a: AuditLogEntry; canViewParsers: boolean }) {
+  const { icon: Icon, tone } = activityKindFor(a);
+  const resourceName = a.resource_name?.trim() || '';
+  const etchHref =
+    canViewParsers && a.action?.startsWith('parser_forge_') && resourceName
+      ? `/ingestion/log-sources?etch_parser=${encodeURIComponent(resourceName)}`
+      : null;
+
+  const content = (
+    <>
+      <Icon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', tone)} strokeWidth={1.5} />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="font-medium text-foreground">{a.action || 'Activity'}</span>
+          {a.resource_name && (
+            <span className="truncate font-mono text-[11.5px] text-muted-foreground">
+              {a.resource_name}
+            </span>
+          )}
+          {!a.success && (
+            <StatusText tone="danger" className="shrink-0">
+              Failed
+            </StatusText>
+          )}
+        </div>
+        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+          {a.user_name || a.source || 'system'}
+        </div>
+      </div>
+      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
         {formatCompactAge(a.timestamp)}
       </span>
-      <span className="max-w-[120px] shrink-0 truncate font-mono text-[10.5px] text-muted-foreground">
-        {a.user_name || 'system'}
-      </span>
-      <span className="shrink-0 text-foreground">{a.action || '—'}</span>
-      <span className="min-w-0 flex-1 truncate text-muted-foreground">{a.resource_name || ''}</span>
-      {!a.success && (
-        <StatusText tone="danger" className="shrink-0">
-          Failed
-        </StatusText>
-      )}
-    </div>
+    </>
   );
+
+  if (etchHref) {
+    return (
+      <Link
+        to={etchHref}
+        className="flex items-start gap-2 py-1.5 text-[12px] hover:bg-muted/40 transition-colors rounded-sm px-1 -mx-1"
+      >
+        {content}
+      </Link>
+    );
+  }
+
+  return <div className="flex items-start gap-2 py-1.5 text-[12px]">{content}</div>;
 }
 
-function ActivityFeed() {
-  const canReadAudit = useAuth().hasPermission(SHELL_READ_PERMISSIONS.audit);
-  const { data: audit } = useRecentAuditChanges({ limit: 7 }, { skip: !canReadAudit });
+function PlatformSignalColumn({ canSeeIngest }: { canSeeIngest: boolean }) {
+  const { hasPermission } = useAuth();
+  const { capabilities } = useCapabilities();
+  const canReadAudit = hasPermission(SHELL_READ_PERMISSIONS.audit);
+  const canViewDetections = hasPermission('detections:view');
+  const canEditDetections = hasPermission('detections:edit');
+  const canViewParsers = hasPermission('parsers:view');
+
+  const { data: noisy } = useNoisyRules(5, { skip: !canViewDetections });
+  const { data: audit } = useRecentAuditChanges({ limit: 8 }, { skip: !canReadAudit });
+
+  const rules = noisy?.rules ?? [];
   const rows = audit?.logs ?? [];
-  // A role that can't read the audit log gets no card, not "No recent activity".
-  if (!canReadAudit) return null;
 
   return (
-    <section>
-      <SectionHead title="Team activity" action="Full audit log" href="/settings/audit" />
-      {rows.length === 0 ? (
-        <div className="text-[12px] text-muted-foreground">No recent activity.</div>
-      ) : (
-        <div className="divide-y divide-border rounded-md border border-border bg-card px-3 py-1">
-          {rows.map((a) => <ActivityRow key={a.id} a={a} />)}
-        </div>
+    <div className="flex flex-col gap-7">
+      {canSeeIngest && <IngestSpark />}
+
+      {canViewDetections && (
+        <section>
+          <SectionHead
+            title="Noisiest rules"
+            count={rules.length}
+            action={capabilities.melod ? 'Tuning queue' : undefined}
+            href={capabilities.melod ? '/rules/tuning' : undefined}
+          />
+          {rules.length === 0 ? (
+            <p className="mt-2.5 text-[12.5px] text-muted-foreground">No noisy rules right now.</p>
+          ) : (
+            <div className="divide-y divide-border/70">
+              {rules.map((r) => (
+                <NoisyRuleRow key={r.rule_id} r={r} canEdit={canEditDetections} />
+              ))}
+            </div>
+          )}
+        </section>
       )}
-    </section>
+
+      {canReadAudit && (
+        <section>
+          <SectionHead
+            title="Recent activity"
+            count={rows.length}
+            action="Activity log"
+            href="/settings/audit"
+          />
+          {rows.length === 0 ? (
+            <p className="mt-2.5 text-[12.5px] text-muted-foreground">No recent activity.</p>
+          ) : (
+            <div className="divide-y divide-border/70">
+              {rows.map((a) => (
+                <ActivityRow key={a.id} a={a} canViewParsers={canViewParsers} />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -799,9 +837,10 @@ export function Dashboard() {
 
   const access = homeReadAccess(hasPermission, capabilities);
   const { data: myCases } = useMyCases(20, { skip: !access.myCases });
-  const attentionCount = capabilities.cases && myCases
-    ? myCases.filter((c) => c.status !== 'resolved' && c.status !== 'closed').length
-    : null;
+  const attentionCount =
+    capabilities.cases && myCases
+      ? myCases.filter((c) => c.status !== 'resolved' && c.status !== 'closed').length
+      : null;
 
   const canSeeIngest = hasPermission(SHELL_READ_PERMISSIONS.ingestionHistory);
   const showMyWork = access.myCases || access.notebooks;
@@ -847,7 +886,9 @@ export function Dashboard() {
       title: 'Home',
       facts: [
         { label: 'viewing', value: 'SOC home dashboard' },
-        ...(attentionCount !== null ? [{ label: 'my open cases', value: String(attentionCount) }] : []),
+        ...(attentionCount !== null
+          ? [{ label: 'my open cases', value: String(attentionCount) }]
+          : []),
       ],
       data: {
         attention_count: attentionCount,
@@ -865,49 +906,51 @@ export function Dashboard() {
 
   return (
     <div className="h-full overflow-y-auto scrollbar-thin">
-      <div className="mx-auto flex max-w-[1280px] flex-col gap-5 px-3 py-5 md:px-6">
-        <PageHeader
-          title={`${greetingFor()}${firstName ? `, ${firstName}` : ''}`}
-          description="Security operations overview of active alerts, cases, ingestion volume, and platform status."
-          actions={
-            capabilities.melod && canViewCases ? (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleCatchMeUp}
-                disabled={isProcessingPrompt}
-                className="h-8 text-[12px]"
-              >
-                Catch me up
-              </Button>
-            ) : undefined
-          }
-        />
-
-        {capabilities.melod
-          ? (
-            <HeroIntake
-              aiAvailable={aiAvailable}
-              onSubmitPrompt={submitPrompt}
-              isProcessing={isProcessingPrompt}
-            />
-          )
-          : <QuickPivotIntake />}
-
-        <PulseStrip />
-
-        <div className={cn('grid grid-cols-1 gap-6', showMyWork && 'md:grid-cols-2')}>
-          {showMyWork && <MyWorkColumn />}
-          <FleetColumn />
+      <div className="flex w-full flex-col gap-5 px-6 pt-5 pb-8">
+        {/* Header row */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="m-0 text-[20px] font-semibold leading-[26px] tracking-tight text-foreground">
+            {`${greetingFor()}${firstName ? `, ${firstName}` : ''}`}
+          </h1>
+          {capabilities.melod && canViewCases && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleCatchMeUp}
+              disabled={isProcessingPrompt}
+              className="h-8 rounded-md px-3 text-[12.5px]"
+            >
+              Catch me up
+            </Button>
+          )}
         </div>
 
-        <div className={cn('grid grid-cols-1 gap-6', canSeeIngest && 'md:grid-cols-[280px_1fr]')}>
-          {canSeeIngest && <IngestSpark />}
-          <ActivityFeed />
+        {/* Hero command / pivot bar */}
+        {capabilities.melod ? (
+          <HeroIntake
+            aiAvailable={aiAvailable}
+            onSubmitPrompt={submitPrompt}
+            isProcessing={isProcessingPrompt}
+          />
+        ) : (
+          <QuickPivotIntake />
+        )}
+
+        {/* 4 open borderless typographic stats */}
+        <PulseStrip />
+
+        {/* Two-column borderless operational layout */}
+        <div
+          className={cn(
+            'mt-1 grid grid-cols-1 gap-x-10 gap-y-7',
+            showMyWork && 'lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]',
+          )}
+        >
+          {showMyWork && <MyWorkColumn />}
+          <PlatformSignalColumn canSeeIngest={canSeeIngest} />
         </div>
 
         <HomeDemoHint />
-        <div className="h-4" />
       </div>
     </div>
   );

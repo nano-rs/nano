@@ -47,15 +47,37 @@ use event_core::generators::{
     generate_attack_needle, generate_realistic_cloudtrail, generate_realistic_proxy,
     generate_realistic_sysmon, generate_realistic_winevt, ApacheGenerator, AwsS3AccessGenerator,
     AwsVpcFlowGenerator, AzureSigninGenerator, CloudflareGenerator, CloudTrailGenerator,
-    EnterpriseDnsGenerator, GithubAuditGenerator, KubernetesAuditGenerator, LateralChainGenerator,
-    LinuxAuditdGenerator, LinuxSysmonGenerator, Microsoft365Generator, OktaGenerator,
-    ProxyGenerator, RealisticBaselineConfig, SysmonGenerator, WindowsEventGenerator,
-    ATTACK_SCENARIO_COUNT,
+    CrowdStrikeFalconGenerator, EnterpriseDnsGenerator, FortinetGenerator, GithubAuditGenerator,
+    KubernetesAuditGenerator, LateralChainGenerator, LinuxAuditdGenerator, LinuxSysmonGenerator,
+    Microsoft365Generator, OktaGenerator, PayloadProfile, ProxyGenerator, RealisticBaselineConfig,
+    SysmonGenerator, WindowsEventGenerator, ATTACK_SCENARIO_COUNT,
 };
 use event_core::http::{
-    send_batch_with_retry, send_event, send_otlp_with_retry, OtlpSignal, Transport,
+    send_batch_with_retry, send_event, send_otlp_with_retry, OtlpSignal, ReadyBatch, SourceBatcher,
+    Transport,
 };
 use event_core::profiles;
+
+/// CLI selector for `--payload-profile`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CliPayloadProfile {
+    #[default]
+    Standard,
+    Enterprise,
+}
+
+impl From<CliPayloadProfile> for PayloadProfile {
+    fn from(p: CliPayloadProfile) -> Self {
+        match p {
+            CliPayloadProfile::Standard => PayloadProfile::Standard,
+            CliPayloadProfile::Enterprise => PayloadProfile::Enterprise,
+        }
+    }
+}
+
+/// Max buffer age for per-source batch accumulators so low-weight sources never
+/// stall for minutes at low EPS while high-rate blasts still fill full batches.
+const DEFAULT_BATCH_MAX_AGE: TokioDuration = TokioDuration::from_secs(5);
 
 #[derive(Parser, Debug)]
 #[command(name = "log-blaster")]
@@ -377,6 +399,19 @@ struct Args {
     /// `--inject-attacks` is set in non-backfill `--blast` mode (default 120).
     #[arg(long, default_value = "120", conflicts_with_all = ["otlp", "combo_join"])]
     attack_interval_secs: u64,
+
+    /// Payload size and richness profile (`standard` keeps existing compact
+    /// payloads for 100% backward compatibility; `enterprise` emits varied
+    /// 1.2–2.0 KB enterprise telemetry across CrowdStrike Falcon, Windows
+    /// Sysmon, FortiGate, Cloudflare, AWS CloudTrail, Windows Security, Okta,
+    /// Entra ID, Kubernetes Audit, and Linux Sysmon).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliPayloadProfile::Standard,
+        conflicts_with_all = ["otlp", "combo_join"]
+    )]
+    payload_profile: CliPayloadProfile,
 }
 
 fn resolve_realistic_config(args: &Args) -> Result<Option<RealisticBaselineConfig>> {
@@ -392,6 +427,19 @@ fn resolve_realistic_config(args: &Args) -> Result<Option<RealisticBaselineConfi
         return Ok(Some(RealisticBaselineConfig::default()));
     }
     Ok(None)
+}
+
+fn resolve_mix(
+    payload_profile: PayloadProfile,
+    realistic_cfg: Option<RealisticBaselineConfig>,
+) -> spike::SourceMix {
+    if payload_profile == PayloadProfile::Enterprise {
+        spike::ENTERPRISE_HEAVY_MIX
+    } else if realistic_cfg.is_some() {
+        spike::REALISTIC_BASELINES_MIX
+    } else {
+        spike::DEFAULT_MIX
+    }
 }
 
 #[tokio::main]
@@ -526,6 +574,7 @@ async fn main() -> Result<()> {
     };
 
     let realistic_cfg = resolve_realistic_config(&args)?;
+    let payload_profile: PayloadProfile = args.payload_profile.into();
 
     info!("Initializing World State ({} assets)...", args.assets);
     let world = Arc::new(parking_lot::RwLock::new(WorldState::new(args.assets)));
@@ -541,7 +590,23 @@ async fn main() -> Result<()> {
         println!("  Servers:      {}", w.server_count);
         println!("  Users:        {}", w.user_count);
         println!("  IP range:     10.1.x.x (endpoints), 10.2.x.x (servers)");
-        if let Some(cfg) = realistic_cfg {
+        println!("  Payload:      {}", payload_profile.as_str());
+        if payload_profile == PayloadProfile::Enterprise {
+            println!(
+                "  Source types:  crowdstrike_falcon, windows_sysmon, fortinet, cloudflare, aws_cloudtrail, windows_event, okta, azure_signin, kubernetes_audit, linux_sysmon"
+            );
+            if let Some(cfg) = realistic_cfg {
+                println!(
+                    "  OOM stress:    {:.0}% (inject_attacks={}, scenarios={ATTACK_SCENARIO_COUNT})",
+                    cfg.oom_stress_rate * 100.0,
+                    args.inject_attacks
+                );
+            } else if args.inject_attacks {
+                println!(
+                    "  Attacks:       inject_attacks=true (scenarios={ATTACK_SCENARIO_COUNT})"
+                );
+            }
+        } else if let Some(cfg) = realistic_cfg {
             println!(
                 "  Source types:  cloudflare, windows_sysmon, linux_sysmon, aws_cloudtrail, aws_vpc_flow, cisco_umbrella, kubernetes_audit, okta, windows_event, azure_signin, github_audit, conduit_proxy, aws_s3_access, apache_access, microsoft_365, linux_auditd"
             );
@@ -576,13 +641,15 @@ async fn main() -> Result<()> {
             bench::OutputModeOptions {
                 realistic: realistic_cfg,
                 inject_attacks: args.inject_attacks,
+                payload_profile,
             },
         )?;
         let elapsed = t0.elapsed().as_secs_f64();
         info!(
-            "Wrote {} records ({} attack needles) to {} in {:.1}s",
+            "Wrote {} records ({} attack needles, profile={}) to {} in {:.1}s",
             written,
             attacks_injected,
+            payload_profile.as_str(),
             path.display(),
             elapsed
         );
@@ -601,6 +668,7 @@ async fn main() -> Result<()> {
             events_sent: written,
             achieved_eps: written as f64 / elapsed.max(1e-9),
             attack_needles_injected: attacks_injected,
+            payload_profile: Some(payload_profile.as_str()),
             ..Default::default()
         }
         .write(args.summary_json.as_deref())?;
@@ -776,6 +844,8 @@ pub(crate) struct EventGenerators {
     pub aws_s3_access: AwsS3AccessGenerator,
     pub microsoft_365: Microsoft365Generator,
     pub linux_auditd: LinuxAuditdGenerator,
+    pub crowdstrike_falcon: CrowdStrikeFalconGenerator,
+    pub fortinet: FortinetGenerator,
 }
 
 impl EventGenerators {
@@ -797,6 +867,8 @@ impl EventGenerators {
             aws_s3_access: AwsS3AccessGenerator::new(),
             microsoft_365: Microsoft365Generator::new(),
             linux_auditd: LinuxAuditdGenerator::new(),
+            crowdstrike_falcon: CrowdStrikeFalconGenerator::new(),
+            fortinet: FortinetGenerator::new(),
         }
     }
 }
@@ -819,7 +891,10 @@ pub(crate) fn pick_attack_target(
 /// Generate a single event, sampling source type from `mix` (assumed
 /// normalized — caller is responsible). The historical fixed distribution
 /// (60/10/12/10/8) lives in [`spike::DEFAULT_MIX`]; the 16-source 2.7.3
-/// Continuous Baselines distribution lives in [`spike::REALISTIC_BASELINES_MIX`].
+/// Continuous Baselines distribution lives in [`spike::REALISTIC_BASELINES_MIX`];
+/// the 10-source 1.2–2.0 KB enterprise distribution lives in
+/// [`spike::ENTERPRISE_HEAVY_MIX`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_event(
     timestamp: chrono::DateTime<Utc>,
     entity: &event_core::entity::Entity,
@@ -827,12 +902,19 @@ pub(crate) fn generate_event(
     gens: &EventGenerators,
     mix: &spike::SourceMix,
     realistic: Option<RealisticBaselineConfig>,
+    payload_profile: PayloadProfile,
     rng: &mut impl Rng,
 ) -> Event {
     let r: f64 = rng.random();
     let oom_rate = realistic.map(|c| c.oom_stress_rate).unwrap_or(0.0);
+    let enterprise = payload_profile == PayloadProfile::Enterprise;
     let mut cum = mix.sysmon;
     if r < cum {
+        if enterprise {
+            return gens
+                .sysmon
+                .generate_enterprise(timestamp, entity, oom_rate, rng);
+        }
         return match realistic {
             Some(cfg) => generate_realistic_sysmon(&gens.sysmon, timestamp, entity, cfg, rng),
             None => gens.sysmon.generate(timestamp, entity, rng),
@@ -840,6 +922,11 @@ pub(crate) fn generate_event(
     }
     cum += mix.winevt;
     if r < cum {
+        if enterprise {
+            return gens
+                .winevt
+                .generate_enterprise(timestamp, entity, all_entities, oom_rate, rng);
+        }
         return match realistic {
             Some(cfg) => {
                 generate_realistic_winevt(&gens.winevt, timestamp, entity, all_entities, cfg, rng)
@@ -860,6 +947,11 @@ pub(crate) fn generate_event(
     }
     cum += mix.cloudtrail;
     if r < cum || !mix.has_extended_sources() {
+        if enterprise {
+            return gens
+                .cloudtrail
+                .generate_enterprise(timestamp, entity, oom_rate, rng);
+        }
         return match realistic {
             Some(cfg) => generate_realistic_cloudtrail(timestamp, entity, cfg, rng),
             None => gens.cloudtrail.generate(timestamp, entity, rng),
@@ -867,10 +959,20 @@ pub(crate) fn generate_event(
     }
     cum += mix.cloudflare;
     if r < cum {
+        if enterprise {
+            return gens
+                .cloudflare
+                .generate_enterprise(timestamp, entity, oom_rate, rng);
+        }
         return gens.cloudflare.generate(timestamp, entity, oom_rate, rng);
     }
     cum += mix.okta;
     if r < cum {
+        if enterprise {
+            return gens
+                .okta
+                .generate_enterprise(timestamp, entity, oom_rate, rng);
+        }
         return gens.okta.generate(timestamp, entity, oom_rate, rng);
     }
     cum += mix.linux_sysmon;
@@ -899,6 +1001,11 @@ pub(crate) fn generate_event(
     }
     cum += mix.azure_signin;
     if r < cum {
+        if enterprise {
+            return gens
+                .azure_signin
+                .generate_enterprise(timestamp, entity, oom_rate, rng);
+        }
         return gens.azure_signin.generate(timestamp, entity, oom_rate, rng);
     }
     cum += mix.aws_s3_access;
@@ -908,6 +1015,21 @@ pub(crate) fn generate_event(
     cum += mix.microsoft_365;
     if r < cum {
         return gens.microsoft_365.generate(timestamp, entity, rng);
+    }
+    cum += mix.linux_auditd;
+    if r < cum {
+        return gens.linux_auditd.generate(timestamp, entity, rng);
+    }
+    cum += mix.crowdstrike_falcon;
+    if r < cum {
+        return gens.crowdstrike_falcon.generate(timestamp, entity, rng);
+    }
+    cum += mix.fortinet;
+    if r < cum || mix.fortinet > 0.0 {
+        return gens.fortinet.generate(timestamp, entity, rng);
+    }
+    if mix.crowdstrike_falcon > 0.0 {
+        return gens.crowdstrike_falcon.generate(timestamp, entity, rng);
     }
     gens.linux_auditd.generate(timestamp, entity, rng)
 }
@@ -930,16 +1052,14 @@ async fn run_normal_mode(
     }
 
     let realistic_cfg = resolve_realistic_config(&args)?;
-    let mix = if realistic_cfg.is_some() {
-        spike::REALISTIC_BASELINES_MIX
-    } else {
-        spike::DEFAULT_MIX
-    };
+    let payload_profile: PayloadProfile = args.payload_profile.into();
+    let mix = resolve_mix(payload_profile, realistic_cfg);
     let gens = EventGenerators::new();
 
     let sleep_ms = (60_000.0 / args.rate as f64) as u64;
     info!(
-        "Starting simulation. Rate: ~{} events/min. {}: {}",
+        "Starting simulation (profile={}). Rate: ~{} events/min. {}: {}",
+        payload_profile.as_str(),
         args.rate,
         transport.kind(),
         args.vector
@@ -948,8 +1068,8 @@ async fn run_normal_mode(
     let mut sim_time = Utc::now();
     let start_time = Instant::now();
     let mut rng = rand::rng();
-    let mut pending_batch: Vec<Event> = Vec::new();
-    let mut last_flush = Instant::now();
+    let mut batcher: SourceBatcher<()> = SourceBatcher::for_transport(500, &transport);
+    let max_age = TokioDuration::from_millis(batch_interval_ms.max(1));
     let mut consecutive_errors = 0u32;
 
     loop {
@@ -964,6 +1084,7 @@ async fn run_normal_mode(
                 &gens,
                 &mix,
                 realistic_cfg,
+                payload_profile,
                 &mut rng,
             )
         };
@@ -977,19 +1098,23 @@ async fn run_normal_mode(
         }
 
         if use_batching {
-            pending_batch.push(event);
-            let since_flush = last_flush.elapsed().as_millis() as u64;
-            if since_flush >= batch_interval_ms || pending_batch.len() >= 500 {
-                let batch = std::mem::take(&mut pending_batch);
-                match send_batch_with_retry(&client, &transport, &batch, 3).await {
+            let now = Instant::now();
+            let mut ready = Vec::new();
+            if let Some(full) = batcher.push(event, None, now) {
+                ready.push(full);
+            }
+            ready.extend(batcher.drain_expired(now, max_age));
+            for batch in ready {
+                let len = batch.events.len();
+                match send_batch_with_retry(&client, &transport, &batch.events, 3).await {
                     Ok(()) => {
                         consecutive_errors = 0;
                     }
                     Err(e) => {
                         consecutive_errors += 1;
                         warn!(
-                            "Error sending batch ({} events): {} (consecutive errors: {})",
-                            batch.len(),
+                            "Error sending batch ({} events): {:#} (consecutive errors: {})",
+                            len,
                             e,
                             consecutive_errors
                         );
@@ -1000,7 +1125,6 @@ async fn run_normal_mode(
                         }
                     }
                 }
-                last_flush = Instant::now();
             }
         } else {
             match send_event(&client, &transport, &event).await {
@@ -1010,7 +1134,7 @@ async fn run_normal_mode(
                 Err(e) => {
                     consecutive_errors += 1;
                     warn!(
-                        "Error sending event: {} (consecutive errors: {})",
+                        "Error sending event: {:#} (consecutive errors: {})",
                         e, consecutive_errors
                     );
                     if consecutive_errors >= 10 {
@@ -1040,9 +1164,9 @@ async fn run_normal_mode(
         }
     }
 
-    if !pending_batch.is_empty() {
-        if let Err(e) = send_batch_with_retry(&client, &transport, &pending_batch, 3).await {
-            warn!("Error flushing final batch: {}", e);
+    for batch in batcher.drain_all() {
+        if let Err(e) = send_batch_with_retry(&client, &transport, &batch.events, 3).await {
+            warn!("Error flushing final batch: {:#}", e);
         }
     }
 
@@ -1172,6 +1296,144 @@ fn resolve_blast_backfill(
     Ok(Some(Arc::new(schedule)))
 }
 
+/// Shared per-worker dispatch context for spawning semaphore-bounded HTTP POSTs
+/// from [`SourceBatcher`] ready batches (both steady-state flushes and final drain).
+#[derive(Clone)]
+struct BlastSendContext {
+    thread_id: usize,
+    client: Client,
+    router: Arc<bench::Router>,
+    backfill: Option<Arc<bench::BackfillSchedule>>,
+    marker_run: Option<Arc<String>>,
+    marker_seq: Arc<AtomicU64>,
+    markers_sent: Arc<AtomicU64>,
+    markers_failed: Arc<AtomicU64>,
+    sent_totals: Arc<parking_lot::Mutex<(u64, u64)>>,
+    wire_bytes_failed: Arc<AtomicU64>,
+    response_latencies_us: Arc<parking_lot::Mutex<VecDeque<u64>>>,
+    failed_batches: Arc<AtomicU64>,
+    failed_events: Arc<AtomicU64>,
+    request_log: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
+    max_retries: u32,
+}
+
+impl BlastSendContext {
+    const MAX_LATENCY_SAMPLES: usize = 100_000;
+
+    async fn dispatch(
+        &self,
+        sem: &Arc<tokio::sync::Semaphore>,
+        ready: ReadyBatch<(usize, bench::NeedleRecord)>,
+    ) {
+        if ready.events.is_empty() {
+            return;
+        }
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let batch = ready.events;
+        let batch_len = batch.len() as u64;
+        let (pending_needle_slots, pending_needle_records): (Vec<usize>, Vec<bench::NeedleRecord>) =
+            ready.meta.into_iter().unzip();
+        // Keep markers out of the homogeneous data batch so `Router::send` always
+        // hits Fast Path 2 (zero HashMap regrouping) even when `--run-id` is set.
+        let marker = self.marker_run.as_ref().map(|run| {
+            let marker_ts = batch
+                .first()
+                .and_then(|e| DateTime::parse_from_rfc3339(&e.timestamp).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+            let seq = self.marker_seq.fetch_add(1, Ordering::Relaxed);
+            bench::marker_event(run, self.thread_id, seq, marker_ts)
+        });
+
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let request_started = Instant::now();
+            let started_unix_ms = Utc::now().timestamp_millis();
+            let mut sent = ctx.router.send(&ctx.client, batch, ctx.max_retries).await;
+            if let Some(marker_ev) = marker {
+                let marker_sent = ctx
+                    .router
+                    .send(&ctx.client, vec![marker_ev], ctx.max_retries)
+                    .await;
+                sent.markers_ok += marker_sent.markers_ok;
+                sent.markers_failed += marker_sent.markers_failed;
+            }
+            ctx.markers_sent.fetch_add(sent.markers_ok, Ordering::Relaxed);
+            ctx.markers_failed
+                .fetch_add(sent.markers_failed, Ordering::Relaxed);
+            ctx.wire_bytes_failed
+                .fetch_add(sent.wire_bytes_failed, Ordering::Relaxed);
+            ctx.failed_events
+                .fetch_add(sent.events_failed, Ordering::Relaxed);
+            // Update accepted events & wire bytes atomically together before any I/O.
+            {
+                let mut totals = ctx.sent_totals.lock();
+                totals.0 += sent.events_ok;
+                totals.1 += sent.wire_bytes_ok;
+            }
+            // Commit confirmed needles only when the CloudTrail batch succeeded;
+            // otherwise unclaim their slots so failed sends never record phantom needles.
+            if let Some(sched) = ctx.backfill.as_ref() {
+                if !pending_needle_records.is_empty() {
+                    if sent.cloudtrail_failed {
+                        sched.unclaim_needle_slots(&pending_needle_slots);
+                    } else {
+                        sched.confirm_needles(pending_needle_records);
+                    }
+                }
+            }
+            let outcome: Result<()> = if sent.events_failed == 0 {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "{} of {} events failed",
+                    sent.events_failed,
+                    batch_len
+                ))
+            };
+            if let Some(log) = ctx.request_log.as_ref() {
+                use std::io::Write as _;
+                let error = outcome
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("{e:#}").replace([',', '\n'], " "))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    log.lock(),
+                    "{},{:.1},{},{},{}",
+                    started_unix_ms,
+                    request_started.elapsed().as_secs_f64() * 1000.0,
+                    batch_len,
+                    outcome.is_ok(),
+                    error
+                );
+            }
+            if outcome.is_err() {
+                ctx.failed_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            match outcome {
+                Ok(()) => {
+                    let mut latencies = ctx.response_latencies_us.lock();
+                    if latencies.len() == Self::MAX_LATENCY_SAMPLES {
+                        latencies.pop_front();
+                    }
+                    latencies.push_back(request_started.elapsed().as_micros() as u64);
+                }
+                Err(e) => {
+                    error!(
+                        "Thread {}: Error sending batch after retries: {:#}",
+                        ctx.thread_id, e
+                    );
+                }
+            }
+            drop(permit);
+        });
+    }
+}
+
 async fn run_blast_mode(
     args: Args,
     transport: Transport,
@@ -1190,11 +1452,8 @@ async fn run_blast_mode(
         .unwrap_or(args.duration.saturating_mul(60));
     let run_started_at = Utc::now();
     let realistic_cfg = resolve_realistic_config(&args)?;
-    let blast_mix = if realistic_cfg.is_some() {
-        spike::REALISTIC_BASELINES_MIX
-    } else {
-        spike::DEFAULT_MIX
-    };
+    let payload_profile: PayloadProfile = args.payload_profile.into();
+    let blast_mix = resolve_mix(payload_profile, realistic_cfg);
     let inject_attacks = args.inject_attacks;
     let attack_interval_secs = args.attack_interval_secs;
     let backfill = resolve_blast_backfill(&args, run_started_at, run_secs)?;
@@ -1208,8 +1467,9 @@ async fn run_blast_mode(
         args.eps / args.threads as u32
     };
     let max_sleep_ms: u64 = 1000;
+    let est_bytes_per_event = payload_profile.estimated_bytes_per_event();
     let effective_batch_size = if let Some(bps) = per_thread_bps {
-        bench::resolve_wire_batch_size(args.batch_size, bps)
+        bench::resolve_wire_batch_size(args.batch_size, bps, est_bytes_per_event)
     } else if eps_per_thread_raw > 0 {
         let ideal = args.batch_size;
         let max_batch_for_sleep = (eps_per_thread_raw as u64 * max_sleep_ms / 1000) as usize;
@@ -1217,18 +1477,42 @@ async fn run_blast_mode(
     } else {
         args.batch_size.max(1)
     };
+    let est_per_thread_eps = if let Some(bps) = per_thread_bps {
+        Some(bps / est_bytes_per_event)
+    } else if eps_per_thread_raw > 0 {
+        Some(eps_per_thread_raw as f64)
+    } else {
+        None
+    };
+    let batcher_batch_size = bench::resolve_per_source_batch_size(
+        effective_batch_size,
+        est_per_thread_eps,
+        blast_mix.active_source_count(),
+        transport_template.requires_per_source_batching(),
+    );
 
     if let Some(bps) = target_bps {
         let mbps = bps / 1_000_000.0;
         let tb_day = bps * 86_400.0 / 1_000_000_000_000.0;
         info!(
-            "BLAST MODE: Target {:.2} MB/s ({:.2} TB/day wire) with {} threads, inflight {}, batch size {} (requested {})",
-            mbps, tb_day, args.threads, args.inflight, effective_batch_size, args.batch_size
+            "BLAST MODE (profile={}): Target {:.2} MB/s ({:.2} TB/day wire) with {} threads, inflight {}, batch size {} (requested {})",
+            payload_profile.as_str(),
+            mbps,
+            tb_day,
+            args.threads,
+            args.inflight,
+            effective_batch_size,
+            args.batch_size
         );
     } else {
         info!(
-            "BLAST MODE: Target {} EPS with {} threads, inflight {}, batch size {} (requested {})",
-            args.eps, args.threads, args.inflight, effective_batch_size, args.batch_size
+            "BLAST MODE (profile={}): Target {} EPS with {} threads, inflight {}, batch size {} (requested {})",
+            payload_profile.as_str(),
+            args.eps,
+            args.threads,
+            args.inflight,
+            effective_batch_size,
+            args.batch_size
         );
     }
     if let Some(ref sched) = backfill {
@@ -1275,7 +1559,6 @@ async fn run_blast_mode(
     // buffer commit point. Keep request-level latency samples so the 3k EPS
     // durability proof reports the cost as well as accepted throughput. Retain
     // only the latest bounded window so an unbounded blast cannot grow memory.
-    const MAX_LATENCY_SAMPLES: usize = 100_000;
     let response_latencies_us = Arc::new(parking_lot::Mutex::new(VecDeque::<u64>::new()));
     // Level-triggered stop signal: prevents missed wakeups between loop check
     // and pacing sleep (`tokio::sync::watch` remembers `true` once sent).
@@ -1395,6 +1678,12 @@ async fn run_blast_mode(
         let attack_needles_injected = attack_needles_injected.clone();
         let worker_world = world.clone();
         let batch_size = effective_batch_size;
+        let per_source_batch_size = batcher_batch_size;
+        let worker_seed = args.seed;
+        // Stagger per-thread max_age slightly (5.0s..6.3s) so even low-weight
+        // tail buckets across threads don't fire synchronized expiry bursts.
+        let worker_max_age =
+            DEFAULT_BATCH_MAX_AGE + TokioDuration::from_millis((thread_id as u64 % 8) * 187);
         let max_inflight = inflight_per_thread;
         let failed_batches = failed_batches.clone();
         let failed_events = failed_events.clone();
@@ -1414,15 +1703,37 @@ async fn run_blast_mode(
 
             let gens = EventGenerators::new();
             // Seeded per worker when --seed is set (OS-seeded otherwise).
-            let mut rng = event_core::rng::stream_rng(thread_id as u64 + 1);
+            let mut rng = match worker_seed {
+                Some(s) => event_core::rng::stream_rng_seeded(s, thread_id as u64 + 1),
+                None => event_core::rng::stream_rng(thread_id as u64 + 1),
+            };
 
             let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
             let mut pacer = per_thread_bps
                 .map(|bps| bench::WirePacer::new(bps, tokio::time::Instant::now()));
+            let mut batcher: SourceBatcher<(usize, bench::NeedleRecord)> =
+                SourceBatcher::for_transport(per_source_batch_size, &transport_template);
+            let send_ctx = BlastSendContext {
+                thread_id,
+                client,
+                router,
+                backfill: backfill.clone(),
+                marker_run,
+                marker_seq,
+                markers_sent,
+                markers_failed,
+                sent_totals: sent_totals.clone(),
+                wire_bytes_failed,
+                response_latencies_us,
+                failed_batches,
+                failed_events,
+                request_log,
+                max_retries,
+            };
 
             while !*stop_rx_worker.borrow() {
-                // Claim finite backfill range before acquiring an inflight permit
-                // so workers exit cleanly as soon as target events are exhausted.
+                // Claim finite backfill range before generating so workers exit
+                // cleanly as soon as target events are exhausted.
                 let (claimed_start_idx, this_batch_size) = match backfill.as_ref() {
                     Some(sched) if sched.is_event_bounded() => {
                         match sched.claim_event_batch(batch_size) {
@@ -1437,11 +1748,6 @@ async fn run_blast_mode(
                     _ => (None, batch_size),
                 };
 
-                let permit = match sem.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break,
-                };
-
                 let batch_fallback_ts = match (backfill.as_ref(), claimed_start_idx) {
                     (Some(_), Some(_)) => None,
                     (Some(sched), None) => {
@@ -1449,10 +1755,12 @@ async fn run_blast_mode(
                     }
                     (None, _) => Some(Utc::now()),
                 };
-                let mut batch = Vec::with_capacity(this_batch_size + 4);
-                let mut pending_needle_slots: Vec<usize> = Vec::new();
-                let mut pending_needle_records: Vec<bench::NeedleRecord> = Vec::new();
-                let mut marker_ts = batch_fallback_ts.unwrap_or_else(Utc::now);
+                let now = Instant::now();
+                let mut ready_batches: Vec<ReadyBatch<(usize, bench::NeedleRecord)>> = Vec::new();
+                let mut generated_wire_bytes = 0u64;
+                let mut generated_events = 0u64;
+                let use_sim_day = backfill.is_some();
+
                 {
                     let w = worker_world.read();
                     for offset in 0..this_batch_size {
@@ -1462,14 +1770,36 @@ async fn run_blast_mode(
                             }
                             _ => batch_fallback_ts.expect("non-event-bounded mode sets fallback"),
                         };
-                        if offset == 0 {
-                            marker_ts = sim_time;
-                        }
+                        let sim_day = sim_time.timestamp().div_euclid(86_400);
+
+                        let mut push_event =
+                            |ev: Event,
+                             meta: Option<(usize, bench::NeedleRecord)>,
+                             ev_sim_day: i64| {
+                                if pacer.is_some() {
+                                    generated_wire_bytes += transport_template
+                                        .estimate_batch_wire_bytes(std::slice::from_ref(&ev))
+                                        + u64::from(matches!(
+                                            transport_template,
+                                            Transport::Vector { .. }
+                                        ));
+                                }
+                                generated_events += 1;
+                                if use_sim_day {
+                                    ready_batches.extend(
+                                        batcher.push_with_sim_day(ev, meta, ev_sim_day, now),
+                                    );
+                                } else if let Some(ready) = batcher.push(ev, meta, now) {
+                                    ready_batches.push(ready);
+                                }
+                            };
+
                         if let Some(sched) = backfill.as_ref() {
                             for (slot, needle_ev, needle_rec) in sched.claim_due_needles(sim_time) {
-                                pending_needle_slots.push(slot);
-                                pending_needle_records.push(needle_rec);
-                                batch.push(needle_ev);
+                                let needle_day = DateTime::parse_from_rfc3339(&needle_ev.timestamp)
+                                    .map(|dt| dt.timestamp().div_euclid(86_400))
+                                    .unwrap_or(sim_day);
+                                push_event(needle_ev, Some((slot, needle_rec)), needle_day);
                             }
                             if inject_attacks {
                                 let span_ms = (sched.end() - sched.start()).num_milliseconds().max(1);
@@ -1498,7 +1828,12 @@ async fn run_blast_mode(
                                             sim_time.to_rfc3339(),
                                             evs.len()
                                         );
-                                        batch.extend(evs);
+                                        for ev in evs {
+                                            let ev_day = DateTime::parse_from_rfc3339(&ev.timestamp)
+                                                .map(|dt| dt.timestamp().div_euclid(86_400))
+                                                .unwrap_or(sim_day);
+                                            push_event(ev, None, ev_day);
+                                        }
                                         attack_needles_injected.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
@@ -1512,114 +1847,20 @@ async fn run_blast_mode(
                             &gens,
                             &blast_mix,
                             realistic_cfg,
+                            payload_profile,
                             &mut rng,
                         );
-                        batch.push(event);
+                        push_event(event, None, sim_day);
                     }
-                }
-                // Data events only (includes any planted daily needles, excludes marker).
-                let batch_len = batch.len() as u64;
-                let paced_bytes = if pacer.is_some() {
-                    if matches!(transport_template, Transport::Vector { .. }) {
-                        transport_template.estimate_batch_wire_bytes(&batch) as f64
-                    } else {
-                        let (obs_ev, obs_bytes) = *sent_totals.lock();
-                        if obs_ev >= batch_len && obs_bytes > 0 {
-                            (obs_bytes as f64 / obs_ev as f64) * (batch_len as f64)
-                        } else {
-                            transport_template.estimate_batch_wire_bytes(&batch) as f64
-                        }
-                    }
-                } else {
-                    0.0
-                };
-                if let Some(run) = marker_run.as_ref() {
-                    let seq = marker_seq.fetch_add(1, Ordering::Relaxed);
-                    batch.push(bench::marker_event(run, thread_id, seq, marker_ts));
                 }
 
-                let client = client.clone();
-                let router = router.clone();
-                let backfill_send = backfill.clone();
-                let markers_sent = markers_sent.clone();
-                let markers_failed = markers_failed.clone();
-                let sent_totals = sent_totals.clone();
-                let wire_bytes_failed = wire_bytes_failed.clone();
-                let response_latencies_us = response_latencies_us.clone();
-                let failed_batches = failed_batches.clone();
-                let failed_events = failed_events.clone();
-                let request_log = request_log.clone();
-                tokio::spawn(async move {
-                    let request_started = Instant::now();
-                    let started_unix_ms = Utc::now().timestamp_millis();
-                    let sent = router.send(&client, batch, max_retries).await;
-                    markers_sent.fetch_add(sent.markers_ok, Ordering::Relaxed);
-                    markers_failed.fetch_add(sent.markers_failed, Ordering::Relaxed);
-                    wire_bytes_failed.fetch_add(sent.wire_bytes_failed, Ordering::Relaxed);
-                    failed_events.fetch_add(sent.events_failed, Ordering::Relaxed);
-                    // Update accepted events & wire bytes atomically together before any I/O.
-                    {
-                        let mut totals = sent_totals.lock();
-                        totals.0 += sent.events_ok;
-                        totals.1 += sent.wire_bytes_ok;
-                    }
-                    // Commit confirmed needles only when the CloudTrail group succeeded;
-                    // otherwise unclaim their slots so failed sends never record phantom needles.
-                    if let Some(sched) = backfill_send.as_ref() {
-                        if !pending_needle_records.is_empty() {
-                            if sent.cloudtrail_failed {
-                                sched.unclaim_needle_slots(&pending_needle_slots);
-                            } else {
-                                sched.confirm_needles(pending_needle_records);
-                            }
-                        }
-                    }
-                    let outcome: Result<()> = if sent.events_failed == 0 {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "{} of {} events failed",
-                            sent.events_failed,
-                            batch_len
-                        ))
-                    };
-                    if let Some(log) = request_log.as_ref() {
-                        use std::io::Write as _;
-                        let error = outcome
-                            .as_ref()
-                            .err()
-                            .map(|e| e.to_string().replace([',', '\n'], " "))
-                            .unwrap_or_default();
-                        let _ = writeln!(
-                            log.lock(),
-                            "{},{:.1},{},{},{}",
-                            started_unix_ms,
-                            request_started.elapsed().as_secs_f64() * 1000.0,
-                            batch_len,
-                            outcome.is_ok(),
-                            error
-                        );
-                    }
-                    if outcome.is_err() {
-                        failed_batches.fetch_add(1, Ordering::Relaxed);
-                    }
-                    match outcome {
-                        Ok(()) => {
-                            let mut latencies = response_latencies_us.lock();
-                            if latencies.len() == MAX_LATENCY_SAMPLES {
-                                latencies.pop_front();
-                            }
-                            latencies.push_back(request_started.elapsed().as_micros() as u64);
-                        }
-                        Err(e) => {
-                            error!(
-                                "Thread {}: Error sending batch after retries: {}",
-                                thread_id, e
-                            );
-                        }
-                    }
-                    drop(permit);
-                });
+                // Periodically flush aged partial per-source buffers so low-rate
+                // sources don't stall for minutes under low EPS.
+                ready_batches.extend(batcher.drain_expired(now, worker_max_age));
+
+                for ready in ready_batches {
+                    send_ctx.dispatch(&sem, ready).await;
+                }
 
                 // Skip trailing pacing sleep once an event-bounded backfill is exhausted.
                 if backfill.as_ref().is_some_and(|s| s.is_exhausted()) {
@@ -1627,20 +1868,49 @@ async fn run_blast_mode(
                     break;
                 }
 
-                if let Some(ref mut p) = pacer {
-                    if let Some(deadline) = p.advance(paced_bytes, tokio::time::Instant::now()) {
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(deadline) => {}
-                            _ = stop_rx_worker.wait_for(|&s| s) => break,
+                let pace_deadline = if let Some(ref mut p) = pacer {
+                    let paced_bytes = if matches!(transport_template, Transport::Vector { .. }) {
+                        generated_wire_bytes as f64
+                    } else {
+                        let (obs_ev, obs_bytes) = *sent_totals.lock();
+                        if obs_ev >= generated_events && obs_bytes > 0 {
+                            (obs_bytes as f64 / obs_ev as f64) * (generated_events as f64)
+                        } else {
+                            generated_wire_bytes as f64
                         }
-                    }
+                    };
+                    p.advance(paced_bytes, tokio::time::Instant::now())
                 } else if eps_per_thread_raw > 0 {
                     let sleep_ms = (this_batch_size as f64 / eps_per_thread_raw as f64) * 1000.0;
-                    tokio::select! {
-                        _ = tokio::time::sleep(TokioDuration::from_millis(sleep_ms as u64)) => {}
-                        _ = stop_rx_worker.wait_for(|&s| s) => break,
+                    Some(tokio::time::Instant::now() + TokioDuration::from_millis(sleep_ms as u64))
+                } else {
+                    None
+                };
+                if let Some(pace_deadline) = pace_deadline {
+                    while !*stop_rx_worker.borrow() {
+                        let now_tokio = tokio::time::Instant::now();
+                        if now_tokio >= pace_deadline {
+                            break;
+                        }
+                        let expiry_wake = batcher
+                            .next_expiry(worker_max_age)
+                            .map(tokio::time::Instant::from_std);
+                        let wake = expiry_wake.map_or(pace_deadline, |e| e.min(pace_deadline));
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(wake) => {}
+                            _ = stop_rx_worker.wait_for(|&s| s) => break,
+                        }
+                        if expiry_wake.is_some_and(|e| e <= wake) {
+                            for ready in batcher.drain_expired(Instant::now(), worker_max_age) {
+                                send_ctx.dispatch(&sem, ready).await;
+                            }
+                        }
                     }
                 }
+            }
+            // Flush every remaining partial per-source buffer cleanly on exit/shutdown.
+            for ready in batcher.drain_all() {
+                send_ctx.dispatch(&sem, ready).await;
             }
             wait_for_inflight(sem, max_inflight).await;
         });
@@ -1756,6 +2026,7 @@ async fn run_blast_mode(
         backfill_end: backfill.as_ref().map(|s| s.end().to_rfc3339()),
         needles,
         attack_needles_injected: attack_needles_injected.load(Ordering::Relaxed),
+        payload_profile: Some(payload_profile.as_str()),
     }
     .write(args.summary_json.as_deref())?;
     info!(
@@ -2598,8 +2869,11 @@ async fn run_spike_mode(
         .expect("clap requires guarantees --spike-profile is present");
     let mut profile = spike::SpikeProfile::load(profile_path)?;
     let realistic_cfg = resolve_realistic_config(&args)?;
-    if profile.baseline_mix.is_none() && realistic_cfg.is_some() {
-        profile.baseline_mix = Some(spike::REALISTIC_BASELINES_MIX);
+    let payload_profile: PayloadProfile = args.payload_profile.into();
+    if profile.baseline_mix.is_none()
+        && (payload_profile == PayloadProfile::Enterprise || realistic_cfg.is_some())
+    {
+        profile.baseline_mix = Some(resolve_mix(payload_profile, realistic_cfg));
     }
 
     info!(
@@ -2676,6 +2950,44 @@ async fn run_spike_mode(
             let mut rng = rand::rngs::StdRng::from_os_rng();
 
             let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
+            let mut batcher: SourceBatcher<()> =
+                SourceBatcher::for_transport(batch_size_cap, &transport);
+
+            let dispatch_spike = |sem: &Arc<tokio::sync::Semaphore>,
+                                  client: &Client,
+                                  transport: &Transport,
+                                  events_sent: &Arc<AtomicU64>,
+                                  ready: ReadyBatch<()>| {
+                let sem = sem.clone();
+                let client = client.clone();
+                let transport = transport.clone();
+                let events_sent = events_sent.clone();
+                async move {
+                    if ready.events.is_empty() {
+                        return;
+                    }
+                    let permit = match sem.acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
+                    let batch = ready.events;
+                    let batch_len = batch.len() as u64;
+                    tokio::spawn(async move {
+                        match send_batch_with_retry(&client, &transport, &batch, 3).await {
+                            Ok(()) => {
+                                events_sent.fetch_add(batch_len, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                error!(
+                                    "Thread {}: Error sending spike batch after retries: {:#}",
+                                    thread_id, e
+                                );
+                            }
+                        }
+                        drop(permit);
+                    });
+                }
+            };
 
             while running.load(Ordering::Relaxed) {
                 let (target_eps, mix) = {
@@ -2687,61 +2999,38 @@ async fn run_spike_mode(
                 let events_this_tick =
                     ((per_thread_eps * worker_period_ms as f64) / 1000.0).round() as usize;
 
-                if events_this_tick == 0 {
-                    tokio::time::sleep(TokioDuration::from_millis(worker_period_ms)).await;
-                    continue;
-                }
-
-                let mut remaining = events_this_tick;
-                while remaining > 0 && running.load(Ordering::Relaxed) {
-                    let chunk = remaining.min(batch_size_cap);
-                    remaining -= chunk;
-
-                    let permit = match sem.clone().acquire_owned().await {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    };
-
+                let now = Instant::now();
+                let mut ready_batches = Vec::new();
+                if events_this_tick > 0 {
                     let sim_time = Utc::now();
-                    let mut batch = Vec::with_capacity(chunk);
-                    {
-                        let w = worker_world.read();
-                        for _ in 0..chunk {
-                            let entity = w.random_entity();
-                            let event = generate_event(
-                                sim_time,
-                                entity,
-                                w.entities(),
-                                &gens,
-                                &mix,
-                                realistic_cfg,
-                                &mut rng,
-                            );
-                            batch.push(event);
+                    let w = worker_world.read();
+                    for _ in 0..events_this_tick {
+                        let entity = w.random_entity();
+                        let event = generate_event(
+                            sim_time,
+                            entity,
+                            w.entities(),
+                            &gens,
+                            &mix,
+                            realistic_cfg,
+                            payload_profile,
+                            &mut rng,
+                        );
+                        if let Some(full) = batcher.push(event, None, now) {
+                            ready_batches.push(full);
                         }
                     }
+                }
+                ready_batches.extend(batcher.drain_expired(now, DEFAULT_BATCH_MAX_AGE));
 
-                    let batch_len = batch.len() as u64;
-                    let client = client.clone();
-                    let transport = transport.clone();
-                    let events_sent = events_sent.clone();
-                    tokio::spawn(async move {
-                        match send_batch_with_retry(&client, &transport, &batch, 3).await {
-                            Ok(()) => {
-                                events_sent.fetch_add(batch_len, Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                error!(
-                                    "Thread {}: Error sending spike batch after retries: {}",
-                                    thread_id, e
-                                );
-                            }
-                        }
-                        drop(permit);
-                    });
+                for ready in ready_batches {
+                    dispatch_spike(&sem, &client, &transport, &events_sent, ready).await;
                 }
 
                 tokio::time::sleep(TokioDuration::from_millis(worker_period_ms)).await;
+            }
+            for ready in batcher.drain_all() {
+                dispatch_spike(&sem, &client, &transport, &events_sent, ready).await;
             }
             wait_for_inflight(sem, max_inflight).await;
         });
@@ -3008,6 +3297,8 @@ mod tests {
             std::env::temp_dir().join(format!("lb-backfill-summary-{}.json", std::process::id()));
         let args = Args::try_parse_from([
             "log-blaster",
+            "--seed",
+            "6236",
             "--vector",
             &url,
             "--blast",
@@ -3089,6 +3380,8 @@ mod tests {
         ));
         let args = Args::try_parse_from([
             "log-blaster",
+            "--seed",
+            "6236",
             "--vector",
             &url,
             "--blast",
@@ -3170,5 +3463,523 @@ mod tests {
         let negative =
             Args::try_parse_from(["log-blaster", "--blast", "--oom-stress=-0.1"]).unwrap();
         assert!(resolve_realistic_config(&negative).is_err());
+    }
+
+    #[test]
+    fn payload_profile_cli_defaults_to_standard_and_parses_enterprise() {
+        let default_args = Args::try_parse_from(["log-blaster", "--blast"]).unwrap();
+        assert_eq!(
+            PayloadProfile::from(default_args.payload_profile),
+            PayloadProfile::Standard
+        );
+
+        let ent_args = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--payload-profile",
+            "enterprise",
+        ])
+        .unwrap();
+        assert_eq!(
+            PayloadProfile::from(ent_args.payload_profile),
+            PayloadProfile::Enterprise
+        );
+
+        assert!(Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--payload-profile",
+            "unknown",
+        ])
+        .is_err());
+    }
+
+    async fn spawn_request_capture_server() -> (
+        String,
+        Arc<parking_lot::Mutex<Vec<(Option<String>, usize, usize)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<(Option<String>, usize, usize)>::new()));
+        let rx = captured.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                            let mut content_len: usize = 0;
+                            let mut source_type: Option<String> = None;
+                            for l in headers.lines() {
+                                if let Some((k, v)) = l.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    } else if k.eq_ignore_ascii_case("x-source-type") {
+                                        source_type = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let body_start = pos + 4;
+                            while buf.len() < body_start + content_len {
+                                let Ok(m) = sock.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..m]);
+                            }
+                            let body_end = (body_start + content_len).min(buf.len());
+                            let body = String::from_utf8_lossy(&buf[body_start..body_end]);
+                            let line_count = body.lines().filter(|l| !l.is_empty()).count();
+                            rx.lock().push((source_type, line_count, body_end - body_start));
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/ingest"), captured, handle)
+    }
+
+    #[tokio::test]
+    async fn blast_multi_source_vector_emits_full_per_source_batches_and_drains_tails() {
+        let (url, captured, server) = spawn_request_capture_server().await;
+
+        // Single simulated day so day-boundary flushes don't split full batches;
+        // 4,000 events across 10 enterprise sources at batch_size=200 must emit
+        // full 200-event homogeneous per-source POSTs plus <=10 partial tails
+        // (~25–30 total POSTs instead of 20 * 10 = 200 fragmented POSTs!).
+        let args = Args::try_parse_from([
+            "log-blaster",
+            "--seed",
+            "6236",
+            "--vector",
+            &url,
+            "--blast",
+            "--payload-profile",
+            "enterprise",
+            "--threads",
+            "1",
+            "--batch-size",
+            "200",
+            "--eps",
+            "500000",
+            "--backfill-start",
+            "2026-12-10T00:00:00Z",
+            "--backfill-end",
+            "2026-12-10T12:00:00Z",
+            "--backfill-events",
+            "4000",
+            "--max-retries",
+            "0",
+        ])
+        .unwrap();
+
+        let world = Arc::new(parking_lot::RwLock::new(WorldState::new(40)));
+        let transport = Transport::Vector {
+            url,
+            token: Some("test-tok".to_string()),
+        };
+
+        tokio::time::timeout(
+            TokioDuration::from_secs(15),
+            run_blast_mode(args, transport, world),
+        )
+        .await
+        .expect("enterprise multi-source blast must finish cleanly")
+        .unwrap();
+
+        server.abort();
+
+        let reqs = captured.lock().clone();
+        let total_lines: usize = reqs.iter().map(|(_, n, _)| *n).sum();
+        assert_eq!(total_lines, 4_000, "zero events dropped across all per-source POSTs");
+
+        let full_posts = reqs.iter().filter(|(_, n, _)| *n == 200).count();
+        let partial_posts = reqs.iter().filter(|(_, n, _)| *n < 200).count();
+        assert!(
+            full_posts >= 14,
+            "expected majority of HTTP POSTs to be full 200-event per-source batches; got full={full_posts}, partial={partial_posts}, reqs={reqs:?}"
+        );
+        assert!(
+            partial_posts <= 10,
+            "expected at most 1 partial tail flush per source (<=10); got {partial_posts}"
+        );
+        assert!(
+            reqs.len() <= 30,
+            "expected <=30 total HTTP POSTs (not 200 fragmented slivers); got {}",
+            reqs.len()
+        );
+        assert!(
+            reqs.iter().all(|(src, n, _)| src.is_some() && *n <= 200),
+            "every Vector POST must carry X-Source-Type and respect batch_size"
+        );
+    }
+
+    #[tokio::test]
+    async fn blast_hec_mode_ships_mixed_full_batches_in_single_posts() {
+        let (url, captured, server) = spawn_request_capture_server().await;
+
+        let args = Args::try_parse_from([
+            "log-blaster",
+            "--hec",
+            "--vector",
+            &url,
+            "--blast",
+            "--payload-profile",
+            "enterprise",
+            "--threads",
+            "1",
+            "--batch-size",
+            "200",
+            "--eps",
+            "500000",
+            "--backfill-start",
+            "2026-12-10T00:00:00Z",
+            "--backfill-end",
+            "2026-12-10T12:00:00Z",
+            "--backfill-events",
+            "600",
+            "--max-retries",
+            "0",
+        ])
+        .unwrap();
+
+        let world = Arc::new(parking_lot::RwLock::new(WorldState::new(20)));
+        let transport = Transport::new_hec(url, Some("hec-tok".to_string()));
+
+        tokio::time::timeout(
+            TokioDuration::from_secs(15),
+            run_blast_mode(args, transport, world),
+        )
+        .await
+        .expect("HEC blast must finish cleanly")
+        .unwrap();
+
+        server.abort();
+
+        let reqs = captured.lock().clone();
+        let total_lines: usize = reqs.iter().map(|(_, n, _)| *n).sum();
+        assert_eq!(total_lines, 600);
+        // 600 events / 200 batch_size = exactly 3 mixed HEC HTTP POSTs!
+        assert_eq!(
+            reqs.len(),
+            3,
+            "HEC mode must send full 200-event mixed batches without per-source splitting; got {reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn router_hec_fast_path_accounts_markers_separately_from_data_events() {
+        let (url, captured, server) = spawn_request_capture_server().await;
+        let router = bench::Router::new(
+            &url,
+            Transport::new_hec(url.clone(), Some("hec-tok".to_string())),
+            None,
+        )
+        .unwrap();
+        let client = Client::new();
+        let now = Utc::now();
+        let batch = vec![
+            Event {
+                message: r#"{"a":1}"#.to_string(),
+                timestamp: now.to_rfc3339(),
+                source_type: "okta".to_string(),
+                display_label: "okta".to_string(),
+            },
+            Event {
+                message: "k=v".to_string(),
+                timestamp: now.to_rfc3339(),
+                source_type: "fortinet".to_string(),
+                display_label: "fortinet".to_string(),
+            },
+            bench::marker_event("run-hec-marker", 0, 1, now),
+        ];
+
+        let out = router.send(&client, batch, 0).await;
+        server.abort();
+
+        assert_eq!(out.events_ok, 2);
+        assert_eq!(out.events_failed, 0);
+        assert_eq!(out.markers_ok, 1);
+        assert_eq!(out.markers_failed, 0);
+        assert!(out.wire_bytes_ok > 0);
+        // 1 mixed POST for the 2 data events + 1 separate POST for the marker
+        let reqs = captured.lock().clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].1, 2);
+        assert_eq!(reqs[1].1, 1);
+    }
+
+    #[tokio::test]
+    async fn blast_backfill_multi_day_isolates_utc_days_across_all_sources_and_catchup_needles() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        type CapturedBody = (Option<String>, String);
+        let captured: Arc<parking_lot::Mutex<Vec<CapturedBody>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let rx = captured.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(65_536);
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                            let mut content_len: usize = 0;
+                            let mut source_type: Option<String> = None;
+                            for l in headers.lines() {
+                                if let Some((k, v)) = l.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    } else if k.eq_ignore_ascii_case("x-source-type") {
+                                        source_type = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let body_start = pos + 4;
+                            while buf.len() < body_start + content_len {
+                                let Ok(m) = sock.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..m]);
+                            }
+                            let body_end = (body_start + content_len).min(buf.len());
+                            let body =
+                                String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
+                            rx.lock().push((source_type, body));
+                            let resp =
+                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let summary_path = std::env::temp_dir().join(format!(
+            "lb-multiday-summary-{}.json",
+            std::process::id()
+        ));
+        let url = format!("http://{addr}/ingest");
+        let args = Args::try_parse_from([
+            "log-blaster",
+            "--seed",
+            "6236",
+            "--vector",
+            &url,
+            "--blast",
+            "--payload-profile",
+            "enterprise",
+            "--threads",
+            "1",
+            "--batch-size",
+            "100",
+            "--eps",
+            "500000",
+            "--backfill-start",
+            "2026-12-10T00:00:00Z",
+            "--backfill-end",
+            "2026-12-13T00:00:00Z",
+            "--backfill-events",
+            "900",
+            "--needle-id",
+            "dayiso",
+            "--summary-json",
+            summary_path.to_str().unwrap(),
+            "--max-retries",
+            "0",
+        ])
+        .unwrap();
+
+        let world = Arc::new(parking_lot::RwLock::new(WorldState::new(30)));
+        let transport = Transport::Vector {
+            url,
+            token: Some("tok".to_string()),
+        };
+        tokio::time::timeout(
+            TokioDuration::from_secs(15),
+            run_blast_mode(args, transport, world),
+        )
+        .await
+        .expect("multi-day backfill blast must finish cleanly")
+        .unwrap();
+        server.abort();
+
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&summary_path);
+        assert_eq!(summary["needles"].as_array().map(|a| a.len()), Some(3));
+
+        // Every single HTTP POST must contain events from at most ONE UTC calendar day!
+        let reqs = captured.lock().clone();
+        assert!(!reqs.is_empty());
+        for (src, body) in &reqs {
+            let mut days_in_post = std::collections::HashSet::new();
+            for line in body.lines().filter(|l| !l.trim().is_empty()) {
+                let day_opt: Option<String> = if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    // Check common RFC3339 / epoch timestamp fields across all JSON sources
+                    let ts_str = v["eventTime"]
+                        .as_str()
+                        .or_else(|| v["published"].as_str())
+                        .or_else(|| v["time"].as_str())
+                        .or_else(|| v["requestReceivedTimestamp"].as_str())
+                        .or_else(|| v["UtcTime"].as_str())
+                        .or_else(|| v["TimeCreated"].as_str());
+                    if let Some(s) = ts_str {
+                        Some(s.chars().take(10).collect())
+                    } else if let Some(ms_str) = v["timestamp"].as_str() {
+                        ms_str.parse::<i64>().ok().and_then(|ms| {
+                            DateTime::from_timestamp_millis(ms)
+                                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        })
+                    } else if let Some(ns) = v["EdgeStartTimestamp"].as_i64().or_else(|| v["Timestamp"].as_i64()) {
+                        DateTime::from_timestamp_nanos(ns)
+                            .format("%Y-%m-%d")
+                            .to_string()
+                            .into()
+                    } else {
+                        None
+                    }
+                } else if let Some(idx) = line.find("date=") {
+                    Some(line[idx + 5..idx + 15].to_string())
+                } else {
+                    line.find("SystemTime='")
+                        .map(|idx| line[idx + 12..idx + 22].to_string())
+                };
+                if let Some(d) = day_opt {
+                    days_in_post.insert(d);
+                }
+            }
+            assert!(
+                days_in_post.len() <= 1,
+                "HTTP POST for source {:?} mixed events across UTC days {:?}!",
+                src,
+                days_in_post
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blast_run_id_markers_keep_homogeneous_vector_batches_fast_and_count_separately() {
+        let (url, captured, server) = spawn_request_capture_server().await;
+        let tokens_path = std::env::temp_dir().join(format!(
+            "lb-marker-tokens-{}.json",
+            std::process::id()
+        ));
+        let summary_path = std::env::temp_dir().join(format!(
+            "lb-marker-summary-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tokens_path,
+            r#"{"bench_marker":"tok-marker","windows_sysmon":"tok-sysmon"}"#,
+        )
+        .unwrap();
+
+        let args = Args::try_parse_from([
+            "log-blaster",
+            "--seed",
+            "6236",
+            "--vector",
+            &url,
+            "--blast",
+            "--payload-profile",
+            "enterprise",
+            "--run-id",
+            "run-p24",
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--summary-json",
+            summary_path.to_str().unwrap(),
+            "--threads",
+            "1",
+            "--batch-size",
+            "100",
+            "--eps",
+            "500000",
+            "--backfill-start",
+            "2026-12-10T00:00:00Z",
+            "--backfill-end",
+            "2026-12-10T12:00:00Z",
+            "--backfill-events",
+            "400",
+            "--max-retries",
+            "0",
+        ])
+        .unwrap();
+
+        let world = Arc::new(parking_lot::RwLock::new(WorldState::new(20)));
+        let transport = Transport::Vector {
+            url,
+            token: Some("tok-default".to_string()),
+        };
+        tokio::time::timeout(
+            TokioDuration::from_secs(15),
+            run_blast_mode(args, transport, world),
+        )
+        .await
+        .expect("run-id marker blast must finish cleanly")
+        .unwrap();
+        server.abort();
+
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tokens_path);
+        let _ = std::fs::remove_file(&summary_path);
+
+        assert_eq!(summary["events_sent"].as_u64(), Some(400));
+        let markers_sent = summary["markers_sent"].as_u64().unwrap_or(0);
+        let reqs = captured.lock().clone();
+        let data_posts = reqs
+            .iter()
+            .filter(|(s, _, _)| s.as_deref() != Some(bench::MARKER_SOURCE))
+            .count();
+        let marker_posts = reqs
+            .iter()
+            .filter(|(s, _, _)| s.as_deref() == Some(bench::MARKER_SOURCE))
+            .count();
+        assert_eq!(markers_sent as usize, marker_posts);
+        assert_eq!(marker_posts, data_posts, "one separate marker POST per data batch");
     }
 }

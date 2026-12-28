@@ -259,11 +259,13 @@ async fn compactor_folds_bhd_emits_deviations_seg_and_stateless_search_isolates_
             raw_wire_bytes: seg_meta.raw_wire_bytes,
             source_type_ids: seg_meta.source_type_ids,
             source_type_names: seg_meta.source_type_names,
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["t1".to_string()],
             tier: nano_spool::storage::catalog::CatalogTier::Hot,
             compaction_level: 1,
             created_at_ms: base_ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         })
         .await
         .unwrap();
@@ -364,6 +366,7 @@ fn gdpr_art17_zero_residue_across_bhl_string_arena_and_deviations_seg() {
         ingest_time_ms: ts + 500,
         relation: BehaviorRelation::CloudPrivilegedOp,
         subject: "erased.user@eu.example".to_string(),
+        subject_display: None,
         object: "iam:attachrolepolicy".to_string(),
         observed: 1.0,
         expected: 0.01,
@@ -395,6 +398,7 @@ fn gdpr_art17_zero_residue_across_bhl_string_arena_and_deviations_seg() {
         ingest_time_ms: ts + 1_500,
         relation: BehaviorRelation::CloudPrivilegedOp,
         subject: "kept.user@eu.example".to_string(),
+        subject_display: None,
         object: "iam:attachrolepolicy".to_string(),
         observed: 1.0,
         expected: 0.01,
@@ -1346,5 +1350,185 @@ async fn p0_6_live_wiring_sync_loop_embedded_compactor_and_single_vm_pipeline() 
     assert!(
         snap.segments.iter().any(|s| s.class_uid == DEVIATION_CLASS_UID),
         "P0-6: single-VM LiveIngestPipeline must commit emitted class_uid=2099 deviation .seg!"
+    );
+}
+
+#[tokio::test]
+async fn nan_6200_multivm_phase1e_bhl_disk_cap_retry_and_ckpt_bhl_consistency() {
+    use nano_spool::storage::behavior_ledger::{
+        behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
+        behavior_ledger_manifest_object_key, sync_behavior_ledger_from_store, BehaviorEdgeDelta,
+        BehaviorLedgerReducer, SegmentBehaviorDelta, EDGE_FLAG_PRIVILEGED, FAST_LANE_SLOTS,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::new());
+    let prefix = "enclave6200/segments";
+    let base_ts = 1_785_000_000_000i64;
+
+    // Seed 8 `OCSFBHD1` deltas with 6,000 high-cardinality non-privileged edges (generating
+    // ~900 KiB+ raw `.bhl`, large `peer_object_breadth`, `folded_segment_ids`, and multiple `.bhr`
+    // spills) plus 6 privileged edges!
+    for batch in 0..8u32 {
+        let ts = base_ts + (batch as i64) * MS_PER_DAY;
+        let seg_id = format!("nan6200-mvm-seg-{batch:02}");
+        let mut delta = SegmentBehaviorDelta {
+            segment_id: seg_id.clone(),
+            tenant_id: "t1".into(),
+            erasure_generation: 0,
+            min_event_time_ms: ts,
+            max_event_time_ms: ts,
+            max_ingest_time_ms: ts,
+            learn_only: true,
+            ..Default::default()
+        };
+        if batch < 6 {
+            delta.edges.push(BehaviorEdgeDelta {
+                relation: BehaviorRelation::CloudPrivilegedOp,
+                subject: format!("mvm-sec-admin-{batch:02}@corp.example"),
+                object: format!("aws:iam:putrolepolicy:{batch:02}"),
+                source_name: "aws_cloudtrail".into(),
+                count: 4,
+                first_event_time_ms: ts,
+                last_event_time_ms: ts,
+                max_ingest_time_ms: ts,
+                flags: EDGE_FLAG_PRIVILEGED,
+                max_volume_q: 0,
+                max_lexical_perplexity: 0.0,
+                fast_lane_slot_counts: [0; FAST_LANE_SLOTS],
+                exemplar_uids: Vec::new(),
+                sample_src_ip: None,
+                sample_device_hostname: None,
+            });
+        }
+        for i in 0..750u32 {
+            delta.edges.push(BehaviorEdgeDelta {
+                relation: BehaviorRelation::HostProcess,
+                subject: format!("mvm-node-{batch:02}-{:02}.cluster.internal", i % 30),
+                object: format!("synthetic-high-card-proc-{batch:02}-{i:04}.bin"),
+                source_name: "sysmon".into(),
+                count: 1,
+                first_event_time_ms: ts,
+                last_event_time_ms: ts,
+                max_ingest_time_ms: ts,
+                flags: 0,
+                max_volume_q: 0,
+                max_lexical_perplexity: 0.0,
+                fast_lane_slot_counts: [0; FAST_LANE_SLOTS],
+                exemplar_uids: Vec::new(),
+                sample_src_ip: None,
+                sample_device_hostname: None,
+            });
+        }
+        let encoded = encode_behavior_delta_zstd(&delta).unwrap();
+        store
+            .put(&behavior_delta_object_key(prefix, 0, &seg_id), &encoded)
+            .unwrap();
+    }
+
+    // Tight `disk_cap_bytes` (384 KiB — well below the ~900 KiB unpruned `.bhl` + spills!) forces
+    // Multi-VM Phase 1e's `.bhl` disk-cap retry loop to reclaim accurately without spinning 4×!
+    let tight_cap = 384 * 1024u64;
+    let mut budget =
+        RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2).behavior_ledger_budget();
+    budget.max_edges_in_ram = 512;
+    budget.disk_cap_bytes = tight_cap;
+
+    let mut comp_cfg = CompactorGcConfig::new("comp-nan6200", tmp.path().join("comp_scratch"));
+    comp_cfg.object_prefix = prefix.to_string();
+    comp_cfg.behavior_ledger_enabled = true;
+    comp_cfg.behavior_ledger_budget = budget;
+    let compactor = DistributedCompactorGc::new(comp_cfg, Arc::clone(&catalog), Arc::clone(&store));
+
+    let report = compactor
+        .run_cycle(base_ts + 10 * MS_PER_DAY)
+        .await
+        .expect("compactor cycle must succeed under tight Phase 1e disk_cap_bytes");
+    assert!(
+        report.behavior_ledger_error.is_none(),
+        "Phase 1e must recover via bounded .bhl disk-cap retry, got error: {:?}",
+        report.behavior_ledger_error
+    );
+
+    // Verify both `.ckpt.zst` and `.bhl` manifest were uploaded and are 100% consistent!
+    let ckpt_key = behavior_ledger_checkpoint_object_key(prefix);
+    let manifest_key = behavior_ledger_manifest_object_key(prefix);
+    let ckpt_bytes = store
+        .get_all(&ckpt_key)
+        .expect("remote .ckpt.zst must be published");
+    assert!(
+        store.get_all(&manifest_key).is_ok(),
+        "remote .bhl manifest must be published"
+    );
+
+    let local_bhl = tmp.path().join("synced").join(BEHAVIOR_LEDGER_FILE_NAME);
+    let synced_idx = sync_behavior_ledger_from_store(
+        store.as_ref(),
+        prefix,
+        &local_bhl,
+        0,
+        tight_cap,
+    )
+    .expect("sync_behavior_ledger_from_store must succeed")
+    .expect("synced .bhl index must be present");
+
+    let bhl_file_len = std::fs::metadata(&local_bhl).unwrap().len();
+    assert!(
+        bhl_file_len <= tight_cap,
+        "published .bhl ({bhl_file_len} bytes) must fit within tight_cap ({tight_cap})"
+    );
+
+    let mut restore_budget = budget;
+    restore_budget.disk_cap_bytes = u64::MAX;
+    restore_budget.max_edges_in_ram = 64_000;
+    let ckpt_reducer = BehaviorLedgerReducer::from_checkpoint_zstd(
+        &ckpt_bytes,
+        BehaviorLedgerConfig {
+            budget: restore_budget,
+            ..Default::default()
+        },
+    )
+    .expect("published remote .ckpt.zst must decode cleanly");
+    let bhl_reducer = BehaviorLedgerReducer::from_disk_index(
+        &synced_idx,
+        BehaviorLedgerConfig {
+            budget: restore_budget,
+            ..Default::default()
+        },
+    );
+
+    assert!(ckpt_reducer.edge_count() > 0);
+    assert_eq!(
+        ckpt_reducer.edge_count(),
+        bhl_reducer.edge_count(),
+        "remote .ckpt.zst and .bhl MUST stay 100% consistent after Phase 1e disk-cap retry re-encode"
+    );
+    assert_eq!(
+        ckpt_reducer.folded_segment_ids_snapshot(),
+        bhl_reducer.folded_segment_ids_snapshot(),
+        "remote .ckpt.zst and .bhl folded_segment_ids must match"
+    );
+    assert_eq!(ckpt_reducer.folded_segment_ids_snapshot().len(), 8);
+
+    // Verify all 6 privileged edges survived tight disk-cap reclamation in the published `.bhl`!
+    for batch in 0..6u32 {
+        let subj = format!("mvm-sec-admin-{batch:02}@corp.example");
+        let resp = synced_idx.query_entity_baseline("t1", &subj, &HashSet::new(), 10);
+        assert!(
+            resp.normal_behaviors
+                .iter()
+                .any(|e| e.object == format!("aws:iam:putrolepolicy:{batch:02}")),
+            "privileged edge for {subj} must survive Multi-VM Phase 1e disk-cap reclamation"
+        );
+    }
+
+    // Verify all 8 `.bhd` deltas were drained after successful publish!
+    let remaining_deltas = store
+        .list_prefix(&behavior_deltas_object_prefix(prefix))
+        .unwrap();
+    assert!(
+        remaining_deltas.is_empty(),
+        "all 8 .bhd deltas must be drained after successful Phase 1e publish, left: {remaining_deltas:?}"
     );
 }

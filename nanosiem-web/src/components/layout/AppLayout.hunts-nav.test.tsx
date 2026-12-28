@@ -7,6 +7,7 @@
 // Decisions tab) and the Findings / Escalations counts the old top tabs
 // carried. NAN-5850: "Hunt settings" is gone; Rule ideas sits in Rules.
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { Workflow } from 'lucide-react';
@@ -78,9 +79,9 @@ const HREFS = ['/hunts', '/hunts/leads', '/hunts/escalations', '/hunts/actors', 
 
 function renderShell(path: string) {
   return render(
-    <MemoryRouter initialEntries={[path]}>
+    <QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={[path]}>
       <AppLayout><div>page</div></AppLayout>
-    </MemoryRouter>,
+    </MemoryRouter></QueryClientProvider>,
   );
 }
 

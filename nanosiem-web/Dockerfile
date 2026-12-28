@@ -33,6 +33,12 @@ COPY . .
 # Build
 RUN npm run build
 
+# NAN-6183: nginx serves these .gz files as they are (gzip_static below), so
+# every edge in front of this image delivers compressed assets without gzip
+# settings of its own. Only hashed /assets files: index.html must stay plain
+# because the MSSP edges rewrite it with sub_filter.
+RUN find dist/assets -type f \( -name '*.js' -o -name '*.css' \) -size +1k -exec gzip -9 -k {} +
+
 # NAN-5409: the nginx image holds only bundled JS, so a scanner of the final
 # image sees no npm packages. This stage is the production npm tree (dev
 # dependencies pruned) and BUILDKIT_SBOM_SCAN_STAGE makes the BuildKit SBOM
@@ -64,6 +70,8 @@ COPY --from=sbom-npm /node_modules/.package-lock.json /usr/share/nano/sbom/nanos
 # Copy nginx config for SPA routing (use port 5173 to match dev server)
 # NAN-5235: Cross-Origin-Opener-Policy same-origin on documents, so a page on
 # another origin that opens the app gets no window handle to navigate it.
+# NAN-6183: gzip_proxied any, because CDNs and cloud load balancers add a Via
+# header and nginx sends those requests plain files by default.
 # Configure nginx to run as non-root (pid in /tmp, no access log to file)
 RUN echo 'pid /tmp/nginx.pid; \
 events { worker_connections 1024; } \
@@ -77,6 +85,10 @@ http { \
     scgi_temp_path /tmp/scgi; \
     access_log /dev/stdout; \
     error_log /dev/stderr; \
+    gzip_static on; \
+    gzip_vary on; \
+    gzip_proxied any; \
+    gzip_http_version 1.0; \
     server { \
         listen 5173; \
         root /usr/share/nginx/html; \

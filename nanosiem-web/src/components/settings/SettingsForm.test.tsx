@@ -69,7 +69,7 @@ describe('SettingsForm primitives', () => {
 
     const listHeader = screen.getByText('Field');
     expect(listHeader.className).not.toContain('uppercase');
-    expect(listHeader.className).toContain('text-[11px]');
+    expect(listHeader.className).toContain('text-[11.5px]');
 
     expect(screen.getByLabelText('Host count threshold').id).toBe('host-input');
     expect(screen.getByText('3 to 5 suits most networks.').id).toBe('host-hint');

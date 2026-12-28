@@ -35,16 +35,23 @@ function buildDateColumns(now: Date = new Date()): { iso: string; label: string 
   return days;
 }
 
+/** Cell color for an intensity in [0, 1]; tokens, so it works in every theme. */
+// eslint-disable-next-line react-refresh/only-export-components -- the page legend uses the same scale
+export function heatmapCellColor(intensity: number, isRare: boolean): string {
+  if (intensity <= 0) return 'var(--muted)';
+  const strength = Math.round(25 + Math.min(1, intensity) * 75);
+  return `color-mix(in srgb, var(${isRare ? '--destructive' : '--primary'}) ${strength}%, transparent)`;
+}
+
 /**
  * Artifact Prevalence Explorer Heatmap
  *
  * CSS Grid heatmap showing artifact activity over time.
  * Y-axis: artifact names, X-axis: dates (bottom), cells: square colored blocks.
- * Red scale for rare artifacts, blue scale for common ones.
+ * Rare artifacts use the destructive token, common ones the primary token.
  */
 export function PrevalenceExplorerHeatmap({
   artifacts,
-  timeWindow: _timeWindow,
   onArtifactClick,
 }: PrevalenceExplorerHeatmapProps) {
   const [hoveredCell, setHoveredCell] = useState<{ row: number; col: number } | null>(null);
@@ -72,7 +79,7 @@ export function PrevalenceExplorerHeatmap({
 
   if (artifacts.length === 0) {
     return (
-      <div className="p-8 text-center text-muted-foreground text-sm">
+      <div className="p-8 text-center text-[12.5px] text-muted-foreground">
         No artifacts to display in heatmap
       </div>
     );
@@ -89,20 +96,20 @@ export function PrevalenceExplorerHeatmap({
             {grid.map((row, rowIdx) => (
               <div
                 key={`${row.artifact.artifact_type}:${row.artifact.artifact}`}
-                className="flex items-center gap-1 group cursor-pointer hover:bg-accent/30 rounded-lg transition-colors"
+                className="flex items-center gap-1 group cursor-pointer hover:bg-card/50 rounded-sm transition-colors"
                 onClick={() => onArtifactClick?.(row.artifact)}
               >
                 {/* Artifact label */}
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <div className="w-[176px] flex-shrink-0 truncate text-xs font-mono text-muted-foreground group-hover:text-foreground px-2 py-0.5 transition-colors">
+                    <div className="w-[176px] flex-shrink-0 truncate text-[11.5px] font-mono text-muted-foreground group-hover:text-foreground px-2 py-0.5 transition-colors">
                       {row.artifact.artifact}
                     </div>
                   </TooltipTrigger>
                   <TooltipContent side="right" className="bg-card border-border max-w-xs">
-                    <p className="font-mono text-xs break-all">{row.artifact.artifact}</p>
-                    <p className="text-muted-foreground text-[10px] mt-1">
-                      {row.artifact.host_count} hosts &middot; {row.artifact.total_occurrences} total
+                    <p className="font-mono text-[11.5px] break-all">{row.artifact.artifact}</p>
+                    <p className="text-muted-foreground text-[11px] mt-1">
+                      {row.artifact.host_count} hosts, {row.artifact.total_occurrences} total
                     </p>
                   </TooltipContent>
                 </Tooltip>
@@ -121,12 +128,7 @@ export function PrevalenceExplorerHeatmap({
                             className="flex-1 rounded-[2px] transition-all"
                             style={{
                               height: '28px',
-                              backgroundColor:
-                                value === 0
-                                  ? 'var(--heatmap-empty, oklch(0.25 0 0))'
-                                  : isRare
-                                    ? `oklch(0.55 ${0.08 + intensity * 0.15} 25 / ${0.25 + intensity * 0.75})`
-                                    : `oklch(0.6 ${0.06 + intensity * 0.12} 250 / ${0.2 + intensity * 0.8})`,
+                              backgroundColor: heatmapCellColor(intensity, isRare),
                               transform: isHovered ? 'scale(1.1)' : undefined,
                               zIndex: isHovered ? 10 : undefined,
                             }}
@@ -136,9 +138,9 @@ export function PrevalenceExplorerHeatmap({
                         </TooltipTrigger>
                         <TooltipContent
                           side="top"
-                          className="bg-card border-border text-xs px-2 py-1"
+                          className="bg-card border-border text-[11.5px] px-2 py-1"
                         >
-                          <p className="font-mono text-[10px] text-muted-foreground truncate max-w-[200px]">
+                          <p className="font-mono text-[11px] text-muted-foreground truncate max-w-[200px]">
                             {row.artifact.artifact}
                           </p>
                           <p className="text-muted-foreground">{dateColumns[colIdx].label}</p>
@@ -157,27 +159,11 @@ export function PrevalenceExplorerHeatmap({
             {dateColumns.map((col, i) => (
               <div
                 key={col.iso}
-                className="flex-1 text-center text-[10px] text-muted-foreground leading-tight"
+                className="flex-1 text-center text-[11px] text-muted-foreground leading-tight"
               >
                 {i % showEveryNth === 0 ? col.label : ''}
               </div>
             ))}
-          </div>
-
-          {/* Legend */}
-          <div className="flex items-center justify-end gap-4 mt-2 px-2">
-            <div className="flex items-center gap-1.5">
-              <div className="w-3 h-3 rounded-sm" style={{ backgroundColor: 'oklch(0.55 0.20 25 / 0.8)' }} />
-              <span className="text-[10px] text-muted-foreground">Rare</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="w-3 h-3 rounded-sm" style={{ backgroundColor: 'oklch(0.6 0.15 250 / 0.8)' }} />
-              <span className="text-[10px] text-muted-foreground">Common</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="w-3 h-3 rounded-sm" style={{ backgroundColor: 'var(--heatmap-empty, oklch(0.25 0 0))' }} />
-              <span className="text-[10px] text-muted-foreground">No activity</span>
-            </div>
           </div>
         </div>
       </div>

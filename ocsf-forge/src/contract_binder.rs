@@ -3250,6 +3250,19 @@ fn coerce_for_leaf(
     if leaf.path == "http_response.code" && f.http_status_ratio < 0.5 {
         return None;
     }
+    // NAN-6256: Never auto-bind all-zero / non-positive fields onto `risk_score` (or `*.risk_score`).
+    // Leaving all-zero fields unbound preserves zero-data-loss in `.unmapped` without emitting
+    // goose-egg `risk_score = 0` or dead bindings.
+    if (leaf.path == "risk_score" || leaf.path.ends_with(".risk_score"))
+        && !f.sample_values.iter().any(|raw| {
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|v| v.is_finite() && (v as i64) > 0)
+        })
+    {
+        return None;
+    }
     if leaf.path == "http_request.http_method" {
         if !is_http_method_shaped(f) {
             return None;
@@ -6824,6 +6837,7 @@ mod tests {
             },
             router: RouterSpec {
                 discriminator_path: None,
+                discriminator_normalize: None,
                 branches: vec![elff_branch],
             },
             golden_samples: Vec::new(),

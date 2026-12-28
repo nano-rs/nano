@@ -262,8 +262,10 @@ pub struct SentryConfig {
 impl SentryConfig {
     /// Build configuration from an environment lookup function.
     ///
-    /// Checks `SENTRY_DSN` first, then `NANO_SENTRY_DSN`. Returns `Ok(None)` when
-    /// both are unset or blank.
+    /// Reads `SENTRY_DSN` exclusively (`NANO_SENTRY_DSN` is owned by
+    /// [`crate::error_tracking`] so both Sentry pipelines never run in parallel
+    /// and duplicate tracing errors or panic hooks). Returns `Ok(None)` when
+    /// `SENTRY_DSN` is unset or blank.
     pub fn from_lookup(
         service: &str,
         lookup: impl Fn(&str) -> Option<String>,
@@ -274,8 +276,7 @@ impl SentryConfig {
                 .filter(|v| !v.is_empty())
         };
 
-        let Some(raw_dsn) = non_empty(ENV_SENTRY_DSN).or_else(|| non_empty(ENV_NANO_SENTRY_DSN))
-        else {
+        let Some(raw_dsn) = non_empty(ENV_SENTRY_DSN) else {
             return Ok(None);
         };
 
@@ -1132,6 +1133,12 @@ pub fn init_from_lookup(
         }
     };
 
+    // NAN-5441 / NAN-6208: Under NANO_EGRESS_PROXY_REQUIRED, refuse direct egress to Sentry.
+    if let Err(err) = crate::egress_proxy::require_env_proxy(&config.dsn.envelope_url()) {
+        eprintln!("sentry_telemetry: disabled by egress proxy policy ({err})");
+        return None;
+    }
+
     if let Ok(mut slot) = GLOBAL_CLIENT.write() {
         if let Some(state) = slot.as_mut() {
             if state.client.config.dsn == config.dsn {
@@ -1876,9 +1883,35 @@ mod tests {
     }
 
     #[test]
-    fn hosted_enclave_tags_and_nano_sentry_dsn_fallback_are_attached() {
-        let cfg = SentryConfig::from_lookup("nanosiem-api", |k| match k {
+    fn hosted_enclave_tags_are_attached_and_nano_sentry_dsn_is_not_claimed() {
+        // NAN-6208: `NANO_SENTRY_DSN` is owned exclusively by `error_tracking` so
+        // `sentry_telemetry` never spins up a second worker thread or panic hook.
+        let nano_only = SentryConfig::from_lookup("nanosiem-api", |k| match k {
             ENV_NANO_SENTRY_DSN => Some("https://pub@o123.ingest.sentry.io/456".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(
+            nano_only.is_none(),
+            "NANO_SENTRY_DSN must NOT activate sentry_telemetry"
+        );
+        {
+            let _lock = TEST_GLOBAL_SENTRY_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                init_from_lookup("nanosiem-api", |k| {
+                    (k == ENV_NANO_SENTRY_DSN)
+                        .then(|| "https://pub@o123.ingest.sentry.io/456".to_string())
+                })
+                .is_none(),
+                "init_from_lookup must stay inert when only NANO_SENTRY_DSN is set"
+            );
+            assert!(!is_enabled());
+        }
+
+        let cfg = SentryConfig::from_lookup("nanosiem-api", |k| match k {
+            ENV_SENTRY_DSN => Some("https://pub@o123.ingest.sentry.io/456".to_string()),
             ENV_SENTRY_ENVIRONMENT => Some("hosted-prod-us-east-01".to_string()),
             ENV_NANO_ENCLAVE_SLUG => Some("foozbah".to_string()),
             ENV_NANO_PLAN_TIER => Some("startup".to_string()),
@@ -1897,6 +1930,31 @@ mod tests {
         assert_eq!(payload["tags"]["enclave_slug"], "foozbah");
         assert_eq!(payload["tags"]["plan_tier"], "startup");
         assert_eq!(payload["tags"]["cell_id"], "prod-us-east-01");
+    }
+
+    #[tokio::test]
+    async fn egress_proxy_required_blocks_sentry_telemetry_without_proxy() {
+        let _lock = TEST_GLOBAL_SENTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let blocked_settings = crate::egress_proxy::EgressSettings::from_values(
+            Some("1"),
+            None,
+            None,
+            crate::egress_proxy::EnvProxy::NONE,
+        );
+        let guard = crate::egress_proxy::with_egress_settings(blocked_settings, async {
+            init_from_lookup("nanosiem-api", |k| {
+                (k == ENV_SENTRY_DSN)
+                    .then(|| "https://pub@o123.ingest.sentry.io/456".to_string())
+            })
+        })
+        .await;
+        assert!(
+            guard.is_none(),
+            "NANO_EGRESS_PROXY_REQUIRED=1 without HTTPS_PROXY must refuse sentry_telemetry init"
+        );
+        assert!(!is_enabled());
     }
 
     #[test]

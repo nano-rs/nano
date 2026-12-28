@@ -78,7 +78,7 @@ export function TracePageView({ traceId }: TracePageViewProps) {
   if (isLoading) {
     return (
       <div className="flex items-center justify-center py-16">
-        <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+        <LoadingIcon variant="tail" className="w-5 h-5 text-muted-foreground" />
       </div>
     );
   }

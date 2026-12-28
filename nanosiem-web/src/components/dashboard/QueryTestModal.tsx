@@ -12,14 +12,9 @@
  * - Query validation feedback
  */
 
-import { useState, useCallback, useMemo } from 'react';
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import { DetailSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import {
@@ -31,12 +26,6 @@ import {
 } from '@/components/ui/select';
 import {
   Play,
-  Search,
-  Clock,
-  AlertTriangle,
-  CircleCheck,
-  Database,
-  ChartColumn,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { subHours, subDays } from 'date-fns';
@@ -44,6 +33,7 @@ import { api } from '@/lib/api';
 import type { VisualizationType, VisualizationConfig } from '@/lib/api';
 import { VisualizationRenderer } from './VisualizationRenderer';
 import { substituteVariables } from './variable-substitution';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
 
 interface QueryTestModalProps {
   open: boolean;
@@ -82,6 +72,7 @@ export function QueryTestModal({
   variables,
   onTestResult,
 }: QueryTestModalProps) {
+  const { storageEngine } = useDeploymentFlags();
   const [timePreset, setTimePreset] = useState('24h');
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
@@ -90,7 +81,22 @@ export function QueryTestModal({
     totalCount: number;
     executionTime: number;
     columnOrder?: string[];
+    query: string;
   } | null>(null);
+  const testSeqRef = useRef(0);
+
+  // Clear stale preview results whenever the modal opens/closes or the query /
+  // queryMode / visualizationType changes, and invalidate any in-flight request
+  // (including on unmount).
+  useEffect(() => {
+    testSeqRef.current += 1;
+    setTestData(null);
+    setTestError(null);
+    setTesting(false);
+    return () => {
+      testSeqRef.current += 1;
+    };
+  }, [open, query, queryMode, visualizationType]);
 
   // Get time range from preset
   const getTimeRange = useCallback(() => {
@@ -102,6 +108,7 @@ export function QueryTestModal({
   const handleRunTest = useCallback(async () => {
     if (!query.trim()) return;
 
+    const seq = ++testSeqRef.current;
     const range = getTimeRange();
     const timeRange = {
       start: range.start.toISOString(),
@@ -109,23 +116,30 @@ export function QueryTestModal({
     };
 
     // Substitute variables client-side with the SHARED module (CONTRACT 5) so
-    // the preview matches exactly what the saved dashboard view runs. Only the
-    // defined variable names (the keys of `variables`) are substituted; the
-    // already-substituted query is sent WITHOUT `variables` so the server does
-    // not re-substitute (which would diverge from the view — DSH21 parity).
-    const substitutedQuery = substituteVariables(query, variables ?? {}, Object.keys(variables ?? {}));
+    // the preview matches exactly what the saved dashboard view runs across both
+    // piped (nPL) and SQL query modes (dialect-aware: DuckDB vs ClickHouse).
+    // If SQL mode runs before deployment flags hydrate, defer substitution to
+    // the server so it uses its authoritative SQL dialect.
+    const deferSqlToServer = queryMode === 'sql' && storageEngine === undefined;
+    const sqlDialect = storageEngine === 'nanostore' ? 'duckdb' : 'clickhouse';
+    const substitutedQuery = deferSqlToServer
+      ? query
+      : substituteVariables(query, variables ?? {}, Object.keys(variables ?? {}), queryMode, sqlDialect);
 
     try {
       setTestError(null);
       setTestData(null);
       setTesting(true);
 
-      // Use panelQuery API - returns flat records that VisualizationRenderer expects
+      // Use panelQuery API with bypass_cache=true so editor previews always test live results.
       const response = await api.panelQuery({
         query: substitutedQuery,
         query_mode: queryMode,
         time_range: timeRange,
+        bypass_cache: true,
+        variables: deferSqlToServer ? variables : undefined,
       });
+      if (testSeqRef.current !== seq) return;
 
       const meta = response as typeof response & { column_order?: string[] };
 
@@ -134,6 +148,7 @@ export function QueryTestModal({
         totalCount: response.total_count,
         executionTime: response.execution_time_ms,
         columnOrder: meta.column_order,
+        query: substitutedQuery,
       });
 
       onTestResult?.({
@@ -142,13 +157,16 @@ export function QueryTestModal({
         executionTime: response.execution_time_ms,
       });
     } catch (err: unknown) {
+      if (testSeqRef.current !== seq) return;
       const errorMsg = (err as Error).message || 'Query execution failed';
       setTestError(errorMsg);
       onTestResult?.({ valid: false, error: errorMsg });
     } finally {
-      setTesting(false);
+      if (testSeqRef.current === seq) {
+        setTesting(false);
+      }
     }
-  }, [query, queryMode, getTimeRange, onTestResult, variables]);
+  }, [query, queryMode, storageEngine, getTimeRange, onTestResult, variables]);
 
   // Transform results for VisualizationRenderer
   const vizData = useMemo(() => {
@@ -157,40 +175,25 @@ export function QueryTestModal({
   }, [testData]);
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-[760px] max-w-[min(760px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
-      >
-        <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-          <Search className="w-[13px] h-[13px] text-primary" />
-          <div className="flex-1 min-w-0">
-            <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-              Preview Panel
-            </div>
-            <div className="text-[11px] text-muted-foreground mt-0.5 flex items-center gap-1.5">
-              Type <span className="font-mono text-foreground/80">{visualizationType}</span> · {queryMode}
-            </div>
-          </div>
-        </div>
-        <SheetHeader className="hidden">
-          <SheetTitle>Preview Panel</SheetTitle>
-          <SheetDescription>
-            Run the query and preview the {visualizationType} visualization.
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="flex items-center gap-3 px-4 py-2.5 border-b border-border shrink-0">
-          <Label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+    <DetailSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="lg"
+      title="Preview panel"
+      description={`Run the query and preview the ${visualizationType} visualization.`}
+      bodyClassName="flex flex-col p-0"
+      subheader={
+        <div className="flex items-center gap-3 py-1">
+          <Label className="text-[11px] text-muted-foreground font-medium">
             Time range
           </Label>
           <Select value={timePreset} onValueChange={setTimePreset}>
-            <SelectTrigger className="h-[28px] w-[140px] text-[12px]">
+            <SelectTrigger className="h-8 w-[140px] text-[12px]">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               {TIME_PRESETS.map(preset => (
-                <SelectItem key={preset.value} value={preset.value} className="text-[12px]">
+                <SelectItem key={preset.value} value={preset.value}>
                   {preset.label}
                 </SelectItem>
               ))}
@@ -199,73 +202,60 @@ export function QueryTestModal({
 
           <Button
             size="sm"
-            className="h-[28px] gap-1.5"
+            className="h-8 gap-1.5"
             onClick={handleRunTest}
             disabled={testing || !query.trim()}
           >
-            {testing ? <LoadingIcon className="w-[12px] h-[12px]" /> : <Play className="w-[12px] h-[12px]" />}
+            {testing ? <LoadingIcon variant="stripes" className="w-[12px] h-[12px]" /> : <Play className="w-[12px] h-[12px]" />}
             Run preview
           </Button>
 
           {testData && (
-            <div className="flex items-center gap-3 ml-auto font-mono text-[10.5px] text-muted-foreground">
-              <span className="flex items-center gap-1 tabular-nums">
-                <Database className="w-[12px] h-[12px]" />
-                {testData.totalCount.toLocaleString()} rows
-              </span>
-              <span className="text-muted-foreground/50">·</span>
-              <span className="flex items-center gap-1 tabular-nums">
-                <Clock className="w-[12px] h-[12px]" />
-                {testData.executionTime}ms
-              </span>
-              <CircleCheck className="w-[12px] h-[12px] text-emerald-700 dark:text-emerald-400" />
+            <div className="flex items-center gap-3 text-[11px] tabular-nums text-muted-foreground">
+              <span>{testData.totalCount.toLocaleString()} rows</span>
+              <span>{testData.executionTime}ms</span>
             </div>
           )}
         </div>
-
+      }
+    >
         <div className="flex-1 min-h-[400px] overflow-auto">
           {testError && (
-            <div className="m-3 rounded-md bg-rose-500/10 border border-rose-500/30 px-3 py-2 flex items-start gap-2">
-              <AlertTriangle className="w-[13px] h-[13px] text-rose-700 dark:text-rose-400 shrink-0 mt-0.5" />
-              <p className="text-[11.5px] text-rose-700 dark:text-rose-400 break-all">{testError}</p>
-            </div>
+            <Notice tone="danger" role="alert" className="mx-6 my-4 break-all">{testError}</Notice>
           )}
 
           {testing && (
             <div className="h-full flex items-center justify-center">
               <div className="flex flex-col items-center gap-2 text-muted-foreground">
-                <LoadingIcon className="w-6 h-6 text-primary" />
+                <LoadingIcon variant="stripes" className="w-6 h-6 text-primary" />
                 <p className="text-[12px]">Running query…</p>
               </div>
             </div>
           )}
 
           {testData && testData.results.length > 0 && !testing && (
-            <div className="p-3 h-full">
+            <div className="px-6 py-4 h-full">
               <VisualizationRenderer
                 type={visualizationType}
                 data={vizData}
                 config={visualizationConfig || {}}
                 columnOrder={testData.columnOrder}
+                query={testData.query}
               />
             </div>
           )}
 
           {testData && testData.results.length === 0 && !testing && (
             <div className="h-full flex items-center justify-center">
-              <div className="rounded-md bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-center max-w-md flex flex-col items-center gap-2">
-                <AlertTriangle className="w-6 h-6 text-amber-700 dark:text-amber-400" />
-                <p className="text-[12px] text-amber-700 dark:text-amber-400">
-                  No results. Widen the time range or adjust the query.
-                </p>
-              </div>
+              <p className="text-[12px] text-warning">
+                No results. Widen the time range or adjust the query.
+              </p>
             </div>
           )}
 
           {!testData && !testError && !testing && (
             <div className="h-full flex items-center justify-center">
               <div className="text-center flex flex-col items-center gap-2">
-                <ChartColumn className="w-10 h-10 text-muted-foreground/30" />
                 <p className="text-[12px] text-muted-foreground">
                   Click <span className="font-semibold text-foreground">Run preview</span> to see how your panel will look.
                 </p>
@@ -273,8 +263,7 @@ export function QueryTestModal({
             </div>
           )}
         </div>
-      </SheetContent>
-    </Sheet>
+    </DetailSheet>
   );
 }
 

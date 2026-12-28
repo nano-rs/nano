@@ -95,9 +95,21 @@ vi.mock('@/components/search', () => ({
   SavedQueriesPalette: () => null,
   SearchJobsModal: () => null,
   DatasetSelector: () => null,
-  // The editor: each click types one more character (no run).
-  SearchQueryInput: ({ query, onQueryChange }: { query: string; onQueryChange: (q: string) => void }) => (
-    <button data-query={query} onClick={() => onQueryChange(`${query ?? ''}x`)}>Type a key</button>
+  // The editor: "Run" executes an initial search so TimelineVisualization mounts;
+  // "Type a key" types one more character without re-running.
+  SearchQueryInput: ({
+    query,
+    onQueryChange,
+    onSearch,
+  }: {
+    query: string;
+    onQueryChange: (q: string) => void;
+    onSearch: (...a: unknown[]) => void;
+  }) => (
+    <>
+      <button onClick={() => onSearch(1, false, 'source_type=windows_sysmon')}>Run initial</button>
+      <button data-query={query} onClick={() => onQueryChange(`${query ?? ''}x`)}>Type a key</button>
+    </>
   ),
   SearchResults: () => null,
 }));
@@ -122,13 +134,25 @@ beforeEach(() => {
   timeline.props = [];
   net.search.mockReset();
   net.fieldStats.mockReset().mockResolvedValue({ fields: [] });
-  net.stream.mockReset().mockReturnValue({ abort: vi.fn() });
+  net.stream.mockReset().mockImplementation((_req: unknown, cb: Record<string, (d: unknown) => void>) => {
+    cb.onRows?.({ rows: [{ id: 'r1', timestamp: '2026-11-15T10:00:00Z', source_type: 'windows_sysmon' }] });
+    cb.onMetadata?.({
+      total_count: 1,
+      display_type: 'events',
+      execution_time_ms: 5,
+      histogram: [{ time: '2026-11-15T10:00:00Z', count: 1 }],
+    });
+    cb.onCompleted?.({ total_rows_delivered: 1 });
+    return { abort: vi.fn() };
+  });
   net.correctQuery.mockReset();
 });
 
 describe('Search page typing and the timeline (NAN-5950)', () => {
   it('typing in the query editor does not re-render the timeline', async () => {
     renderSearch();
+    // NAN-6153: TimelineVisualization mounts once a search has run.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run initial' })); });
     await act(async () => { await new Promise(r => setTimeout(r, 50)); });
     expect(screen.getByTestId('timeline-stub')).toBeTruthy();
     const before = timeline.renders;

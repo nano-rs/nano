@@ -2,6 +2,7 @@
 
 //! Health issue tracking repository
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use thiserror::Error;
 use uuid::Uuid;
@@ -24,6 +25,31 @@ const NOTIFY_ADMINS_SQL: &str = r#"
           JOIN group_roles gr ON gr.group_id = ug.group_id
           JOIN roles r ON r.id = gr.role_id
           WHERE ug.user_id = u.id AND r.name = 'Admin'
+      )
+"#;
+
+/// One in-app notification per active global admin (excludes admins restricted
+/// to a specific `tenant:*` role so deployment-wide telemetry is never leaked
+/// to tenant-scoped admins; NAN-6187 P2-9).
+const NOTIFY_GLOBAL_ADMINS_SQL: &str = r#"
+    INSERT INTO notifications (
+        user_id, notification_type, title, message, link, metadata
+    )
+    SELECT DISTINCT
+        u.id, $1, $2, $3, $4, $5
+    FROM users u
+    WHERE u.status = 'active'
+      AND EXISTS (
+          SELECT 1 FROM user_groups ug
+          JOIN group_roles gr ON gr.group_id = ug.group_id
+          JOIN roles r ON r.id = gr.role_id
+          WHERE ug.user_id = u.id AND r.name = 'Admin'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM user_groups ug
+          JOIN group_roles gr ON gr.group_id = ug.group_id
+          JOIN roles r ON r.id = gr.role_id
+          WHERE ug.user_id = u.id AND r.name LIKE 'tenant:%'
       )
 "#;
 
@@ -209,6 +235,92 @@ impl HealthRepository {
         tx.commit().await?;
 
         Ok(Some(inserted))
+    }
+
+    /// Reopen/create a tracked health issue and notify eligible admins once per
+    /// episode, returning `(tracker_row_id, first_detected_at, newly_claimed)`.
+    ///
+    /// - When `tenant_id` is `Some(tid)`, notifies global admins plus admins of
+    ///   `tenant:<tid>` (never admins of other tenants).
+    /// - When `tenant_id` is `None` (deployment-wide scan), notifies ONLY global
+    ///   admins (excludes any `tenant:*`-scoped admin so deployment-wide counts
+    ///   never leak across tenant boundaries; NAN-6187 P2-9).
+    /// - Returns `(id, first_detected_at)` so callers can derive a unique-per-episode
+    ///   incident ID for PagerDuty `dedup_key` and `idempotency_key` even when the
+    ///   same `(issue_type, issue_key)` row is reopened across separate outages.
+    pub async fn notify_issue_once_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+        issue_type: &str,
+        issue_key: &str,
+        notification: &HealthNotification,
+    ) -> Result<(Uuid, DateTime<Utc>, bool), HealthRepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO health_issue_tracker (issue_type, issue_key)
+            VALUES ($1, $2)
+            ON CONFLICT (issue_type, issue_key) DO UPDATE SET
+                resolved_at = NULL,
+                first_detected_at = CASE
+                    WHEN health_issue_tracker.resolved_at IS NOT NULL THEN NOW()
+                    ELSE health_issue_tracker.first_detected_at
+                END,
+                notification_sent = CASE
+                    WHEN health_issue_tracker.resolved_at IS NOT NULL THEN false
+                    ELSE COALESCE(health_issue_tracker.notification_sent, false)
+                END
+            RETURNING id, first_detected_at
+            "#,
+        )
+        .bind(issue_type)
+        .bind(issue_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let issue_id: Uuid = row.get("id");
+        let first_detected_at: DateTime<Utc> = row.get("first_detected_at");
+
+        let claimed = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            UPDATE health_issue_tracker
+            SET notification_sent = true
+            WHERE id = $1 AND COALESCE(notification_sent, false) = false
+            RETURNING id
+            "#,
+        )
+        .bind(issue_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+
+        if !claimed {
+            tx.commit().await?;
+            return Ok((issue_id, first_detected_at, false));
+        }
+
+        if let Some(tid) = tenant_id {
+            sqlx::query(NOTIFY_ADMINS_FOR_TENANT_SQL)
+                .bind(notification.notification_type.to_string())
+                .bind(&notification.title)
+                .bind(&notification.message)
+                .bind(&notification.link)
+                .bind(&notification.metadata)
+                .bind(tid)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query(NOTIFY_GLOBAL_ADMINS_SQL)
+                .bind(notification.notification_type.to_string())
+                .bind(&notification.title)
+                .bind(&notification.message)
+                .bind(&notification.link)
+                .bind(&notification.metadata)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+
+        Ok((issue_id, first_detected_at, true))
     }
 
     /// NAN-5450: one notification to every active admin, no issue tracking

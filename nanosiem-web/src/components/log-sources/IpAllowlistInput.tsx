@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useState } from 'react';
-import { X, Plus, Shield } from 'lucide-react';
+import { X, Plus } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -95,11 +95,8 @@ export function IpAllowlistInput({ value, onChange, disabled, placeholder }: IpA
   };
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-2">
-        <Shield className="w-4 h-4 text-muted-foreground" />
-        <Label className="text-muted-foreground text-sm">IP Allowlist (CIDR)</Label>
-      </div>
+    <div className="space-y-2">
+      <Label className="text-[11.5px] text-muted-foreground">IP Allowlist (CIDR)</Label>
 
       <div className="flex gap-2">
         <Input
@@ -112,7 +109,7 @@ export function IpAllowlistInput({ value, onChange, disabled, placeholder }: IpA
           onBlur={handleBlur}
           placeholder={placeholder ?? '192.168.1.0/24 or 10.0.0.1'}
           disabled={disabled}
-          className="flex-1 border-border rounded-lg font-mono text-sm"
+          className="h-8 flex-1 font-mono text-[12px]"
         />
         <Button
           type="button"
@@ -120,33 +117,33 @@ export function IpAllowlistInput({ value, onChange, disabled, placeholder }: IpA
           size="icon"
           onClick={handleAdd}
           disabled={disabled || !inputValue.trim()}
-          className="border-border rounded-lg"
+          className="h-8 w-8"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-3.5 h-3.5" />
         </Button>
       </div>
 
       {error && (
-        <p className="text-xs text-red-400">{error}</p>
+        <p className="text-[11px] text-destructive">{error}</p>
       )}
 
-      <p className="text-xs text-muted-foreground">
+      <p className="text-[11px] text-muted-foreground">
         Enter IP addresses or CIDR ranges. Separate multiple with commas.
       </p>
 
       {value.length > 0 && (
-        <div className="flex flex-wrap gap-2 pt-2">
+        <div className="flex flex-wrap gap-1.5">
           {value.map((ip) => (
             <div
               key={ip}
-              className="flex items-center gap-1 px-2 py-1 bg-muted rounded-lg text-sm font-mono"
+              className="flex items-center gap-1 h-6 px-1.5 bg-muted rounded-sm text-[11.5px] font-mono"
             >
               {ip}
               <button
                 type="button"
                 onClick={() => handleRemove(ip)}
                 disabled={disabled}
-                className="ml-1 hover:text-red-400 transition-colors disabled:opacity-50"
+                className="ml-1 hover:text-destructive transition-colors disabled:opacity-50"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -156,7 +153,7 @@ export function IpAllowlistInput({ value, onChange, disabled, placeholder }: IpA
       )}
 
       {value.length === 0 && (
-        <div className="text-xs text-muted-foreground italic">
+        <div className="text-[11px] text-muted-foreground">
           No IP restrictions configured. All IPs will be accepted.
         </div>
       )}

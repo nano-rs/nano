@@ -53,12 +53,15 @@ export class RefreshWaitTimeout extends Error {
 }
 
 /** Strip the refresh token from a refresh response before it can be shared. */
-export function accessOnlyRefreshResult(response: {
+export function accessOnlyRefreshResult<U = unknown>(response: {
   access_token: string;
   expires_in: number;
   refresh_token?: string;
-}): { access_token: string; expires_in: number } {
-  return { access_token: response.access_token, expires_in: response.expires_in };
+  user?: U;
+}): { access_token: string; expires_in: number; user?: U } {
+  return response.user !== undefined
+    ? { access_token: response.access_token, expires_in: response.expires_in, user: response.user }
+    : { access_token: response.access_token, expires_in: response.expires_in };
 }
 
 /**

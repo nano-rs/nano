@@ -21,3 +21,31 @@
     provider to `WebPkiServerVerifier::builder_with_provider(...)` so
     PostgreSQL TLS honors the workspace's Phase 1 Hybrid PQC provider
     (`X25519MLKEM768`) and its `NANO_TLS_POST_QUANTUM=false` escape hatch.
+
+- `vrl` 0.38.0 (crates.io, MPL-2.0), changed to compile faster (NAN-6180).
+  Upstream clones the whole type state for every function argument and then
+  compares the copies, so a parser with many locals compiled in time
+  proportional to their number times its calls. What the compiler accepts,
+  reports and returns is unchanged. Changed files:
+  - `src/compiler/state.rs`: locals and the event type sit behind an `Arc`;
+    comparing or merging two copies of the same `Arc` does no work;
+  - `src/value/kind.rs`, `src/value/kind/collection.rs` and
+    `src/value/kind/collection/unknown.rs`: `Kind::eq` compares structure first
+    and builds canonical copies only when the structures differ. `kind.rs` also
+    has tests that this agrees with upstream's comparison.
+  - `Cargo.toml`: rustc warnings are allowed, not denied, as Cargo does for a
+    crates.io dependency.
+
+  Repository tooling (`docs/`, `scripts/`, `.github/`, lint configs) is left
+  out. The changed files stay under MPL-2.0, and every public mirror ships this
+  directory. VRL's own tests need a copy outside this workspace:
+
+  ```bash
+  rsync -a --exclude target vendor/vrl/ "$SCRATCH/vrl/"
+  printf '\n[workspace]\n' >> "$SCRATCH/vrl/Cargo.toml"
+  (cd "$SCRATCH/vrl" && cargo test --lib --tests)
+  ```
+
+  When moving to a newer VRL, re-apply the change and confirm that
+  `ocsf-forge/benchmarks/etch-perf.sh --only fingerprint` prints the same lines
+  before and after it.

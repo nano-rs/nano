@@ -85,6 +85,65 @@ impl BehaviorLedgerBudget {
     }
 }
 
+/// Cgroup-scaled byte and concurrency budget for Phase 1e / local `.bhd` (`OCSFBHD1`) micro-batch
+/// downloading, decoding, and folding (`NAN-6246`).
+///
+/// Prevents OOMKill when thousands of multi-MiB `.bhd` deltas accumulate in ObjectStore or local
+/// disk by bounding BOTH:
+/// - `max_compressed_bytes`: compressed `.bhd` bytes packed into one micro-batch (using `obj.size`),
+/// - `max_decoded_bytes`: live decoded `SegmentBehaviorDelta` Rust heap bytes held concurrently,
+/// while ALWAYS admitting at least 1 oversized `.bhd` individually so folding never deadlocks.
+///
+/// Explicitly wired into `nano-spool/src/sizing.rs::AutoSizedOcsfConfig::worst_case_total_budgeted_mib()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BehaviorDeltaFoldBudget {
+    /// Maximum total compressed `.bhd` bytes packed into a single micro-batch (`1 MiB..=64 MiB`).
+    pub max_compressed_bytes: usize,
+    /// Maximum in-flight decoded `SegmentBehaviorDelta` heap bytes across one micro-batch
+    /// (`clamp(ram / 64, 4 MiB, 512 MiB)` = `~1.56%` of container RAM).
+    pub max_decoded_bytes: usize,
+    /// Safety cap on `.bhd` file count per micro-batch (`256` on `< 16 GiB`, `512` on `>= 16 GiB`).
+    pub max_files_per_batch: usize,
+    /// Bounded parallel ObjectStore GET + Zstd/bincode/JSON decode workers (`2..=16`).
+    pub io_concurrency: usize,
+}
+
+impl BehaviorDeltaFoldBudget {
+    /// Bounded in-memory pending-deviations buffer cap (`clamp(max_decoded_bytes / 16, 256 KiB, 16 MiB)`)
+    /// flushed to L1 `.seg` files during multi-batch `.bhd` backlog drains (`NAN-6246`).
+    #[inline]
+    pub const fn max_pending_deviations_bytes(&self) -> usize {
+        let sixteenth = self.max_decoded_bytes / 16;
+        let min_bytes = 256 * 1024;
+        let max_bytes = 16 * MIB_USIZE;
+        if sixteenth < min_bytes {
+            min_bytes
+        } else if sixteenth > max_bytes {
+            max_bytes
+        } else {
+            sixteenth
+        }
+    }
+
+    /// Bounded concurrent Zstd/bincode/JSON decode slots (`clamp(cpus, 2, 4).min(io_concurrency)`),
+    /// decoupling network GET concurrency (`io_concurrency`, up to 16) from peak concurrent
+    /// decompression + deserialization working RAM (`NAN-6246`).
+    #[inline]
+    pub fn decode_concurrency(&self, cpus: usize) -> usize {
+        cpus.clamp(2, 4).min(self.io_concurrency.max(1))
+    }
+
+    /// Worst-case transient working RAM (`max_compressed_bytes + max_decoded_bytes +
+    /// max_pending_deviations_bytes()`) charged against
+    /// `AutoSizedOcsfConfig::worst_case_total_budgeted_mib()`.
+    #[inline]
+    pub const fn total_working_ram_bytes(&self) -> usize {
+        self.max_compressed_bytes
+            .saturating_add(self.max_decoded_bytes)
+            .saturating_add(self.max_pending_deviations_bytes())
+    }
+}
+
 #[inline]
 fn pct_usize(bytes: u64, pct: u64, min: usize, max: usize) -> usize {
     let val = ((bytes as u128).saturating_mul(pct as u128) / 100) as u64;
@@ -228,7 +287,13 @@ impl RuntimeResourceBudget {
     // Compactor
     // -------------------------------------------------------------------------
 
-    /// Auto-sized compaction worker concurrency: `clamp(min(cpus / 2, ram_gib / 4), 1, 32)`.
+    /// Auto-sized colocated / Single-VM local compaction worker concurrency:
+    /// `clamp(min(cpus / 2, ram_gib / 4), 1, 32)`.
+    ///
+    /// Keeps local NVMe compaction (which is CPU- and RSS-bound alongside colocated ingest,
+    /// search, PostgreSQL, and Valkey on `--role all` nodes) conservative at `cpus / 2` so it
+    /// never saturates host CPUs or risks OOMKill (`NAN-6223`). For Multi-VM cloud object-store
+    /// compaction, use [`Self::distributed_compactor_workers`].
     #[inline]
     pub fn compactor_workers(&self) -> usize {
         let cpu_bound = self.effective_cpus / 2;
@@ -236,16 +301,94 @@ impl RuntimeResourceBudget {
         cpu_bound.min(ram_bound).clamp(1, 32)
     }
 
-    /// Distributed compaction raw batch byte cap: `clamp(ram / 64, 32 MiB, 512 MiB)`.
+    /// Auto-sized Multi-VM distributed object-store compaction worker concurrency:
+    /// `clamp(min(cpus, ram_gib / 4), 1, 32)`.
+    ///
+    /// Purely cgroup CPU/RAM-driven (cloud-provider-agnostic across AWS S3/EKS, GCP GCS/GKE,
+    /// Azure Blob/AKS, Cloudflare R2, and RustFS). On Multi-VM object stores, each compaction
+    /// worker spends ~70–80% of wall time waiting on network RTT (GET L1 + PUT L2 + PostgreSQL
+    /// catalog swap). Allowing up to `effective_cpus` workers bounded strictly by the `4 GiB/worker`
+    /// RAM safety clamp (matching `nano-spool`'s `COMPACTION_RAM_PER_WORKER_BYTES`) prevents
+    /// I/O starvation on dedicated compactor pods (e.g. `6` workers on `7 vCPU / 24 GiB` instead
+    /// of `3`, `8` on `8 vCPU / 32 GiB` instead of `4`) while keeping small pods (`<= 4 GiB`) at
+    /// `1` worker and worst-case RSS well below container memory limits (`NAN-6223`).
     #[inline]
-    pub fn compactor_max_batch_raw_bytes(&self) -> u64 {
-        (self.effective_memory_bytes / 64).clamp(32 * MIB, 512 * MIB)
+    pub fn distributed_compactor_workers(&self) -> usize {
+        let cpu_bound = self.effective_cpus;
+        let ram_bound = usize::try_from(self.effective_memory_bytes / (4 * GIB)).unwrap_or(usize::MAX);
+        cpu_bound.min(ram_bound).clamp(1, 32)
     }
 
-    /// Maximum hot chunks compacted per cycle: `clamp(workers * 32, 64, 512)`.
+    /// Distributed compaction raw batch byte cap (`NAN-6247`):
+    /// smooth, continuous `clamp(ram / 64, 32 MiB, 768 MiB)` snapped to whole MiB
+    /// (`32 MiB` @ <= 2 GiB, `64 MiB` @ 4 GiB, `128 MiB` @ 8 GiB, `256 MiB` @ 16 GiB,
+    /// `384 MiB` @ 24 GiB, `448 MiB` @ 28 GiB, `512 MiB` @ 32 GiB, `640 MiB` @ 40 GiB,
+    /// `768 MiB` @ >= 48 GiB) — zero discontinuity at `16 GiB`, keeps small pods lean, and
+    /// pairs with real `serde_json::Value` AST heap metering in `catalog.rs` (`<= 35%` RAM
+    /// for `.seg`, `<= 25%` for `.parquet`).
+    #[inline]
+    pub fn compactor_max_batch_raw_bytes(&self) -> u64 {
+        let mib = (self.effective_memory_bytes / MIB) / 64;
+        mib.clamp(32, 768).saturating_mul(MIB)
+    }
+
+    /// Distributed compaction compressed wire-byte cap per merge batch (`NAN-6247`):
+    /// `clamp(compactor_max_batch_raw_bytes() / 4, 16 MiB, 192 MiB)` snapped to whole MiB.
+    ///
+    /// Preserves the conservative `16 MiB` ceiling on small `<= 4 GiB` pods while scaling
+    /// smoothly to `32 MiB` @ 8 GiB, `64 MiB` @ 16 GiB, `96 MiB` @ 24 GiB, `112 MiB` @ 28 GiB,
+    /// `128 MiB` @ 32 GiB, `160 MiB` @ 40 GiB, and `192 MiB` @ `>= 48 GiB`.
+    #[inline]
+    pub fn compactor_max_batch_wire_bytes(&self) -> u64 {
+        let mib = (self.compactor_max_batch_raw_bytes() / MIB) / 4;
+        mib.clamp(16, 192).saturating_mul(MIB)
+    }
+
+    /// Distributed compaction row cap per merge batch:
+    /// - `<= 5 GiB`  -> `131_072`
+    /// - `<= 16 GiB` -> `262_144`
+    /// - `> 16 GiB`  -> `524_288`
+    #[inline]
+    pub fn compactor_max_batch_rows(&self) -> usize {
+        if self.effective_memory_bytes <= 5 * GIB {
+            131_072
+        } else if self.effective_memory_bytes <= 16 * GIB {
+            262_144
+        } else {
+            524_288
+        }
+    }
+
+    /// Number of L1 segments per `(tenant_id, class_uid, ocsf_version, utc_day)` group before
+    /// triggering background L1->L2 compaction (`NANO_OCSF_L2_COMPACT_THRESHOLD=auto`):
+    /// - `<= 8 GiB` -> `4`
+    /// - `> 8 GiB`  -> `8`
+    #[inline]
+    pub fn compactor_l2_compact_threshold(&self) -> usize {
+        if self.effective_memory_bytes <= 8 * GIB {
+            4
+        } else {
+            8
+        }
+    }
+
+    /// Maximum hot chunks compacted per colocated cycle: `clamp(compactor_workers * 32, 64, 512)`.
     #[inline]
     pub fn compactor_max_chunks_per_cycle(&self) -> usize {
         self.compactor_workers()
+            .saturating_mul(32)
+            .clamp(64, 512)
+    }
+
+    /// Maximum hot chunks compacted per Multi-VM distributed compactor cycle (`NAN-6247`):
+    /// `clamp(distributed_compactor_workers * 32, 64, 512)`.
+    ///
+    /// Scales with [`Self::distributed_compactor_workers`] (rather than colocated `cpus / 2`) so
+    /// dedicated Multi-VM compactors (`24–32 GiB` / `10–14 vCPU`) do not prematurely cap out
+    /// mid-cycle and sleep while L1 backlog remains.
+    #[inline]
+    pub fn distributed_compactor_max_chunks_per_cycle(&self) -> usize {
+        self.distributed_compactor_workers()
             .saturating_mul(32)
             .clamp(64, 512)
     }
@@ -276,16 +419,80 @@ impl RuntimeResourceBudget {
     // Ingest
     // -------------------------------------------------------------------------
 
-    /// Ingest flusher in-memory buffer cap: `clamp(ram / 8, 64 MiB, 16 GiB)`.
+    /// Single-VM colocated ingest flusher wire-byte buffer cap: `clamp(ram / 8, 64 MiB, 16 GiB)`.
     ///
-    /// Keeps the flusher buffer to `<= 12.5%` of RAM on 512 MiB–128 GiB hosts (and `<= 25%` even
-    /// at the 256 MiB floor) so that buffer + retry + in-flight flushes stay well inside the
-    /// container OOM boundary on 1–2 GiB deployments.
+    /// Used by Single-VM `LiveIngestPipeline` (`live_store.rs`), which meters raw JSON/wire bytes
+    /// (`~1×` JSON, not `~5–8×` `serde_json::Value` AST heap) alongside colocated search/DuckDB/
+    /// compactor workloads. Keeps wire buffer to `<= 12.5%` of RAM on 512 MiB–128 GiB hosts (and
+    /// `<= 25%` even at the 256 MiB floor) so buffer + retry + in-flight flushes stay well inside
+    /// the container OOM boundary on 1–2 GiB deployments.
+    ///
+    /// For dedicated Multi-VM `--role ingest` pods (which meter real jemalloc AST heap bytes via
+    /// `estimate_record_heap_bytes`), use [`Self::multivm_ingest_buffer_bytes`].
     #[inline]
     pub fn ingest_flusher_buffer_bytes(&self) -> usize {
         usize::try_from(self.effective_memory_bytes / 8)
             .unwrap_or(usize::MAX)
             .clamp(64 * MIB_USIZE, 16 * GIB_USIZE)
+    }
+
+    /// Dedicated Multi-VM `--role ingest` flusher heap-byte buffer cap (`NAN-6178` / `NAN-6266`):
+    /// continuous `clamp(ram * 3 / 8, 128 MiB, 16 GiB)` (`128 MiB` @ 256 MiB, `192 MiB` @ 512 MiB,
+    /// `384 MiB` @ 1 GiB, `768 MiB` @ 2 GiB, `1.5 GiB` @ 4 GiB, `3 GiB` @ 8 GiB, `6 GiB` @ 16 GiB,
+    /// `9 GiB` @ 24 GiB, `10.5 GiB` @ 28 GiB, `12 GiB` @ 32 GiB, `16 GiB` @ `>= 43 GiB`).
+    ///
+    /// Metered directly in real jemalloc AST heap bytes (`estimate_record_heap_bytes`) so `37.5%`
+    /// buffer + `12.5%` seal scratch + `6.25%` front-door in-flight + Hot Tail ring + Behavior
+    /// Ledger stays strictly inside `<= 72%` RAM across every `>= 1 GiB` container tier while
+    /// giving `28–128 GiB` ingest pods ample headroom to hold full 30s Hot-Tail L1 windows without
+    /// tripping buffer pressure!
+    #[inline]
+    pub fn multivm_ingest_buffer_bytes(&self) -> usize {
+        let share = usize::try_from((self.effective_memory_bytes / 8).saturating_mul(3))
+            .unwrap_or(16 * GIB_USIZE);
+        share.clamp(128 * MIB_USIZE, 16 * GIB_USIZE)
+    }
+
+    /// Upper per-bucket row ceiling for the live EWMA adaptive ingest flusher, bounded to the
+    /// container's RAM / [`Self::ingest_flusher_buffer_bytes`] envelope:
+    /// - `<= 4 GiB` (`ingest_flusher_buffer_bytes() <= 512 MiB`) -> `65_536`
+    /// - `<= 16 GiB` (`ingest_flusher_buffer_bytes() <= 2 GiB`)  -> `131_072`
+    /// - `> 16 GiB` (`ingest_flusher_buffer_bytes() > 2 GiB`)    -> `262_144`
+    #[inline]
+    pub fn ingest_max_adaptive_flush_rows(&self) -> usize {
+        if self.effective_memory_bytes <= 4 * GIB {
+            65_536
+        } else if self.effective_memory_bytes <= 16 * GIB {
+            131_072
+        } else {
+            262_144
+        }
+    }
+
+    /// Maximum adaptive L1 flush interval (seconds) when Mirrored In-Memory Hot Tail (`NAN-6224`)
+    /// is enabled and `flush_secs` is unpinned (`auto`), scaled conservatively from cgroup RAM
+    /// headroom (`NAN-6247`, Fable P1-2):
+    /// - `< 4 GiB`   -> `15s` (tiny Single-VM / Cloudflare Containers stay lean `5/10/15s`)
+    /// - `4..8 GiB`  -> `20s` (`6/13/20s`)
+    /// - `8..16 GiB` -> `25s` (`8/16/25s`)
+    /// - `>= 16 GiB` -> `30s` (`10/20/30s`)
+    ///
+    /// Search freshness is already sub-second from RAM when Hot Tail is enabled, so widening the
+    /// L1 object-store flush window to `10–30s` slashes L1 segment churn, object-store PUTs, and
+    /// compactor load by **2–6×** while keeping cluster-wide uncommitted Hot Tail bytes safely
+    /// below search mirror retention even at `30 TB/day` (with pressure guardrails snapping
+    /// immediately back to `5s` under RAM/WAL/disk/ring-byte/ring-chunk pressure).
+    #[inline]
+    pub fn ingest_hot_tail_max_adaptive_flush_secs(&self) -> u64 {
+        if self.effective_memory_bytes < 4 * GIB {
+            15
+        } else if self.effective_memory_bytes < 8 * GIB {
+            20
+        } else if self.effective_memory_bytes < 16 * GIB {
+            25
+        } else {
+            30
+        }
     }
 
     /// Ingest front-door max in-flight payload bytes: `clamp(ram / 16, 64 MiB, 2 GiB)`.
@@ -326,6 +533,66 @@ impl RuntimeResourceBudget {
     #[inline]
     pub fn ingest_flush_concurrency(&self) -> usize {
         self.effective_cpus.clamp(4, 16)
+    }
+
+    /// Bounded in-memory hot-tail chunk ring cap for `nano-spool` ingest pods (`NAN-6224` / `NAN-6247`):
+    /// - `< 2 GiB`     -> `32 MiB`
+    /// - `2..8 GiB`    -> `64 MiB`
+    /// - `8..16 GiB`   -> `128 MiB`
+    /// - `16..24 GiB`  -> `256 MiB`
+    /// - `>= 24 GiB`   -> `384 MiB`
+    ///
+    /// Keeps hot-tail RAM strictly bounded (`<= 3.5%` of cgroup RAM on `>= 2 GiB` containers,
+    /// `<= 1.6%` on `>= 24 GiB` pods) while giving 24–28 GiB high-volume ingest pods ~80s of
+    /// compressed hot-tail headroom for 40–60s Hot-Tail-aware L1 flush windows.
+    #[inline]
+    pub fn hot_tail_ingest_max_bytes(&self) -> usize {
+        if self.effective_memory_bytes < 2 * GIB {
+            32 * MIB_USIZE
+        } else if self.effective_memory_bytes < 8 * GIB {
+            64 * MIB_USIZE
+        } else if self.effective_memory_bytes < 16 * GIB {
+            128 * MIB_USIZE
+        } else if self.effective_memory_bytes < 24 * GIB {
+            256 * MIB_USIZE
+        } else {
+            384 * MIB_USIZE
+        }
+    }
+
+    /// Bounded in-memory hot-tail mirror cap for `nanosiem-search` / `agentlane` pods (`NAN-6224` / `NAN-6247`):
+    /// - `< 2 GiB`     -> `32 MiB`
+    /// - `2..8 GiB`    -> `64 MiB`
+    /// - `8..16 GiB`   -> `128 MiB`
+    /// - `16..24 GiB`  -> `256 MiB`
+    /// - `24..32 GiB`  -> `384 MiB`
+    /// - `32..64 GiB`  -> `512 MiB`
+    /// - `64..128 GiB` -> `1 GiB`
+    /// - `>= 128 GiB`  -> `4 GiB` (`<= 3.125%` @ 128 GiB, `2.0%` @ 200 GiB — holds `> 55s` of
+    ///   cluster-wide uncommitted Hot Tail chunks even at `30 TB/day` 5× compression!)
+    ///
+    /// Keeps aggregate mirrored chunks across all active ingest peers strictly within `<= 3.5%`
+    /// of cgroup RAM on `>= 2 GiB` search pods while eliminating uncommitted mirror eviction storms
+    /// on 20–30 TB/day clusters.
+    #[inline]
+    pub fn hot_tail_search_max_bytes(&self) -> usize {
+        if self.effective_memory_bytes < 2 * GIB {
+            32 * MIB_USIZE
+        } else if self.effective_memory_bytes < 8 * GIB {
+            64 * MIB_USIZE
+        } else if self.effective_memory_bytes < 16 * GIB {
+            128 * MIB_USIZE
+        } else if self.effective_memory_bytes < 24 * GIB {
+            256 * MIB_USIZE
+        } else if self.effective_memory_bytes < 32 * GIB {
+            384 * MIB_USIZE
+        } else if self.effective_memory_bytes < 64 * GIB {
+            512 * MIB_USIZE
+        } else if self.effective_memory_bytes < 128 * GIB {
+            1024 * MIB_USIZE
+        } else {
+            4096 * MIB_USIZE
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -385,29 +652,35 @@ impl RuntimeResourceBudget {
     }
 
     /// Gear-1 pure-Rust per-query grouped aggregation heap-byte budget:
-    /// `clamp(ram / 64, 64 MiB, 512 MiB)`.
+    /// `min(clamp(ram / 64, 64 MiB, 512 MiB), gear1_agg_global_heap_budget_bytes())`.
     ///
-    /// Scales smoothly from `64 MiB` on `<= 4 GiB` pods up to `256 MiB` on `16 GiB` and `512 MiB`
-    /// on `>= 32 GiB` hosts so high-cardinality integer/IPv4 group-bys stay fast in Gear-1 while
-    /// bounding single-query spikes alongside [`Self::gear1_agg_global_heap_budget_bytes`] (R3-11).
+    /// Scales smoothly from `32 MiB` on `256 MiB` and `64 MiB` on `512 MiB..=4 GiB` pods up to
+    /// `128 MiB` on `8 GiB`, `256 MiB` on `16 GiB`, and `512 MiB` on `>= 32 GiB` hosts so
+    /// high-cardinality integer/IPv4 group-bys stay fast in Gear-1 while guaranteeing the
+    /// per-query cap never exceeds [`Self::gear1_agg_global_heap_budget_bytes`] (R3-11, NAN-6194).
     #[inline]
     pub fn gear1_agg_heap_budget_bytes(&self) -> usize {
         usize::try_from(self.effective_memory_bytes / 64)
             .unwrap_or(usize::MAX)
             .clamp(64 * MIB_USIZE, 512 * MIB_USIZE)
+            .min(self.gear1_agg_global_heap_budget_bytes())
     }
 
     /// Process-wide Gear-1 pure-Rust aggregation heap-byte pool cap across all concurrent queries:
-    /// `clamp(ram / 4, 256 MiB, 8 GiB)` (R3-11).
+    /// `clamp(ram / 8, 32 MiB, 4 GiB)` (`32 MiB` @ 256 MiB, `64 MiB` @ 512 MiB, `128 MiB` @ 1 GiB,
+    /// `256 MiB` @ 2 GiB, `512 MiB` @ 4 GiB, `1 GiB` @ 8 GiB, `2 GiB` @ 16 GiB, `4 GiB` @ >= 32 GiB;
+    /// R3-11, NAN-6194).
     ///
-    /// Prevents concurrent Gear-1 queries from stacking per-query budgets into an OOM spike on
-    /// high-concurrency search pods; queries exceeding either the per-query cap or the shared
-    /// global pool cleanly escalate to spillable Gear-2 DuckDB.
+    /// Keeps the shared Gear-1 pool to `<= 12.5%` of container RAM across every container tier so
+    /// Gear-1 + DuckDB + Gear-2 result buffers + segment/filter caches + behavior ledger fit jointly
+    /// inside the whole-process memory budget without OOM-killing `nano-jobs` / `nano-api` /
+    /// `nano-search`; queries exceeding either the per-query cap or the shared global pool cleanly
+    /// escalate to spillable Gear-2 DuckDB.
     #[inline]
     pub fn gear1_agg_global_heap_budget_bytes(&self) -> usize {
-        usize::try_from(self.effective_memory_bytes / 4)
+        usize::try_from(self.effective_memory_bytes / 8)
             .unwrap_or(usize::MAX)
-            .clamp(256 * MIB_USIZE, 8 * GIB_USIZE)
+            .clamp(32 * MIB_USIZE, 4 * GIB_USIZE)
     }
 
     /// Lookup table LRU cache cap: `clamp(5% RAM, 32 MiB, 4 GiB)`.
@@ -575,6 +848,45 @@ impl RuntimeResourceBudget {
             )
         }
     }
+
+    /// Cgroup-scaled byte & concurrency budget for Phase 1e / local `.bhd` (`OCSFBHD1`) micro-batch
+    /// folding (`NAN-6246`):
+    /// - `256 MiB`: `1 MiB` compressed / `4 MiB` decoded (`2` workers, `256` files)
+    /// - `512 MiB`: `1 MiB` compressed / `8 MiB` decoded (`2` workers, `256` files)
+    /// - `1 GiB`:   `2 MiB` compressed / `16 MiB` decoded (`2` workers, `256` files)
+    /// - `2 GiB`:   `4 MiB` compressed / `32 MiB` decoded (`4` workers, `256` files)
+    /// - `4 GiB`:   `8 MiB` compressed / `64 MiB` decoded (`4` workers, `256` files)
+    /// - `8 GiB`:   `16 MiB` compressed / `128 MiB` decoded (`8` workers, `256` files)
+    /// - `16 GiB`:  `32 MiB` compressed / `256 MiB` decoded (`16` workers, `512` files)
+    /// - `24 GiB`:  `48 MiB` compressed / `384 MiB` decoded (`16` workers, `512` files)
+    /// - `>= 32 GiB`: `64 MiB` compressed / `512 MiB` decoded (`16` workers, `512` files)
+    #[inline]
+    pub fn behavior_delta_fold_budget(&self) -> BehaviorDeltaFoldBudget {
+        let max_decoded_bytes = usize::try_from(self.effective_memory_bytes / 64)
+            .unwrap_or(usize::MAX)
+            .clamp(4 * MIB_USIZE, 512 * MIB_USIZE);
+        let max_compressed_bytes = (max_decoded_bytes / 8).clamp(MIB_USIZE, 64 * MIB_USIZE);
+        let max_files_per_batch = if self.effective_memory_bytes >= 16 * GIB {
+            512
+        } else {
+            256
+        };
+        let io_concurrency = if self.effective_memory_bytes <= GIB {
+            2
+        } else if self.effective_memory_bytes <= 4 * GIB {
+            4
+        } else if self.effective_memory_bytes <= 8 * GIB {
+            8
+        } else {
+            16
+        };
+        BehaviorDeltaFoldBudget {
+            max_compressed_bytes,
+            max_decoded_bytes,
+            max_files_per_batch,
+            io_concurrency,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -626,14 +938,17 @@ mod tests {
     fn gear1_per_query_and_global_agg_heap_budgets_scale_safely() {
         let cases = [
             // (ram_bytes, expected_per_query, expected_global)
-            (512 * MIB, 64 * MIB_USIZE, 256 * MIB_USIZE),
-            (2 * GIB, 64 * MIB_USIZE, 512 * MIB_USIZE),
-            (4 * GIB, 64 * MIB_USIZE, GIB_USIZE),
-            (8 * GIB, 128 * MIB_USIZE, 2 * GIB_USIZE),
-            (16 * GIB, 256 * MIB_USIZE, 4 * GIB_USIZE),
-            (32 * GIB, 512 * MIB_USIZE, 8 * GIB_USIZE),
-            (64 * GIB, 512 * MIB_USIZE, 8 * GIB_USIZE),
-            (128 * GIB, 512 * MIB_USIZE, 8 * GIB_USIZE),
+            (256 * MIB, 32 * MIB_USIZE, 32 * MIB_USIZE),
+            (512 * MIB, 64 * MIB_USIZE, 64 * MIB_USIZE),
+            (GIB, 64 * MIB_USIZE, 128 * MIB_USIZE),
+            (2 * GIB, 64 * MIB_USIZE, 256 * MIB_USIZE),
+            (4 * GIB, 64 * MIB_USIZE, 512 * MIB_USIZE),
+            (8 * GIB, 128 * MIB_USIZE, GIB_USIZE),
+            (16 * GIB, 256 * MIB_USIZE, 2 * GIB_USIZE),
+            (32 * GIB, 512 * MIB_USIZE, 4 * GIB_USIZE),
+            (64 * GIB, 512 * MIB_USIZE, 4 * GIB_USIZE),
+            (128 * GIB, 512 * MIB_USIZE, 4 * GIB_USIZE),
+            (256 * GIB, 512 * MIB_USIZE, 4 * GIB_USIZE),
         ];
         for (ram_bytes, exp_per_query, exp_global) in cases {
             let b = RuntimeResourceBudget::for_testing(ram_bytes, 16);
@@ -650,6 +965,10 @@ mod tests {
             assert!(
                 b.gear1_agg_heap_budget_bytes() <= b.gear1_agg_global_heap_budget_bytes(),
                 "per-query cap must never exceed global pool cap"
+            );
+            assert!(
+                (b.gear1_agg_global_heap_budget_bytes() as u64).saturating_mul(8) <= ram_bytes,
+                "ram={ram_bytes} global Gear-1 pool must stay <= 12.5% of container RAM"
             );
         }
     }
@@ -721,6 +1040,316 @@ mod tests {
             assert_eq!(b.reducer_bytes, 64 * MIB_USIZE, "ram={ram}");
             assert_eq!(b.disk_cap_bytes, 4 * GIB, "ram={ram}");
             assert!(b.hot_profiles_bytes + b.reducer_bytes < b.total_ram_bytes);
+        }
+    }
+
+    #[test]
+    fn nan_6211_ingest_adaptive_flush_and_compactor_batch_budgets_are_monotonic_and_ram_bounded() {
+        let exact_cases = [
+            // (ram_bytes, cpus, exp_ingest_rows, exp_wire, exp_rows, exp_l2_thresh)
+            (512 * MIB, 1usize, 65_536usize, 16 * MIB, 131_072usize, 4usize),
+            (GIB, 2, 65_536, 16 * MIB, 131_072, 4),
+            (2 * GIB, 2, 65_536, 16 * MIB, 131_072, 4),
+            (4 * GIB, 4, 65_536, 16 * MIB, 131_072, 4),
+            (5 * GIB, 4, 131_072, 20 * MIB, 131_072, 4),
+            (8 * GIB, 8, 131_072, 32 * MIB, 262_144, 4),
+            (16 * GIB, 8, 131_072, 64 * MIB, 262_144, 8),
+            (24 * GIB, 8, 262_144, 96 * MIB, 524_288, 8),
+            (28 * GIB, 14, 262_144, 112 * MIB, 524_288, 8),
+            (32 * GIB, 16, 262_144, 128 * MIB, 524_288, 8),
+            (48 * GIB, 16, 262_144, 192 * MIB, 524_288, 8),
+            (64 * GIB, 32, 262_144, 192 * MIB, 524_288, 8),
+            (128 * GIB, 64, 262_144, 192 * MIB, 524_288, 8),
+            (256 * GIB, 64, 262_144, 192 * MIB, 524_288, 8),
+        ];
+
+        let mut prev_ingest_rows = 0usize;
+        let mut prev_wire = 0u64;
+        let mut prev_rows = 0usize;
+        let mut prev_l2 = 0usize;
+
+        for (ram_bytes, cpus, exp_ingest, exp_wire, exp_rows, exp_l2) in exact_cases {
+            let b = RuntimeResourceBudget::for_testing(ram_bytes, cpus);
+            let ingest_rows = b.ingest_max_adaptive_flush_rows();
+            let wire = b.compactor_max_batch_wire_bytes();
+            let rows = b.compactor_max_batch_rows();
+            let l2 = b.compactor_l2_compact_threshold();
+
+            assert_eq!(ingest_rows, exp_ingest, "ram={ram_bytes} ingest_max_adaptive_flush_rows");
+            assert_eq!(wire, exp_wire, "ram={ram_bytes} compactor_max_batch_wire_bytes");
+            assert_eq!(rows, exp_rows, "ram={ram_bytes} compactor_max_batch_rows");
+            assert_eq!(l2, exp_l2, "ram={ram_bytes} compactor_l2_compact_threshold");
+
+            assert!(ingest_rows >= prev_ingest_rows, "ingest_max_adaptive_flush_rows must be monotonic");
+            assert!(wire >= prev_wire, "compactor_max_batch_wire_bytes must be monotonic");
+            assert!(rows >= prev_rows, "compactor_max_batch_rows must be monotonic");
+            assert!(l2 >= prev_l2, "compactor_l2_compact_threshold must be monotonic");
+
+            // Worst-case concurrent compactor working set across all auto-sized workers (assuming
+            // ~3x AST expansion on raw wire bytes + compressed wire buffer) must stay strictly
+            // inside the NAN-6194 <= 72% whole-process RAM ceiling on every >= 1 GiB container!
+            if ram_bytes >= GIB {
+                let workers = b.compactor_workers() as u64;
+                let per_worker_est = b
+                    .compactor_max_batch_raw_bytes()
+                    .saturating_mul(3)
+                    .saturating_add(wire);
+                let compactor_worst_case = workers.saturating_mul(per_worker_est);
+                let max_ram_72_pct = ram_bytes.saturating_mul(72) / 100;
+                assert!(
+                    compactor_worst_case <= max_ram_72_pct,
+                    "ram={ram_bytes} cpus={cpus}: worst-case compactor working set {compactor_worst_case} B > 72% ({max_ram_72_pct} B)"
+                );
+                // Ingest flusher buffer + front-door inflight cap also stay well inside <= 72% RAM.
+                let ingest_worst_case = (b.ingest_flusher_buffer_bytes() as u64)
+                    .saturating_add(b.ingest_max_inflight_bytes() as u64);
+                assert!(
+                    ingest_worst_case <= max_ram_72_pct,
+                    "ram={ram_bytes} cpus={cpus}: ingest buffer+inflight {ingest_worst_case} B > 72% ({max_ram_72_pct} B)"
+                );
+            }
+
+            prev_ingest_rows = ingest_rows;
+            prev_wire = wire;
+            prev_rows = rows;
+            prev_l2 = l2;
+        }
+    }
+
+    #[test]
+    fn nan_6223_compactor_workers_scales_for_cloud_object_store_io_within_ram_budget() {
+        let cases = [
+            // (ram_bytes, cpus, expected_local_single_vm, expected_distributed_multivm)
+            (2 * GIB, 2usize, 1usize, 1usize),
+            (3 * GIB, 2, 1, 1),
+            (4 * GIB, 4, 1, 1),
+            (8 * GIB, 4, 2, 2),
+            (8 * GIB, 8, 2, 2),
+            (16 * GIB, 4, 2, 4),
+            (16 * GIB, 8, 4, 4),
+            (24 * GIB, 7, 3, 6),
+            (28 * GIB, 14, 7, 7),
+            (32 * GIB, 8, 4, 8),
+            (32 * GIB, 16, 8, 8),
+            (64 * GIB, 16, 8, 16),
+            (64 * GIB, 32, 16, 16),
+            (128 * GIB, 32, 16, 32),
+            (256 * GIB, 64, 32, 32),
+        ];
+
+        for (ram_bytes, cpus, expected_local, expected_dist) in cases {
+            let b = RuntimeResourceBudget::for_testing(ram_bytes, cpus);
+            let local_workers = b.compactor_workers();
+            let dist_workers = b.distributed_compactor_workers();
+            assert_eq!(
+                local_workers, expected_local,
+                "ram={}GiB cpus={cpus}: expected {expected_local} local compactor workers, got {local_workers}",
+                ram_bytes / GIB
+            );
+            assert_eq!(
+                dist_workers, expected_dist,
+                "ram={}GiB cpus={cpus}: expected {expected_dist} distributed compactor workers, got {dist_workers}",
+                ram_bytes / GIB
+            );
+            assert!(
+                dist_workers >= local_workers,
+                "distributed object-store workers must be >= colocated local workers"
+            );
+            // Every active worker must respect the 4 GiB/worker RAM floor (min 1) AND stay
+            // well within the 72% worst-case working-set ceiling.
+            let max_by_ram = usize::try_from(ram_bytes / (4 * GIB))
+                .unwrap_or(usize::MAX)
+                .clamp(1, 32);
+            assert!(
+                dist_workers <= max_by_ram,
+                "ram={}GiB cpus={cpus}: dist_workers={dist_workers} exceeded RAM clamp {max_by_ram}",
+                ram_bytes / GIB
+            );
+            assert!(
+                dist_workers <= cpus.max(1),
+                "ram={}GiB cpus={cpus}: dist_workers={dist_workers} exceeded effective_cpus={cpus}",
+                ram_bytes / GIB
+            );
+            assert!(
+                local_workers <= (cpus / 2).max(1),
+                "ram={}GiB cpus={cpus}: local_workers={local_workers} exceeded cpus/2",
+                ram_bytes / GIB
+            );
+            let per_worker_est = b
+                .compactor_max_batch_raw_bytes()
+                .saturating_mul(3)
+                .saturating_add(b.compactor_max_batch_wire_bytes());
+            let worst_case = (dist_workers as u64).saturating_mul(per_worker_est);
+            let max_ram_72_pct = ram_bytes.saturating_mul(72) / 100;
+            assert!(
+                worst_case <= max_ram_72_pct,
+                "ram={}GiB cpus={cpus}: worst-case compactor working set {worst_case} B > 72% ({max_ram_72_pct} B)",
+                ram_bytes / GIB
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6224_hot_tail_ring_and_mirror_budgets_are_monotonic_and_ram_bounded() {
+        let cases = [
+            // (ram_bytes, expected_ingest_max, expected_search_max, expected_ht_flush_secs)
+            (512 * MIB, 32 * MIB_USIZE, 32 * MIB_USIZE, 15u64),
+            (GIB, 32 * MIB_USIZE, 32 * MIB_USIZE, 15),
+            (2 * GIB, 64 * MIB_USIZE, 64 * MIB_USIZE, 15),
+            (4 * GIB, 64 * MIB_USIZE, 64 * MIB_USIZE, 20),
+            (8 * GIB, 128 * MIB_USIZE, 128 * MIB_USIZE, 25),
+            (16 * GIB, 256 * MIB_USIZE, 256 * MIB_USIZE, 30),
+            (24 * GIB, 384 * MIB_USIZE, 384 * MIB_USIZE, 30),
+            (32 * GIB, 384 * MIB_USIZE, 512 * MIB_USIZE, 30),
+            (64 * GIB, 384 * MIB_USIZE, 1024 * MIB_USIZE, 30),
+            (128 * GIB, 384 * MIB_USIZE, 4096 * MIB_USIZE, 30),
+            (256 * GIB, 384 * MIB_USIZE, 4096 * MIB_USIZE, 30),
+        ];
+        let mut prev_ingest = 0usize;
+        let mut prev_search = 0usize;
+        let mut prev_flush_secs = 0u64;
+        for (ram_bytes, exp_ingest, exp_search, exp_flush_secs) in cases {
+            let b = RuntimeResourceBudget::for_testing(ram_bytes, 4);
+            let ing = b.hot_tail_ingest_max_bytes();
+            let srch = b.hot_tail_search_max_bytes();
+            let ht_secs = b.ingest_hot_tail_max_adaptive_flush_secs();
+            assert_eq!(ing, exp_ingest, "ram={ram_bytes}");
+            assert_eq!(srch, exp_search, "ram={ram_bytes}");
+            assert_eq!(ht_secs, exp_flush_secs, "ram={ram_bytes}");
+            assert!(ing >= prev_ingest);
+            assert!(srch >= prev_search);
+            assert!(srch >= ing, "search mirror cap must be >= ingest ring cap on Single-VM parity");
+            assert!(ht_secs >= prev_flush_secs);
+            if ram_bytes >= 2 * GIB {
+                // Strictly <= 3.5% of container RAM on >= 2 GiB containers.
+                assert!((ing as u64) * 100 <= ram_bytes * 4);
+                assert!((srch as u64) * 100 <= ram_bytes * 4);
+            }
+            prev_ingest = ing;
+            prev_search = srch;
+            prev_flush_secs = ht_secs;
+        }
+    }
+
+    #[test]
+    fn nan_6247_distributed_compactor_chunks_per_cycle_scales_with_distributed_workers() {
+        let b4 = RuntimeResourceBudget::for_testing(4 * GIB, 4);
+        let b24 = RuntimeResourceBudget::for_testing(24 * GIB, 7);
+        let b28 = RuntimeResourceBudget::for_testing(28 * GIB, 14);
+        let b32 = RuntimeResourceBudget::for_testing(32 * GIB, 10);
+        let b64 = RuntimeResourceBudget::for_testing(64 * GIB, 32);
+
+        assert_eq!(b4.distributed_compactor_max_chunks_per_cycle(), 64);
+        assert_eq!(b24.distributed_compactor_max_chunks_per_cycle(), 192);
+        assert_eq!(b28.distributed_compactor_max_chunks_per_cycle(), 224);
+        assert_eq!(b32.distributed_compactor_max_chunks_per_cycle(), 256);
+        assert_eq!(b64.distributed_compactor_max_chunks_per_cycle(), 512);
+        assert!(
+            b24.distributed_compactor_max_chunks_per_cycle()
+                > b24.compactor_max_chunks_per_cycle(),
+            "24 GiB / 7 vCPU distributed compactor must scale chunk budget from distributed workers (6) not local cpus/2 (3)"
+        );
+
+        // P3-1: Verify compactor_max_batch_raw_bytes is smooth across the 16 GiB boundary (no cliff).
+        let b16 = RuntimeResourceBudget::for_testing(16 * GIB, 8);
+        let b17 = RuntimeResourceBudget::for_testing(17 * GIB, 8);
+        assert_eq!(b16.compactor_max_batch_raw_bytes(), 256 * MIB);
+        assert_eq!(b17.compactor_max_batch_raw_bytes(), 272 * MIB);
+    }
+
+    #[test]
+    fn nan_6246_behavior_delta_fold_budget_scales_monotonically_with_cgroup_ram() {
+        let cases = [
+            // (ram_bytes, exp_compressed, exp_decoded, exp_files, exp_io)
+            (256 * MIB, MIB_USIZE, 4 * MIB_USIZE, 256usize, 2usize),
+            (512 * MIB, MIB_USIZE, 8 * MIB_USIZE, 256, 2),
+            (GIB, 2 * MIB_USIZE, 16 * MIB_USIZE, 256, 2),
+            (2 * GIB, 4 * MIB_USIZE, 32 * MIB_USIZE, 256, 4),
+            (4 * GIB, 8 * MIB_USIZE, 64 * MIB_USIZE, 256, 4),
+            (8 * GIB, 16 * MIB_USIZE, 128 * MIB_USIZE, 256, 8),
+            (16 * GIB, 32 * MIB_USIZE, 256 * MIB_USIZE, 512, 16),
+            (24 * GIB, 48 * MIB_USIZE, 384 * MIB_USIZE, 512, 16),
+            (32 * GIB, 64 * MIB_USIZE, 512 * MIB_USIZE, 512, 16),
+            (64 * GIB, 64 * MIB_USIZE, 512 * MIB_USIZE, 512, 16),
+            (256 * GIB, 64 * MIB_USIZE, 512 * MIB_USIZE, 512, 16),
+        ];
+        let mut prev_total = 0usize;
+        for (ram_bytes, exp_comp, exp_dec, exp_files, exp_io) in cases {
+            let b = RuntimeResourceBudget::for_testing(ram_bytes, 8);
+            let fold = b.behavior_delta_fold_budget();
+            assert_eq!(fold.max_compressed_bytes, exp_comp, "ram={ram_bytes}");
+            assert_eq!(fold.max_decoded_bytes, exp_dec, "ram={ram_bytes}");
+            assert_eq!(fold.max_files_per_batch, exp_files, "ram={ram_bytes}");
+            assert_eq!(fold.io_concurrency, exp_io, "ram={ram_bytes}");
+            assert_eq!(
+                fold.total_working_ram_bytes(),
+                exp_comp + exp_dec + fold.max_pending_deviations_bytes(),
+                "ram={ram_bytes}"
+            );
+            assert!(fold.decode_concurrency(1) >= 2.min(exp_io));
+            assert!(fold.decode_concurrency(64) <= 4);
+            assert!(fold.total_working_ram_bytes() >= prev_total);
+            // Working RAM (compressed + decoded + pending deviations) stays <= 2.5% of RAM.
+            assert!(
+                (fold.total_working_ram_bytes() as u64) * 40 <= ram_bytes,
+                "ram={ram_bytes}: fold working RAM {} exceeded 2.5% of container RAM",
+                fold.total_working_ram_bytes()
+            );
+            prev_total = fold.total_working_ram_bytes();
+        }
+    }
+
+    #[test]
+    fn nan_6266_multivm_ingest_buffer_bytes_scales_monotonically_within_72_pct_budget() {
+        let cases = [
+            // (ram_bytes, expected_multivm_buffer_bytes)
+            (256 * MIB, 128 * MIB_USIZE),
+            (512 * MIB, 192 * MIB_USIZE),
+            (GIB, 384 * MIB_USIZE),
+            (2 * GIB, 768 * MIB_USIZE),
+            (4 * GIB, 1_536 * MIB_USIZE),
+            (8 * GIB, 3 * GIB_USIZE),
+            (16 * GIB, 6 * GIB_USIZE),
+            (24 * GIB, 9 * GIB_USIZE),
+            (28 * GIB, 10_752 * MIB_USIZE),
+            (32 * GIB, 12 * GIB_USIZE),
+            (48 * GIB, 16 * GIB_USIZE),
+            (64 * GIB, 16 * GIB_USIZE),
+            (128 * GIB, 16 * GIB_USIZE),
+            (256 * GIB, 16 * GIB_USIZE),
+        ];
+        let mut prev = 0usize;
+        for (ram_bytes, expected) in cases {
+            let b = RuntimeResourceBudget::for_testing(ram_bytes, 14);
+            let mv_buf = b.multivm_ingest_buffer_bytes();
+            assert_eq!(mv_buf, expected, "ram={ram_bytes}");
+            assert!(mv_buf >= prev, "multivm_ingest_buffer_bytes must be monotonic");
+            prev = mv_buf;
+
+            // Dedicated Multi-VM ingest worst-case working RAM:
+            // `multivm_ingest_buffer_bytes` + `seal_scratch (clamp(ram / 8, 128 MiB, 8 GiB))`
+            // + `hot_tail_ingest_max_bytes` + `ingest_max_inflight_bytes`
+            // + `behavior_ledger_budget.total_ram_bytes` stays strictly <= 72% RAM across every
+            // >= 1 GiB tier!
+            if ram_bytes >= GIB {
+                let seal_scratch = (ram_bytes / 8).clamp(128 * MIB, 8 * GIB);
+                let hot_tail = b.hot_tail_ingest_max_bytes() as u64;
+                let inflight = b.ingest_max_inflight_bytes() as u64;
+                let bhl_ram = b.behavior_ledger_budget().total_ram_bytes as u64;
+                let total = (mv_buf as u64)
+                    .saturating_add(seal_scratch)
+                    .saturating_add(hot_tail)
+                    .saturating_add(inflight)
+                    .saturating_add(bhl_ram);
+                let cap_72 = ram_bytes.saturating_mul(72) / 100;
+                assert!(
+                    total <= cap_72,
+                    "ram={}GiB: multivm ingest buffer+scratch+hot_tail+inflight+bhl ({} MiB) > 72% ({} MiB)",
+                    ram_bytes / GIB,
+                    total / MIB,
+                    cap_72 / MIB
+                );
+            }
         }
     }
 }

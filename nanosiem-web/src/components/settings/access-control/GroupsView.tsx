@@ -16,15 +16,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Search as SearchIcon,
-  Plus,
-  PencilLine,
-  Layers,
-  Shield,
-  X,
-  AlertCircle,
-} from 'lucide-react';
+import { Search as SearchIcon, Plus, PencilLine, Shield, X } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -48,11 +40,8 @@ function SourcePill({ group, scim, size }: { group: GroupDetail; scim: ScimGroup
     <span
       title={title}
       className={cn(
-        'inline-flex items-center rounded-sm font-mono',
-        size === 'sm'
-          ? 'h-4 px-1.5 text-[9.5px] bg-foreground/[0.06] text-muted-foreground'
-          : 'h-5 px-1.5 text-[10px] border border-border bg-card text-muted-foreground',
-        label === 'SCIM' && 'text-primary',
+        'shrink-0 text-muted-foreground',
+        size === 'sm' ? 'text-[11px]' : 'text-[11.5px]',
       )}
     >
       {label}
@@ -69,7 +58,7 @@ function initialsFor(name: string): string {
 
 function MemberAvatar({ name }: { name: string }) {
   return (
-    <div className="w-5 h-5 rounded-full bg-primary/15 text-primary flex items-center justify-center font-mono font-semibold text-[9px] shrink-0">
+    <div className="w-5 h-5 rounded-full bg-muted text-muted-foreground flex items-center justify-center font-medium text-[11px] shrink-0">
       {initialsFor(name)}
     </div>
   );
@@ -83,29 +72,26 @@ interface GroupListItemProps {
 }
 
 function GroupListItem({ group, scim, selected, onSelect }: GroupListItemProps) {
-  const primaryRole = group.roles[0]?.name || '—';
+  const primaryRole = group.roles[0]?.name || '-';
   return (
     <button
       onClick={() => onSelect(group.id)}
       className={cn(
         'w-full text-left px-3 py-2.5 border-b border-border/60 flex items-start gap-2.5 transition-colors',
-        selected ? 'bg-foreground/[0.04]' : 'hover:bg-foreground/[0.025]',
+        selected ? 'bg-foreground/[0.04]' : 'hover:bg-card/50',
       )}
     >
-      <div className="w-6 h-6 rounded-md bg-card border border-border flex items-center justify-center shrink-0">
-        <Layers className="w-[12px] h-[12px] text-muted-foreground" />
-      </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <div className="text-[12.5px] text-foreground font-medium truncate leading-tight">{group.name}</div>
-          <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums">{group.member_count}</div>
+          <div className="text-[11px] text-muted-foreground tabular-nums">{group.member_count}</div>
         </div>
         {group.description && (
           <div className="text-[11px] text-muted-foreground truncate mt-0.5">{group.description}</div>
         )}
         <div className="flex items-center gap-1.5 mt-1">
           <SourcePill group={group} scim={scim} size="sm" />
-          <span className="text-[10.5px] text-muted-foreground truncate">→ {primaryRole}</span>
+          <span className="text-[11px] text-muted-foreground truncate">→ {primaryRole}</span>
         </div>
       </div>
     </button>
@@ -126,7 +112,7 @@ interface GroupDetailViewProps {
 function Labeled({ label, mono, children }: { label: string; mono?: boolean; children: React.ReactNode }) {
   return (
     <div>
-      <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">{label}</div>
+      <div className="text-[11.5px] text-muted-foreground mb-1">{label}</div>
       <div className={cn('text-[12px] text-foreground', mono && 'font-mono')}>{children}</div>
     </div>
   );
@@ -143,21 +129,18 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
       {/* Header */}
       <div className="px-6 pt-5 pb-4 border-b border-border">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-card border border-border flex items-center justify-center">
-            <Layers className="w-[15px] h-[15px] text-muted-foreground" />
-          </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <div className="text-[17px] font-semibold text-foreground tracking-tight leading-none">{group.name}</div>
+              <div className="text-[16px] font-semibold text-foreground leading-tight">{group.name}</div>
               <SourcePill group={group} scim={scim} size="md" />
             </div>
             {group.description && (
-              <div className="text-[12px] text-muted-foreground mt-1 max-w-[520px]">{group.description}</div>
+              <div className="text-[12px] text-muted-foreground mt-1">{group.description}</div>
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {canEdit && !group.is_system && (
-              <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={onEdit}>
+              <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={onEdit}>
                 <PencilLine className="w-[11px] h-[11px]" />
                 Edit
               </Button>
@@ -167,22 +150,22 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
       </div>
 
       {/* Body */}
-      <div className="px-6 py-5 flex flex-col gap-6">
+      <div className="px-6 pt-5 pb-6 flex flex-col gap-6">
         {scim.length > 0 && (
-          <div className="rounded-md border border-border bg-card/50 px-3 py-2 text-[11.5px] text-foreground/80">
+          <div className="text-[12px] text-muted-foreground">
             Some members are added by <EnterpriseTerm id="scim">SCIM</EnterpriseTerm> from{' '}
             {scim.map((s, i) => (
               <span key={`${s.provider_id}:${s.idp_group}`}>
                 {i > 0 && ', '}
                 <span className="text-foreground">{s.provider_name}</span>{' '}
-                <span className="font-mono text-[10.5px] text-muted-foreground">{s.idp_group}</span>
+                <span className="font-mono text-[11px] text-muted-foreground">{s.idp_group}</span>
               </span>
             ))}
             . The <EnterpriseTerm id="identity-provider">identity provider</EnterpriseTerm> adds and removes those members. Members you add here stay.
           </div>
         )}
         {/* Meta grid */}
-        <div className="grid grid-cols-4 gap-6">
+        <div className="flex flex-wrap gap-x-10 gap-y-4">
           <Labeled label="Default role">
             {primaryRole ? (
               <div className="flex items-center gap-1.5">
@@ -190,11 +173,11 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
                 <span>{primaryRole.name}</span>
               </div>
             ) : (
-              <span className="text-muted-foreground italic">—</span>
+              <span className="text-muted-foreground ">-</span>
             )}
           </Labeled>
           <Labeled label="Members">
-            <span className="font-mono tabular-nums">{group.member_count}</span>
+            <span className="tabular-nums">{group.member_count}</span>
           </Labeled>
           <Labeled label="Created" mono>
             {formatUTC(group.created_at)}
@@ -207,12 +190,10 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
         {/* Members table */}
         <div>
           <div className="flex items-center gap-2 mb-2">
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">Members</div>
-            <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{group.member_count}</span>
-            <div className="flex-1" />
+            <h2 className="text-[12.5px] font-semibold text-foreground">Members</h2>
           </div>
-          <div className="rounded-md border border-border overflow-hidden">
-            <div className="grid grid-cols-[24px_minmax(160px,1.5fr)_minmax(160px,1.5fr)_minmax(120px,1fr)_100px_24px] gap-3 px-3 py-1.5 bg-card/50 border-b border-border text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
+          <div>
+            <div className="grid grid-cols-[24px_minmax(160px,1.5fr)_minmax(160px,1.5fr)_minmax(120px,1fr)_100px_24px] gap-3 px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
               <span />
               <span>Name</span>
               <span>Email</span>
@@ -232,14 +213,14 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
               members.map(u => (
                 <div
                   key={u.id}
-                  className="grid grid-cols-[24px_minmax(160px,1.5fr)_minmax(160px,1.5fr)_minmax(120px,1fr)_100px_24px] gap-3 items-center px-3 h-9 border-b border-border/60 last:border-b-0 hover:bg-foreground/[0.025] transition-colors"
+                  className="grid grid-cols-[24px_minmax(160px,1.5fr)_minmax(160px,1.5fr)_minmax(120px,1fr)_100px_24px] gap-3 items-center px-3 h-8 border-b border-border/60 last:border-b-0 hover:bg-card/50 transition-colors"
                 >
                   <MemberAvatar name={u.name} />
                   <div className="text-[12px] text-foreground truncate">{u.name}</div>
                   <div className="font-mono text-[11px] text-foreground/80 truncate">{u.email}</div>
                   <div className="text-[11.5px] text-muted-foreground truncate capitalize">{u.status}</div>
-                  <div className="font-mono text-[10.5px] text-muted-foreground truncate">
-                    {u.last_login_at ? formatUTC(u.last_login_at) : '—'}
+                  <div className="font-mono text-[11px] text-muted-foreground truncate">
+                    {u.last_login_at ? formatUTC(u.last_login_at) : '-'}
                   </div>
                   <span />
                 </div>
@@ -250,12 +231,11 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
 
         {/* Danger zone */}
         {canDelete && !group.is_system && (
-          <div className="rounded-md border border-red-500/25 bg-red-500/5 p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-red-500 shrink-0" />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
+          <div className="border-t border-border pt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
+            <div className="text-[12px] text-muted-foreground">
               Deleting a group removes the default role assignment from all of its members.
             </div>
-            <button onClick={onDelete} className="text-[11px] text-red-500 hover:underline shrink-0">
+            <button onClick={onDelete} className="text-[12px] text-destructive hover:underline shrink-0">
               Delete group
             </button>
           </div>
@@ -403,19 +383,19 @@ export function GroupsView() {
           style={{ background: 'var(--panel)' }}
         >
           <div className="shrink-0 px-3 py-3 flex items-center gap-2 border-b border-border">
-            <div className="h-7 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
+            <div className="h-8 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
               <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
               <input
                 value={query}
                 onChange={e => setQuery(e.target.value)}
                 placeholder="Filter groups…"
-                className="flex-1 bg-transparent outline-none text-[11.5px] text-foreground placeholder:text-muted-foreground/70"
+                className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
               />
             </div>
             {canCreate && (
               <button
                 onClick={() => setShowCreate(true)}
-                className="h-7 w-7 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
+                className="h-8 w-8 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
                 title="New group"
               >
                 <Plus className="w-[12px] h-[12px]" />
@@ -443,8 +423,9 @@ export function GroupsView() {
               ))
             )}
           </div>
-          <div className="shrink-0 h-8 px-3 border-t border-border flex items-center font-mono text-[10.5px] text-muted-foreground">
-            {groups.length} groups · {groups.filter(g => g.is_system).length} system
+          <div className="shrink-0 h-8 px-3 border-t border-border flex items-center gap-3 text-[11px] tabular-nums text-muted-foreground">
+            <span>{groups.length} groups</span>
+            <span>{groups.filter(g => g.is_system).length} system</span>
           </div>
         </div>
 

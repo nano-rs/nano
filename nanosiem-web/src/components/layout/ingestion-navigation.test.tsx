@@ -29,12 +29,11 @@ it('lists Log Sources, Pipelines, Migration and Repositories only, none of the r
   }
 });
 
-it('keeps Repositories out of the Log Sources tabs, includes Onboarding, and has one page called Credentials', () => {
+it('keeps Repositories and Onboarding out of the Log Sources tabs and has one page called Credentials', () => {
   render(<MemoryRouter><LogSourcesTabs active="sources" /></MemoryRouter>);
   const tabs = screen.getAllByRole('link').map((a) => [a.textContent, a.getAttribute('href')]);
   expect(tabs).toEqual([
     ['Log sources', '/ingestion/log-sources'],
-    ['Onboarding', '/ingestion/migration?tab=onboarding'],
     ['Credentials', '/ingestion/log-sources/credentials'],
     ['Cloud pull', '/ingestion/log-sources/cloud-pull'],
     ['3rd-Party Feeds', '/ingestion/log-sources/pull-feeds'],

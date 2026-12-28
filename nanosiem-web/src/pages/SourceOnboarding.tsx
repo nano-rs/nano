@@ -7,12 +7,9 @@ import {
   ArrowUpRight,
   Check,
   Download,
-  ListChecks,
   Pencil,
   Plus,
-  Radio,
   RefreshCw,
-  Search,
   ShieldCheck,
 } from 'lucide-react';
 import {
@@ -40,6 +37,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { DatePicker } from '@/components/ui/date-picker';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { FilterTabs } from '@/components/ui/filter-tabs';
 import { FormSheet } from '@/components/ui/detail-sheet';
 import { cn } from '@/lib/utils';
 
@@ -418,42 +416,30 @@ export function SourceOnboarding({
 
   const content = (
     <div
-      className={cn('space-y-5 text-[12px]', embedded ? '' : 'px-6 py-5')}
+      className={cn('space-y-5 text-[12px]', !embedded && 'w-full')}
       data-testid="source-onboarding-tracker"
     >
       {!canView ? (
-        <div role="alert" className="border border-border rounded-md bg-card p-6 text-muted-foreground">
+        <div role="alert" className="text-muted-foreground">
           Requires <code className="font-mono text-foreground">log_sources:view</code> permission to view live source onboarding telemetry.
         </div>
       ) : (
         <>
-          <div className="border border-border rounded-md bg-card overflow-hidden">
+          <div>
             {hasItems && (
-              <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-b border-border">
-                <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Telemetry status filter">
-                  {filterButtons.map((btn) => (
-                    <Button
-                      key={btn.id}
-                      type="button"
-                      size="sm"
-                      variant={filter === btn.id ? 'secondary' : 'ghost'}
-                      className={btnCls}
-                      aria-pressed={filter === btn.id}
-                      onClick={() => setFilter(btn.id)}
-                    >
-                      {btn.label}
-                      <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums ml-1">
-                        {btn.count}
-                      </span>
-                    </Button>
-                  ))}
-                </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pb-3 border-b border-border">
+                <FilterTabs
+                  aria-label="Telemetry status filter"
+                  value={filter}
+                  onValueChange={setFilter}
+                  options={filterButtons.map((btn) => ({ value: btn.id, label: btn.label, count: btn.count }))}
+                />
 
-                <div className="ml-auto flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
                   <div role="search" className="flex items-center">
                     <Input
                       type="search"
-                      className="h-7 w-60 text-[12px]"
+                      className="h-8 w-60 text-[12px]"
                       placeholder="Filter sources, keys, owners, OCSF…"
                       aria-label="Filter sources"
                       value={search}
@@ -493,7 +479,7 @@ export function SourceOnboarding({
             )}
 
             {query.isError ? (
-              <div className="p-6">
+              <div className="py-4">
                 <LoadErrorBanner
                   what="source onboarding tracker"
                   error={query.error}
@@ -512,13 +498,10 @@ export function SourceOnboarding({
                 className="flex flex-col items-center justify-center text-center px-6 py-20"
                 data-testid="source-onboarding-empty-state"
               >
-                <div className="w-11 h-11 rounded-lg border border-border bg-muted/30 flex items-center justify-center text-muted-foreground mb-4">
-                  <Radio className="w-5 h-5" strokeWidth={1.5} aria-hidden="true" />
-                </div>
-                <h2 className="text-[14px] font-medium text-foreground text-balance">
+                <h2 className="text-[12.5px] font-medium text-foreground text-balance">
                   No tracked sources yet
                 </h2>
-                <p className="mt-1.5 max-w-[380px] text-[12.5px] leading-relaxed text-muted-foreground text-pretty">
+                <p className="mt-1.5 text-[12px] leading-relaxed text-muted-foreground text-pretty">
                   Connect a log source or migrate legacy SIEM rules to track ingestion readiness and parsing coverage here.
                 </p>
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
@@ -554,13 +537,10 @@ export function SourceOnboarding({
                 className="flex flex-col items-center justify-center text-center px-6 py-14"
                 data-testid="source-onboarding-filtered-empty"
               >
-                <div className="w-9 h-9 rounded-lg border border-border bg-muted/30 flex items-center justify-center text-muted-foreground mb-3">
-                  <Search className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
-                </div>
-                <h2 className="text-[13px] font-medium text-foreground text-balance">
+                <h2 className="text-[12.5px] font-medium text-foreground text-balance">
                   No matching log sources
                 </h2>
-                <p className="mt-1 max-w-[340px] text-[12px] text-muted-foreground text-pretty">
+                <p className="mt-1 text-[12px] text-muted-foreground text-pretty">
                   Try adjusting your search query or switching to a different status filter.
                 </p>
                 {hasActiveFilter && (
@@ -568,7 +548,7 @@ export function SourceOnboarding({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="mt-4 h-7 px-3 text-[11.5px]"
+                    className="mt-4 h-8 px-3 text-[11.5px]"
                     onClick={() => {
                       setFilter('all');
                       setSearch('');
@@ -581,19 +561,19 @@ export function SourceOnboarding({
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1120px] text-left border-collapse">
-                  <thead className="bg-muted/30 text-[11px] font-medium text-muted-foreground">
-                    <tr>
-                      <th className="px-3.5 py-2.5 font-medium">Source</th>
-                      <th className="px-3.5 py-2.5 font-medium">Telemetry status</th>
-                      <th className="px-3.5 py-2.5 font-medium">Onboarding readiness</th>
-                      <th className="px-3.5 py-2.5 font-medium">Required <Term id="ocsf">OCSF</Term> 1.10</th>
-                      <th className="px-3.5 py-2.5 font-medium text-right">Live rules</th>
-                      <th className="px-3.5 py-2.5 font-medium text-right">Migrated waiting</th>
-                      <th className="px-3.5 py-2.5 font-medium">Owner / Target</th>
-                      <th className="px-3.5 py-2.5 font-medium text-right">Actions</th>
+                  <thead className="text-[11.5px] font-medium text-muted-foreground">
+                    <tr className="border-b border-border">
+                      <th className="py-2 pr-3 font-medium">Source</th>
+                      <th className="px-3 py-2 font-medium">Telemetry status</th>
+                      <th className="px-3 py-2 font-medium">Onboarding readiness</th>
+                      <th className="px-3 py-2 font-medium">Required <Term id="ocsf">OCSF</Term> 1.10</th>
+                      <th className="px-3 py-2 font-medium text-right">Live rules</th>
+                      <th className="px-3 py-2 font-medium text-right">Migrated waiting</th>
+                      <th className="px-3 py-2 font-medium">Owner / Target</th>
+                      <th className="px-3 py-2 font-medium text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody className="divide-y divide-border/60">
                     {shown.map((item) => {
                       const statusMeta = telemetryStatusMeta(item.telemetry.state);
                       const waitingHighlight =
@@ -612,34 +592,34 @@ export function SourceOnboarding({
                           key={item.sourceKey}
                           data-testid={`onboarding-row-${item.sourceKey}`}
                           className={cn(
-                            'border-t border-border transition-colors hover:bg-muted/20',
+                            'transition-colors hover:bg-card/50',
                             selectedKey === item.sourceKey && 'bg-primary/5',
                           )}
                         >
-                          <td className="px-3.5 py-2.5 align-top">
+                          <td className="py-2.5 pr-3 align-top">
                             <button
                               type="button"
                               onClick={() => openEditor(item)}
                               className="text-left group block w-full"
                             >
                               <div className="flex items-baseline gap-2 flex-wrap">
-                                <span className="font-medium text-foreground group-hover:text-primary transition-colors">
+                                <span className="text-[12.5px] font-medium text-foreground group-hover:text-primary transition-colors">
                                   {item.displayName}
                                 </span>
-                                <span className="font-mono text-[10.5px] text-muted-foreground">
+                                <span className="font-mono text-[11px] text-muted-foreground">
                                   {item.sourceKey}
                                 </span>
                               </div>
                               {secondaryParts.length > 0 && (
                                 <MetaRow
-                                  className="mt-0.5 gap-x-2.5 text-[11px] max-w-[300px]"
+                                  className="mt-0.5 gap-x-2.5 text-[11px]"
                                   items={secondaryParts}
                                 />
                               )}
                             </button>
                           </td>
 
-                          <td className="px-3.5 py-2.5 align-top">
+                          <td className="px-3 py-2.5 align-top">
                             <StatusText
                               tone={item.telemetry.state === 'flowing' ? 'neutral' : statusMeta.tone}
                               dot={item.telemetry.state !== 'flowing'}
@@ -647,7 +627,7 @@ export function SourceOnboarding({
                               {statusMeta.label}
                             </StatusText>
                             <MetaRow
-                              className="mt-0.5 gap-x-2.5 text-[10.5px] font-mono tabular-nums"
+                              className="mt-0.5 gap-x-2.5 text-[11px] font-mono tabular-nums"
                               items={
                                 item.telemetry.state === 'missing'
                                   ? ['No events received']
@@ -665,29 +645,29 @@ export function SourceOnboarding({
                             />
                           </td>
 
-                          <td className="px-3.5 py-2.5 align-top">
+                          <td className="px-3 py-2.5 align-top">
                             <ProgressBar item={item} />
                           </td>
 
-                          <td className="px-3.5 py-2.5 align-top">
+                          <td className="px-3 py-2.5 align-top">
                             {item.requiredOcsfClasses.length > 0 ? (
-                              <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 max-w-[220px] font-mono text-[10.5px] text-foreground">
+                              <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 max-w-[220px] font-mono text-[11px] text-foreground">
                                 {item.requiredOcsfClasses.map((cls) => (
                                   <span key={cls}>{formatOcsfClass(cls)}</span>
                                 ))}
                               </div>
                             ) : (
-                              <span className="font-mono text-[10.5px] text-muted-foreground">—</span>
+                              <span className="font-mono text-[11px] text-muted-foreground">-</span>
                             )}
                           </td>
 
-                          <td className="px-3.5 py-2.5 align-top text-right font-mono text-[11.5px] tabular-nums">
+                          <td className="px-3 py-2.5 align-top text-right font-mono text-[11.5px] tabular-nums">
                             {item.liveRuleCount}
                           </td>
 
                           <td
                             className={cn(
-                              'px-3.5 py-2.5 align-top text-right font-mono text-[11.5px] tabular-nums',
+                              'px-3 py-2.5 align-top text-right font-mono text-[11.5px] tabular-nums',
                               waitingHighlight
                                 ? 'text-warning font-medium'
                                 : 'text-muted-foreground',
@@ -695,15 +675,15 @@ export function SourceOnboarding({
                           >
                             {item.migratedRuleCount}
                             {waitingHighlight && (
-                              <div className="font-sans text-[10.5px] font-normal">waiting on source</div>
+                              <div className="font-sans text-[11px] font-normal">waiting on source</div>
                             )}
                           </td>
 
-                          <td className="px-3.5 py-2.5 align-top text-[11px]">
+                          <td className="px-3 py-2.5 align-top text-[11px]">
                             <div className="font-mono text-foreground">
                               {item.owner || <span className="font-sans text-muted-foreground">Unassigned</span>}
                             </div>
-                            <MetaRow className="gap-x-2 text-[10.5px]">
+                            <MetaRow className="gap-x-2 text-[11px]">
                               <span className="font-mono tabular-nums">{item.targetDate ?? 'No target'}</span>
                               {item.progress.late && (
                                 <span className="text-destructive font-medium">Past due</span>
@@ -711,7 +691,7 @@ export function SourceOnboarding({
                             </MetaRow>
                           </td>
 
-                          <td className="px-3.5 py-2.5 align-top text-right">
+                          <td className="px-3 py-2.5 align-top text-right">
                             <div className="inline-flex items-center justify-end gap-1.5">
                               {item.telemetry.state !== 'flowing' ? (
                                 <Button
@@ -760,13 +740,12 @@ export function SourceOnboarding({
             )}
 
             {hasItems && (
-              <div className="border-t border-border px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                <span className="tabular-nums">
-                  Showing <span className="font-mono text-foreground">{shown.length}</span> of{' '}
-                  <span className="font-mono text-foreground">{items.length}</span> sources
-                </span>
-                <span>Telemetry via {backendLabel}</span>
-              </div>
+              <p className="border-t border-border pt-2.5 text-[11.5px] text-muted-foreground">
+                {search.trim().length > 0 && (
+                  <span className="mr-4 tabular-nums">Showing {shown.length} of {items.length} sources</span>
+                )}
+                Telemetry via {backendLabel}
+              </p>
             )}
           </div>
         </>
@@ -902,13 +881,13 @@ export function SourceOnboarding({
             </Field>
 
             {!canEdit && (
-              <p className="font-mono text-[10.5px] text-muted-foreground">
+              <p className="text-[11.5px] text-muted-foreground">
                 Read-only: requires <code className="text-foreground">log_sources:edit</code> to update onboarding metadata.
               </p>
             )}
 
             <div className="border-t border-border pt-3 space-y-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-baseline gap-2">
                 <SectionLabel as="h3">Live telemetry (read-only)</SectionLabel>
                 <span className="text-[11px] text-muted-foreground">
                   {selectedItem.telemetry.backend === 'clickhouse'
@@ -916,23 +895,23 @@ export function SourceOnboarding({
                     : 'Local event storage'}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2 border border-border rounded-md p-2.5 bg-muted/20 text-[11px]">
+              <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-[11.5px]">
                 <div>
-                  <div className="text-[10.5px] text-muted-foreground">Status</div>
+                  <div className="text-[11px] text-muted-foreground">Status</div>
                   <div>{telemetryStatusMeta(selectedItem.telemetry.state).label}</div>
                 </div>
                 <div>
-                  <div className="text-[10.5px] text-muted-foreground">Throughput</div>
+                  <div className="text-[11px] text-muted-foreground">Throughput</div>
                   <div className="font-mono tabular-nums">
                     {selectedItem.telemetry.eps != null
                       ? `${selectedItem.telemetry.eps.toFixed(2)} eps`
                       : selectedItem.telemetry.eventsLast24h != null
                         ? `${selectedItem.telemetry.eventsLast24h.toLocaleString()} / 24h`
-                        : '—'}
+                        : '-'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10.5px] text-muted-foreground">Parse rate</div>
+                  <div className="text-[11px] text-muted-foreground">Parse rate</div>
                   <div className="font-mono tabular-nums">
                     {selectedItem.telemetry.parseSuccessPct != null
                       ? `${selectedItem.telemetry.parseSuccessPct.toFixed(1)}%`
@@ -940,8 +919,8 @@ export function SourceOnboarding({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10.5px] text-muted-foreground">Last event</div>
-                  <div className="font-mono truncate">{selectedItem.telemetry.lastEventAt ?? '—'}</div>
+                  <div className="text-[11px] text-muted-foreground">Last event</div>
+                  <div className="font-mono truncate">{selectedItem.telemetry.lastEventAt ?? '-'}</div>
                 </div>
               </div>
             </div>
@@ -960,10 +939,10 @@ export function SourceOnboarding({
                   className="border-b border-border py-1.5 flex items-center gap-3 text-[11.5px]"
                 >
                   <span className={ok ? 'text-primary' : 'text-muted-foreground'}>
-                    {ok ? <Check className="w-3 h-3" strokeWidth={1.75} /> : '—'}
+                    {ok ? <Check className="w-3 h-3" strokeWidth={1.75} /> : '-'}
                   </span>
                   <span className="w-28">{CHECK_NAMES[i]}</span>
-                  <span className="font-mono text-[10.5px] text-muted-foreground truncate">
+                  <span className="font-mono text-[11px] text-muted-foreground truncate">
                     {i === 0
                       ? selectedItem.linkedLogSourceName ?? 'No live source linked'
                       : i === 1
@@ -1003,9 +982,8 @@ export function SourceOnboarding({
   }
 
   return (
-    <LogSourcesPageShell active="onboarding" testId="source-onboarding-page" className="text-[12px]">
+    <LogSourcesPageShell active="sources" tabs={false} testId="source-onboarding-page" className="text-[12px]">
       <LogSourcesPageHeader
-        icon={ListChecks}
         title="Source onboarding"
         description="Track every log source required by live and migrated detections as status reconciles against telemetry."
         meta={

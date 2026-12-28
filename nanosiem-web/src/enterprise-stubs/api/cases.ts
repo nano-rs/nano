@@ -15,7 +15,11 @@ import type {
   CaseWallEntry,
   CaseAiAction,
   AddWallEntryRequest,
+  CaseStatusChangeResponse,
   ChangeCaseStatusRequest,
+  DraftClosureSummaryRequest,
+  DraftClosureSummaryResponse,
+  CaseEntityGraphResponse,
   EscalateCaseRequest,
   BulkChangeCaseStatusRequest,
   BulkChangeCaseStatusResponse,
@@ -40,6 +44,11 @@ import type {
   PresenceHeartbeatResponse,
   InboxCountsResponse,
   InboxIncidentsResponse,
+  ShadowGauntletReport,
+  ShadowCalibrationQuery,
+  ShadowCalibrationReport,
+  RecordShadowAiRulingRequest,
+  RecordShadowAiRulingResponse,
 } from '@/lib/api/types';
 
 const ENTERPRISE_ONLY = (): Promise<never> =>
@@ -121,7 +130,19 @@ export class CasesApi {
   undoCaseAiAction(_caseId: string, _actionId: string): Promise<CaseAiAction> {
     return ENTERPRISE_ONLY();
   }
-  changeCaseStatus(_caseId: string, _request: ChangeCaseStatusRequest): Promise<Case> {
+  changeCaseStatus(
+    _caseId: string,
+    _request: ChangeCaseStatusRequest,
+  ): Promise<CaseStatusChangeResponse> {
+    return ENTERPRISE_ONLY();
+  }
+  draftClosureSummary(
+    _caseId: string,
+    _request?: DraftClosureSummaryRequest,
+  ): Promise<DraftClosureSummaryResponse> {
+    return ENTERPRISE_ONLY();
+  }
+  getCaseEntityGraph(_caseId: string): Promise<CaseEntityGraphResponse> {
     return ENTERPRISE_ONLY();
   }
   escalateCase(_caseId: string, _request: EscalateCaseRequest): Promise<Case> {
@@ -213,6 +234,22 @@ export class CasesApi {
     return ENTERPRISE_ONLY();
   }
   removeCaseTag(_caseId: string, _tag: string): Promise<CaseTagsResponse> {
+    return ENTERPRISE_ONLY();
+  }
+  getCaseShadowGauntlet(_caseId: string): Promise<ShadowGauntletReport> {
+    void _caseId;
+    return ENTERPRISE_ONLY();
+  }
+  getShadowCalibration(_params?: ShadowCalibrationQuery): Promise<ShadowCalibrationReport> {
+    void _params;
+    return ENTERPRISE_ONLY();
+  }
+  submitCaseAiRuling(
+    _caseId: string,
+    _request: RecordShadowAiRulingRequest,
+  ): Promise<RecordShadowAiRulingResponse> {
+    void _caseId;
+    void _request;
     return ENTERPRISE_ONLY();
   }
 }

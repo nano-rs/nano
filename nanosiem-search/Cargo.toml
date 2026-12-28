@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 nano-budget = { path = "../nano-budget" }
 nanosiem-core = { path = "../nanosiem-core" }
+nanosiem-rules = { path = "../nanosiem-rules" }
 nanosiem-api-lib = { path = "../nanosiem-api-lib" }
 nano-spool = { path = "../nano-spool" }
 tokio.workspace = true

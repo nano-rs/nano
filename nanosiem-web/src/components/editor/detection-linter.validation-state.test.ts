@@ -36,4 +36,28 @@ describe('buildValidationState', () => {
     const s = buildValidationState(res, doc('x', 'a = "b'));
     expect(s.error).not.toContain('Unbalanced quotes');
   });
+
+  it('accepts multi-line YAML block-scalar descriptions including colons and --- lines', () => {
+    const multi = Text.of(
+      [
+        '---',
+        'title: agent_auth_burst',
+        'description: |-',
+        '  Detects burst requests to /api/auth/get-session.',
+        '  ---',
+        '  Agent detection written by hunt Auth Hunt (pb_abc). Live only: it never alerts.',
+        'author: "hunt:auth"',
+        'severity: high',
+        'mode: live',
+        'detection_mode: scheduled',
+        'mitre_tactics: TA0006',
+        'mitre_techniques: T1110',
+        '---',
+        'class_uid=4002 | stats count by src_endpoint.ip | where count >= 6',
+      ],
+    );
+    const s = buildValidationState(ok, multi);
+    expect(s.valid).toBe(true);
+    expect(s.error).toBeUndefined();
+  });
 });

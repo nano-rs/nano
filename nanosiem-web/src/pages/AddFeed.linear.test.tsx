@@ -18,9 +18,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 vi.mock('@/lib/clipboard', () => ({ copyText: vi.fn().mockResolvedValue(true) }));
 
 const mocks = vi.hoisted(() => ({
-  createLogSource: vi.fn(), updateLogSource: vi.fn(), deployLogSource: vi.fn(), importParser: vi.fn(),
+  createLogSource: vi.fn(), updateLogSource: vi.fn(), deployLogSource: vi.fn(), publishLogSource: vi.fn(), importParser: vi.fn(),
   getLogSource: vi.fn(), createToken: vi.fn(), getStatus: vi.fn(), listLogSources: vi.fn(), listStatus: vi.fn(),
-  validateLogSourceVrl: vi.fn(), forgeSynth: vi.fn(),
+  validateLogSourceVrl: vi.fn(), forgeSamples: vi.fn(), forgeSynth: vi.fn(),
 }));
 const access = vi.hoisted(() => ({ melod: false, permissions: new Set<string>() }));
 vi.mock('@/contexts/AuthContext', () => ({
@@ -52,13 +52,14 @@ vi.mock('@/lib/api', () => ({
     createLogSource: mocks.createLogSource,
     updateLogSource: mocks.updateLogSource,
     deployLogSource: mocks.deployLogSource,
+    publishLogSource: mocks.publishLogSource,
     validateNamespace: async () => ({ valid: true }),
     validateLogSourceVrl: mocks.validateLogSourceVrl,
     testLogSourceVrl: async () => ({ success: true, output: {} }),
     search: async () => ({ results: [] }),
     getSourceTypes: async () => [],
     ingestTokens: { create: mocks.createToken },
-    parsersForge: { synth: mocks.forgeSynth },
+    parsersForge: { samples: mocks.forgeSamples, synth: mocks.forgeSynth },
     parserRepositories: {
       importParser: mocks.importParser,
       listRepositories: async () => ({ repositories: [{ id: 'repo', name: 'nano-rs/parsers', enabled: true }] }),
@@ -89,7 +90,7 @@ function renderAddFeed(entry = '/ingestion/log-sources/new') {
 
 beforeEach(() => {
   access.melod = false;
-  access.permissions = new Set(['settings:system', 'melod:parser', 'search:execute']);
+  access.permissions = new Set(['settings:system', 'melod:parser', 'search:execute', 'parsers:view']);
   Element.prototype.scrollIntoView ??= () => {};
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   mocks.listLogSources.mockReset().mockResolvedValue([
@@ -103,11 +104,13 @@ beforeEach(() => {
   mocks.createLogSource.mockReset().mockResolvedValue({ id: 'lsrc_new' });
   mocks.updateLogSource.mockReset().mockResolvedValue({ id: 'lsrc_new' });
   mocks.deployLogSource.mockReset().mockResolvedValue({ success: true });
+  mocks.publishLogSource.mockReset().mockResolvedValue({ success: true });
   mocks.importParser.mockReset().mockResolvedValue({ log_source_id: 'lsrc_okta', import_type: 'linked' });
   mocks.createToken.mockReset().mockResolvedValue({ token: 'nit_TOKENVALUE', credential: { credential_id: 'cred-1', name: 'vercel-hec',
     token_prefix: 'nit_TOKENVA', state: 'active', route_key: 'vercel', created_at: '', revocable: true } });
   mocks.getLogSource.mockReset();
   mocks.validateLogSourceVrl.mockReset().mockResolvedValue({ valid: true, errors: [], diagnostics: [] });
+  mocks.forgeSamples.mockReset();
   mocks.forgeSynth.mockReset();
   clearRecentIssuedTokens();
   localStorage.removeItem('add-feed-side-pane-collapsed');
@@ -178,7 +181,7 @@ it('hides every parser AI affordance when melod exists but melod:parser is denie
   await reachCustomParser();
   expect(screen.queryByRole('button', { name: /Generate with pivt|Regenerate/ })).toBeNull();
   expect(screen.queryByRole('button', { name: 'pivt' })).toBeNull();
-  expect(screen.getByText('Recommended — validate against samples')).toBeTruthy();
+  expect(screen.getByText('Recommended: validate against samples')).toBeTruthy();
 });
 
 it('shows parser AI affordances only when melod and melod:parser are both present', async () => {
@@ -187,7 +190,7 @@ it('shows parser AI affordances only when melod and melod:parser are both presen
   await reachCustomParser();
   expect(screen.getByRole('button', { name: 'Generate with pivt' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'pivt' })).toBeTruthy();
-  expect(screen.getByText('Recommended — pivt drafts the parser')).toBeTruthy();
+  expect(screen.getByText('Recommended: pivt drafts the parser')).toBeTruthy();
 });
 
 it('lists repository parsers without system slugs, and imports + deploys a repository source so Connect can finish', async () => {
@@ -299,11 +302,15 @@ it('surfaces etch (OCSF 1.10.0) directly in Parse step with loading banner and a
     parser_yaml: 'name: vercel_ocsf\n',
   });
   await waitFor(() =>
-    expect(mocks.forgeSynth).toHaveBeenCalledWith({
-      samples: ['{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}'],
-      source_hint: 'vercel',
-      promote: false,
-    }),
+    expect(mocks.forgeSynth).toHaveBeenCalledWith(
+      {
+        samples: ['{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}'],
+        source_hint: 'vercel',
+        log_source_id: 'lsrc_new',
+        promote: false,
+      },
+      { signal: expect.any(AbortSignal) },
+    ),
   );
   const banner = await screen.findByTestId('add-feed-forge-result');
   expect(screen.queryByTestId('add-feed-etch-progress')).toBeNull();
@@ -376,4 +383,306 @@ it('hides duplicate Step 4 Connect footer actions once FirstEventPanel shows liv
   // Duplicate Step 4 footer buttons underneath FirstEventPanel are suppressed
   expect(screen.queryByTestId('connect-continue')).toBeNull();
   expect(screen.queryByTestId('connect-finish')).toBeNull();
+});
+
+it('NAN-6201: finishing a resumed already-deployed source publishes v2 instead of redeploying stale v1', async () => {
+  mocks.getLogSource.mockResolvedValue({
+    id: 'lsrc_pa',
+    name: 'Palo Alto traffic',
+    match_values: ['palo_alto_traffic'],
+    namespace: 'default',
+    parser_vrl: '. = .',
+    source_type: 'routed',
+    deployed: true,
+    enabled: true,
+    lifecycle_status: 'active',
+  });
+  renderAddFeed('/ingestion/log-sources/new?source_id=lsrc_pa&stage=parse');
+  await waitFor(() => expect(mocks.getLogSource).toHaveBeenCalledWith('lsrc_pa'));
+  expect(await screen.findByTestId('parse-panes')).toBeTruthy();
+
+  fireEvent.change(screen.getByPlaceholderText(/event_type/), {
+    target: { value: '{"logName":"projects/p/logs/vpc","severity":"INFO"}' },
+  });
+  fireEvent.change(screen.getByLabelText('VRL'), { target: { value: '.class_uid = 4001' } });
+  fireEvent.click(screen.getByTestId('parse-continue'));
+
+  const publishBtn = (await screen.findByRole('button', { name: /Publish source/ })) as HTMLButtonElement;
+  const ack = screen.queryByRole('checkbox', { name: /anyway with these warnings/ });
+  if (ack) fireEvent.click(ack);
+  await waitFor(() => expect(publishBtn.disabled).toBe(false));
+  fireEvent.click(publishBtn);
+
+  await waitFor(() =>
+    expect(mocks.publishLogSource).toHaveBeenCalledWith('lsrc_pa', undefined, {
+      ocsf: {
+        ocsfSampleLogs: ['{"logName":"projects/p/logs/vpc","severity":"INFO"}'],
+        acknowledgeUnattested: false,
+      },
+    }),
+  );
+  expect(mocks.deployLogSource).not.toHaveBeenCalled();
+});
+
+it('NAN-6209: every Add Log Source wizard stage renders full-width without narrow centered max-w page wrappers', async () => {
+  renderAddFeed();
+
+  const assertFullWidth = (testId: string) => {
+    const el = screen.getByTestId(testId);
+    expect(el.className).toContain('w-full');
+    expect(el.className).not.toMatch(/max-w-\[(?:680|760|820|880|1008|1160)px\]|max-w-3xl/);
+    expect(el.className).not.toContain('mx-auto');
+  };
+
+  // Stage 1: Source picker
+  assertFullWidth('wizard-step-source');
+
+  // Stage 2: Details
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
+  fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'Vercel' } });
+  fireEvent.click(screen.getByTestId('source-continue'));
+  await screen.findByTestId('feed-identifier');
+  assertFullWidth('wizard-step-details');
+
+  // Stage 3: Transport
+  fireEvent.click(screen.getByTestId('details-continue'));
+  await screen.findByTestId('transport-hec');
+  assertFullWidth('wizard-step-transport');
+
+  // Stage 4: Connect
+  fireEvent.click(within(screen.getByTestId('transport-hec')).getByRole('radio'));
+  fireEvent.click(screen.getByTestId('transport-continue'));
+  await waitFor(() => expect(mocks.createLogSource).toHaveBeenCalled());
+  await screen.findByRole('button', { name: /Issue token/ });
+  assertFullWidth('wizard-step-connect');
+
+  // Stage 5: Parse
+  fireEvent.click(screen.getByTestId('connect-continue'));
+  await screen.findByTestId('parse-panes');
+  assertFullWidth('parse-step-column');
+
+  // Stage 6: Review
+  fireEvent.click(screen.getByTestId('parse-continue'));
+  await screen.findByTestId('deploy-gate');
+  assertFullWidth('wizard-step-review');
+
+  // Quick connect mode also renders full-width without narrow centered traps
+  fireEvent.click(screen.getByTestId('mode-quick-btn'));
+  await screen.findByTestId('quick-connect-flow');
+  assertFullWidth('quick-connect-flow');
+});
+
+it('NAN-6237: AddFeed Run etch unions stratified live shapes with loaded editor samples and passes log_source_id on receiving sources', async () => {
+  mocks.getLogSource.mockResolvedValue({
+    id: 'lsrc_pa',
+    name: 'Palo Alto traffic',
+    match_values: ['palo_alto_traffic'],
+    namespace: 'default',
+    parser_vrl: '. = .',
+    source_type: 'routed',
+    deployed: true,
+    enabled: true,
+    lifecycle_status: 'active',
+  });
+  mocks.getStatus.mockResolvedValue({
+    source_id: 'lsrc_pa',
+    route_key: 'palo_alto_traffic',
+    state: 'receiving',
+    deployed: true,
+    lifecycle_status: 'active',
+    push_capable: true,
+    events_24h: 25,
+    active_tokens: 1,
+    tokens: [],
+  });
+  const editorSample = '{"subtype":"traffic","src":"10.1.1.1"}';
+  const threatShape = '{"subtype":"threat","src":"10.1.1.2"}';
+  mocks.forgeSamples
+    // 1st call: auto-load received samples on Step 5 mount (returns editorSample)
+    .mockResolvedValueOnce({
+      source_type: 'palo_alto_traffic',
+      mode: 'all',
+      source: 'live_catalog',
+      total_shapes_seen: 1,
+      unmatched_shapes_seen: 1,
+      samples: [editorSample],
+      shapes: [],
+    })
+    // 2nd call: Run etch fetches fresh stratified multi-shape catalog (returns editorSample + threatShape)
+    .mockResolvedValueOnce({
+      source_type: 'palo_alto_traffic',
+      mode: 'all',
+      source: 'live_catalog',
+      total_shapes_seen: 2,
+      unmatched_shapes_seen: 1,
+      samples: [editorSample, threatShape],
+      shapes: [],
+    });
+  mocks.forgeSynth.mockResolvedValueOnce({
+    promoted: false,
+    parser_name: 'palo_alto_traffic_ocsf',
+    source_type: 'palo_alto_traffic',
+    ocsf_version: '1.10.0',
+    tenant_id: 'default',
+    fingerprint: 'fp:pa:1',
+    backend_used: 'deterministic_offline',
+    rounds_used: 1,
+    generation: null,
+    hotswap_us: 0,
+    diagnostics: [],
+    verification: {
+      passed: true,
+      gate1_compile_ok: true,
+      gate2_runtime_ok: true,
+      gate3_contract_ok: true,
+      gate4_linter_ok: true,
+      gate5_coverage_ok: true,
+      samples_tested: 2,
+      samples_parsed_ok: 2,
+      garbage_routed_to_base: true,
+      compile_us: 100,
+      entity_coverage_score: 0.9,
+      unmapped_ratio: 0.05,
+      class_uid_distribution: { '4001': 2 },
+      errors: [],
+      warnings: [],
+      counterexample_diff: '',
+    },
+    parser_vrl: '.class_uid = 4001',
+    parser_yaml: 'name: palo_alto_traffic_ocsf\n',
+  });
+
+  renderAddFeed('/ingestion/log-sources/new?source_id=lsrc_pa&stage=parse');
+  await waitFor(() => expect(mocks.getLogSource).toHaveBeenCalledWith('lsrc_pa'));
+  expect(await screen.findByTestId('parse-panes')).toBeTruthy();
+
+  // Wait until received samples auto-load populates the textarea
+  await waitFor(() =>
+    expect((screen.getByTestId('forge-ocsf-btn') as HTMLButtonElement).disabled).toBe(false),
+  );
+  fireEvent.click(screen.getByTestId('forge-ocsf-btn'));
+
+  await waitFor(() =>
+    expect(mocks.forgeSynth).toHaveBeenCalledWith(
+      {
+        samples: [editorSample, threatShape],
+        source_hint: 'palo_alto_traffic',
+        log_source_id: 'lsrc_pa',
+        promote: false,
+      },
+      { signal: expect.any(AbortSignal) },
+    ),
+  );
+});
+
+it('P2-2: AddFeed Run etch preserves multiline XML samples intact instead of splitting on bare newlines', async () => {
+  mocks.forgeSynth.mockResolvedValueOnce({
+    promoted: false,
+    parser_name: 'vercel_ocsf',
+    source_type: 'vercel',
+    ocsf_version: '1.10.0',
+    tenant_id: 'default',
+    fingerprint: 'fp:xml:vercel',
+    backend_used: 'deterministic_offline',
+    rounds_used: 1,
+    generation: null,
+    hotswap_us: 0,
+    diagnostics: [],
+    verification: {
+      passed: true,
+      gate1_compile_ok: true,
+      gate2_runtime_ok: true,
+      gate3_contract_ok: true,
+      gate4_linter_ok: true,
+      gate5_coverage_ok: true,
+      samples_tested: 1,
+      samples_parsed_ok: 1,
+      garbage_routed_to_base: true,
+      compile_us: 120,
+      entity_coverage_score: 0.9,
+      unmapped_ratio: 0.05,
+      class_uid_distribution: { '3002': 1 },
+      errors: [],
+      warnings: [],
+      counterexample_diff: '',
+    },
+    parser_vrl: '.class_uid = 3002',
+    parser_yaml: 'name: vercel_ocsf\n',
+  });
+
+  await reachCustomParser();
+  const xmlEvent = '<Event>\n  <System>\n    <EventID>4624</EventID>\n  </System>\n</Event>';
+  const sampleBox = screen.getByPlaceholderText(/event_type/);
+  fireEvent.change(sampleBox, { target: { value: xmlEvent } });
+  fireEvent.click(screen.getByTestId('forge-ocsf-btn'));
+
+  await waitFor(() =>
+    expect(mocks.forgeSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        samples: [xmlEvent],
+        source_hint: 'vercel',
+        log_source_id: 'lsrc_new',
+      }),
+      expect.anything(),
+    ),
+  );
+});
+
+it('P2-4: user typing into AddFeed samples textarea aborts in-flight auto loadReceivedSamples and is never overwritten', async () => {
+  mocks.getLogSource.mockResolvedValue({
+    id: 'lsrc_pa',
+    name: 'Palo Alto traffic',
+    match_values: ['palo_alto_traffic'],
+    namespace: 'default',
+    parser_vrl: '. = .',
+    source_type: 'routed',
+    deployed: true,
+    enabled: true,
+    lifecycle_status: 'active',
+  });
+  mocks.getStatus.mockResolvedValue({
+    source_id: 'lsrc_pa',
+    route_key: 'palo_alto_traffic',
+    state: 'receiving',
+    deployed: true,
+    lifecycle_status: 'active',
+    push_capable: true,
+    events_24h: 25,
+    active_tokens: 1,
+    tokens: [],
+  });
+
+  let resolvePending!: (val: unknown) => void;
+  let capturedSignal: AbortSignal | undefined;
+  mocks.forgeSamples.mockImplementationOnce(
+    (_params: unknown, opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return new Promise((resolve) => {
+        resolvePending = resolve;
+      });
+    },
+  );
+
+  renderAddFeed('/ingestion/log-sources/new?source_id=lsrc_pa&stage=parse');
+  await waitFor(() => expect(mocks.forgeSamples).toHaveBeenCalledTimes(1));
+
+  // User types custom sample while auto-load is in flight -> aborts in-flight fetch & keeps user text
+  const sampleBox = (await screen.findByPlaceholderText(/event_type/)) as HTMLTextAreaElement;
+  fireEvent.change(sampleBox, { target: { value: '{"user_typed":true}' } });
+  expect(capturedSignal?.aborted).toBe(true);
+  expect(sampleBox.value).toBe('{"user_typed":true}');
+
+  // Late resolution MUST NOT overwrite the user's input
+  resolvePending({
+    source_type: 'palo_alto_traffic',
+    mode: 'all',
+    source: 'live_catalog',
+    total_shapes_seen: 1,
+    unmatched_shapes_seen: 0,
+    samples: ['{"late_auto_loaded":true}'],
+    shapes: [],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(sampleBox.value).toBe('{"user_typed":true}');
 });

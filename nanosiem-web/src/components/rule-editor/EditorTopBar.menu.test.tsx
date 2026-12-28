@@ -54,15 +54,15 @@ function openMenu() {
 }
 
 describe('rule editor overflow menu (NAN-5842)', () => {
-  it('rows use the compact density: 12px text, 8px icon gap, 16px non-shrinking icons', () => {
+  it('rows use the shared compact menu density: 13px text, 8px icon gap, 16px non-shrinking icons', () => {
     const menu = openMenu();
     const items = within(menu).getAllByRole('menuitem');
     expect(items.length).toBeGreaterThanOrEqual(4);
     for (const item of items) {
       const c = classes(item);
       expect(c).toContain('gap-2');
-      expect(c).toContain('text-[12px]');
-      expect(c).toContain('h-7');
+      expect(c).toContain('text-[13px]');
+      expect(c).toContain('min-h-8');
       expect(c).toContain('[&>svg]:size-4');
       expect(c).not.toContain('text-sm');
       const svg = item.querySelector('svg');
@@ -82,10 +82,11 @@ describe('rule editor overflow menu (NAN-5842)', () => {
     }
   });
 
-  it('section labels use the mono meta style', () => {
+  it('section labels use the shared sentence-case label style', () => {
     const menu = openMenu();
     const label = within(menu).getByText('Rule actions');
-    expect(classes(label)).toEqual(expect.arrayContaining(['font-mono', 'text-[10px]', 'uppercase']));
+    expect(classes(label)).toEqual(expect.arrayContaining(['text-[12px]', 'font-medium', 'text-muted-foreground']));
+    expect(classes(label)).not.toContain('uppercase');
   });
 
   it('disables Promote to alerting for live dataset=deviations rules with clear 2.7.3 explanation', () => {

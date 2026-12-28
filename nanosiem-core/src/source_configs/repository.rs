@@ -53,7 +53,7 @@ pub struct SourceConfigRepository {
 impl SourceConfigRepository {
     /// The pool, for the full parser-tree re-render a source-config change
     /// triggers (NAN-4956).
-    pub(crate) fn pool(&self) -> &PgPool {
+    pub fn pool(&self) -> &PgPool {
         &self.pool
     }
 }

@@ -8,9 +8,9 @@
 /** Setup help shown when a view has no rows for its signal. */
 export function TelemetrySetupHint() {
   return (
-    <div className="mt-2 text-[11px] text-fg-4">
+    <div className="mt-2 text-[11px] text-muted-foreground">
       Check the range, filters and your exporter's delivery errors.
-      {' '}<a href="https://nano.rs/docs/integrations/otlp#observability-pages" target="_blank" rel="noopener noreferrer" className="text-brand hover:underline">Set up OpenTelemetry</a>
+      {' '}<a href="https://nano.rs/docs/integrations/otlp#observability-pages" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">Set up OpenTelemetry</a>
     </div>
   );
 }

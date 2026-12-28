@@ -61,9 +61,9 @@ export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function 
   };
   const modeLabel = archived
     ? 'archived'
-    : detectionMode === 'scheduled' ? 'scheduled' : detectionMode === 'realtime' ? 'real-time' : '—';
+    : detectionMode === 'scheduled' ? 'scheduled' : detectionMode === 'realtime' ? 'real-time' : '-';
   const modeHint = archived
-    ? 'not running · read-only'
+    ? 'not running, read-only'
     : detectionMode === 'scheduled'
       ? 'runs on cron schedule'
       : detectionMode === 'realtime'
@@ -72,12 +72,11 @@ export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function 
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col min-h-0">
-      <div className="h-8 flex items-center px-3 gap-3 border-b border-border bg-background/60 text-[10.5px] font-mono shrink-0">
+      <div className="h-8 flex items-center px-3 gap-3 border-b border-border bg-background/60 text-[11px] shrink-0">
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <Terminal className="w-3 h-3" strokeWidth={1.75} />
-          CODE
+          Code
         </span>
-        <span className="text-muted-foreground/60">·</span>
         <span className="inline-flex items-center gap-1 text-muted-foreground">
           <Circle
             className={cn(

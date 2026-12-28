@@ -4,7 +4,8 @@
 // Lifted from design-ref/shadcn/rules-data.jsx + rules-overview.jsx, normalized
 // against the real DetectionRule shape.
 
-import type { DetectionRule } from '@/lib/api/types';
+import type { DailyStat, DetectionRule } from '@/lib/api/types';
+import { searchQueryForUrl } from '@/lib/search-query-url';
 
 export type BandId = 'firing' | 'active' | 'silent' | 'staging' | 'disabled';
 export type SeverityKey = 'critical' | 'high' | 'medium' | 'low' | 'info';
@@ -40,6 +41,21 @@ export const BANDS: BandMeta[] = [
   { id: 'disabled', label: 'Disabled', hint: 'Paused; does not run', accent: 'var(--muted-foreground)', defaultOpen: false },
 ];
 
+export interface LandingGroupMeta {
+  id: BandId;
+  label: string;
+  hint: string;
+}
+
+/** NAN-6163 — Group order and labels for the redesigned /rules landing page. */
+export const LANDING_GROUPS: LandingGroupMeta[] = [
+  { id: 'firing', label: 'Firing now', hint: 'Matched in the last hour' },
+  { id: 'active', label: 'This month', hint: 'Matched in the last 30 days' },
+  { id: 'silent', label: 'Silent', hint: 'No matches in 30 days' },
+  { id: 'staging', label: 'Staging', hint: 'Not running yet' },
+  { id: 'disabled', label: 'Paused', hint: 'Disabled' },
+];
+
 // MITRE tactic chip labels — match what rule metadata stores.
 export const TACTIC_CHIPS = [
   'All tactics',
@@ -71,21 +87,125 @@ function normalizeSeverity(raw: DetectionRule['severity']): SeverityKey {
   return raw as SeverityKey;
 }
 
+function utcDayString(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function utcDayDiff(fromYmd: string, toYmd: string): number {
+  const from = Date.parse(`${fromYmd}T00:00:00Z`);
+  const to = Date.parse(`${toYmd}T00:00:00Z`);
+  if (Number.isNaN(from) || Number.isNaN(to)) return Number.POSITIVE_INFINITY;
+  return Math.floor((to - from) / 86_400_000);
+}
+
+function latestStatMatchDate(stats: DailyStat[] | undefined): string | undefined {
+  if (!stats || stats.length === 0) return undefined;
+  let latest: string | undefined;
+  for (const s of stats) {
+    if (s.match_count > 0 && (!latest || s.date > latest)) {
+      latest = s.date;
+    }
+  }
+  return latest;
+}
+
 /** A running rule with no match for longer than this is silent (glossary `silent-rule`). */
 export const SILENT_AFTER_DAYS = 30;
 
 // Classify into visual band. Uses last_match_at against real time — firing = <1h,
 // active = matched within SILENT_AFTER_DAYS, silent = never or longer ago.
+// When `activity` is passed, reconciles todayCount / dailyStats so a rule with
+// recent matches is never classified as silent when `last_match_at` lags behind.
 // Paused/staging rules get their own bands regardless of last match.
-export function bandOf(rule: DetectionRule, now: Date = new Date()): BandId {
+export function bandOf(
+  rule: DetectionRule,
+  now: Date = new Date(),
+  activity?: { todayCount?: number; dailyStats?: DailyStat[] },
+): BandId {
   if (rule.mode === 'staging') return 'staging';
   if (rule.mode === 'paused') return 'disabled';
   const last = parseUTC(rule.last_match_at);
-  if (!last || Number.isNaN(last.getTime())) return 'silent';
-  const ageH = (now.getTime() - last.getTime()) / 36e5;
-  if (ageH < 1) return 'firing';
-  if (ageH <= 24 * SILENT_AFTER_DAYS) return 'active';
+  if (last && !Number.isNaN(last.getTime())) {
+    const ageH = (now.getTime() - last.getTime()) / 36e5;
+    if (ageH < 1) return 'firing';
+    if (ageH <= 24 * SILENT_AFTER_DAYS) return 'active';
+  }
+  if ((activity?.todayCount ?? 0) > 0) return 'active';
+  const latestStat = latestStatMatchDate(activity?.dailyStats);
+  if (latestStat && utcDayDiff(latestStat, utcDayString(now)) <= SILENT_AFTER_DAYS) {
+    return 'active';
+  }
   return 'silent';
+}
+
+/** 28-day UTC daily match series ending on today UTC, reconciled with todayCount. */
+export function buildActivitySeries(
+  stats: DailyStat[] | undefined,
+  todayCount: number,
+  days = 28,
+  now: Date = new Date(),
+): number[] {
+  const byDate = new Map(stats?.map((s) => [s.date, s.match_count]) || []);
+  const todayStr = utcDayString(now);
+  const baseUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const out: number[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(baseUtc);
+    d.setUTCDate(d.getUTCDate() - i);
+    const iso = utcDayString(d);
+    const statCount = byDate.get(iso) ?? 0;
+    out.push(iso === todayStr ? Math.max(todayCount, statCount) : statCount);
+  }
+  return out;
+}
+
+function formatRelativeLastMatch(d: Date, now: Date): string {
+  const mins = Math.floor((now.getTime() - d.getTime()) / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d ago`;
+  return utcDayString(d);
+}
+
+/**
+ * Reconciles `last_match_at` with `todayCount` and 28-day `dailyStats` so a rule
+ * that matched today (or in the last 28 days) never reads "Never".
+ */
+export function reconcileLastMatchLabel(
+  rule: DetectionRule,
+  todayCount: number,
+  dailyStats: DailyStat[] | undefined,
+  now: Date = new Date(),
+): { label: string; hasMatched: boolean } {
+  const todayStr = utcDayString(now);
+  const parsedLast = parseUTC(rule.last_match_at);
+  const validLast = parsedLast && !Number.isNaN(parsedLast.getTime()) ? parsedLast : undefined;
+
+  if (validLast) {
+    const lastDay = utcDayString(validLast);
+    const ageMs = now.getTime() - validLast.getTime();
+    if (todayCount > 0 && lastDay < todayStr && ageMs >= 24 * 3600_000) {
+      return { label: 'Today', hasMatched: true };
+    }
+    return { label: formatRelativeLastMatch(validLast, now), hasMatched: true };
+  }
+
+  if (todayCount > 0) {
+    return { label: 'Today', hasMatched: true };
+  }
+
+  const latestStat = latestStatMatchDate(dailyStats);
+  if (latestStat) {
+    const diffDays = utcDayDiff(latestStat, todayStr);
+    if (diffDays <= 0) return { label: 'Today', hasMatched: true };
+    if (diffDays < 30) return { label: `${diffDays}d ago`, hasMatched: true };
+    return { label: latestStat, hasMatched: true };
+  }
+
+  return { label: 'Never', hasMatched: false };
 }
 
 export function formatLastMatch(d: Date | undefined, now: Date = new Date()): string {
@@ -193,6 +313,7 @@ export function buildRuleView(rule: DetectionRule, todayCount: number, activity:
     tactic: primaryTactic(rule),
     tech: primaryTechnique(rule),
     author: rule.author || '—',
+    owner: rule.author?.trim() || undefined,
     query: rule.query,
     matchCount: rule.match_count || 0,
     // NAN-1791: retro-hunt rules have no nPL query — they edit/inspect on their
@@ -261,4 +382,50 @@ export function matchSummary(events: Record<string, unknown>[] | undefined): {
 /** Where a rule is edited: retro-hunt rules have their own surface (NAN-1791). */
 export function ruleEditPath(rule: { id: string; kind?: string | null }): string {
   return rule.kind === 'retro_hunt' ? `/rules/retro-hunt/${rule.id}` : `/rules/editor/${rule.id}`;
+}
+
+/** `17:05` (UTC HH:MM) for compact recent-match timestamps. */
+export function formatUtcTimeHHMM(ts: string | undefined): string {
+  const d = parseUTC(ts);
+  if (!d || Number.isNaN(d.getTime())) return '--:--';
+  return d.toISOString().slice(11, 16);
+}
+
+/** Compact scheduling lag (`42s`, `6m`, `1h 15m`) for the /rules health stat. */
+export function formatLagCompact(secs: number): string {
+  const safe = Math.max(0, Math.round(secs));
+  if (safe < 60) return `${safe}s`;
+  if (safe < 3600) return `${Math.max(1, Math.round(safe / 60))}m`;
+  const h = Math.floor(safe / 3600);
+  const m = Math.round((safe % 3600) / 60);
+  if (m >= 60) return `${h + 1}h`;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+/** Case-insensitive match over rule name, nPL logic, MITRE tactics, and owner. */
+export function ruleMatchesSearch(rule: RuleView, needle: string): boolean {
+  if (!needle) return true;
+  const haystack = [
+    rule.name,
+    rule.query,
+    rule.owner ?? '',
+    ...ruleTactics(rule.raw),
+    ...(rule.raw.mitre_tactics ?? []),
+  ]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(needle);
+}
+
+/** Where "Test on past data" navigates for a rule given caller permissions. */
+export function ruleTestPath(
+  rule: { id: string; kind?: string | null; query?: string },
+  perms: { canEdit: boolean; canSearch: boolean },
+): string | null {
+  if (rule.kind === 'retro_hunt') return `/rules/retro-hunt/${rule.id}`;
+  if (perms.canEdit) return `/rules/editor/${rule.id}?test=1`;
+  if (perms.canSearch && rule.query) {
+    return `/search?q=${encodeURIComponent(searchQueryForUrl(rule.query))}`;
+  }
+  return null;
 }

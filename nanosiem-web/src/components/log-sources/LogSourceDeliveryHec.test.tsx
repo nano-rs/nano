@@ -47,7 +47,7 @@ it('renders a disabled HEC routing profile as a receiving push path, not pull pa
   const rows = await screen.findAllByTestId('delivery-row-listener');
   // Listed once (dispatch + routing rule dedupe), as push.
   expect(rows).toHaveLength(1);
-  expect(rows[0].textContent).toContain('Push · HEC listener');
+  expect(rows[0].textContent).toContain('Push: HEC listener');
   expect(rows[0].textContent).toContain('receiving');
   expect(rows[0].textContent).not.toContain('paused');
   expect(rows[0].textContent).not.toContain('not deployed');

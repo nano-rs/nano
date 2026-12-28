@@ -12,9 +12,9 @@ import { attentionSummary, worstAttention, type DeliveryAttention } from '@/lib/
 import { cn } from '@/lib/utils';
 
 const TONE: Record<string, string> = {
-  failed: 'bg-red-500/12 text-red-500',
-  blocked: 'bg-orange-500/12 text-orange-500',
-  paused: 'bg-foreground/[0.06] text-muted-foreground',
+  failed: 'text-destructive',
+  blocked: 'text-warning',
+  paused: 'text-muted-foreground',
 };
 
 export function DeliveryAttentionBadge({ items }: { items: DeliveryAttention[] }) {
@@ -31,9 +31,9 @@ export function DeliveryAttentionBadge({ items }: { items: DeliveryAttention[] }
           onClick={(e) => e.stopPropagation()}
           data-testid="delivery-attention-badge"
           aria-label={`${what} ${worst}: ${lines.join('; ')}`}
-          className={cn('shrink-0 inline-flex items-center gap-1 h-[15px] px-1 rounded-[3px] font-mono text-[9px] uppercase tracking-wider', TONE[worst])}
+          className={cn('shrink-0 inline-flex items-center gap-1 text-[11px] font-medium', TONE[worst])}
         >
-          <AlertTriangle className="w-[9px] h-[9px]" strokeWidth={1.5} />
+          <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
           {what} {worst}
         </button>
       </TooltipTrigger>

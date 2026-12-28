@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-504 — redesigned /rules/repositories.
-//
-// Three-pane port of design-ref/rule-repositories.html (sidebar / table /
-// preview). API surfaces that aren't backed yet (per-run sync history, drift
-// detection, test-run sparkline, NEW vs AVAILABLE distinction) are stubbed or
-// hidden — see issue NAN-504 for the full carve-out.
+// NAN-6165: redesigned /rules/repositories page.
+// Spacious single-scroll canvas matching the calibrated v2.7.4 UI language:
+// inline repository header bar + 4 borderless stats, unified calm category tabs
+// and filters, clean 6-column table, and a sticky same-page right preview box.
 
-import { Term } from '@/components/ui/term';
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowUpRight, GitPullRequest } from 'lucide-react';
 import { useSyncCompleteEffect } from '@/hooks/use-sync-complete';
@@ -19,23 +16,26 @@ import { DetectionCodeTargetsDrawer } from '@/components/repositories/DetectionC
 import { ImportBundleButton } from '@/components/airgap/ImportBundleButton';
 import { importRulesBundle } from '@/lib/api/airgap';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Skeleton } from '@/components/ui/skeleton';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
-import type {
-  ImportRequest,
-} from '@/lib/api/rule-repositories';
+import type { ImportRequest } from '@/lib/api/rule-repositories';
 import { RepoSidebar } from '@/components/repositories/RepoSidebar';
 import { RepoPreview } from '@/components/repositories/RepoPreview';
-import { RepositoryFilters } from '@/components/repositories/RepositoryFilters';
-import { filterRepositoryItems, ruleSourceTypes, sourceTypeCounts } from '@/components/repositories/repository-filters';
+import { SourceTypeFilterMenu } from '@/components/repositories/RepositoryFilters';
 import {
+  filterRepositoryItems,
+  ruleSourceTypes,
+  sourceTypeCounts,
+} from '@/components/repositories/repository-filters';
+import { FilterPills } from '@/components/repositories/chips';
+import {
+  ReposBulkBar,
   ReposHeader,
   ReposTable,
-  ReposToolbar,
-  FilterRow,
 } from '@/components/repositories/ReposTable';
 import {
   BulkImportDrawer,
@@ -62,14 +62,39 @@ import {
   type ActionAccess,
 } from '@/components/repositories/repository-action-policy';
 
+function RulesTableSkeleton() {
+  return (
+    <div className="flex flex-col" aria-busy="true" aria-label="Loading repository rules">
+      <div className="py-2.5 border-b border-input-border">
+        <Skeleton className="h-4 w-44" />
+      </div>
+      {[0, 1, 2, 3, 4, 5].map((idx) => (
+        <div
+          key={idx}
+          className="min-h-[52px] py-2.5 border-b border-border flex items-center justify-between gap-6"
+        >
+          <div className="flex flex-col gap-1.5 flex-1 max-w-[420px]">
+            <Skeleton className="h-3.5 w-64" />
+            <Skeleton className="h-3 w-48" />
+          </div>
+          <Skeleton className="h-3.5 w-24 hidden sm:block" />
+          <Skeleton className="h-3.5 w-14" />
+          <Skeleton className="h-3.5 w-16" />
+          <Skeleton className="h-3.5 w-12" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function RuleRepositories() {
-  useDocumentTitle('Rule Repositories');
+  useDocumentTitle('Rule repositories');
   const { toast } = useToast();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { hasPermission } = useAuth();
 
-  // Detection-as-Code push targets (NAN-1745) — a push destination for AI-tuned
+  // Detection-as-Code push targets (NAN-1745): a push destination for AI-tuned
   // rules, distinct from the pull-only rule repositories on this page.
   const canViewDac = hasPermission('detection_code_targets:view');
   const canManageDac = hasPermission('detection_code_targets:manage');
@@ -86,13 +111,22 @@ export function RuleRepositories() {
   const inventoryAccess = sourceInventoryAccess(hasPermission);
   const [dacOpen, setDacOpen] = useState(false);
 
+  const rulesLinkSlot = liveRuleViewAccess.allowed ? (
+    <Link
+      to="/rules"
+      className="h-8 px-2 inline-flex items-center text-[13px] leading-5 text-fg-2 hover:text-foreground transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      Detection rules
+    </Link>
+  ) : null;
+
   const pushTargetsButton = canViewDac ? (
     <button
       type="button"
       onClick={() => setDacOpen(true)}
-      className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 flex items-center gap-1.5 shrink-0"
+      className="h-8 px-3 rounded-md border border-input-border bg-transparent hover:bg-card/60 text-[13px] text-foreground inline-flex items-center gap-1.5 shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <GitPullRequest className="w-[12px] h-[12px]" strokeWidth={1.5} />
+      <GitPullRequest className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
       Push targets
     </button>
   ) : null;
@@ -103,17 +137,26 @@ export function RuleRepositories() {
   // bundle-sync control that populates the catalog in place (NAN-1226).
   const airGap = useAirGap();
 
-  const refetchCatalog = () => {
-    queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
-    queryClient.invalidateQueries({ queryKey: ['rule-repository-rules', activeRepoId] });
-  };
-
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null);
   const [activeCat, setActiveCat] = useState<CategoryCount['id']>('all');
   const [query, setQuery] = useState('');
   const [selectedSourceTypes, setSelectedSourceTypes] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
+
+  const refetchCatalog = () => {
+    queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
+    queryClient.invalidateQueries({ queryKey: ['rule-repository-rules', activeRepoId] });
+  };
+
+  const airgapSlot = airGap ? (
+    <ImportBundleButton
+      noun="rules"
+      onUpload={importRulesBundle}
+      onSynced={refetchCatalog}
+      className="h-8 text-[13px]"
+    />
+  ) : undefined;
 
   useEffect(() => {
     setActiveCat('all');
@@ -131,7 +174,12 @@ export function RuleRepositories() {
   // Queries
   // ----------------------------------------------------------------
 
-  const { data: reposData, isLoading: reposLoading } = useQuery({
+  const {
+    data: reposData,
+    isLoading: reposLoading,
+    error: reposError,
+    refetch: refetchRepos,
+  } = useQuery({
     queryKey: ['rule-repositories'],
     queryFn: () => api.ruleRepositories.listRepositories(),
     refetchInterval: (q) => {
@@ -152,9 +200,26 @@ export function RuleRepositories() {
     }
   }, [repositories, activeRepoId]);
 
-  const { data: rulesData = [], isLoading: rulesLoading, refetch: refetchRules } = useQuery({
-    queryKey: ['rule-repository-rules', activeRepoId],
-    queryFn: () => (activeRepoId ? api.ruleRepositories.listRules(activeRepoId) : Promise.resolve([])),
+  // Users with `detections:promote` never need frontmatter parsing for import
+  // pre-checks, so they take the lightweight `?view=summary` list path (NAN-6182).
+  // Users without `detections:promote` load full frontmatter so alerting/realtime
+  // rules are accurately gated while staging+scheduled rules stay importable.
+  const useSummaryList = hasPermission('detections:promote');
+
+  const {
+    data: rulesData = [],
+    isLoading: rulesLoading,
+    error: rulesError,
+    refetch: refetchRules,
+  } = useQuery({
+    queryKey: ['rule-repository-rules', activeRepoId, useSummaryList ? 'summary' : 'full'],
+    queryFn: () =>
+      activeRepoId
+        ? api.ruleRepositories.listRules(
+            activeRepoId,
+            useSummaryList ? { view: 'summary' } : undefined,
+          )
+        : Promise.resolve([]),
     enabled: !!activeRepoId,
   });
 
@@ -224,13 +289,17 @@ export function RuleRepositories() {
     return rulesData.map((r) => buildRuleView(r, upstreamByPath, fallbackCommit));
   }, [rulesData, upstreamByPath, activeRepo]);
 
-  const filtered = useMemo(() => filterRepositoryItems(ruleViews, {
-    query,
-    selectedSourceTypes,
-    sourceTypes: (rule) => ruleSourceTypes(rule.raw),
-    searchText: (rule) => [rule.name, rule.desc, rule.source, ...rule.mitre].join(' '),
-    inCategory: (rule) => activeCat === 'all' || rule.status.toLowerCase() === activeCat,
-  }), [ruleViews, activeCat, query, selectedSourceTypes]);
+  const filtered = useMemo(
+    () =>
+      filterRepositoryItems(ruleViews, {
+        query,
+        selectedSourceTypes,
+        sourceTypes: (rule) => ruleSourceTypes(rule.raw),
+        searchText: (rule) => [rule.name, rule.desc, rule.source, ...rule.mitre].join(' '),
+        inCategory: (rule) => activeCat === 'all' || rule.status.toLowerCase() === activeCat,
+      }),
+    [ruleViews, activeCat, query, selectedSourceTypes],
+  );
 
   const focusedRepoRule = selectedRuleId ? ruleViews.find((r) => r.id === selectedRuleId) ?? null : null;
   usePivtPage({
@@ -242,8 +311,12 @@ export function RuleRepositories() {
       facts: [
         { label: 'repos', value: String(repositories.length) },
         { label: 'showing', value: `${filtered.length} of ${ruleViews.length} rules` },
-        ...(activeRepo ? [{ label: 'active repo', value: `${activeRepo.name} · ${activeRepo.raw.last_sync_status ?? 'idle'}` }] : []),
-        ...(upstreamData?.total_count ? [{ label: 'updates', value: `${upstreamData.total_count} upstream updates` }] : []),
+        ...(activeRepo
+          ? [{ label: 'active repo', value: `${activeRepo.name} · ${activeRepo.raw.last_sync_status ?? 'idle'}` }]
+          : []),
+        ...(upstreamData?.total_count
+          ? [{ label: 'updates', value: `${upstreamData.total_count} upstream updates` }]
+          : []),
       ],
       data: {
         active_repo: activeRepo
@@ -256,18 +329,43 @@ export function RuleRepositories() {
             }
           : null,
         filters: { category: activeCat, query: query || null },
-        selected_rule: focusedRepoRule ? { id: focusedRepoRule.id, name: focusedRepoRule.name, status: focusedRepoRule.status, mitre: focusedRepoRule.mitre.slice(0, 5) } : null,
-        rules: filtered.slice(0, 15).map((r) => ({ id: r.id, name: r.name, status: r.status, mitre: r.mitre.slice(0, 3) })),
+        selected_rule: focusedRepoRule
+          ? {
+              id: focusedRepoRule.id,
+              name: focusedRepoRule.name,
+              status: focusedRepoRule.status,
+              mitre: focusedRepoRule.mitre.slice(0, 5),
+            }
+          : null,
+        rules: filtered.slice(0, 15).map((r) => ({
+          id: r.id,
+          name: r.name,
+          status: r.status,
+          mitre: r.mitre.slice(0, 3),
+        })),
       },
     }),
-    suggestions: ['Which rules in this repository have upstream updates or drift?', 'Which rules match our active log sources?'],
+    suggestions: [
+      'Which rules in this repository have upstream updates or drift?',
+      'Which rules match our active log sources?',
+    ],
   });
 
-  const sourceCounts = useMemo(() => sourceTypeCounts(ruleViews, (rule) => ruleSourceTypes(rule.raw)), [ruleViews]);
+  const sourceCounts = useMemo(
+    () => sourceTypeCounts(ruleViews, (rule) => ruleSourceTypes(rule.raw)),
+    [ruleViews],
+  );
 
   const selectedRule = ruleViews.find((r) => r.id === selectedRuleId) ?? null;
   const selectedRules = filtered.filter((r) => selected.has(r.id));
   const categories = categoryCounts(ruleViews);
+
+  const hasActiveFilters = activeCat !== 'all' || selectedSourceTypes.size > 0 || query.trim() !== '';
+  const clearAllFilters = () => {
+    setActiveCat('all');
+    setSelectedSourceTypes(new Set());
+    setQuery('');
+  };
 
   const importIntent = (
     rule: RepoRuleView,
@@ -281,6 +379,7 @@ export function RuleRepositories() {
           : ('create' as const),
     mode,
     rawContent: rule.raw.raw_content,
+    summaryWithoutBody: useSummaryList && !rule.raw.raw_content,
   });
 
   const importAccessForRule = (
@@ -353,8 +452,7 @@ export function RuleRepositories() {
       queryClient.invalidateQueries({ queryKey: ['rule-repository-rules', activeRepoId] });
       queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
       queryClient.invalidateQueries({ queryKey: ['detection-rules'] });
-      toast({ title: 'Rule imported', description: 'Opening editor…' });
-      // Auto-nav to the new rule (matches old ImportRuleModal behavior).
+      toast({ title: 'Rule imported', description: 'Opening editor...' });
       if (result.detection_rule_id) {
         navigate(`/rules/editor/${result.detection_rule_id}`);
       }
@@ -408,7 +506,11 @@ export function RuleRepositories() {
       toast({ title: 'Repository deleted' });
     },
     onError: (err: Error) => {
-      toast({ title: 'Failed to delete repository', description: err.message, variant: 'destructive' });
+      toast({
+        title: 'Failed to delete repository',
+        description: err.message,
+        variant: 'destructive',
+      });
     },
   });
 
@@ -434,8 +536,8 @@ export function RuleRepositories() {
   };
 
   // For non-import statuses (IMPORTED / UPDATED / DRIFT / DELETED): open the
-  // linked detection rule. Note: typeid prefixes differ — `rule_*` for the
-  // detection rule, `rrule_*` for the repository_rule cache row.
+  // linked detection rule. Typeid prefixes differ: `rule_*` for the detection
+  // rule, `rrule_*` for the repository_rule cache row.
   const openOrAct = (rule: RepoRuleView) => {
     const detectionRuleId = rule.raw.linked_detection_rule_id;
     if (detectionRuleId) {
@@ -444,8 +546,7 @@ export function RuleRepositories() {
     } else {
       toast({
         title: 'Cannot open rule',
-        description:
-          'Marked imported but has no linked detection rule. Sync again.',
+        description: 'Marked imported but has no linked detection rule. Sync again.',
         variant: 'destructive',
       });
     }
@@ -459,9 +560,7 @@ export function RuleRepositories() {
     }
 
     // UPDATED rules go through the same import endpoint as a single-item batch
-    // so the backend's overwrite-with-newer-upstream path runs (NAN-673). The
-    // result toast tells the user whether the rule was actually updated or
-    // already current. Other terminal statuses still open the editor for review.
+    // so the backend's overwrite-with-newer-upstream path runs (NAN-673).
     if (rule.status === 'UPDATED') {
       if (!activeRepoId) return;
       batchImportMutation.mutate({
@@ -530,73 +629,110 @@ export function RuleRepositories() {
 
   if (isPageLoading) {
     return (
-      <div className="flex items-center justify-center py-16 text-muted-foreground text-[12px]">
-        Loading repositories…
-      </div>
+      <TooltipProvider>
+        <div className="w-full px-6 pt-5 pb-6">
+          <ReposHeader
+            rulesLinkSlot={rulesLinkSlot}
+            pushTargetsSlot={pushTargetsButton}
+            airgapSlot={airgapSlot}
+          />
+          <div className="mt-6">
+            <RulesTableSkeleton />
+          </div>
+        </div>
+      </TooltipProvider>
     );
   }
 
-  // Empty state — first-run with no repos.
+  if (reposError && !reposData) {
+    return (
+      <TooltipProvider>
+        <div className="w-full px-6 pt-5 pb-6">
+          <ReposHeader
+            rulesLinkSlot={rulesLinkSlot}
+            pushTargetsSlot={pushTargetsButton}
+            airgapSlot={airgapSlot}
+          />
+          <div
+            role="alert"
+            className="mt-8 py-8 flex flex-col items-center justify-center gap-2 text-center"
+          >
+            <AlertTriangle className="w-5 h-5 text-destructive" strokeWidth={1.5} aria-hidden="true" />
+            <div className="text-[14px] font-medium text-foreground">
+              Could not load rule repositories
+            </div>
+            <div className="font-mono text-[12px] text-muted-foreground break-all max-w-[520px]">
+              {reposError instanceof Error ? reposError.message : 'An unexpected error occurred.'}
+            </div>
+            <button
+              type="button"
+              onClick={() => void refetchRepos()}
+              className="mt-2 h-8 px-3 rounded-md border border-input-border text-[13px] text-foreground hover:bg-card/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              Retry
+            </button>
+          </div>
+          <DetectionCodeTargetsDrawer
+            open={dacOpen}
+            onClose={() => setDacOpen(false)}
+            canManage={canManageDac}
+          />
+        </div>
+      </TooltipProvider>
+    );
+  }
+
+  // Empty state: first-run or offline with no synced repositories yet.
   if (!activeRepo) {
     return (
       <TooltipProvider>
-        <div className="-m-3 flex h-[calc(100%+1.5rem)] overflow-hidden min-h-0 flex-col [contain:layout]">
-        <div className="border-b border-border bg-card/30 px-5 py-3.5 flex items-start gap-4">
-          <div className="flex-1 min-w-0">
-            <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
-              <Term id="rule-repository">Rule repositories</Term>
-            </div>
-            <div className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed max-w-[740px]">
-              {airGap
-                ? 'Offline deployment: import a signed rule bundle.'
-                : 'Sync and import detection rules from Git.'}
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {pushTargetsButton}
-            {airGap ? (
-              <ImportBundleButton
-                noun="rules"
-                onUpload={importRulesBundle}
-                onSynced={refetchCatalog}
-              />
-            ) : null}
-          </div>
-        </div>
-        <div className="flex-1 flex items-center justify-center p-8 text-center">
-          <div className="max-w-md">
-            <div className="text-[14px] font-medium text-foreground mb-2">
-              {airGap ? 'No rules synced yet' : 'Rule catalog syncing…'}
-            </div>
+        <div className="w-full px-6 pt-5 pb-6">
+          <ReposHeader
+            rulesLinkSlot={rulesLinkSlot}
+            pushTargetsSlot={pushTargetsButton}
+            airgapSlot={airgapSlot}
+            description={
+              airGap
+                ? 'Offline deployment. Import a signed rule bundle to populate your catalog.'
+                : undefined
+            }
+          />
+
+          <div className="mt-10 py-8 flex flex-col items-start gap-2 max-w-lg">
+            <h2 className="m-0 text-[14px] font-medium text-foreground">
+              {airGap ? 'No rules synced yet' : 'Rule catalog syncing...'}
+            </h2>
             {airGap ? (
               <>
-                <div className="text-[12px] text-muted-foreground leading-relaxed mb-4">
-                  Air-gapped: import a signed rule bundle
-                  (<code className="font-mono text-foreground/80">.tar.gz</code>).
-                </div>
-                <div className="flex items-center justify-center">
+                <p className="m-0 text-[13px] text-muted-foreground leading-relaxed">
+                  Air-gapped deployment: import a signed rule bundle (
+                  <code className="font-mono text-foreground">.tar.gz</code>) to browse and import
+                  rules offline.
+                </p>
+                <div className="mt-3">
                   <ImportBundleButton
                     noun="rules"
                     onUpload={importRulesBundle}
                     onSynced={refetchCatalog}
+                    className="h-8 text-[13px]"
                   />
                 </div>
               </>
             ) : (
-              <div className="text-[12px] text-muted-foreground leading-relaxed">
-                Official <span className="font-mono text-foreground/80">nano</span> detection rules sync
-                automatically through <span className="font-mono text-foreground/80">app.nano.rs</span> — usually
-                under a minute on first boot.
-              </div>
+              <p className="m-0 text-[13px] text-muted-foreground leading-relaxed">
+                Official <span className="font-mono text-foreground">nano</span> detection rules
+                sync automatically through{' '}
+                <span className="font-mono text-foreground">app.nano.rs</span>, usually under a
+                minute on first boot.
+              </p>
             )}
           </div>
-        </div>
 
-        <DetectionCodeTargetsDrawer
-          open={dacOpen}
-          onClose={() => setDacOpen(false)}
-          canManage={canManageDac}
-        />
+          <DetectionCodeTargetsDrawer
+            open={dacOpen}
+            onClose={() => setDacOpen(false)}
+            canManage={canManageDac}
+          />
         </div>
       </TooltipProvider>
     );
@@ -604,26 +740,13 @@ export function RuleRepositories() {
 
   return (
     <TooltipProvider>
-      <div className="-m-3 flex h-[calc(100%+1.5rem)] overflow-hidden min-h-0 flex-col [contain:layout]">
+      <div className="w-full px-6 pt-5 pb-6">
         <ReposHeader
-        pushTargetsSlot={pushTargetsButton}
-        airgapSlot={
-          airGap ? (
-            <ImportBundleButton
-              noun="rules"
-              onUpload={importRulesBundle}
-              onSynced={refetchCatalog}
-            />
-          ) : undefined
-        }
-      />
+          rulesLinkSlot={rulesLinkSlot}
+          pushTargetsSlot={pushTargetsButton}
+          airgapSlot={airgapSlot}
+        />
 
-      <div
-        className="flex-1 min-h-0 grid"
-        style={{
-          gridTemplateColumns: showPreview ? '240px 1fr 420px' : '240px 1fr',
-        }}
-      >
         <RepoSidebar
           repos={repoViews}
           activeRepoId={activeRepoId}
@@ -648,130 +771,181 @@ export function RuleRepositories() {
           syncingId={syncMutation.isPending ? (syncMutation.variables as string) : null}
         />
 
-        <div className="flex flex-col min-h-0 min-w-0">
-          <ReposToolbar
+        {/* Unified calm category tabs + filter controls */}
+        <div className="mt-6 flex flex-wrap items-center gap-x-3 gap-y-2">
+          <FilterPills categories={categories} activeId={activeCat} onActivate={setActiveCat} />
+          <div className="flex flex-1 min-w-[260px] flex-wrap items-center justify-end gap-2">
+            <input
+              type="search"
+              aria-label="Search repository rules"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search rules, MITRE, source..."
+              className="h-8 flex-1 min-w-[200px] max-w-[360px] px-3 rounded-md border border-input-border bg-card text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:border-primary/60 transition-colors"
+            />
+            <SourceTypeFilterMenu
+              sourceCounts={sourceCounts}
+              selectedSourceTypes={selectedSourceTypes}
+              onSourceTypesChange={setSelectedSourceTypes}
+            />
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="min-h-[24px] px-1 text-[13px] text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Inline bulk selection bar (shown only when rows are selected) */}
+        {selectedRules.length > 0 && (
+          <ReposBulkBar
             selectedCount={selectedRules.length}
-            totalShown={filtered.length}
-            query={query}
-            onQueryChange={setQuery}
             onBulkImport={() => setBulkOpen(true)}
             onBulkClear={() => setSelected(new Set())}
             bulkImportAccess={bulkImportAccess}
           />
-          <FilterRow categories={categories} activeId={activeCat} onActivate={setActiveCat} />
-          <RepositoryFilters
-            sourceCounts={sourceCounts}
-            selectedSourceTypes={selectedSourceTypes}
-            onSourceTypesChange={setSelectedSourceTypes}
-            hasFilters={activeCat !== 'all' || selectedSourceTypes.size > 0 || !!query}
-            onClear={() => { setActiveCat('all'); setSelectedSourceTypes(new Set()); setQuery(''); }}
-          />
-          {(upstreamData?.total_count ?? 0) > 0 && activeCat !== 'updated' && (
-            <button
-              type="button"
-              onClick={() => setActiveCat('updated')}
-              className="border-b border-warning/30 bg-warning/5 px-3.5 py-2 flex items-center gap-2 text-left hover:bg-warning/10 transition"
-            >
-              <AlertTriangle className="w-[12px] h-[12px] text-warning shrink-0" strokeWidth={2} />
-              <span className="text-[11.5px] text-warning font-medium">
-                <span className="font-mono tabular-nums">{upstreamData?.total_count}</span>{' '}
-                imported {upstreamData?.total_count === 1 ? 'rule has' : 'rules have'} upstream
-                updates
-              </span>
-              <span className="ml-auto text-[10.5px] text-warning/80 font-mono flex items-center gap-1">
-                Review <ArrowUpRight className="w-[10px] h-[10px]" strokeWidth={2} />
-              </span>
-            </button>
-          )}
-          {rulesLoading ? (
-            <div className="flex-1 flex items-center justify-center text-[12px] text-muted-foreground">
-              Loading rules…
-            </div>
-          ) : (
-            <ReposTable
-              rules={filtered}
-              selected={new Set(selectedRules.map((rule) => rule.id))}
-              selectedRuleId={selectedRuleId}
-              onToggleSelect={toggleSelect}
-              onToggleSelectAll={toggleSelectAll}
-              onSelectRule={setSelectedRuleId}
-              onAction={handleRowAction}
-              getActionAccess={getRuleActionAccess}
-              activeCat={activeCat}
+        )}
+
+        {/* Calm upstream updates callout */}
+        {(upstreamData?.total_count ?? 0) > 0 && activeCat !== 'updated' && (
+          <button
+            type="button"
+            onClick={() => setActiveCat('updated')}
+            className="mt-3 w-full px-3 py-2 rounded-md border border-warning/30 bg-warning/5 hover:bg-warning/10 flex items-center gap-2 text-left text-[12.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <AlertTriangle
+              className="w-3.5 h-3.5 text-warning shrink-0"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            <span className="text-foreground">
+              <span className="font-mono font-medium tabular-nums text-warning">
+                {upstreamData?.total_count}
+              </span>{' '}
+              imported {upstreamData?.total_count === 1 ? 'rule has' : 'rules have'} upstream
+              updates
+            </span>
+            <span className="ml-auto text-[12.5px] font-medium text-warning inline-flex items-center gap-1 shrink-0">
+              Review <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </span>
+          </button>
+        )}
+
+        {/* Main split: clean 6-column table + same-page sticky right preview box */}
+        <div className="mt-4 flex flex-col lg:flex-row items-start gap-6">
+          <div className="w-full flex-1 min-w-0">
+            {rulesLoading ? (
+              <RulesTableSkeleton />
+            ) : rulesError && rulesData.length === 0 ? (
+              <div
+                role="alert"
+                className="py-10 flex flex-col items-start gap-2"
+              >
+                <div className="text-[14px] font-medium text-foreground">
+                  Could not load repository rules
+                </div>
+                <div className="font-mono text-[12px] text-muted-foreground break-all max-w-[520px]">
+                  {rulesError instanceof Error ? rulesError.message : 'An unexpected error occurred.'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refetchRules()}
+                  className="mt-1 h-8 px-3 rounded-md border border-input-border text-[13px] text-foreground hover:bg-card/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <ReposTable
+                rules={filtered}
+                selected={new Set(selectedRules.map((rule) => rule.id))}
+                selectedRuleId={selectedRuleId}
+                onToggleSelect={toggleSelect}
+                onToggleSelectAll={toggleSelectAll}
+                onSelectRule={setSelectedRuleId}
+                onAction={handleRowAction}
+                getActionAccess={getRuleActionAccess}
+                activeCat={activeCat}
+                hasActiveFilters={hasActiveFilters}
+                onClearFilters={clearAllFilters}
+              />
+            )}
+          </div>
+
+          {showPreview && (
+            <RepoPreview
+              rule={selectedRule}
+              repositoryId={activeRepoId}
+              availableSourceTypes={availableSourceTypes}
+              onClose={() => setSelectedRuleId(null)}
+              onImport={handlePreviewImport}
+              onAction={openOrAct}
+              importing={importMutation.isPending}
+              previewAccess={previewAccess}
+              diffAccess={diffAccess}
+              dismissAccess={dismissAccess}
+              getImportAccess={(mode) =>
+                selectedRule
+                  ? importAccessForRule(selectedRule, mode)
+                  : ruleImportAccess(hasPermission, [])
+              }
+              primaryActionAccess={liveRuleViewAccess}
+              inventoryAccess={inventoryAccess}
             />
           )}
         </div>
 
-        {showPreview && (
-          <RepoPreview
-            rule={selectedRule}
-            repositoryId={activeRepoId}
-            availableSourceTypes={availableSourceTypes}
-            onClose={() => setSelectedRuleId(null)}
-            onImport={handlePreviewImport}
-            onAction={openOrAct}
-            importing={importMutation.isPending}
-            previewAccess={previewAccess}
-            diffAccess={diffAccess}
-            dismissAccess={dismissAccess}
-            getImportAccess={(mode) =>
-              selectedRule
-                ? importAccessForRule(selectedRule, mode)
-                : ruleImportAccess(hasPermission, [])
-            }
-            primaryActionAccess={liveRuleViewAccess}
-            inventoryAccess={inventoryAccess}
-          />
-        )}
-      </div>
+        <SyncHistoryDrawer
+          open={historyOpen}
+          onClose={() => setHistoryOpen(false)}
+          repo={activeRepo}
+          syncing={syncMutation.isPending && syncMutation.variables === activeRepo.id}
+          onSyncNow={canSync ? (id) => syncMutation.mutate(id) : undefined}
+        />
 
-      <SyncHistoryDrawer
-        open={historyOpen}
-        onClose={() => setHistoryOpen(false)}
-        repo={activeRepo}
-        syncing={syncMutation.isPending && syncMutation.variables === activeRepo.id}
-        onSyncNow={canSync ? (id) => syncMutation.mutate(id) : undefined}
-      />
+        <BulkImportDrawer
+          open={bulkOpen}
+          onClose={() => setBulkOpen(false)}
+          rules={selectedRules}
+          availableSourceTypes={availableSourceTypes}
+          onConfirm={handleBulkConfirm}
+          getImportAccess={accessForBulkItems}
+          progress={
+            batchImportMutation.isPending
+              ? { running: true, total: selectedRules.length }
+              : undefined
+          }
+        />
 
-      <BulkImportDrawer
-        open={bulkOpen}
-        onClose={() => setBulkOpen(false)}
-        rules={selectedRules}
-        availableSourceTypes={availableSourceTypes}
-        onConfirm={handleBulkConfirm}
-        getImportAccess={accessForBulkItems}
-        progress={
-          batchImportMutation.isPending
-            ? { running: true, total: selectedRules.length }
-            : undefined
-        }
-      />
+        <FolderSelectionDrawer
+          repository={repositories.find((r) => r.id === foldersRepoId) ?? null}
+          open={!!foldersRepoId}
+          onClose={() => setFoldersRepoId(null)}
+          onSyncStarted={() => {
+            queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
+            setFoldersRepoId(null);
+          }}
+        />
 
-      <FolderSelectionDrawer
-        repository={repositories.find((r) => r.id === foldersRepoId) ?? null}
-        open={!!foldersRepoId}
-        onClose={() => setFoldersRepoId(null)}
-        onSyncStarted={() => {
-          queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
-          setFoldersRepoId(null);
-        }}
-      />
+        <ConfirmDialog
+          open={!!deleteRepoId}
+          onOpenChange={() => setDeleteRepoId(null)}
+          variant="danger"
+          title="Remove repository"
+          description="All cached rules will be deleted. You can re-add it later to sync again."
+          confirmLabel="Remove"
+          onConfirm={() => deleteRepoId && deleteMutation.mutate(deleteRepoId)}
+        />
 
-      <ConfirmDialog
-        open={!!deleteRepoId}
-        onOpenChange={() => setDeleteRepoId(null)}
-        variant="danger"
-        title="Remove repository"
-        description="All cached rules will be deleted. You can re-add it later to sync again."
-        confirmLabel="Remove"
-        onConfirm={() => deleteRepoId && deleteMutation.mutate(deleteRepoId)}
-      />
-
-      <DetectionCodeTargetsDrawer
-        open={dacOpen}
-        onClose={() => setDacOpen(false)}
-        canManage={canManageDac}
-      />
+        <DetectionCodeTargetsDrawer
+          open={dacOpen}
+          onClose={() => setDacOpen(false)}
+          canManage={canManageDac}
+        />
       </div>
     </TooltipProvider>
   );

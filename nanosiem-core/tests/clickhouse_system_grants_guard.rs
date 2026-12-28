@@ -472,7 +472,7 @@ fn every_system_table_the_code_reads_is_mapped() {
 /// mirror, where the enterprise crate is stripped.
 #[test]
 fn agentlane_audit_reader_grants_are_confined() {
-    let Ok(src) = std::fs::read_to_string(repo_root().join("nanosiem-enterprise/src/agentlane/audit.rs")) else {
+    let Ok(src) = std::fs::read_to_string(repo_root().join("nanosiem-melod/src/agentlane/audit.rs")) else {
         return;
     };
     let ddl = src.split("pub fn auditor_ddl(").nth(1).expect("auditor_ddl in agentlane/audit.rs");

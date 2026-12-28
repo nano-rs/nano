@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Generic settings page shell with eyebrow + title + underlined-tab subnav.
+ * Generic settings page shell with title + underlined-tab subnav.
  *
  * Mirrors the visual contract of `AccessControl.tsx` (AccessHeader +
  * AccessSubnav) so any settings page with sub-tabs gets the same chrome:
  *
  *   ┌────────────────────────────────────────────────────────────┐
- *   │ WORKSPACE                                                  │  ← eyebrow
- *   │ Case Management · General                                  │  ← 18px title
+ *   │ General                                                    │  ← 20px title
  *   │ Configure case auto-grouping rules and …                   │  ← 12px desc
  *   ├────────────────────────────────────────────────────────────┤
  *   │  [General]   [Grouping Rules]   [SLA]                      │  ← subnav
  *   └────────────────────────────────────────────────────────────┘
  *   {children}
  *
- * The shell pulls eyebrow/title-prefix from the section registry by ID and
+ * The shell pulls the fallback title and description from the section registry and
  * picks the active-tab title from the `tabs` prop. Tabs are filtered by
  * permission via `useAuth.hasAnyPermission`.
  *
@@ -36,7 +35,7 @@ import type { LucideIcon } from 'lucide-react';
 import { PageHeader } from '@/components/ui/page-header';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
-import { GROUP_LABEL, SECTION_BY_ID } from '@/components/layout/settings/sections';
+import { SECTION_BY_ID } from '@/components/layout/settings/sections';
 
 export interface SubsectionTab<TabId extends string = string> {
   id: TabId;
@@ -51,7 +50,7 @@ export interface SubsectionTab<TabId extends string = string> {
 }
 
 interface SettingsSubsectionShellProps<TabId extends string = string> {
-  /** Section registry id (e.g. 'case-mgmt') — drives the eyebrow + title prefix. */
+  /** Section registry id (e.g. 'case-mgmt') — drives the fallback title and description. */
   sectionId: string;
   /** Tabs to render in the subnav. Order is preserved. */
   tabs: SubsectionTab<TabId>[];
@@ -78,7 +77,6 @@ export function SettingsSubsectionShell<TabId extends string = string>({
   const tabRefs = useRef<Map<TabId, HTMLButtonElement>>(new Map());
 
   const section = SECTION_BY_ID[sectionId];
-  const groupLabel = section ? GROUP_LABEL[section.group] : null;
   const visibleTabs = tabs.filter(t => !t.permissions || hasAnyPermission(t.permissions));
   const active = visibleTabs.find(t => t.id === activeTab) || visibleTabs[0];
   const titleSub = desc ?? active?.desc ?? section?.desc;
@@ -122,26 +120,12 @@ export function SettingsSubsectionShell<TabId extends string = string>({
   };
 
   const sectionLabel = section?.label ?? 'Settings';
-  const breadcrumb = active ? (
-    <>
-      {groupLabel && (
-        <>
-          <span>{groupLabel}</span>
-          <span aria-hidden="true">/</span>
-        </>
-      )}
-      <span>{sectionLabel}</span>
-    </>
-  ) : (
-    groupLabel ?? undefined
-  );
 
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Breadcrumb + title + description */}
-      <div className="px-5 pt-5 pb-2 shrink-0">
+      {/* Title + description; the app bar already shows the breadcrumb */}
+      <div className="px-6 pt-5 pb-2 shrink-0">
         <PageHeader
-          breadcrumb={breadcrumb}
           title={active ? active.label : sectionLabel}
           description={titleSub}
         />
@@ -152,7 +136,7 @@ export function SettingsSubsectionShell<TabId extends string = string>({
         role="tablist"
         aria-orientation="horizontal"
         aria-label={section?.label ? `${section.label} sections` : 'Settings sections'}
-        className="flex items-center gap-1 border-b border-border px-5 shrink-0"
+        className="flex items-center gap-1 border-b border-border px-6 shrink-0"
       >
         {visibleTabs.map(t => {
           const Icon = t.icon;
@@ -183,7 +167,7 @@ export function SettingsSubsectionShell<TabId extends string = string>({
               <span className="font-medium">{t.label}</span>
               {t.count !== undefined && (
                 <span className={cn(
-                  'font-mono text-[10px] tabular-nums',
+                  'text-[11px] tabular-nums',
                   isActive ? 'text-muted-foreground' : 'text-muted-foreground/70',
                 )}>
                   {t.count}

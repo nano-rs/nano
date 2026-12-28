@@ -90,9 +90,9 @@ function aiCanHelp(result: SqlToNplResponse): boolean {
 
 function aiErrorText(error: unknown): string {
   const status = (error as { status?: number } | null)?.status;
-  if (status === 403) return 'AI conversion needs the melod:query permission';
-  if (status === 503) return 'AI is not configured on this install';
-  return 'AI conversion failed';
+  if (status === 403) return 'pivt conversion needs the melod:query permission';
+  if (status === 503) return 'pivt is not configured on this install';
+  return 'pivt conversion failed';
 }
 
 function stateBadge(result: SqlToNplResponse): ReactNode {
@@ -205,7 +205,7 @@ export function SqlAsNpl({ sql, windowStart, windowEnd, maxLines = 6, className 
             disabled={ai.isPending}
           >
             <PivtIcon className="h-3 w-3" aria-hidden />
-            {ai.isPending ? 'Converting…' : 'Try AI conversion'}
+            {ai.isPending ? 'Converting…' : 'Try pivt conversion'}
           </button>
         )}
         {ai.isError && <span className="text-warn">{aiErrorText(ai.error)}</span>}

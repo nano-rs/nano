@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from nano_e2e import corpus, explore, field_invariants, stackenv
+from nano_e2e import corpus, explore, feeds, field_invariants, schema, stackenv
 from nano_e2e.field_invariants import OcsfContract, Seen, Universe, check, check_name, suggestions_in
 
 CONTRACT = {
@@ -126,13 +126,25 @@ def test_only_suggestions_are_taken_from_validation_messages() -> None:
 
 
 def test_embedded_contract_resolves_real_paths() -> None:
+    expected_version = schema.ocsf_contract_version()
+    assert expected_version == "1.10.0"
+    assert feeds.ocsf_contract_version() == expected_version
     real = OcsfContract.load()
-    if real is None:
-        pytest.skip("embedded OCSF contract not in this tree")
+    assert real is not None, "embedded OCSF contract must resolve in a source checkout"
+    assert real.version == expected_version
     assert real.has_path("src_endpoint.ip")
     assert real.has_path("actor.user.name")
     assert not real.has_path("src_endpoint.src_endpoint")
     assert not real.has_path("src_ip")
+
+
+def test_missing_ocsf_contract_fails_loudly(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError):
+        schema.ocsf_contract_version(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        schema.latest_ocsf_contract_path(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        OcsfContract.load(tmp_path / "missing-contract.json.gz")
 
 
 def test_udm_names_parse_from_the_web_bundle() -> None:

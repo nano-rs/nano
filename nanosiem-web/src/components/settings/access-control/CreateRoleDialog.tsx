@@ -8,8 +8,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Shield, Check } from 'lucide-react';
-import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { categoryDisplayName } from '@/lib/permissions';
 import { useToast } from '@/hooks/use-toast';
@@ -20,16 +19,8 @@ import {
   type RoleDetail,
   type PermissionInfo,
 } from '@/lib/api';
-import { Button } from '@/components/ui/button';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-  SheetFooter,
-} from '@/components/ui/sheet';
 import { Term } from '@/components/ui/term';
+import { FormSheet } from '@/components/ui/detail-sheet';
 
 interface CreateRoleDialogProps {
   open: boolean;
@@ -137,7 +128,7 @@ export function CreateRoleDialog({
       }
       toast({
         title: isEditing ? 'Role updated' : 'Role created',
-        description: `${payload.name} · ${permIds.size} permission(s)`,
+        description: `${payload.name}: ${permIds.size} permission(s)`,
       });
       await onCreated(id);
     } catch (err) {
@@ -158,24 +149,27 @@ export function CreateRoleDialog({
     : 'New role';
 
   return (
-    <Sheet open={open} onOpenChange={(v) => !v && !saving && onClose()}>
-      <SheetContent side="right" className="w-[720px] sm:max-w-[720px] p-0 gap-0 flex flex-col">
-        <SheetHeader className="px-5 py-3.5 border-b border-border flex flex-row items-center gap-3 space-y-0 pr-12">
-          <div className="w-8 h-8 rounded-md bg-primary/12 text-primary flex items-center justify-center shrink-0">
-            <Shield className="w-[14px] h-[14px]" />
-          </div>
-          <div className="flex-1 min-w-0">
-            <SheetTitle className="text-[14px] font-semibold leading-none">{title}</SheetTitle>
-            <SheetDescription className="text-[11px] text-muted-foreground mt-1">
-              Assign roles to groups; members inherit them.
-            </SheetDescription>
-          </div>
-        </SheetHeader>
-
-        <div className="overflow-y-auto scrollbar-thin px-5 py-4 flex flex-col gap-4 flex-1 min-h-0">
+    <FormSheet
+      open={open}
+      onOpenChange={(v) => { if (!v && !saving) onClose(); }}
+      size="lg"
+      title={title}
+      description="Assign roles to groups; members inherit them."
+      onSubmit={() => void handleSubmit()}
+      submitOnEnter={false}
+      submitLabel={isEditing ? 'Save role' : isDuplicating ? 'Create copy' : 'Create role'}
+      submitDisabled={!canSubmit}
+      pending={saving}
+      footerStart={
+        <span className="text-[11.5px] text-muted-foreground">
+          {permIds.size} permission(s) selected. Changes apply immediately on save.
+        </span>
+      }
+    >
+        <div className="flex flex-col gap-4">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Name</label>
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">Name</label>
               <input
                 autoFocus
                 value={name}
@@ -185,7 +179,7 @@ export function CreateRoleDialog({
               />
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
+              <label className="block text-[12px] font-medium text-foreground mb-1.5">
                 Description <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>
               </label>
               <input
@@ -198,48 +192,47 @@ export function CreateRoleDialog({
           </div>
 
           <div>
-            <div className="flex items-center gap-2 mb-2">
-              <label className="text-[11px] font-medium text-foreground/80"><Term id="permission" nested>Permissions</Term></label>
-              <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{permIds.size}</span>
+            <div className="flex items-center gap-3 mb-2">
+              <label className="text-[12px] font-medium text-foreground"><Term id="permission" nested>Permissions</Term></label>
+              <span className="text-[11px] text-muted-foreground tabular-nums">{permIds.size}</span>
               <div className="flex-1" />
               <button
                 type="button"
                 onClick={() => setPermIds(prev => new Set([...prev, ...grantableOnly(permissions.map(p => p.id), hasPermission)]))}
-                className="text-[10.5px] text-muted-foreground hover:text-foreground"
+                className="text-[11px] text-muted-foreground hover:text-foreground"
               >
                 Select all
               </button>
-              <span className="text-[10.5px] text-muted-foreground/40">·</span>
               <button
                 type="button"
                 onClick={() => setPermIds(new Set())}
-                className="text-[10.5px] text-muted-foreground hover:text-foreground"
+                className="text-[11px] text-muted-foreground hover:text-foreground"
               >
                 Clear
               </button>
             </div>
 
             {permissions.length === 0 ? (
-              <div className="rounded-md border border-border px-4 py-6 text-center text-[12px] text-muted-foreground">
+              <div className="px-4 py-6 text-center text-[12px] text-muted-foreground">
                 Loading permission catalog…
               </div>
             ) : (
-              <div className="rounded-md border border-border overflow-hidden divide-y divide-border/60">
+              <div className="border-y border-border divide-y divide-border/60">
                 {Object.entries(groupedPermissions).map(([cat, perms]) => {
                   const allOn = perms.every(p => permIds.has(p.id) || !hasPermission(p.id));
                   const someOn = perms.some(p => permIds.has(p.id));
                   return (
                     <div key={cat}>
-                      <div className="flex items-center gap-2 px-3 py-1.5 bg-card/50">
-                        <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">{categoryDisplayName(cat)}</div>
-                        <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">
+                      <div className="flex items-center gap-2 px-3 py-1.5">
+                        <div className="text-[11.5px] text-foreground font-medium">{categoryDisplayName(cat)}</div>
+                        <span className="text-[11px] text-muted-foreground tabular-nums">
                           {perms.filter(p => permIds.has(p.id)).length}/{perms.length}
                         </span>
                         <div className="flex-1" />
                         <button
                           type="button"
                           onClick={() => setCategory(cat, !allOn)}
-                          className="text-[10.5px] text-muted-foreground hover:text-foreground"
+                          className="text-[11px] text-muted-foreground hover:text-foreground"
                         >
                           {allOn ? 'Clear category' : someOn ? 'Select all in category' : 'Select all'}
                         </button>
@@ -256,11 +249,11 @@ export function CreateRoleDialog({
                               aria-checked={on}
                               disabled={blocked}
                               title={blocked ? UNGRANTABLE_HINT : undefined}
-                              aria-label={`${p.id}${p.description ? ` — ${p.description}` : ''}`}
+                              aria-label={`${p.id}${p.description ? `: ${p.description}` : ''}`}
                               onClick={() => togglePerm(p.id)}
                               className={cn(
                                 'flex items-center gap-2 px-3 h-8 transition-colors text-left',
-                                on ? 'bg-primary/8' : blocked ? 'opacity-45 cursor-not-allowed' : 'hover:bg-foreground/[0.025]',
+                                on ? 'bg-muted' : blocked ? 'opacity-45 cursor-not-allowed' : 'hover:bg-card/50',
                               )}
                             >
                               <div className={cn(
@@ -272,7 +265,7 @@ export function CreateRoleDialog({
                               <div className="min-w-0 flex-1">
                                 <div className="font-mono text-[11px] text-foreground truncate">{p.id}</div>
                                 {p.description && (
-                                  <div className="text-[10.5px] text-muted-foreground truncate leading-tight">{p.description}</div>
+                                  <div className="text-[11px] text-muted-foreground truncate leading-tight">{p.description}</div>
                                 )}
                               </div>
                             </button>
@@ -287,19 +280,6 @@ export function CreateRoleDialog({
           </div>
         </div>
 
-        <SheetFooter className="border-t border-border px-5 py-3 flex flex-row items-center gap-2 sm:justify-end space-x-0">
-          <div className="text-[10.5px] text-muted-foreground mr-auto">
-            {permIds.size} permission(s) selected · changes apply immediately on save.
-          </div>
-          <Button variant="ghost" size="sm" onClick={onClose} className="h-7 text-[11.5px]" disabled={saving}>
-            Cancel
-          </Button>
-          <Button size="sm" onClick={handleSubmit} disabled={!canSubmit} className="h-7 text-[11.5px]">
-            {saving && <LoadingIcon className="w-3 h-3" />}
-            {isEditing ? 'Save role' : isDuplicating ? 'Create copy' : 'Create role'}
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }

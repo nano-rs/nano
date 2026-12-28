@@ -29,7 +29,19 @@ pub fn synthesize_ir_deterministic(
     prior_diagnostics: &[Diagnostic],
 ) -> Result<OcsfParserIr> {
     if let (Some(prev), false) = (prior_ir, prior_diagnostics.is_empty()) {
-        return Ok(repair_ir_from_diagnostics(prev, profile, prior_diagnostics));
+        let upgrading_from_all_base = !prev.router.branches.is_empty()
+            && prev.router.branches.iter().all(|b| b.class_uid == 0)
+            && prior_diagnostics.iter().any(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "STRUCTURED_APP_MAPPED_TO_BASE"
+                        | "ALL_EVENTS_ROUTED_TO_BASE"
+                        | "PARSE_RATE_BELOW_THRESHOLD"
+                )
+            });
+        if !upgrading_from_all_base {
+            return Ok(repair_ir_from_diagnostics(prev, profile, prior_diagnostics));
+        }
     }
 
     let (source_type, vendor_name, product_name) = infer_source_identity(profile, source_hint);
@@ -148,6 +160,11 @@ pub fn synthesize_ir_deterministic(
     } else {
         None
     };
+    let discriminator_normalize = if discriminator_path.is_some() {
+        profile.discriminator_normalize.clone()
+    } else {
+        None
+    };
 
     let mut ir = OcsfParserIr {
         parser_name,
@@ -162,270 +179,25 @@ pub fn synthesize_ir_deterministic(
         },
         router: RouterSpec {
             discriminator_path,
+            discriminator_normalize,
             branches,
         },
         golden_samples: Vec::new(),
     };
 
     if let Some(prev) = prior_ir {
-        merge_prior_ir_preservation(&mut ir, prev);
+        match crate::ir::merge_additive_ir(prev, &ir) {
+            Ok(merged) => ir = merged,
+            Err(err) => {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "deterministic synthesis additive prior IR merge failed; preserving candidate"
+                );
+            }
+        }
     }
 
     Ok(ir)
-}
-
-/// Coalesce two `TransformOp` trees when a field moved/renamed across drifted schemas (v1 -> v2)
-/// so both historical golden samples and newly drifted samples populate seamlessly.
-fn coalesce_transform_ops(new_op: &TransformOp, old_op: &TransformOp) -> Option<TransformOp> {
-    if new_op == old_op {
-        return Some(new_op.clone());
-    }
-    match (new_op, old_op) {
-        (TransformOp::Path { segments: a }, TransformOp::Path { segments: b }) => {
-            Some(TransformOp::Coalesce {
-                paths: vec![a.clone(), b.clone()],
-            })
-        }
-        (TransformOp::Coalesce { paths: a }, TransformOp::Path { segments: b }) => {
-            let mut merged = a.clone();
-            if !merged.contains(b) {
-                merged.push(b.clone());
-            }
-            Some(TransformOp::Coalesce { paths: merged })
-        }
-        (TransformOp::Path { segments: a }, TransformOp::Coalesce { paths: b }) => {
-            let mut merged = vec![a.clone()];
-            for p in b {
-                if !merged.contains(p) {
-                    merged.push(p.clone());
-                }
-            }
-            Some(TransformOp::Coalesce { paths: merged })
-        }
-        (TransformOp::Coalesce { paths: a }, TransformOp::Coalesce { paths: b }) => {
-            let mut merged = a.clone();
-            for p in b {
-                if !merged.contains(p) {
-                    merged.push(p.clone());
-                }
-            }
-            Some(TransformOp::Coalesce { paths: merged })
-        }
-        (TransformOp::IpGuard { input: a }, TransformOp::IpGuard { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::IpGuard {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::HostnameGuard { input: a }, TransformOp::HostnameGuard { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::HostnameGuard {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::ToInt { input: a }, TransformOp::ToInt { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToInt {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::ToFloat { input: a }, TransformOp::ToFloat { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToFloat {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::ToBool { input: a }, TransformOp::ToBool { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToBool {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::ToString { input: a }, TransformOp::ToString { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::ToString {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::Lowercase { input: a }, TransformOp::Lowercase { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::Lowercase {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::Uppercase { input: a }, TransformOp::Uppercase { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::Uppercase {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::Basename { input: a }, TransformOp::Basename { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::Basename {
-                input: Box::new(inner),
-            })
-        }
-        (TransformOp::WrapArray { input: a }, TransformOp::WrapArray { input: b }) => {
-            coalesce_transform_ops(a, b).map(|inner| TransformOp::WrapArray {
-                input: Box::new(inner),
-            })
-        }
-        (
-            TransformOp::ParseTimestamp {
-                input: a,
-                format_hint: ha,
-            },
-            TransformOp::ParseTimestamp {
-                input: b,
-                format_hint: hb,
-            },
-        ) => coalesce_transform_ops(a, b).map(|inner| TransformOp::ParseTimestamp {
-            input: Box::new(inner),
-            format_hint: ha.clone().or_else(|| hb.clone()),
-        }),
-        _ => None,
-    }
-}
-
-fn merge_branch_bindings_coalesce(cand_branch: &mut BranchSpec, prev_branch: &BranchSpec) {
-    for prev_bind in &prev_branch.bindings {
-        let existing = cand_branch
-            .bindings
-            .iter()
-            .position(|b| b.target_path == prev_bind.target_path);
-        match existing {
-            None => cand_branch.bindings.push(prev_bind.clone()),
-            Some(idx) if cand_branch.bindings[idx].transform != prev_bind.transform => {
-                if let Some(coalesced) = coalesce_transform_ops(
-                    &cand_branch.bindings[idx].transform,
-                    &prev_bind.transform,
-                ) {
-                    cand_branch.bindings[idx].transform = coalesced;
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    if let (
-        ActivityRule::Mapped {
-            source: new_src,
-            cases: new_cases,
-            ..
-        },
-        ActivityRule::Mapped {
-            source: old_src,
-            cases: old_cases,
-            ..
-        },
-    ) = (&mut cand_branch.activity, &prev_branch.activity)
-    {
-        if let Some(coalesced) = coalesce_transform_ops(new_src, old_src) {
-            *new_src = coalesced;
-        }
-        for (k, v) in old_cases {
-            new_cases.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-    } else if matches!(cand_branch.activity, ActivityRule::Constant { .. })
-        && matches!(prev_branch.activity, ActivityRule::Mapped { .. })
-    {
-        cand_branch.activity = prev_branch.activity.clone();
-    }
-
-    match (&mut cand_branch.time, &prev_branch.time) {
-        (None, Some(old_t)) => cand_branch.time = Some(old_t.clone()),
-        (Some(new_t), Some(old_t)) if new_t != old_t => {
-            if let Some(coalesced) = coalesce_transform_ops(new_t, old_t) {
-                *new_t = coalesced;
-            }
-        }
-        _ => {}
-    }
-
-    match (&mut cand_branch.status, &prev_branch.status) {
-        (None, Some(old_s)) => cand_branch.status = Some(old_s.clone()),
-        (Some(new_s), Some(old_s)) => {
-            if let Some(coalesced) = coalesce_transform_ops(&new_s.source, &old_s.source) {
-                new_s.source = coalesced;
-            }
-            if old_s.emit_disposition {
-                new_s.emit_disposition = true;
-            }
-            for v in &old_s.failure_values {
-                if !new_s.failure_values.contains(v) {
-                    new_s.failure_values.push(v.clone());
-                }
-            }
-            for v in &old_s.success_values {
-                if !new_s.success_values.contains(v) {
-                    new_s.success_values.push(v.clone());
-                }
-            }
-        }
-        _ => {}
-    }
-
-    if cand_branch.severity_source.is_none() {
-        cand_branch.severity_source = prev_branch.severity_source.clone();
-    }
-    for prof in &prev_branch.explicit_profiles {
-        if !cand_branch.explicit_profiles.contains(prof) {
-            cand_branch.explicit_profiles.push(prof.clone());
-        }
-    }
-}
-
-/// Preserve v1 parser identity, mapped OCSF bindings, and any historical branches not present
-/// in the drifted sample batch so schema-drift repair never drops existing field coverage.
-fn merge_prior_ir_preservation(candidate: &mut OcsfParserIr, prior: &OcsfParserIr) {
-    if !prior.parser_name.trim().is_empty() {
-        candidate.parser_name = prior.parser_name.clone();
-    }
-    if !prior.source_type.trim().is_empty() {
-        candidate.source_type = prior.source_type.clone();
-    }
-    if !prior.vendor_name.trim().is_empty() {
-        candidate.vendor_name = prior.vendor_name.clone();
-    }
-    if !prior.product_name.trim().is_empty() {
-        candidate.product_name = prior.product_name.clone();
-    }
-    if !prior.ocsf_version.trim().is_empty() {
-        candidate.ocsf_version = prior.ocsf_version.clone();
-    }
-
-    let candidate_has_conditional = candidate
-        .router
-        .branches
-        .iter()
-        .any(BranchSpec::has_match_criteria);
-
-    for prev_branch in &prior.router.branches {
-        let matched_branch = candidate.router.branches.iter_mut().find(|cand| {
-            cand.class_uid == prev_branch.class_uid
-                && (cand.name == prev_branch.name
-                    || (!prev_branch.match_values.is_empty()
-                        && prev_branch
-                            .match_values
-                            .iter()
-                            .any(|mv| cand.match_values.contains(mv)))
-                    || (!prev_branch.has_match_criteria() && !cand.has_match_criteria()))
-        });
-        if let Some(cand_branch) = matched_branch {
-            merge_branch_bindings_coalesce(cand_branch, prev_branch);
-        } else if !prev_branch.has_match_criteria() && candidate_has_conditional {
-            // Prior had an unconditional default branch while candidate gained discriminator
-            // branches (e.g. v2 introduced `schema_version == "2.0"`): preserve prior's
-            // unconditional branch as the explicit fallback/default branch so historical v1 rows
-            // continue routing to v1's OCSF class instead of falling through to class_uid = 0.
-            let candidate_has_default = candidate
-                .router
-                .branches
-                .iter()
-                .any(|b| !b.has_match_criteria());
-            if !candidate_has_default {
-                let mut fallback = prev_branch.clone();
-                if fallback.name.trim().is_empty() {
-                    fallback.name = format!("default_fallback_{}", fallback.class_uid);
-                }
-                candidate.router.branches.push(fallback);
-            }
-        } else if prev_branch.has_match_criteria()
-            && candidate.router.discriminator_path == prior.router.discriminator_path
-        {
-            candidate.router.branches.push(prev_branch.clone());
-        }
-    }
 }
 
 fn default_base_branch() -> BranchSpec {
@@ -2545,6 +2317,7 @@ fn class_metadata(class_uid: u32) -> (String, u32, String) {
         4001 => ("Network Activity", 4, "Network Activity"),
         4002 => ("HTTP Activity", 4, "Network Activity"),
         4003 => ("DNS Activity", 4, "Network Activity"),
+        6002 => ("Application Lifecycle", 6, "Application Activity"),
         6003 => ("API Activity", 6, "Application Activity"),
         _ => ("Base Event", 0, "Uncategorized"),
     };
@@ -2598,6 +2371,12 @@ pub(crate) fn structural_profile_fingerprint_8(profile: &FeedProfile) -> String 
     h = fnv1a_64_update(h, b"|");
     if let Some(disc) = &profile.discriminator_path {
         h = fnv1a_64_update(h, disc.join(".").as_bytes());
+    }
+    if let Some(norm) = &profile.discriminator_normalize {
+        if let Ok(norm_json) = serde_json::to_string(norm) {
+            h = fnv1a_64_update(h, b"#norm:");
+            h = fnv1a_64_update(h, norm_json.as_bytes());
+        }
     }
     h = fnv1a_64_update(h, b"|");
 
@@ -3699,7 +3478,6 @@ fn infer_class_uid(profile: &FeedProfile, cluster: &SubClusterProfile) -> u32 {
         || fl.has_leaf("threat_name")
         || fl.has_leaf("threatname")
         || fl.has_leaf("threat")
-        || fl.has_leaf("sig")
         || fl.has_leaf("malware_family")
     {
         return 2004;
@@ -3751,6 +3529,8 @@ fn find_timestamp_op(fl: &FieldLookup<'_>) -> Option<TransformOp> {
         "event_time",
         "eventtimestamp",
         "event_timestamp",
+        "eventtimestampms",
+        "event_timestamp_ms",
         "query_timestamp",
         "messagetime",
         "actiontimestamp",
@@ -4457,7 +4237,7 @@ fn normalize_deterministic_class_uid(raw_uid: u32, cluster: &SubClusterProfile) 
     }
     match raw_uid {
         1001 | 1005 | 1007 | 2002 | 2004 | 3002 | 4001 | 4002 | 4003 | 4009 | 5001 | 5003 | 5021
-        | 5023 | 6003 | 6007 => raw_uid,
+        | 5023 | 6002 | 6003 | 6007 => raw_uid,
         // Device Config / Patch State -> Device Inventory Info (5001)
         5002 | 5004 => 5001,
         // Specialized network protocols -> Network Activity (4001)
@@ -4690,6 +4470,18 @@ fn synthesize_branch(
             category_name,
             time,
             severity_source,
+        ),
+        6002 => synth_application_lifecycle_6002(
+            &fl,
+            name,
+            match_values,
+            class_name,
+            category_uid,
+            category_name,
+            time,
+            severity_source,
+            source_type,
+            vendor_name,
         ),
         6003 => synth_api_6003(
             &fl,
@@ -7491,7 +7283,7 @@ fn synth_http_4002(
     }
     if let Some(rs_f) = fl
         .find_scalar_leaves_non_sentinel(&["riskscore", "risk_score", "threat_score", "threatscore"])
-        .filter(|f| f.int_ratio >= 0.5)
+        .filter(|f| f.int_ratio >= 0.5 && has_positive_numeric_sample(f))
     {
         bindings.push(bind(
             "risk_score",
@@ -7972,7 +7764,7 @@ fn synth_http_4002(
         .or_else(|| fl.find_path_ci_coalesced("confidence.score"))
         .or_else(|| fl.find_path_ci_coalesced("verdicts.overall.score"))
         .or_else(|| fl.find_leaves_coalesced_op(&["suspectscore", "block_score"], true))
-        .filter(|(_, f)| f.int_ratio >= 0.5 || f.float_ratio >= 0.5)
+        .filter(|(_, f)| (f.int_ratio >= 0.5 || f.float_ratio >= 0.5) && has_positive_numeric_sample(f))
     {
         bindings.push(bind(
             "risk_score",
@@ -10488,10 +10280,26 @@ fn synth_detection_finding_2004(
     }
     if let Some(rs) = fl
         .find_path_ci("risk.score")
+        .filter(|f| f.int_ratio >= 0.5 && has_positive_numeric_sample(f))
         .or_else(|| {
-            fl.find_scalar_leaves_non_sentinel(&["risk_score", "riskscore", "urgency_score", "score"])
+            fl.find_leaves_filtered(
+                &[
+                    "risk_score",
+                    "riskscore",
+                    "threat_score",
+                    "threatscore",
+                    "cvss_score",
+                    "malware_score",
+                    "urgency_score",
+                ],
+                |f| {
+                    !f.is_array
+                        && !FieldLookup::is_sentinel_only(f)
+                        && f.int_ratio >= 0.5
+                        && has_positive_numeric_sample(f)
+                },
+            )
         })
-        .filter(|f| f.int_ratio >= 0.5)
     {
         bindings.push(bind(
             "risk_score",
@@ -10979,11 +10787,34 @@ fn synth_detection_finding_2004(
         }
     }
     if !bindings.iter().any(|b| b.target_path == "risk_score") {
+        let valid_pos_score = |(_, f): &(TransformOp, &FieldShapeProfile)| {
+            (f.int_ratio >= 0.5 || f.float_ratio >= 0.5) && has_positive_numeric_sample(f)
+        };
         if let Some((rs, _)) = fl
             .find_path_ci_coalesced("finding.attackexposure.score")
-            .or_else(|| fl.find_path_ci_coalesced("security_advisory.cvss.score"))
-            .or_else(|| fl.find_leaves_coalesced_op(&["score", "cvss_score", "malware_score", "js_integrity_score"], true))
-            .filter(|(_, f)| f.int_ratio >= 0.5 || f.float_ratio >= 0.5)
+            .filter(valid_pos_score)
+            .or_else(|| {
+                fl.find_path_ci_coalesced("security_advisory.cvss.score")
+                    .filter(valid_pos_score)
+            })
+            .or_else(|| {
+                const SCORE_LEAVES: &[&str] = &[
+                    "risk_score",
+                    "riskscore",
+                    "threat_score",
+                    "threatscore",
+                    "cvss_score",
+                    "malware_score",
+                    "urgency_score",
+                    "js_integrity_score",
+                ];
+                SCORE_LEAVES
+                    .iter()
+                    .find_map(|&leaf| {
+                        fl.find_leaves_coalesced_op(&[leaf], true)
+                            .filter(valid_pos_score)
+                    })
+            })
         {
             bindings.push(bind("risk_score", TransformOp::ToInt { input: Box::new(rs) }));
         }
@@ -11122,6 +10953,19 @@ fn has_non_zero_port_sample(f: &FieldShapeProfile) -> bool {
         || f.sample_values.iter().any(|raw| {
             let t = raw.trim();
             !t.is_empty() && t != "0" && t != "0.0" && t != "-"
+        })
+}
+
+/// True when `f` has at least one strictly positive (`>= 1`) numeric value so deterministic
+/// synthesis never binds all-zero score fields onto `risk_score` (and avoids `SEM006_SILENT_NULL`
+/// when the compiler's positive-only `risk_score` guard omits `<= 0`).
+fn has_positive_numeric_sample(f: &FieldShapeProfile) -> bool {
+    f.sample_values.is_empty()
+        || f.sample_values.iter().any(|raw| {
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|v| v.is_finite() && (v as i64) > 0)
         })
 }
 
@@ -14973,6 +14817,274 @@ fn infer_auth_3002_activity_from_field(fl: &FieldLookup<'_>) -> Option<ActivityR
 }
 
 #[allow(clippy::too_many_arguments)]
+fn synth_application_lifecycle_6002(
+    fl: &FieldLookup<'_>,
+    name: String,
+    match_values: Vec<String>,
+    class_name: String,
+    category_uid: u32,
+    category_name: String,
+    time: Option<TransformOp>,
+    severity_source: Option<TransformOp>,
+    source_type: &str,
+    vendor_name: &str,
+) -> BranchSpec {
+    let mut bindings = Vec::new();
+    let mut explicit_profiles = Vec::new();
+
+    // Primary application identity (`application.name` — non-deprecated OCSF 1.9/1.10 attribute).
+    if let Some((app_name_op, _)) = fl
+        .find_path_ci_coalesced("resource.labels.container_name")
+        .or_else(|| fl.find_path_ci_coalesced("resource.labels.service_name"))
+        .or_else(|| fl.find_path_ci_coalesced("resource.labels.function_name"))
+        .or_else(|| fl.find_path_ci_coalesced("resource.labels.pod_name"))
+        .or_else(|| {
+            fl.find_leaves_coalesced_op(
+                &[
+                    "scriptname",
+                    "script_name",
+                    "container_name",
+                    "containername",
+                    "service_name",
+                    "service",
+                    "function_name",
+                    "functionname",
+                    "app_name",
+                    "appname",
+                    "app",
+                    "worker",
+                    "component",
+                    "logger",
+                    "job_name",
+                    "pod_name",
+                    "podname",
+                    "logname",
+                    "entrypoint",
+                ],
+                true,
+            )
+        })
+    {
+        bindings.push(bind("application.name", app_name_op));
+    }
+
+    if let Some((app_uid_op, _)) = fl
+        .find_path_ci_coalesced("resource.labels.pod_name")
+        .or_else(|| fl.find_path_ci_coalesced("resource.labels.namespace_name"))
+        .or_else(|| {
+            fl.find_leaves_coalesced_op(
+                &[
+                    "insertid",
+                    "invocation_id",
+                    "execution_id",
+                    "deployment_id",
+                    "container_id",
+                    "trace_id",
+                    "dispatchnamespace",
+                    "entrypoint",
+                ],
+                true,
+            )
+        })
+    {
+        bindings.push(bind(
+            "application.uid",
+            TransformOp::ToString {
+                input: Box::new(app_uid_op),
+            },
+        ));
+    }
+
+    if let Some((app_type_op, _)) = fl
+        .find_path_ci_coalesced("resource.type")
+        .or_else(|| {
+            fl.find_leaves_coalesced_op(&["eventtype", "event_type", "runtime", "stream", "kind"], true)
+        })
+    {
+        bindings.push(bind("application.type", app_type_op));
+    }
+
+    if let Some((host_op, hf)) = fl
+        .find_path_ci_coalesced("resource.labels.pod_name")
+        .or_else(|| fl.find_path_ci_coalesced("resource.labels.cluster_name"))
+        .or_else(|| fl.find_leaves_coalesced_op(&["hostname", "host", "node_name", "pod_name", "cluster_name"], true))
+    {
+        if is_hostname_guard_compatible(hf) {
+            bindings.push(bind(
+                "application.hostname",
+                TransformOp::HostnameGuard {
+                    input: Box::new(host_op.clone()),
+                },
+            ));
+            bindings.push(bind(
+                "device.hostname",
+                TransformOp::HostnameGuard {
+                    input: Box::new(host_op),
+                },
+            ));
+        }
+    }
+
+    if let Some((region_op, _)) = fl
+        .find_path_ci_coalesced("resource.labels.location")
+        .or_else(|| fl.find_leaves_coalesced_op(&["region", "location", "zone", "datacenter"], true))
+    {
+        bindings.push(bind("application.region", region_op.clone()));
+        bindings.push(bind("cloud.region", region_op));
+    }
+
+    if let Some((proj_op, _)) = fl
+        .find_path_ci_coalesced("resource.labels.project_id")
+        .or_else(|| fl.find_leaves_coalesced_op(&["project_id", "projectid", "account_id"], true))
+    {
+        bindings.push(bind("cloud.account.uid", proj_op));
+    }
+
+    if bindings.iter().any(|b| b.target_path.starts_with("cloud.")) {
+        let provider = infer_fallback_cloud_provider(fl, source_type, vendor_name);
+        bindings.push(bind(
+            "cloud.provider",
+            TransformOp::Constant {
+                value: Value::String(provider),
+            },
+        ));
+        explicit_profiles.push("cloud".to_string());
+    }
+
+    if let Some((dur_op, _)) = fl
+        .find_leaves_coalesced_op(
+            &[
+                "walltimems",
+                "wall_time_ms",
+                "duration_ms",
+                "duration",
+                "cputimems",
+                "cpu_time_ms",
+                "elapsed_ms",
+                "latency_ms",
+            ],
+            true,
+        )
+        .filter(|(_, f)| f.int_ratio >= 0.5 || f.float_ratio >= 0.5)
+    {
+        bindings.push(bind(
+            "duration",
+            TransformOp::ToInt {
+                input: Box::new(dur_op),
+            },
+        ));
+    }
+
+    if let Some((msg_op, _)) = fl.find_leaves_coalesced_op(
+        &[
+            "textpayload",
+            "message",
+            "msg",
+            "log",
+            "summary",
+            "description",
+            "detail",
+            "body",
+        ],
+        true,
+    ) {
+        bindings.push(bind("message", msg_op));
+    } else if let Some((entry_op, _)) = fl.find_leaves_coalesced_op(&["entrypoint", "logname"], true) {
+        bindings.push(bind("message", entry_op));
+    }
+
+    if let Some((detail_op, _)) = fl.find_leaves_coalesced_op(&["outcome", "reason", "error", "errormessage", "stream"], true) {
+        bindings.push(bind("status_detail", detail_op));
+    }
+
+    let activity = if let Some((act_op, _)) = fl.find_leaves_coalesced_op(
+        &["eventtype", "event_type", "action", "lifecycle_event", "operation", "phase"],
+        true,
+    ) {
+        let mut cases = BTreeMap::new();
+        cases.insert("install".to_string(), (1, "Install".to_string()));
+        cases.insert("deploy".to_string(), (1, "Install".to_string()));
+        cases.insert("remove".to_string(), (2, "Remove".to_string()));
+        cases.insert("delete".to_string(), (2, "Remove".to_string()));
+        cases.insert("uninstall".to_string(), (2, "Remove".to_string()));
+        cases.insert("start".to_string(), (3, "Start".to_string()));
+        cases.insert("started".to_string(), (3, "Start".to_string()));
+        cases.insert("run".to_string(), (3, "Start".to_string()));
+        cases.insert("scheduled".to_string(), (3, "Start".to_string()));
+        cases.insert("fetch".to_string(), (3, "Start".to_string()));
+        cases.insert("cron".to_string(), (3, "Start".to_string()));
+        cases.insert("queue".to_string(), (3, "Start".to_string()));
+        cases.insert("invoke".to_string(), (3, "Start".to_string()));
+        cases.insert("stop".to_string(), (4, "Stop".to_string()));
+        cases.insert("stopped".to_string(), (4, "Stop".to_string()));
+        cases.insert("exit".to_string(), (4, "Stop".to_string()));
+        cases.insert("terminate".to_string(), (4, "Stop".to_string()));
+        cases.insert("restart".to_string(), (5, "Restart".to_string()));
+        cases.insert("enable".to_string(), (6, "Enable".to_string()));
+        cases.insert("disable".to_string(), (7, "Disable".to_string()));
+        cases.insert("update".to_string(), (8, "Update".to_string()));
+        cases.insert("upgrade".to_string(), (8, "Update".to_string()));
+        ActivityRule::Mapped {
+            source: act_op,
+            cases,
+            default_id: 99,
+            default_name: "Other".to_string(),
+        }
+    } else {
+        ActivityRule::Constant {
+            activity_id: 99,
+            activity_name: "Other".to_string(),
+        }
+    };
+
+    let status = fl
+        .find_leaves_coalesced_op(&["outcome", "status", "result", "state"], true)
+        .map(|(src, _)| StatusRule {
+            source: src,
+            success_values: vec![
+                "ok".to_string(),
+                "success".to_string(),
+                "succeeded".to_string(),
+                "healthy".to_string(),
+                "running".to_string(),
+                "pass".to_string(),
+                "passed".to_string(),
+                "true".to_string(),
+            ],
+            failure_values: vec![
+                "exception".to_string(),
+                "error".to_string(),
+                "fail".to_string(),
+                "failed".to_string(),
+                "failure".to_string(),
+                "exceededcpu".to_string(),
+                "exceededmemory".to_string(),
+                "canceled".to_string(),
+                "cancelled".to_string(),
+                "timeout".to_string(),
+                "false".to_string(),
+            ],
+            emit_disposition: false,
+        });
+
+    BranchSpec {
+        name,
+        match_values,
+        match_conditions: Vec::new(),
+        class_uid: 6002,
+        class_name,
+        category_uid,
+        category_name,
+        activity,
+        time,
+        status,
+        severity_source,
+        bindings,
+        explicit_profiles,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn synth_api_6003(
     fl: &FieldLookup<'_>,
     name: String,
@@ -17803,7 +17915,9 @@ fn synth_osint_inventory_5021(
         if let Some((rs_op, _)) = fl
             .find_path_ci_coalesced("attributes.gti_assessment.threat_score.value")
             .or_else(|| fl.find_leaves_coalesced_op(&["reputation"], true))
-            .filter(|(_, f)| f.int_ratio >= 0.5 || f.float_ratio >= 0.5)
+            .filter(|(_, f)| {
+                (f.int_ratio >= 0.5 || f.float_ratio >= 0.5) && has_positive_numeric_sample(f)
+            })
         {
             ofields.insert("risk_score".to_string(), TransformOp::ToInt { input: Box::new(rs_op) });
         }
@@ -17853,7 +17967,9 @@ fn synth_osint_inventory_5021(
     if let Some((rs_top, _)) = fl
         .find_path_ci_coalesced("attributes.gti_assessment.threat_score.value")
         .or_else(|| fl.find_leaves_coalesced_op(&["reputation"], true))
-        .filter(|(_, f)| f.int_ratio >= 0.5 || f.float_ratio >= 0.5)
+        .filter(|(_, f)| {
+            (f.int_ratio >= 0.5 || f.float_ratio >= 0.5) && has_positive_numeric_sample(f)
+        })
     {
         bindings.push(bind("risk_score", TransformOp::ToInt { input: Box::new(rs_top) }));
     }
@@ -18450,8 +18566,10 @@ fn synth_vuln_2002(
         }
         bindings.push(bind("resources", TransformOp::ObjectArray { fields: rf }));
     }
-    if let Some((sc_op, _)) = cvss_score {
-        bindings.push(bind("risk_score", TransformOp::ToInt { input: Box::new(sc_op) }));
+    if let Some((sc_op, sc_f)) = cvss_score {
+        if has_positive_numeric_sample(sc_f) {
+            bindings.push(bind("risk_score", TransformOp::ToInt { input: Box::new(sc_op) }));
+        }
     }
     if let Some((sd, _)) = fl
         .find_path_ci_coalesced("attributes.state")
@@ -19271,6 +19389,7 @@ mod tests {
             format: DetectedFormat::Json,
             total_samples: samples.len(),
             discriminator_path: discriminator.map(|d| vec![d.to_string()]),
+            discriminator_normalize: None,
             discriminator_mutual_info: if discriminator.is_some() { 0.85 } else { 0.0 },
             sub_clusters,
             unwrapped_samples: samples.to_vec(),
@@ -20757,6 +20876,157 @@ mod tests {
             mixed_rep.passed,
             "Mixed Linux auditd batch must pass all 5 Gates (errors: {:?})",
             mixed_rep.errors
+        );
+    }
+
+    #[test]
+    fn nan_6256_operational_gcp_and_generic_sig_score_logs_avoid_2004_and_risk_score_zero() {
+        // 1) GCP Cloud Logging operational container error log with generic `sig` and `score: 0`
+        let gcp_ops_samples = vec![
+            r#"{"insertId":"ops-01","timestamp":"2026-12-27T18:01:00Z","severity":"ERROR","logName":"projects/prod-kestrel/logs/nano-spool","resource":{"type":"gce_instance","labels":{"instance_id":"12345","zone":"us-central1-a"}},"jsonPayload":{"message":"Phase 1e Continuous Behavior Ledger cycle failed: transient spool lock timeout","component":"nano-spool","sig":"SIGTERM","score":0,"attempt":1}}"#.to_string(),
+            r#"{"insertId":"ops-02","timestamp":"2026-12-27T18:02:00Z","severity":"WARNING","logName":"projects/prod-kestrel/logs/GCEGuestAgent","resource":{"type":"gce_instance","labels":{"instance_id":"12345","zone":"us-central1-a"}},"jsonPayload":{"message":"Phase 1e Continuous Behavior Ledger cycle failed: metadata server retry","component":"GCEGuestAgent","sig":"SIGHUP","score":0,"attempt":2}}"#.to_string(),
+            r#"{"insertId":"ops-03","timestamp":"2026-12-27T18:03:00Z","severity":"ERROR","logName":"projects/prod-kestrel/logs/nano-spool","resource":{"type":"gce_instance","labels":{"instance_id":"12345","zone":"us-central1-a"}},"jsonPayload":{"message":"Phase 1e Continuous Behavior Ledger cycle failed: disk flush retry","component":"nano-spool","sig":"SIGINT","score":0,"attempt":3}}"#.to_string(),
+        ];
+        let gcp_profile = crate::profiler::profile_samples(&gcp_ops_samples);
+        let gcp_ir = synthesize_ir_deterministic(&gcp_profile, Some("gcp_logging"), None, &[])
+            .expect("synth gcp_logging ops IR");
+        let gcp_vrl = compile_ir_to_vrl(&gcp_ir).expect("compile gcp_logging ops IR");
+        let gcp_rep =
+            crate::verifier::verify_parser(&gcp_profile, &gcp_ir, &gcp_vrl, &gcp_ops_samples);
+        assert!(
+            gcp_rep.passed,
+            "gcp_logging ops IR must pass all 5 Gates: {:?}",
+            gcp_rep.errors
+        );
+        let gcp_prog = CompiledVrl::compile(&gcp_vrl);
+        for (i, sample) in gcp_ops_samples.iter().enumerate() {
+            let out = gcp_prog.run(sample);
+            assert_ne!(
+                out["class_uid"], 2004,
+                "operational GCP container error sample {i} must NEVER be classified as 2004: {out}"
+            );
+            assert!(
+                out.get("risk_score").is_none(),
+                "operational GCP sample {i} must NOT emit risk_score=0: {out}"
+            );
+        }
+
+        // 2) Generic service/runtime JSON log with bare `sig` and `score: 0` (no security finding)
+        let generic_ops_samples = vec![
+            r#"{"timestamp":"2026-12-27T18:10:00Z","service":"nano-spool","level":"error","sig":"SIGTERM","score":0,"message":"Phase 1e Continuous Behavior Ledger cycle failed: backoff scheduled","host":"kestrel-vm-01"}"#.to_string(),
+            r#"{"timestamp":"2026-12-27T18:11:00Z","service":"nano-spool","level":"error","sig":"SIGKILL","score":0,"message":"Phase 1e Continuous Behavior Ledger cycle failed: worker restarted","host":"kestrel-vm-01"}"#.to_string(),
+        ];
+        let gen_profile = crate::profiler::profile_samples(&generic_ops_samples);
+        let gen_ir = synthesize_ir_deterministic(&gen_profile, Some("custom_runtime"), None, &[])
+            .expect("synth generic ops IR");
+        let gen_vrl = compile_ir_to_vrl(&gen_ir).expect("compile generic ops IR");
+        let gen_prog = CompiledVrl::compile(&gen_vrl);
+        for (i, sample) in generic_ops_samples.iter().enumerate() {
+            let out = gen_prog.run(sample);
+            assert_ne!(
+                out["class_uid"], 2004,
+                "generic operational error sample {i} with bare `sig` must NOT classify as 2004: {out}"
+            );
+            assert!(
+                out.get("risk_score").is_none(),
+                "generic operational sample {i} with bare `score: 0` must NOT emit risk_score: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6256_legitimate_2004_finding_omits_zero_risk_score_and_preserves_positive() {
+        let samples = vec![
+            r#"{"timestamp":"2026-12-27T19:00:00Z","alert_id":"det-001","finding_title":"Suspicious PowerShell EncodedCommand","detection_name":"PS_Encoded","severity":"high","risk_score":85,"src_ip":"198.51.100.44","hostname":"win-eng-01","username":"alice"}"#.to_string(),
+            r#"{"timestamp":"2026-12-27T19:01:00Z","alert_id":"det-002","finding_title":"Informational Baseline Telemetry","detection_name":"Info_Check","severity":"low","risk_score":0,"src_ip":"198.51.100.45","hostname":"win-eng-02","username":"bob"}"#.to_string(),
+            r#"{"timestamp":"2026-12-27T19:02:00Z","alert_id":"det-003","finding_title":"Malformed Negative Score Finding","detection_name":"Neg_Check","severity":"low","risk_score":-5,"src_ip":"198.51.100.46","hostname":"win-eng-03","username":"carol"}"#.to_string(),
+        ];
+        let profile = crate::profiler::profile_samples(&samples);
+        let ir = synthesize_ir_deterministic(&profile, Some("vendor_edr"), None, &[])
+            .expect("synth vendor_edr 2004 IR");
+        let vrl = compile_ir_to_vrl(&ir).expect("compile vendor_edr 2004 IR");
+        let rep = crate::verifier::verify_parser(&profile, &ir, &vrl, &samples);
+        assert!(
+            rep.passed,
+            "legitimate 2004 vendor finding IR must pass all 5 Gates: {:?}",
+            rep.errors
+        );
+
+        let prog = CompiledVrl::compile(&vrl);
+        let out_pos = prog.run(&samples[0]);
+        let out_zero = prog.run(&samples[1]);
+        let out_neg = prog.run(&samples[2]);
+
+        assert_eq!(out_pos["class_uid"], 2004, "expected 2004: {out_pos}");
+        assert_eq!(out_zero["class_uid"], 2004, "expected 2004: {out_zero}");
+        assert_eq!(out_neg["class_uid"], 2004, "expected 2004: {out_neg}");
+
+        assert_eq!(
+            out_pos.get("risk_score").and_then(|v| v.as_i64()),
+            Some(85),
+            "positive risk_score=85 must be preserved: {out_pos}"
+        );
+        assert!(
+            out_zero.get("risk_score").is_none(),
+            "raw risk_score=0 MUST be omitted in VRL output (never goose-egg 0): {out_zero}"
+        );
+        assert!(
+            out_neg.get("risk_score").is_none(),
+            "raw risk_score=-5 MUST be omitted in VRL output: {out_neg}"
+        );
+
+        // P0-1: All-zero vendor `risk_score: 0` batch must omit top-level `risk_score`,
+        // preserve `unmapped.risk_score == 0`, AND pass Gate 4 (`SEM-010` must not inspect `.unmapped`).
+        let all_zero_samples = vec![
+            r#"{"timestamp":"2026-12-27T19:10:00Z","alert_id":"det-z1","finding_title":"Zero Score Informational 1","detection_name":"Info_1","severity":"low","risk_score":0,"src_ip":"198.51.100.51","hostname":"win-eng-11","username":"dave"}"#.to_string(),
+            r#"{"timestamp":"2026-12-27T19:11:00Z","alert_id":"det-z2","finding_title":"Zero Score Informational 2","detection_name":"Info_2","severity":"low","risk_score":0,"src_ip":"198.51.100.52","hostname":"win-eng-12","username":"erin"}"#.to_string(),
+        ];
+        let az_profile = crate::profiler::profile_samples(&all_zero_samples);
+        let az_ir = synthesize_ir_deterministic(&az_profile, Some("vendor_edr_zero"), None, &[])
+            .expect("synth all-zero vendor_edr IR");
+        let az_vrl = compile_ir_to_vrl(&az_ir).expect("compile all-zero vendor_edr IR");
+        let az_rep =
+            crate::verifier::verify_parser(&az_profile, &az_ir, &az_vrl, &all_zero_samples);
+        assert!(
+            az_rep.passed,
+            "all-zero vendor risk_score batch must pass Gate 4 (SEM-010 must skip .unmapped): {:?}",
+            az_rep.errors
+        );
+        let az_prog = CompiledVrl::compile(&az_vrl);
+        let az_out = az_prog.run(&all_zero_samples[0]);
+        assert!(
+            az_out.get("risk_score").is_none(),
+            "top-level risk_score must be omitted for all-zero batch: {az_out}"
+        );
+        assert_eq!(
+            az_out["unmapped"].get("risk_score").and_then(|v| v.as_i64()),
+            Some(0),
+            "unmapped.risk_score=0 must be preserved for zero-data-loss: {az_out}"
+        );
+
+        // P3-10: An all-zero `risk.score: 0` candidate must fall through to a positive `threat_score: 85`.
+        let fallthrough_samples = vec![
+            r#"{"timestamp":"2026-12-27T19:20:00Z","alert_id":"det-ft1","finding_title":"Fallthrough Risk Score","detection_name":"FT_Rule","severity":"high","risk":{"score":0},"threat_score":85,"src_ip":"198.51.100.61","hostname":"win-eng-21","username":"frank"}"#.to_string(),
+            r#"{"timestamp":"2026-12-27T19:21:00Z","alert_id":"det-ft2","finding_title":"Fallthrough Risk Score 2","detection_name":"FT_Rule","severity":"high","risk":{"score":0},"threat_score":92,"src_ip":"198.51.100.62","hostname":"win-eng-22","username":"grace"}"#.to_string(),
+        ];
+        let ft_profile = crate::profiler::profile_samples(&fallthrough_samples);
+        let ft_ir =
+            synthesize_ir_deterministic(&ft_profile, Some("vendor_edr_fallthrough"), None, &[])
+                .expect("synth fallthrough IR");
+        let ft_vrl = compile_ir_to_vrl(&ft_ir).expect("compile fallthrough IR");
+        let ft_rep =
+            crate::verifier::verify_parser(&ft_profile, &ft_ir, &ft_vrl, &fallthrough_samples);
+        assert!(
+            ft_rep.passed,
+            "fallthrough risk_score IR must pass all 5 Gates: {:?}",
+            ft_rep.errors
+        );
+        let ft_prog = CompiledVrl::compile(&ft_vrl);
+        let ft_out = ft_prog.run(&fallthrough_samples[0]);
+        assert_eq!(
+            ft_out.get("risk_score").and_then(|v| v.as_i64()),
+            Some(85),
+            "all-zero risk.score must fall through to positive threat_score=85: {ft_out}"
         );
     }
 }

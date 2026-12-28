@@ -12,6 +12,7 @@ interface FacetsBandProps {
   onFacetClick?: (dim: string, value: string) => void;
   /** Currently-active filters — used to visually mark matching rows as selected */
   activeFilters?: {
+    provider?: string | null;
     services: string[];
     regions: string[];
     accounts: string[];
@@ -32,6 +33,8 @@ export function FacetsBand({ facets, eventsTotal, onFacetClick, activeFilters }:
   const isActive = (colKey: string, name: string): boolean => {
     if (!activeFilters) return false;
     switch (colKey) {
+      case 'provider':
+        return activeFilters.provider === name;
       case 'service':
         return activeFilters.services.includes(name);
       case 'region':

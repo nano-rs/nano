@@ -38,7 +38,7 @@ export function SectionHeading({
     <div className="flex items-center gap-2">
       <span
         className={cn(
-          'font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em] text-muted-foreground',
+          'text-[11.5px] font-medium text-muted-foreground',
           className,
         )}
       >
@@ -84,7 +84,7 @@ export function Segmented<T extends string>({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className="grid gap-1 p-[3px] rounded-lg border border-input-border bg-input"
+      className="grid gap-1 p-[3px] rounded-md border border-input-border bg-input"
       style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
     >
       {options.map((o) => {
@@ -115,10 +115,10 @@ export function Segmented<T extends string>({
   );
 }
 
-/** Bordered card that explains / configures the selected segment. */
+/** Open block that explains / configures the selected segment. */
 export function DetailCard({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div className={cn('flex flex-col gap-2 p-3 rounded-lg border border-border bg-card', className)}>
+    <div className={cn('flex flex-col gap-2 py-1', className)}>
       {children}
     </div>
   );
@@ -128,10 +128,10 @@ export function DetailCardTitle({ children }: { children: ReactNode }) {
   return <div className="text-[12px] font-medium text-foreground">{children}</div>;
 }
 
-/** Dashed empty-state box. */
+/** Empty state. */
 export function EmptyState({ title, children }: { title: ReactNode; children?: ReactNode }) {
   return (
-    <div className="flex flex-col gap-1 px-3 py-3 rounded-lg border border-dashed border-border-2">
+    <div className="flex flex-col gap-1 py-2">
       <div className="text-[12px] font-medium text-foreground">{title}</div>
       {children && <div className="text-[11.5px] leading-[16px] text-muted-foreground">{children}</div>}
     </div>
@@ -142,6 +142,6 @@ export function EmptyState({ title, children }: { title: ReactNode; children?: R
 export const inspectorInputClass =
   'w-full rounded-md border border-input-border bg-input text-[12px] text-foreground placeholder:text-fg-4 focus:outline-none focus:border-ai disabled:cursor-not-allowed disabled:opacity-60';
 
-/** Secondary (outline) button — 24px, 11.5px. */
+/** Secondary (outline) button, 28px, 11.5px. */
 export const inspectorSecondaryButtonClass =
-  'h-6 inline-flex items-center gap-1.5 px-2 rounded-md border border-border-2 bg-transparent text-[11.5px] font-medium text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50 disabled:pointer-events-none';
+  'h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md border border-border-2 bg-transparent text-[11.5px] font-medium text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50 disabled:pointer-events-none';

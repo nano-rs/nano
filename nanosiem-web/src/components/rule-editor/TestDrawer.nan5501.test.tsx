@@ -110,7 +110,7 @@ describe('TestDrawer (NAN-5501)', () => {
       target: { value: `${RULE} | where count > 5` },
     });
 
-    expect(status()).toMatch(/edited in this panel/);
+    expect(status()).toMatch(/Edited in this panel/);
     expect(status()).toMatch(/not the rule/);
     expect(status()).not.toContain('synced with editor');
 

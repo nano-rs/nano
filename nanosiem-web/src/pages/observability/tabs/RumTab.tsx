@@ -17,7 +17,7 @@ import { TelemetrySetupHint } from '@/components/observability/TelemetrySetupHin
 
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Globe, AlertTriangle, MonitorSmartphone, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 import { api } from '@/lib/api';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import type { CacheMeta } from '@/lib/api';
@@ -33,6 +33,8 @@ import { fmtNum, fmtMs } from '@/components/observability/format';
 import type { RumResponse, RumRecentError } from '@/lib/api/observability';
 import type { ObservabilityTabProps } from '../types';
 import { Term } from '@/components/ui/term';
+import { Stat } from '@/components/ui/stat-strip';
+import { InputGroup } from '@/components/ui/input-group';
 
 // NAN-1553: enterprise RUM→investigation pivot. Each non-empty entity on an
 // error span (user / client IP / session) links to the unified search, tying a
@@ -62,10 +64,10 @@ function ErrorEntityPivots({
           type="button"
           onClick={fieldMap.guard(() => onPivot(c.query))}
           title={`Investigate this ${c.label} in search`}
-          className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-sm border border-border bg-foreground/[0.02] font-mono text-[9.5px] hover:border-brand/50 hover:text-brand cursor-pointer"
+          className="inline-flex items-center gap-1 h-6 px-1.5 rounded-sm border border-border font-mono text-[11px] hover:border-primary/50 hover:text-primary cursor-pointer"
         >
-          <span className="text-fg-4 uppercase tracking-wider">{c.label}</span>
-          <span className="text-fg-2 truncate max-w-[120px]">{c.value}</span>
+          <span className="text-muted-foreground">{c.label}</span>
+          <span className="text-foreground truncate max-w-[120px]">{c.value}</span>
         </button>
       ))}
     </div>
@@ -89,23 +91,19 @@ const timeAgo = (ts: string): string => {
 };
 
 // ---------------------------------------------------------------------------
-// Counts card — page views + JS errors (the two scalars the wire carries)
+// Counts — page views + JS errors (the two scalars the wire carries)
 // ---------------------------------------------------------------------------
 
-function CountsCard({ rum }: { rum: RumResponse }) {
-  const cells: Array<[string, string, string]> = [
-    ['Page views', fmtNum(rum.page_views), 'text-fg'],
-    ['JS errors', fmtNum(rum.js_errors), rum.js_errors > 0 ? 'text-danger' : 'text-fg'],
-  ];
+function Counts({ rum }: { rum: RumResponse }) {
   return (
-    <div className="rounded-lg border border-border bg-card px-3.5 py-3 grid grid-cols-2 gap-y-2.5 content-center">
-      {cells.map(([k, v, cls]) => (
-        <div key={k} className="flex flex-col">
-          <span className="text-[9px] uppercase tracking-wider text-fg-4">{k}</span>
-          <span className={cn('font-mono text-[16px] tabular-nums leading-none mt-1', cls)}>{v}</span>
-        </div>
-      ))}
-    </div>
+    <>
+      <Stat label="Page views" value={fmtNum(rum.page_views)} />
+      <Stat
+        label="JS errors"
+        value={fmtNum(rum.js_errors)}
+        valueClassName={rum.js_errors > 0 ? 'text-destructive' : undefined}
+      />
+    </>
   );
 }
 
@@ -117,13 +115,11 @@ const TOP_COLS = 'grid-cols-[1fr_90px_80px]';
 
 function TopPages({ rum, onPickPage }: { rum: RumResponse; onPickPage: (page: string) => void }) {
   return (
-    <div className="rounded-lg border border-border bg-card overflow-hidden">
-      <div className="px-3.5 py-2.5 border-b border-border font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold">
-        Top pages
-      </div>
+    <div>
+      <h2 className="text-[12.5px] font-semibold text-foreground">Top pages</h2>
       <div
         className={cn(
-          'grid gap-2 px-3.5 py-1.5 border-b border-border font-mono text-[9px] uppercase tracking-[0.1em] text-fg-4',
+          'grid gap-2 h-8 items-center border-b border-border text-[11.5px] font-medium text-muted-foreground',
           TOP_COLS
         )}
       >
@@ -134,7 +130,7 @@ function TopPages({ rum, onPickPage }: { rum: RumResponse; onPickPage: (page: st
         </span>
       </div>
       {rum.top_pages.length === 0 ? (
-        <div className="px-3.5 py-6 text-center text-[11.5px] text-fg-3">No page views in range.</div>
+        <div className="py-6 text-center text-[12.5px] text-muted-foreground">No page views in range.</div>
       ) : (
         rum.top_pages.map((p) => (
           <button
@@ -143,16 +139,16 @@ function TopPages({ rum, onPickPage }: { rum: RumResponse; onPickPage: (page: st
             onClick={() => onPickPage(p.page)}
             title="Filter this tab to this page"
             className={cn(
-              'group w-full text-left grid gap-2 px-3.5 py-2 border-b border-border/50 hover:bg-foreground/[0.03] items-center cursor-pointer',
+              'group w-full text-left grid gap-2 py-2 border-b border-border/60 hover:bg-card/50 items-center cursor-pointer',
               TOP_COLS
             )}
           >
-            <span className="font-mono text-[11.5px] text-fg truncate group-hover:text-brand">{p.page}</span>
-            <span className="font-mono text-[11.5px] text-fg-2 tabular-nums text-right">{fmtNum(p.views)}</span>
+            <span className="font-mono text-[11.5px] text-foreground truncate group-hover:text-primary">{p.page}</span>
+            <span className="font-mono text-[11.5px] text-foreground tabular-nums text-right">{fmtNum(p.views)}</span>
             <span
               className={cn(
                 'font-mono text-[11.5px] tabular-nums text-right',
-                p.lcp_ms != null && p.lcp_ms > 2500 ? 'text-warn' : 'text-fg-2'
+                p.lcp_ms != null && p.lcp_ms > 2500 ? 'text-warning' : 'text-foreground'
               )}
             >
               {fmtMs(p.lcp_ms)}
@@ -188,24 +184,22 @@ function RecentErrors({
     navigate(`/search#${params.toString()}`);
   };
   return (
-    <div className="rounded-lg border border-border bg-card overflow-hidden">
-      <div className="px-3.5 py-2.5 border-b border-border font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold flex items-center gap-2">
-        <AlertTriangle className="w-[12px] h-[12px] text-danger" /> Recent JS errors
-      </div>
+    <div>
+      <h2 className="border-b border-border pb-2 text-[12.5px] font-semibold text-foreground">Recent JS errors</h2>
       {rum.recent_errors.length === 0 ? (
-        <div className="px-3.5 py-6 text-center text-[11.5px] text-fg-3">No client errors in range.</div>
+        <div className="py-6 text-center text-[12.5px] text-muted-foreground">No client errors in range.</div>
       ) : (
         rum.recent_errors.map((e, i) => (
-          <div key={i} className="px-3.5 py-2 border-b border-border/50 hover:bg-foreground/[0.03]">
+          <div key={i} className="py-2 border-b border-border/60 hover:bg-card/50">
             <div className="flex items-start gap-2">
-              <span className="font-mono text-[11px] text-fg leading-snug flex-1 break-words">{e.message}</span>
-              <span className="font-mono text-[10px] text-fg-4 tabular-nums shrink-0 mt-px">{timeAgo(e.ts)}</span>
+              <span className="font-mono text-[11px] text-foreground leading-snug flex-1 break-words">{e.message}</span>
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums shrink-0 mt-px">{timeAgo(e.ts)}</span>
             </div>
             <button
               type="button"
               onClick={() => onPickPage(e.page)}
               title="Filter this tab to this page"
-              className="block max-w-full text-left text-[10px] text-fg-4 mt-0.5 font-mono truncate hover:text-brand cursor-pointer"
+              className="block max-w-full text-left text-[11px] text-muted-foreground mt-0.5 font-mono truncate hover:text-primary cursor-pointer"
             >
               {e.page}
             </button>
@@ -318,30 +312,29 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
   // empty / data states (NAN-1543).
   const filterBar = (
     <div className="flex items-center gap-2 flex-wrap">
-      <div className="relative">
-        <Search className="w-[13px] h-[13px] text-fg-4 absolute left-2.5 top-1/2 -translate-y-1/2" />
+      <InputGroup icon={Search}>
         <input
           value={page}
           onChange={(e) => setPage(e.target.value)}
           placeholder="Filter by page/route"
-          className="h-8 w-[200px] rounded-md border border-border bg-transparent pl-8 pr-2.5 text-[12px] font-mono outline-none focus:border-brand/50 placeholder:text-fg-4"
+          className="h-8 w-[200px] rounded-md border border-border bg-transparent pr-2.5 text-[12px] outline-none focus:border-primary/50 placeholder:text-muted-foreground"
         />
-      </div>
+      </InputGroup>
       <input
         value={browser}
         onChange={(e) => setBrowser(e.target.value)}
-        placeholder="browser"
+        placeholder="Browser"
         aria-label="Filter by browser"
-        className="h-8 w-[130px] rounded-md border border-border bg-transparent px-2.5 text-[12px] font-mono outline-none focus:border-brand/50 placeholder:text-fg-4"
+        className="h-8 w-[130px] rounded-md border border-border bg-transparent px-2.5 text-[12px] outline-none focus:border-primary/50 placeholder:text-muted-foreground"
       />
       <input
         value={env}
         onChange={(e) => setEnv(e.target.value)}
-        placeholder="env"
+        placeholder="Environment"
         aria-label="Filter by deployment environment"
-        className="h-8 w-[120px] rounded-md border border-border bg-transparent px-2.5 text-[12px] font-mono outline-none focus:border-brand/50 placeholder:text-fg-4"
+        className="h-8 w-[120px] rounded-md border border-border bg-transparent px-2.5 text-[12px] outline-none focus:border-primary/50 placeholder:text-muted-foreground"
       />
-      {loading && rum != null && <LoadingIcon className="w-3.5 h-3.5 text-fg-4" />}
+      {loading && rum != null && <LoadingIcon variant="stripes" className="w-3.5 h-3.5 text-muted-foreground" />}
       <span className="flex-1" />
       <CachedNotice meta={cacheMeta} onRefresh={refresh} refreshing={refreshing} />
     </div>
@@ -349,10 +342,10 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
 
   if (loading && rum == null) {
     return (
-      <div className="flex flex-col gap-3.5">
+      <div className="flex flex-col gap-5">
         {filterBar}
-        <div className="flex items-center justify-center py-16 text-fg-3">
-          <LoadingIcon className="w-4 h-4" />
+        <div className="flex items-center justify-center py-16 text-muted-foreground">
+          <LoadingIcon variant="stripes" className="w-4 h-4" />
         </div>
       </div>
     );
@@ -360,9 +353,9 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
 
   if (error) {
     return (
-      <div className="flex flex-col gap-3.5">
+      <div className="flex flex-col gap-5">
         {filterBar}
-        <div className="rounded-lg border border-danger/30 bg-danger/5 px-4 py-6 text-[12.5px] text-danger">
+        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-4 py-6 text-[12.5px] text-destructive">
           Failed to load <Term id="rum">RUM</Term> data: {error}
         </div>
       </div>
@@ -379,10 +372,9 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
 
   if (!rum || !hasData) {
     return (
-      <div className="flex flex-col gap-3.5">
+      <div className="flex flex-col gap-5">
         {filterBar}
-        <div className="rounded-lg border border-border bg-card px-4 py-12 text-center text-[12.5px] text-fg-3">
-          <MonitorSmartphone className="w-5 h-5 text-fg-4 mx-auto mb-2" />
+        <div className="py-12 text-center text-[12.5px] text-muted-foreground">
           {filtersActive
             ? 'No real-user-monitoring data matches the current filters.'
             : 'No browser telemetry in the selected range. Send web.vitals.* metrics or pageview spans with page.url; server traces alone do not populate RUM.'}
@@ -395,11 +387,11 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
   const v = rum.web_vitals;
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className="flex flex-col gap-5">
       {filterBar}
 
       {/* web vitals + counts */}
-      <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_1fr_1.1fr] gap-2.5">
+      <div className="grid grid-cols-1 gap-x-8 gap-y-4 md:grid-cols-[1fr_1fr_1fr_auto_auto]">
         <WebVital
           label="LCP"
           value={v.lcp_ms == null ? null : v.lcp_ms / 1000}
@@ -410,17 +402,15 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
         />
         <WebVital label="INP" value={v.inp_ms} unit="ms" good={200} poor={500} fmt={(x) => String(Math.round(x))} />
         <WebVital label="CLS" value={v.cls} unit="" good={0.1} poor={0.25} fmt={(x) => x.toFixed(2)} />
-        <CountsCard rum={rum} />
+        <Counts rum={rum} />
       </div>
 
       {/* page-views series */}
-      <div className="rounded-lg border border-border bg-card overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-border font-mono text-[10px] uppercase tracking-[0.12em] text-fg-3 flex items-center gap-2">
-          <Globe className="w-[12px] h-[12px] text-brand" /> Page views
-        </div>
-        <div className="px-2 py-2">
+      <div>
+        <h2 className="mb-2 text-[12.5px] font-semibold text-foreground">Page views over time</h2>
+        <div>
           {pv.points.length === 0 ? (
-            <div className="flex items-center justify-center text-[12px] text-fg-3" style={{ height: 130 }}>
+            <div className="flex items-center justify-center text-[12px] text-muted-foreground" style={{ height: 130 }}>
               No page-view samples in range.
             </div>
           ) : (
@@ -429,14 +419,14 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
               height={130}
               unit=""
               yFmt={fmtNum}
-              series={[{ points: pv.points, color: 'var(--color-brand)', label: 'page views', fill: true }]}
+              series={[{ points: pv.points, color: 'var(--primary)', label: 'page views', fill: true }]}
             />
           )}
         </div>
       </div>
 
       {/* top pages + recent errors */}
-      <div className="grid grid-cols-1 lg:grid-cols-[1.3fr_1fr] gap-2.5">
+      <div className="grid grid-cols-1 lg:grid-cols-[1.3fr_1fr] gap-6">
         <TopPages rum={rum} onPickPage={setPage} />
         <RecentErrors rum={rum} timeRange={timeRange} onPickPage={setPage} />
       </div>

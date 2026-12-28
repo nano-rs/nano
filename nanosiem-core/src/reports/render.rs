@@ -54,15 +54,209 @@ pub fn html_escape(s: &str) -> String {
     out
 }
 
-/// Render a JSON cell value as a flat display string (objects/arrays compacted).
+/// 2000-01-01T00:00:00Z in epoch milliseconds: numeric values below this are
+/// not formatted as timestamps (prevents formatting e.g. port 443 in a `latest`
+/// alias as a 1970 date). Matches `nanosiem-web/.../result-cell-format.ts`.
+const MIN_PLAUSIBLE_EPOCH_MS: i64 = 946_684_800_000;
+const MAX_PLAUSIBLE_EPOCH_MS: i64 = 4_102_444_800_000;
+const EPOCH_SECONDS_THRESHOLD: i64 = 100_000_000_000;
+
+/// True when `column_name` ends in `_time` for a duration/latency metric rather
+/// than a point-in-time timestamp (matches `DURATION_TIME_RE` in `result-cell-format.ts`).
+fn is_duration_time_column(lower: &str) -> bool {
+    let Some(stem) = lower.strip_suffix("_time") else {
+        return false;
+    };
+    if stem == "round_trip"
+        || stem.ends_with(".round_trip")
+        || stem.ends_with("_round_trip")
+    {
+        return true;
+    }
+    let segment = match stem.rfind(['.', '_']) {
+        Some(idx) => &stem[idx + 1..],
+        None => stem,
+    };
+    if matches!(
+        segment,
+        "response"
+            | "elapsed"
+            | "execution"
+            | "query"
+            | "cpu"
+            | "wait"
+            | "dwell"
+            | "processing"
+            | "rtt"
+            | "connect"
+            | "dns"
+            | "tls"
+            | "idle"
+            | "run"
+            | "hold"
+            | "session"
+            | "total"
+            | "avg"
+            | "min"
+            | "max"
+            | "median"
+    ) {
+        return true;
+    }
+    segment
+        .strip_prefix('p')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True when `column_name` holds point-in-time values (epoch ms/s or timestamps).
+/// Aligned with `isTimeColumn` in `nanosiem-web/.../result-cell-format.ts`.
+pub fn is_time_column(column_name: &str) -> bool {
+    let n = column_name.trim().to_ascii_lowercase();
+    if matches!(
+        n.as_str(),
+        "first_seen"
+            | "last_seen"
+            | "earliest"
+            | "latest"
+            | "_time"
+            | "time"
+            | "event_time_ms"
+            | "timestamp"
+            | "created_at"
+            | "updated_at"
+    ) {
+        return true;
+    }
+    if n.ends_with("_first_seen") || n.ends_with("_last_seen") || n.ends_with("_at") {
+        return true;
+    }
+    n.ends_with("_time") && !is_duration_time_column(&n)
+}
+
+/// Raw log/message/query columns whose string values must never be JSON-unboxed
+/// as scalar arrays (matches `RAW_TEXT_COLUMNS` in `result-cell-format.ts`).
+fn is_raw_text_column(column_name: &str) -> bool {
+    matches!(
+        column_name.trim().to_ascii_lowercase().as_str(),
+        "_raw" | "raw_data" | "raw" | "message" | "msg" | "log" | "body" | "payload" | "query"
+    )
+}
+
+fn is_hidden_result_column(name: &str) -> bool {
+    name == "_time_bucket_ms"
+}
+
+fn is_scalar_json(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Null | Value::String(_) | Value::Bool(_) | Value::Number(_)
+    )
+}
+
+fn format_epoch_time_value(v: &Value) -> Option<String> {
+    let raw: i64 = match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u).ok()?
+            } else {
+                let f = n.as_f64()?;
+                if !f.is_finite() {
+                    return None;
+                }
+                f.trunc() as i64
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(i) = t.parse::<i64>() {
+                i
+            } else {
+                let f = t.parse::<f64>().ok()?;
+                if !f.is_finite() {
+                    return None;
+                }
+                f.trunc() as i64
+            }
+        }
+        _ => return None,
+    };
+
+    if raw <= 0 {
+        return None;
+    }
+    let ms = if raw < EPOCH_SECONDS_THRESHOLD {
+        raw.checked_mul(1000)?
+    } else {
+        raw
+    };
+    if !(MIN_PLAUSIBLE_EPOCH_MS..=MAX_PLAUSIBLE_EPOCH_MS).contains(&ms) {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+}
+
+fn format_scalar_array(arr: &[Value]) -> Option<String> {
+    if !arr.iter().all(is_scalar_json) {
+        return None;
+    }
+    Some(
+        arr.iter()
+            .filter_map(|item| match item {
+                Value::Null => None,
+                Value::String(s) if s.is_empty() => None,
+                Value::String(s) => Some(s.clone()),
+                Value::Bool(b) => Some(b.to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Render a JSON cell value as a flat display string. Scalar JSON arrays
+/// (`["a", "b"]`) are comma-joined matching Search & Dashboards; objects and
+/// non-scalar arrays stay compact JSON.
 pub fn cell_to_string(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
+        Value::Array(arr) => format_scalar_array(arr).unwrap_or_else(|| v.to_string()),
         other => other.to_string(),
     }
+}
+
+/// Column-aware cell formatter matching Search & Dashboards (`result-cell-format.ts`):
+/// formats plausible epoch-ms/s values in time columns as `YYYY-MM-DD HH:MM:SS UTC`
+/// and joins scalar JSON arrays cleanly (including stringified JSON scalar arrays
+/// emitted by `nano/spool` on non-raw-text columns).
+pub fn format_cell(v: &Value, column_name: &str) -> String {
+    if is_time_column(column_name) {
+        if let Some(formatted) = format_epoch_time_value(v) {
+            return formatted;
+        }
+    }
+    if let Value::String(s) = v {
+        if !is_raw_text_column(column_name) {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(joined) = format_scalar_array(&arr) {
+                        return joined;
+                    }
+                }
+            }
+        }
+    }
+    cell_to_string(v)
 }
 
 /// Best-effort numeric parse of a JSON cell (Number, or a numeric String).
@@ -75,16 +269,21 @@ fn cell_to_f64(v: &Value) -> Option<f64> {
 }
 
 /// Determine column order: prefer the provided order, else the union of keys in
-/// first-seen order across the (bounded sample of) rows.
+/// first-seen order across the (bounded sample of) rows. Engine-internal helper
+/// columns like `_time_bucket_ms` are omitted.
 pub fn resolve_columns(columns: &[String], rows: &[Value]) -> Vec<String> {
     if !columns.is_empty() {
-        return columns.to_vec();
+        return columns
+            .iter()
+            .filter(|c| !is_hidden_result_column(c))
+            .cloned()
+            .collect();
     }
     let mut seen: Vec<String> = Vec::new();
     for row in rows.iter().take(HTML_DISPLAY_ROW_CAP.max(1000)) {
         if let Some(obj) = row.as_object() {
             for k in obj.keys() {
-                if !seen.iter().any(|c| c == k) {
+                if !is_hidden_result_column(k) && !seen.iter().any(|c| c == k) {
                     seen.push(k.clone());
                 }
             }
@@ -116,7 +315,7 @@ pub fn render_csv(rows: &[Value], columns: &[String], byte_cap: usize) -> (Vec<u
             .map(|c| {
                 let cell = obj
                     .and_then(|o| o.get(c))
-                    .map(cell_to_string)
+                    .map(|v| format_cell(v, c))
                     .unwrap_or_default();
                 escape_field(&cell)
             })
@@ -193,7 +392,10 @@ fn push_html_table(
         let obj = row.as_object();
         let mut line = String::from("<tr>");
         for c in &cols {
-            let cell = obj.and_then(|o| o.get(c)).map(cell_to_string).unwrap_or_default();
+            let cell = obj
+                .and_then(|o| o.get(c))
+                .map(|v| format_cell(v, c))
+                .unwrap_or_default();
             line.push_str("<td>");
             line.push_str(&html_escape(&cell));
             line.push_str("</td>");
@@ -229,24 +431,31 @@ fn try_svg_chart(rows: &[Value], columns: &[String], viz_type: &str) -> Option<S
         return None;
     }
 
-    // Pick the FIRST purely-numeric column as the value column and the first
-    // column as the label. A shape with no consistent numeric column isn't
-    // chartable here.
+    // Pick the FIRST purely-numeric non-time column as the value column (falling
+    // back to any numeric column if none) and the first column as the label.
     let sample = rows.first().and_then(|r| r.as_object())?;
     let label_col = cols[0].clone();
-    let value_col = cols.iter().skip(1).find(|c| {
+    let is_numeric_col = |c: &&String| {
         rows.iter()
             .filter_map(|r| r.as_object())
             .filter_map(|o| o.get(*c))
             .all(|v| cell_to_f64(v).is_some())
             && sample.contains_key(*c)
-    })?;
+    };
+    let value_col = cols
+        .iter()
+        .skip(1)
+        .find(|c| !is_time_column(c) && is_numeric_col(c))
+        .or_else(|| cols.iter().skip(1).find(is_numeric_col))?;
 
     let mut labels: Vec<String> = Vec::new();
     let mut values: Vec<f64> = Vec::new();
     for row in rows.iter().take(SVG_MAX_POINTS) {
         let obj = row.as_object()?;
-        let label = obj.get(&label_col).map(cell_to_string).unwrap_or_default();
+        let label = obj
+            .get(&label_col)
+            .map(|v| format_cell(v, &label_col))
+            .unwrap_or_default();
         let value = obj.get(value_col).and_then(cell_to_f64)?;
         labels.push(label);
         values.push(value);
@@ -367,8 +576,8 @@ fn render_svg(
 }
 
 fn truncate_label(s: &str) -> String {
-    if s.chars().count() > 22 {
-        let t: String = s.chars().take(21).collect();
+    if s.chars().count() > 24 {
+        let t: String = s.chars().take(23).collect();
         format!("{t}…")
     } else {
         s.to_string()
@@ -493,14 +702,25 @@ pub fn render_dashboard_html(
             continue;
         }
 
-        // single_value: show the first numeric cell prominently.
+        // single_value: show the first visible cell prominently, honoring
+        // hidden-column filtering (`_time_bucket_ms`) and column-aware formatting.
         if panel.viz_type == "single_value" {
+            let visible_cols = resolve_columns(&panel.columns, &panel.rows);
             let value = panel
                 .rows
                 .first()
                 .and_then(|r| r.as_object())
-                .and_then(|o| o.values().next())
-                .map(cell_to_string)
+                .and_then(|o| {
+                    visible_cols
+                        .first()
+                        .and_then(|col| o.get(col).map(|v| (col.as_str(), v)))
+                        .or_else(|| {
+                            o.iter()
+                                .find(|(k, _)| !is_hidden_result_column(k))
+                                .map(|(k, v)| (k.as_str(), v))
+                        })
+                })
+                .map(|(col, v)| format_cell(v, col))
                 .unwrap_or_default();
             out.push_str(&format!("<div class=\"single\">{}</div>", html_escape(&value)));
             continue;

@@ -3,37 +3,38 @@
 import { useState } from 'react';
 import { Plus, RefreshCw, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { FilterTabs } from '@/components/ui/filter-tabs';
 import { Input } from '@/components/ui/input';
 import { formatUTC, formatUTCShort } from '@/lib/date-utils';
 import { PipelineLoading, PipelineNotice, PipelinePageHeader, PipelineStateBadge } from './PipelineCommon';
 import type { PipelineListProps } from './types';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
+import { InputGroup } from '@/components/ui/input-group';
+import { Empty } from '@/components/ui/empty';
 
 type Filter = 'all' | 'drafts' | 'steps' | 'vrl';
 const FILTER_LABELS: Record<Filter, string> = { all: 'All', drafts: 'Unpublished drafts', steps: 'Step plans', vrl: 'Plain VRL' };
+
+function matchesFilter(pipeline: PipelineListProps['pipelines'][number], filter: Filter): boolean {
+  if (filter === 'drafts') return !!pipeline.hasDraft;
+  if (filter === 'steps') return !!pipeline.stepPlan;
+  if (filter === 'vrl') return !pipeline.stepPlan;
+  return true;
+}
 
 export function PipelineList({ pipelines, loading, error, canCreate, onCreate, onOpen, onRetry }: PipelineListProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const rows = pipelines.filter((pipeline) => {
-    if (filter === 'drafts' && !pipeline.hasDraft) return false;
-    if (filter === 'steps' && !pipeline.stepPlan) return false;
-    if (filter === 'vrl' && pipeline.stepPlan) return false;
+    if (!matchesFilter(pipeline, filter)) return false;
     return `${pipeline.name} ${pipeline.description} ${pipeline.sourceType} ${pipeline.id}`.toLowerCase().includes(query.toLowerCase());
   });
   return (
-    <section className="flex h-full min-h-0 flex-col text-foreground">
+    <section className="flex w-full flex-col gap-5 text-foreground">
       <PipelinePageHeader
         title={<Term id="pipeline">Pipelines</Term>}
         description="Build, preview, and deploy OCSF transformation pipelines for each log source."
-        meta={
-          <>
-            <span>{pipelines.length} sources</span>
-            <span>{pipelines.filter((pipeline) => pipeline.stepPlan).length} step plans</span>
-            <span>{pipelines.filter((pipeline) => pipeline.hasDraft).length} unpublished <Term id="source-draft">drafts</Term></span>
-          </>
-        }
         actions={
           <Button onClick={onCreate} disabled={!canCreate}>
             <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -41,64 +42,56 @@ export function PipelineList({ pipelines, loading, error, canCreate, onCreate, o
           </Button>
         }
       />
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
-        <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" strokeWidth={1.5} />
+      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2">
+        <InputGroup icon={Search}>
           <Input
             aria-label="Search pipelines"
-            className="h-7 w-[300px] max-w-full pl-8 text-[12px]"
+            className="h-8 w-[300px] max-w-full text-[12px]"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search name, source type, id…"
           />
-        </div>
-        <div className="flex items-center gap-0.5 rounded-md border border-border p-0.5" aria-label="Pipeline filters">
-          {(Object.keys(FILTER_LABELS) as Filter[]).map((value) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={filter === value}
-              onClick={() => setFilter(value)}
-              className={cn('h-[22px] rounded-sm px-2 text-[11px] font-medium', filter === value ? 'bg-primary/15 text-primary' : 'text-muted-foreground hover:bg-accent')}
-            >
-              {FILTER_LABELS[value]}
-            </button>
-          ))}
-        </div>
-        <Button className="ml-auto h-7 w-7" variant="outline" size="icon" aria-label="Refresh pipelines" onClick={onRetry} disabled={loading}>
+        </InputGroup>
+        <FilterTabs
+          aria-label="Pipeline filters"
+          value={filter}
+          onValueChange={setFilter}
+          options={(Object.keys(FILTER_LABELS) as Filter[]).map((value) => ({
+            value,
+            label: FILTER_LABELS[value],
+            count: loading || error ? undefined : pipelines.filter((pipeline) => matchesFilter(pipeline, value)).length,
+          }))}
+        />
+        <Button className="h-8 w-8" variant="outline" size="icon" aria-label="Refresh pipelines" onClick={onRetry} disabled={loading}>
           <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} strokeWidth={1.5} />
         </Button>
       </div>
       {error ? (
-        <div className="p-4">
+        <div>
           <PipelineNotice title="Pipelines could not be loaded" tone="error">{error}</PipelineNotice>
           <Button variant="outline" className="mt-3" onClick={onRetry}>Retry</Button>
         </div>
       ) : loading ? (
         <PipelineLoading />
       ) : pipelines.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-2 px-4 py-16 text-center">
-          <p className="text-[13px] font-medium">No log sources yet</p>
-          <p className="max-w-md text-[11.5px] text-muted-foreground">
-            Each log source gets a pipeline.
-          </p>
-          {canCreate && <Button className="mt-2" onClick={onCreate}>Add source</Button>}
-        </div>
+        <Empty className="py-16" title="No log sources yet" description="Each log source gets a pipeline.">
+          {canCreate && <Button onClick={onCreate}>Add source</Button>}
+        </Empty>
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto">
+        <div className="overflow-x-auto">
           <table className="w-full min-w-[760px] table-fixed text-left text-[12px]">
-            <thead className="sticky top-0 z-10 bg-background">
-              <tr className="h-7 border-b border-border font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                <th className="w-[30%] pl-4 font-medium">Source</th>
+            <thead>
+              <tr className="h-8 border-b border-border text-[11.5px] text-muted-foreground">
+                <th className="w-[30%] pr-2 font-medium">Source</th>
                 <th className="w-[14%] px-2 font-medium">Type</th>
                 <th className="w-[13%] px-2 font-medium">Processing</th>
                 <th className="w-[12%] px-2 font-medium">State</th>
-                <th className="w-[10%] px-2 font-medium">Draft</th>
+                <th className="w-[10%] px-2 font-medium"><Term id="source-draft">Draft</Term></th>
                 <th className="w-[15%] px-2 font-medium">Last deployed</th>
                 <th className="w-[6%]"><span className="sr-only">Open</span></th>
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-border/60">
               {rows.map((pipeline, index) => (
                 <tr
                   key={pipeline.id}
@@ -113,23 +106,23 @@ export function PipelineList({ pipelines, loading, error, canCreate, onCreate, o
                       next?.focus();
                     }
                   }}
-                  className="h-7 cursor-pointer border-b border-border outline-none hover:bg-accent/50 focus-visible:bg-primary/5 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="h-8 cursor-pointer outline-none hover:bg-card/50 focus-visible:bg-primary/5 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
                 >
-                  <td className="py-1 pl-4 pr-2">
-                    <span className="block truncate text-[12px] font-medium" title={pipeline.description ? `${pipeline.description} · ${pipeline.id}` : pipeline.id}>{pipeline.name}</span>
+                  <td className="py-1 pr-2">
+                    <span className="block truncate text-[12.5px] font-medium" title={pipeline.description ? `${pipeline.description} (${pipeline.id})` : pipeline.id}>{pipeline.name}</span>
                   </td>
-                  <td className="truncate px-2 font-mono text-[10.5px]">{pipeline.sourceType}</td>
-                  <td className="px-2 font-mono text-[10.5px]">
+                  <td className="truncate px-2 font-mono text-[11.5px]">{pipeline.sourceType}</td>
+                  <td className="px-2 text-[11.5px]">
                     {pipeline.stepPlan ? <span>{pipeline.stepCount} step{pipeline.stepCount === 1 ? '' : 's'}</span> : <span className="text-muted-foreground">plain <Term id="vrl">VRL</Term></span>}
                   </td>
                   <td className="px-2">
                     <PipelineStateBadge state={!pipeline.enabled ? 'disabled' : pipeline.deployed ? 'live' : 'not_deployed'} />
                   </td>
-                  <td className="px-2 font-mono text-[10.5px] text-muted-foreground">
+                  <td className="px-2 text-[11.5px] text-muted-foreground">
                     {pipeline.hasDraft ? <span className="text-foreground">edit {pipeline.draftRevision}</span> : 'none'}
                   </td>
-                  <td className="px-2 font-mono text-[10.5px] text-muted-foreground">
-                    {pipeline.deployedAt ? <time dateTime={pipeline.deployedAt} title={formatUTC(pipeline.deployedAt)}>{formatUTCShort(pipeline.deployedAt)}</time> : '—'}
+                  <td className="px-2 font-mono text-[11px] text-muted-foreground">
+                    {pipeline.deployedAt ? <time dateTime={pipeline.deployedAt} title={formatUTC(pipeline.deployedAt)}>{formatUTCShort(pipeline.deployedAt)}</time> : '-'}
                   </td>
                   <td className="pr-2">
                     <Button

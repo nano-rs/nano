@@ -67,7 +67,7 @@ describe('rule editor top row (NAN-5783)', () => {
     expect(title.closest('.basis-\\[160px\\]')).not.toBeNull();
     const row = screen.getByTestId('rule-editor-top-row');
     const titleBlock = title.closest('.basis-\\[160px\\]') as HTMLElement;
-    // Every chip beside the title (mode pill, UNSAVED, DRAFT) is shrink-0.
+    // Every chip beside the title (mode, Unsaved, Draft) is shrink-0.
     const chips = Array.from(titleBlock.children).slice(1);
     expect(chips.length).toBeGreaterThan(0);
     for (const c of chips) expect(classes(c)).toContain('shrink-0');

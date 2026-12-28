@@ -266,13 +266,13 @@ export function IssueCredentialPanel({
     <>
       <div className={linear ? 'space-y-3' : 'grid grid-cols-12 gap-3'}>
         <div className={linear ? 'hidden' : 'col-span-12 md:col-span-4'}>
-          <div className="text-[10.5px] font-medium text-foreground/80 mb-1.5">Source</div>
+          <div className="text-[11.5px] font-medium text-foreground/80 mb-1.5">Source</div>
           <div className="h-8 flex items-center gap-2 rounded-md border border-border bg-card px-2.5">
             <span className="font-mono text-[12px] text-foreground truncate">{source.slug}</span>
           </div>
         </div>
         <div className={linear ? 'hidden' : 'col-span-12 md:col-span-4'}>
-          <div className="text-[10.5px] font-medium text-foreground/80 mb-1.5">Protocol</div>
+          <div className="text-[11.5px] font-medium text-foreground/80 mb-1.5">Protocol</div>
           <div className="h-8 inline-flex items-center rounded-md border border-border bg-card p-0.5" role="radiogroup" aria-label="Protocol">
             {protocols.map((p) => (
               <button
@@ -292,8 +292,8 @@ export function IssueCredentialPanel({
             ))}
           </div>
         </div>
-        <div className="col-span-12 md:col-span-4">
-          <label className="block text-[10.5px] font-medium text-foreground/80 mb-1.5" htmlFor="ingest-credential-label">
+        <div className={linear ? 'max-w-[420px]' : 'col-span-12 md:col-span-4'}>
+          <label className="block text-[11.5px] font-medium text-foreground/80 mb-1.5" htmlFor="ingest-credential-label">
             Token name
           </label>
           <input
@@ -330,8 +330,8 @@ export function IssueCredentialPanel({
       )}
 
       <div className="flex items-center gap-2">
-        <Button size="sm" className={cn('h-8 gap-1.5 text-[11.5px]', linear && 'shadow-none')} disabled={!canIssue} onClick={() => void issue()}>
-          {busy ? <LoadingIcon className="w-3.5 h-3.5" /> : <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />}
+        <Button size="sm" className="h-8 gap-1.5 text-[12px]" disabled={!canIssue} onClick={() => void issue()}>
+          {busy ? <LoadingIcon variant="parse" className="w-3.5 h-3.5" /> : <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />}
           {problem && !problem.terminal ? 'Try again' : visibleShown.length > 0 ? 'Issue another token' : 'Issue token'}
         </Button>
         {busy && <span className="text-[11px] text-muted-foreground" role="status">Issuing…</span>}
@@ -385,14 +385,14 @@ export function IssueCredentialPanel({
     >
       <KeyRound className="w-3 h-3 text-success shrink-0" strokeWidth={1.5} />
       <span className="truncate">
-        Token <span className="font-mono text-[10.5px] text-foreground/85">{cred.label}</span> ({cred.tokenPrefix}…) is ready.
+        Token <span className="font-mono text-[11px] text-foreground/85">{cred.label}</span> ({cred.tokenPrefix}…) is ready.
       </span>
       <span className="flex-1" />
       <Button
         type="button"
         variant="outline"
         size="sm"
-        className="h-6 px-2 text-[10.5px] gap-1 shadow-none"
+        className="h-6 px-2 text-[11px] gap-1"
         data-testid="reshow-token-btn"
         onClick={() => reshowToken(cred.requestId)}
       >
@@ -403,7 +403,7 @@ export function IssueCredentialPanel({
         type="button"
         variant="ghost"
         size="sm"
-        className="h-6 px-1.5 text-[10.5px] text-muted-foreground hover:text-destructive"
+        className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-destructive"
         data-testid="forget-token-btn"
         title="Clear key from this browser tab"
         onClick={() => forgetToken(cred.requestId)}
@@ -433,7 +433,7 @@ export function IssueCredentialPanel({
                 {shown.filter((s) => s.hidden).map(hiddenRecallBar)}
                 {shown.length === 0 && latest && (
                   <div className="text-[11px] text-muted-foreground">
-                    Token <span className="font-mono text-[10.5px] text-foreground/80">{latest.label}</span> is ready.
+                    Token <span className="font-mono text-[11px] text-foreground/80">{latest.label}</span> is ready.
                   </div>
                 )}
               </>

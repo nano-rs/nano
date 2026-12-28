@@ -364,3 +364,18 @@ async fn stale_sessions_expire() {
     assert!(repo.get_own(fresh, alice).await.is_ok());
     schema.drop().await;
 }
+
+/// NAN-6208 P2-1: orphaned `log_source_id IS NULL` fallback cleanup MUST guard on
+/// `updated_at < NOW() - INTERVAL '15 minutes'` so active operator wizard tabs are
+/// never deleted mid-edit.
+#[test]
+fn delete_for_log_source_title_fallback_requires_15m_inactivity_recency_guard() {
+    let sql = super::DELETE_FOR_LOG_SOURCE_WITH_TITLES_SQL
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        sql.contains("WHERE log_source_id = $1 OR (log_source_id IS NULL AND updated_at < NOW() - INTERVAL '15 minutes' AND lower(btrim(title)) = ANY($2::text[]))"),
+        "title fallback clause must require >= 15m inactivity: {sql}"
+    );
+}

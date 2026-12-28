@@ -364,7 +364,6 @@ const BASELINE_COLLIDING_UNMAPPED_KEYS: &[(&str, &str)] = &[
     ("linux_auditd", "session_id"),
     ("linux_journald", "hostname"),
     ("microsoft_365", "user_type"),
-    ("nano-platform-api", "service_name"),
     ("nano_operational", "service_name"),
     ("nano_operational", "trace_id"),
     ("netskope", "action"),

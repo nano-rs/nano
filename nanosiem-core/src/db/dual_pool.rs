@@ -384,133 +384,8 @@ impl HealthStatus {
 /// - Log storage and retrieval
 /// - Time-series queries and aggregations
 
-/// Resolves ClickHouse table names for read vs. write/DDL queries.
-///
-/// In cluster mode, read queries target `{table}_distributed` (Distributed engine)
-/// so they fan out across all shards. DDL/mutation queries (ALTER TABLE UPDATE/DELETE)
-/// must target the local MergeTree table because the Distributed engine does not
-/// support mutations.
-///
-/// In standalone mode, all methods return the base table name — no behavior change.
-#[derive(Clone, Debug)]
-pub struct TableNames {
-    is_clustered: bool,
-}
-
-/// **The** canonical list of tables that get `_distributed` wrappers on a
-/// cluster.
-///
-/// This is the single source of truth shared by BOTH consumers so they can
-/// never drift (findings L-5 / D9 — they were split into two hand-maintained
-/// lists that had silently diverged before):
-///   1. Read routing here (`TableNames::read` / `read_bare`) — a table listed
-///      here is read via `{table}_distributed` on a cluster.
-///   2. The wrapper reconciler in `clickhouse_migrate::distributed`
-///      (`ClickHouseMigrator::DISTRIBUTED_TABLES` re-exports this slice) which
-///      CREATEs the wrappers and column-/sharding-key-syncs them.
-/// A table read-routed here without a wrapper created there would target a
-/// non-existent `_distributed` table on a cluster, and vice-versa.
-///
-/// **Reference tables get ADDITIVE `_distributed` wrappers** (NAN-1728, revised
-/// approach). `custom_enrichment_results`, `ip_enrichments`, `user_registry`,
-/// and `lookup_rows` are small, key-addressed reference tables
-/// (IOC/enrichment/identity/lookup sources) whose rows scatter across shards
-/// (writers reach one arbitrary shard through the load-balanced ingest Service).
-/// A read via the `_distributed` wrapper fans across all shards so the complete
-/// keyspace is visible — WITHOUT any engine change, DROP, or recreate of the
-/// populated local tables (the cluster-wide-replication rewrite was abandoned as
-/// unshippable: it would DROP+recreate live enrichment/IOC data). The wrappers
-/// are **read-only** — writes and per-node dictionary sources still target the
-/// LOCAL table; only cross-shard SELECTs route to the wrapper. No inserts are
-/// routed through these four wrappers, so their sharding key is irrelevant
-/// (`sharding_key_for` gives them the default `rand()`).
-pub(crate) const DISTRIBUTED_TABLES: &[&str] = &[
-    "logs",
-    // OCSF canonical log table (NAN-1241). Listed so cluster-mode read routing
-    // (`ocsf_logs_distributed`) applies identically to the UDM `logs` table when
-    // the active schema profile is OCSF.
-    "ocsf_logs",
-    "signals",
-    "domain_prevalence_agg",
-    "hash_prevalence_agg",
-    "ip_prevalence_agg",
-    // NAN-2053: profile/source-attributed prevalence states. Restricted
-    // readers merge these across every shard only after source filtering.
-    "domain_prevalence_source_agg",
-    "hash_prevalence_source_agg",
-    "ip_prevalence_source_agg",
-    // Per-shard prevalence SUMMARIES (AggregatingMergeTree read with uniqMerge,
-    // NAN-1728 C3 / Lane L4). Without a wrapper the summary reads (rare/common
-    // verdicts, D4b rescue, cache-dict pushdown) see only ~1/N of the hosts and
-    // an artifact on N×k hosts reads as "rare" everywhere. Wrappers make the
-    // uniqMerge GROUP BY fan out; the reconciler auto-creates them.
-    "hash_prevalence_summary",
-    "domain_prevalence_summary",
-    "ip_prevalence_summary",
-    "domain_prevalence_source_summary",
-    "hash_prevalence_source_summary",
-    "ip_prevalence_source_summary",
-    // Reference tables — read-only additive wrappers (see doc above): the
-    // reconciler creates `<t>_distributed` on clusters so cross-shard reads see
-    // the complete scattered keyspace; writes/dict sources stay LOCAL.
-    "custom_enrichment_results",
-    // IOC list publication commit markers (NAN-4902 lane G, migration 182):
-    // read with GLOBAL IN alongside custom_enrichment_results so a commit
-    // written on any shard is visible to every reader.
-    "ioc_list_commits",
-    // Platform feed bundle commit markers (NAN-4948, migration 184): read with
-    // GLOBAL IN by the IP / marketplace-IOC dict refreshes and the IOC readers.
-    "platform_feed_commits",
-    // Declarative BulkFeed slot commits and additive IP context rows (migration 205, P1-9):
-    // read with GLOBAL IN across shards by `ip_enrichment_dict_refresh` and
-    // `ip_context_dict_refresh`.
-    "enrichment_slot_commits",
-    "ip_context_enrichments",
-    "ip_enrichments",
-    "user_registry",
-    "lookup_rows",
-    "entity_time_range_agg",
-    // Per-day first-seen aggregates behind `| baseline`'s new-to-entity fast
-    // path (NAN-1888). One per schema lane — the reader is profile-keyed
-    // (`dimension_agg_table_key`), mirroring logs/ocsf_logs.
-    "entity_dimension_day_agg",
-    "ocsf_entity_dimension_day_agg",
-    "cloud_user_activity_agg",
-    "ingestion_errors",
-    "identity_observations",
-    "logs_per_source_5m",
-    // Profile-aware successor to logs_per_source_5m (NAN-2154). Both UDM and
-    // OCSF MVs write lane-discriminated rows; readers select exactly one lane.
-    "logs_per_source_5m_v2",
-    // NAN-5170: arrival-time hourly ingest volume (Self-run usage metering).
-    "ingest_volume_1h",
-    // Long-retention hourly per-source rollup. Only some builds create it;
-    // where the table is absent the reconciler skips it (no wrapper, no
-    // error), so readers must check the table exists before reading.
-    "logs_per_source_1h",
-    "parser_health_5m",
-    // Observability / OTLP native-storage tables (NAN-1721 O1). Their READ SQL
-    // (traces, RED charts, metrics, synthetics) routes to the `_distributed`
-    // wrapper on clusters so it unions all shards, mirroring the `logs` lane.
-    "otel_spans",
-    "otel_spans_trace_id_ts",
-    "otel_metrics",
-    "otel_metrics_1m",
-    "otel_metrics_1h",
-    "otel_service_red_1m",
-    "synthetic_check_results",
-    // Durable search background job results (NAN-4915, clickhouse/181). A
-    // worker INSERTs into the LOCAL table on whichever shard its connection
-    // lands; a page read must see every shard, so reads route via the wrapper.
-    "search_job_results",
-    // Watchdog transitions are journaled locally on each controlled shard;
-    // health and operator reads need cluster-wide visibility.
-    "ingest_watchdog_journal",
-    "ingest_watchdog_replica_status",
-    // NAN-5447: eviction audit archive (clickhouse/201). The evictor INSERTs
-    // into the LOCAL table; the audit reader reads every shard.
-    "audit_archive",
-];
+pub use nanosiem_query::table_names::TableNames;
+pub(crate) use nanosiem_query::table_names::DISTRIBUTED_TABLES;
 
 /// Canonical ` ON CLUSTER \`<name>\`` clause for **runtime** DDL sites.
 ///
@@ -608,44 +483,6 @@ pub fn format_on_cluster(cluster: Option<&str>) -> String {
     match cluster {
         Some(c) if !c.trim().is_empty() => format!(" ON CLUSTER `{}`", c.trim()),
         _ => String::new(),
-    }
-}
-
-impl TableNames {
-    /// Create a new TableNames resolver.
-    pub fn new(is_clustered: bool) -> Self {
-        Self { is_clustered }
-    }
-
-    /// Fully qualified table name for **read** queries (SELECT).
-    /// Returns `nanosiem.{table}_distributed` in cluster mode for tables that have
-    /// distributed variants, `nanosiem.{table}` otherwise.
-    pub fn read(&self, table: &str) -> String {
-        if self.is_clustered && DISTRIBUTED_TABLES.contains(&table) {
-            format!("nanosiem.{}_distributed", table)
-        } else {
-            format!("nanosiem.{}", table)
-        }
-    }
-
-    /// Fully qualified table name for **DDL / mutation** queries (ALTER TABLE, DROP, etc.).
-    /// Always returns the local MergeTree table (`nanosiem.{table}`).
-    pub fn local(&self, table: &str) -> String {
-        format!("nanosiem.{}", table)
-    }
-
-    /// Bare table name (without database prefix) for read queries.
-    /// Used by components like ClickHouseSqlGenerator that prepend `nanosiem.` themselves.
-    pub fn read_bare(&self, table: &str) -> String {
-        if self.is_clustered && DISTRIBUTED_TABLES.contains(&table) {
-            format!("{}_distributed", table)
-        } else {
-            table.to_string()
-        }
-    }
-
-    pub fn is_clustered(&self) -> bool {
-        self.is_clustered
     }
 }
 
@@ -1554,8 +1391,9 @@ impl DualPool {
     /// points at a closed port; the ClickHouse clients are unconfigured. Use it
     /// for SQL-generation tests (`explain`, golden corpus) that must build a
     /// real `SearchService` but never execute a query.
-    #[cfg(test)]
-    pub(crate) fn for_sql_generation_tests(is_clustered: bool) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_sql_generation_tests(is_clustered: bool) -> Self {
         let postgres = PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool never connects");
@@ -1600,8 +1438,9 @@ impl DualPool {
 
     /// Test-only pool whose ClickHouse clients all point at `url` (a mock
     /// HTTP server in emitter tests); PostgreSQL is lazy and never dialled.
-    #[cfg(test)]
-    pub(crate) fn for_mock_clickhouse_tests(url: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_mock_clickhouse_tests(url: &str) -> Self {
         let mut pool = Self::for_sql_generation_tests(false);
         let client = ClickHouseClient::default().with_url(url).with_database("nanosiem");
         pool.clickhouse = client.clone();
@@ -1614,8 +1453,9 @@ impl DualPool {
     /// Test-only pool whose ClickHouse clients are all `client` (a disposable
     /// ClickHouse in live differential tests, NAN-5751); PostgreSQL is lazy
     /// and never dialled.
-    #[cfg(test)]
-    pub(crate) fn for_live_clickhouse_tests(client: ClickHouseClient) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_live_clickhouse_tests(client: ClickHouseClient) -> Self {
         let mut pool = Self::for_sql_generation_tests(false);
         pool.clickhouse = client.clone();
         pool.clickhouse_admin = client.clone();
@@ -1626,8 +1466,9 @@ impl DualPool {
 
     /// Test-only pool over a disposable PostgreSQL and ClickHouse (NAN-5751
     /// alerting tests).
-    #[cfg(test)]
-    pub(crate) fn for_live_tests(postgres: PgPool, client: ClickHouseClient) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_live_tests(postgres: PgPool, client: ClickHouseClient) -> Self {
         let mut pool = Self::for_live_clickhouse_tests(client);
         pool.postgres = postgres;
         pool
@@ -1635,8 +1476,9 @@ impl DualPool {
 
     /// Like [`Self::for_mock_clickhouse_tests`], with uncompressed responses,
     /// for mocks that answer SELECTs with hand-built RowBinary (NAN-5362).
-    #[cfg(test)]
-    pub(crate) fn for_mock_clickhouse_select_tests(url: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_mock_clickhouse_select_tests(url: &str) -> Self {
         let mut pool = Self::for_mock_clickhouse_tests(url);
         let client = pool.clickhouse.clone().with_compression(clickhouse::Compression::None);
         pool.clickhouse = client.clone();

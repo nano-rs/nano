@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use nanosiem_core::log_sources::feed_lane_setup::{LaneSetupOutcome, LaneSourceAction, LaneSourceOrigin, LaneSourceStep};
+use nanosiem_parsers::log_sources::feed_lane_setup::{LaneSetupOutcome, LaneSourceAction, LaneSourceOrigin, LaneSourceStep};
 
 use super::*;
 

@@ -16,7 +16,7 @@ const USERS_XML: &str = include_str!(concat!(
     "/../clickhouse/users.d/nanosiem-users.xml"
 ));
 const EMITTER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/audit/emitter.rs"));
-const FINDINGS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/detection/findings.rs"));
+const FINDINGS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../nanosiem-rules/src/detection/findings.rs"));
 
 const GUARDED: &str = "    if((if(source_type IN ('', 'unknown'), lower(ifNull(toString(event.metadata.log_source), 'unknown')), lower(source_type))) AS `_nano_st` IN ('audit', 'findings'), 'reserved_spoof', `_nano_st`) AS source_type,";
 const PLAIN: &str = "    if(source_type IN ('', 'unknown'), lower(ifNull(toString(event.metadata.log_source), 'unknown')), lower(source_type)) AS source_type,";

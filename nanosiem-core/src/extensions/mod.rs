@@ -17,6 +17,7 @@ use thiserror::Error;
 
 pub mod ai_client;
 pub mod case_grouping;
+pub mod case_storm;
 pub mod cloud_risk;
 pub mod risk_score_weights;
 pub mod shadow_investigation;
@@ -29,6 +30,10 @@ pub use ai_client::{
 };
 pub use case_grouping::{
     AlertCasePermissions, AlertGrouped, CaseGroupingHook, NoopCaseGroupingHook,
+};
+pub use case_storm::{
+    StormRollupContext, StormRollupPrincipalPolicy, StormRollupStore, StormRollupStored,
+    StormRollupVisibilityDecision,
 };
 pub use cloud_risk::{CloudRiskProvider, NoopCloudRiskProvider};
 pub use risk_score_weights::{NoopRiskScoreWeightsSource, RiskScoreWeightsSource};

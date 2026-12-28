@@ -77,7 +77,10 @@ pub struct IngestTokenService {
     /// The OTLP edge signing key (`NANO_OTLP_EDGE_KEY`). Never logged.
     edge_key: Option<String>,
     delivery: TokenDelivery,
+    /// Plain HTTP client for Vector metrics scraping (never carries NanoStore internal mTLS cert).
     http: reqwest::Client,
+    /// Internal-TLS-aware HTTP client exclusively for `nano-spool` `/metrics` scraping.
+    nanostore_http: reqwest::Client,
     /// Serialises read-render-write so two writers never publish stale state.
     publish_lock: Mutex<()>,
 }
@@ -132,6 +135,10 @@ impl IngestTokenService {
             edge_key: None,
             delivery: TokenDelivery::SharedVolume,
             http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_default(),
+            nanostore_http: crate::internal_tls_client::nanostore_client_builder()
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap_or_default(),
@@ -609,16 +616,46 @@ impl IngestTokenService {
     /// PostgreSQL `ingest_tokens`, this static `/metrics` scrape is skipped so
     /// HPA scale-down never triggers false counter-reset double counting.
     pub async fn sample_nanostore_usage(&self) -> Result<u64, String> {
-        if crate::nanostore_control_plane::has_active_pg_ingest_nodes(self.repo.pool()).await {
-            return Ok(0);
-        }
         let endpoints = crate::enrichment::nano_feeds::resolve_nano_ocsf_base_urls();
+        let internal_token = crate::enrichment::nano_feeds::resolve_nano_internal_control_token();
+        self.sample_nanostore_usage_from(&endpoints, internal_token.as_deref())
+            .await
+    }
+
+    /// Testable core of [`Self::sample_nanostore_usage`] with explicit endpoints and internal token.
+    ///
+    /// Returns `Ok(0)` without scraping `/metrics` whenever:
+    /// - `endpoints` is empty,
+    /// - active Multi-VM HPA ingest pods are present in `nanostore_ingest_nodes`
+    ///   (re-checked live on every tick so transitioning off HPA resumes cleanly), OR
+    /// - checking `nanostore_ingest_nodes` fails due to a transient PG error (fail-closed
+    ///   to guarantee zero double-counting against HPA delta flushes).
+    pub async fn sample_nanostore_usage_from(
+        &self,
+        endpoints: &[String],
+        internal_token: Option<&str>,
+    ) -> Result<u64, String> {
         if endpoints.is_empty() {
             return Ok(0);
         }
-        let internal_token = crate::enrichment::nano_feeds::resolve_nano_internal_control_token();
+        match crate::nanostore_control_plane::check_pg_ingest_nodes_live(self.repo.pool()).await {
+            Ok(true) => {
+                return Ok(0);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed checking nanostore_ingest_nodes; skipping /metrics usage scrape (fail-closed)"
+                );
+                return Ok(0);
+            }
+            Ok(false) => {}
+        }
+        // Submit the raw summed Prometheus counter directly to `record_usage`, matching
+        // its shared-PG `vector_request_counter` contract so multiple API replicas and
+        // restarts always converge on the exact same counter without diverging offsets.
         let counts =
-            scrape_nanostore_credential_counts(&self.http, &endpoints, internal_token.as_deref())
+            scrape_nanostore_credential_counts(&self.nanostore_http, endpoints, internal_token)
                 .await?;
         self.repo
             .record_usage(&counts, Utc::now())
@@ -631,19 +668,47 @@ impl IngestTokenService {
     pub fn spawn_reconcile(self: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut warned_metrics = false;
+            let mut warned_empty_endpoints = false;
             loop {
                 if let Err(error) = self.repo.purge_stale_pending(ROTATION_PENDING_TTL).await {
                     tracing::warn!(%error, "purging stale pending rotations failed");
                 }
-                if let Err(error) = self.publish().await {
-                    tracing::warn!(%error, "ingest tokens file reconcile failed");
+                let nano_ocsf = crate::enrichment::nano_feeds::is_nano_ocsf_mode();
+                if !nano_ocsf {
+                    if let Err(error) = self.publish().await {
+                        tracing::warn!(%error, "ingest tokens file reconcile failed");
+                    }
                 }
-                let (sample_result, backend_label) =
-                    if crate::enrichment::nano_feeds::is_nano_ocsf_mode() {
-                        (self.sample_nanostore_usage().await, "nano/spool metrics")
+                let (sample_result, backend_label) = if nano_ocsf {
+                    let endpoints = crate::enrichment::nano_feeds::resolve_nano_ocsf_base_urls();
+                    if endpoints.is_empty() {
+                        if !warned_empty_endpoints {
+                            let pg_hpa = crate::nanostore_control_plane::check_pg_ingest_nodes_live(
+                                self.repo.pool(),
+                            )
+                            .await
+                            .unwrap_or(false);
+                            if !pg_hpa {
+                                warned_empty_endpoints = true;
+                                tracing::warn!(
+                                    "NanoStore mode is active but NANO_OCSF_INGEST_URLS / NANO_OCSF_INGEST_URL is empty and no nanostore_ingest_nodes are registered; ingest_tokens.last_used_at will not update until ingest URLs are configured"
+                                );
+                            }
+                        }
+                        (Ok(0), "nano/spool metrics")
                     } else {
-                        (self.sample_usage().await, "Vector metrics")
-                    };
+                        warned_empty_endpoints = false;
+                        let internal_token =
+                            crate::enrichment::nano_feeds::resolve_nano_internal_control_token();
+                        (
+                            self.sample_nanostore_usage_from(&endpoints, internal_token.as_deref())
+                                .await,
+                            "nano/spool metrics",
+                        )
+                    }
+                } else {
+                    (self.sample_usage().await, "Vector metrics")
+                };
                 match sample_result {
                     Ok(_) => warned_metrics = false,
                     Err(error) if !warned_metrics => {
@@ -668,7 +733,8 @@ pub async fn scrape_nanostore_credential_counts(
 ) -> Result<Vec<(Uuid, f64)>, String> {
     let mut totals: std::collections::HashMap<Uuid, f64> = std::collections::HashMap::new();
     for base in endpoints {
-        let url = format!("{}/metrics", base.trim_end_matches('/'));
+        let normalized = base.trim_end_matches('/');
+        let url = format!("{normalized}/metrics");
         let mut req = http.get(&url);
         if let Some(tok) = internal_token.map(str::trim).filter(|t| !t.is_empty()) {
             req = req.header(
@@ -853,5 +919,84 @@ mod tests {
             err.is_err(),
             "partial failure across nodes must return Err so counter totals are not misrecorded"
         );
+    }
+
+    #[tokio::test]
+    async fn sample_nanostore_usage_from_returns_zero_on_empty_endpoints() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let dir = tempfile::tempdir().unwrap();
+        let svc = IngestTokenService::with_paths(
+            pool,
+            dir.path().join("tokens.json"),
+            String::new(),
+            None,
+        )
+        .with_delivery(TokenDelivery::Http);
+        assert_eq!(
+            svc.sample_nanostore_usage_from(&[], None).await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn sample_nanostore_usage_from_fails_closed_on_pg_error() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let dir = tempfile::tempdir().unwrap();
+        let svc = IngestTokenService::with_paths(
+            pool,
+            dir.path().join("tokens.json"),
+            String::new(),
+            None,
+        )
+        .with_delivery(TokenDelivery::Http);
+        // Unreachable PG must fail closed (Ok(0), zero HTTP scrapes) rather than risking double-count.
+        assert_eq!(
+            svc.sample_nanostore_usage_from(&["http://127.0.0.1:1".to_string()], None)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn scrape_nanostore_credential_counts_is_deterministic_across_replicas_and_restarts() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let cred = Uuid::new_v4();
+        let node = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metrics"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "nanosiem_vector_hashed_token_requests_total{{credential_id=\"{cred}\"}} 42\n"
+            )))
+            .mount(&node)
+            .await;
+
+        // Two independent API replicas scraping the same endpoint must submit the exact same
+        // raw counter so shared PG `vector_request_counter` stays idempotent without drift.
+        let replica_a = reqwest::Client::new();
+        let replica_b = reqwest::Client::new();
+        let ep = [node.uri()];
+        let a: std::collections::HashMap<Uuid, f64> =
+            scrape_nanostore_credential_counts(&replica_a, &ep, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        let b: std::collections::HashMap<Uuid, f64> =
+            scrape_nanostore_credential_counts(&replica_b, &ep, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(a, b);
+        assert_eq!(a.get(&cred), Some(&42.0));
     }
 }

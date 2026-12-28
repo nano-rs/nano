@@ -85,13 +85,13 @@ export function DiskSpaceBanner() {
       className={cn(
         'mx-6 mt-3 flex items-start justify-between gap-3 rounded-md border px-3 py-2 text-[12px]',
         imminent
-          ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-100'
-          : 'border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10',
+          ? 'border-destructive/30 bg-destructive/10 text-destructive'
+          : 'border-warning/30 bg-warning/10',
       )}
     >
       <div className="flex min-w-0 items-start gap-2.5">
         <HardDrive
-          className={cn('mt-0.5 h-4 w-4 shrink-0', imminent ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400')}
+          className={cn('mt-0.5 h-4 w-4 shrink-0', imminent ? 'text-destructive' : 'text-warning')}
           strokeWidth={1.5}
         />
         <div className="min-w-0 space-y-0.5">
@@ -109,7 +109,7 @@ export function DiskSpaceBanner() {
               </span>
             )}
             {others > 0 && (
-              <span className="font-mono text-[10.5px] text-muted-foreground">
+              <span className="font-mono text-[11px] text-muted-foreground">
                 +{others} more
               </span>
             )}
@@ -177,8 +177,8 @@ export function DiskUsageNotice() {
       className={cn(
         'rounded-md border px-3 py-2 text-[12px]',
         imminent
-          ? 'border-red-300 bg-red-50 dark:border-red-500/40 dark:bg-red-500/15'
-          : 'border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10',
+          ? 'border-destructive/30 bg-destructive/10'
+          : 'border-warning/30 bg-warning/10',
       )}
     >
       <p className="font-medium">

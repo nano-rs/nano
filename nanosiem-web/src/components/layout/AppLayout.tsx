@@ -64,6 +64,7 @@ import { isHuntsNavItemActive, isUnder } from './hunts-navigation';
 import { pivtShortcutFor } from './pivt-shortcut';
 import { useNavReadouts, type MitreNavReadout } from './use-nav-readouts';
 import { LOG_SOURCES_PATH, ingestionHomeFor } from '@/lib/ingestion-paths';
+import { preloadOnIntent, usePreloadWhenIdle } from '@/lib/route-preload';
 import { cn } from '@/lib/utils';
 import { isDarkAppearance } from '@/lib/theme';
 import {
@@ -87,7 +88,6 @@ import { DiskSpaceBanner } from '@/components/DiskSpaceBanner';
 import { CapacityWarningBanner } from '@/components/CapacityWarningBanner';
 import { EnclaveContextBanner } from '@/components/enclave/EnclaveContextBanner';
 import { AppBreadcrumbs, useCurrentPageTitle } from '@/components/layout/AppBreadcrumbs';
-import { useNotebookOptional } from '@/enterprise/contexts/NotebookContext';
 import { usePivtState, type PivtState } from '@/enterprise/hooks/use-pivt-state';
 import { AUTOMATION_SECTION_ICON, useAutomationNav } from '@/enterprise/pages/Automation/automation-nav';
 import { ApprovalsBell } from '@/enterprise/pages/Automation/ApprovalsBell';
@@ -402,7 +402,7 @@ function CollapsedSectionFlyout({
             role="menu"
             aria-label={accessibleLabel}
             style={{ position: 'fixed', top: pos.top, left: pos.left }}
-            className="z-[9999] min-w-[200px] rounded-xl border border-border bg-popover p-1.5 shadow-lg animate-in fade-in-0 zoom-in-95 slide-in-from-left-2"
+            className="z-[9999] min-w-[200px] rounded-md border border-border bg-popover p-1.5 shadow-lg animate-in fade-in-0 zoom-in-95 slide-in-from-left-2"
             data-testid={testId ? `${testId}-flyout` : undefined}
             onMouseEnter={handleEnter}
             onMouseLeave={handleLeave}
@@ -412,7 +412,7 @@ function CollapsedSectionFlyout({
             <div
               role="presentation"
               aria-hidden="true"
-              className="flex items-center gap-2 px-2.5 py-1.5 font-mono text-[11px] font-medium uppercase tracking-[0.06em] text-muted-foreground"
+              className="flex items-center gap-2 px-2.5 py-1.5 text-[11.5px] font-medium text-muted-foreground"
             >
               {label}
               {beta && <BetaBadge />}
@@ -664,12 +664,14 @@ const navigation: NavItem[] = [
   { name: 'Observability', href: '/observability', icon: NavActivity, permissions: 'search:execute' },
 ];
 
-// Cases is an expandable group with Investigate (SignalInbox) + Case search.
-// Playbooks live under Automation alongside Flows, Runs, Approvals, and Capabilities.
-const casesNavigation: NavItem[] = [
-  { name: 'Investigate', href: '/inbox', icon: Inbox, permissions: 'cases:view', capability: 'cases' },
-  { name: 'Case search', href: '/cases/search', icon: NavSearch, permissions: 'cases:view', capability: 'cases' },
-];
+// NAN-6159: Cases is a single unified page (landing + inline search) at /inbox.
+const casesNavItem: NavItem = {
+  name: 'Cases',
+  href: '/inbox',
+  icon: NavLayers,
+  permissions: 'cases:view',
+  capability: 'cases',
+};
 
 /**
  * Secondary navigation items placed into Respond / Detect / Platform sections.
@@ -711,31 +713,16 @@ const detectionNavigation: NavItem[] = [
   { name: 'Lookup Tables', href: '/rules/lookup-tables', icon: Table, permissions: 'lookup:view' },
   { name: 'IOC Lists', href: '/rules/ioc-lists', icon: ShieldCheck, permissions: 'enrichments:view', capability: 'iocLists' },
   { name: 'MITRE Coverage', href: '/rules/coverage', icon: Target, permissions: 'detections:view' },
-  { name: 'AI Tuning', href: '/rules/tuning', icon: PivtIcon, permissions: 'detections:view', capability: 'aiTuning' },
+  { name: 'pivt Tuning', href: '/rules/tuning', icon: PivtIcon, permissions: 'detections:view', capability: 'aiTuning' },
   // Literal href: the e2e rail parser reads it (scripts/release/check-e2e-coverage.py).
   { name: 'Rule ideas', href: '/rules/ideas', icon: Lightbulb, permissions: 'hunts:view', capability: 'hunts' },
 ];
-
-/** Rail active rule for a Cases entry (Investigate owns /inbox and /cases/:id, never /cases/search). */
-function isCasesItemActive(pathname: string, item: NavItem): boolean {
-  return item.href === '/inbox'
-    ? pathname === '/inbox' || (pathname.startsWith('/cases') && !pathname.startsWith('/cases/search'))
-    : pathname.startsWith(item.href);
-}
 
 function isDetectionItemActive(pathname: string, item: NavItem): boolean {
   return item.href === '/rules' ? pathname === '/rules' : pathname.startsWith(item.href);
 }
 
 function isAutomationItemActive(pathname: string, item: NavItem): boolean {
-  if (item.href === '/playbooks') {
-    return (
-      pathname === '/playbooks' ||
-      pathname.startsWith('/playbooks/') ||
-      pathname === '/automation/playbooks' ||
-      pathname.startsWith('/automation/playbooks/')
-    );
-  }
   return pathname === item.href || pathname.startsWith(item.href + '/');
 }
 
@@ -873,10 +860,10 @@ function UserMenuContent({
       side="top"
       align="start"
       sideOffset={8}
-      className="w-[228px] rounded-xl p-1.5"
+      className="w-[228px] rounded-md p-1.5"
     >
       <div className="px-2 pt-1 pb-1" data-testid="user-menu-theme">
-        <div className="font-mono text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted-foreground mb-1.5">
+        <div className="text-[11.5px] font-medium text-muted-foreground mb-1.5">
           Theme
         </div>
         <ThemeSwatches size="sm" />
@@ -934,7 +921,6 @@ function MainAppShell({ children }: AppLayoutProps) {
   const navigate = useNavigate();
   const { user, logout, hasPermission, hasAnyPermission, isDemoUser } = useAuth();
   const { data: onboardingProgress } = useOnboardingProgress();
-  const notebook = useNotebookOptional();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const desktopNavRef = useRef<HTMLElement>(null);
   const pivt = usePivtState();
@@ -984,7 +970,10 @@ function MainAppShell({ children }: AppLayoutProps) {
     () => filterNavItems(secondaryMainNavigation),
     [filterNavItems],
   );
-  const filteredCasesNavigation = useMemo(() => filterNavItems(casesNavigation), [filterNavItems]);
+  const casesItem = useMemo(
+    () => filterNavItems([casesNavItem])[0] ?? null,
+    [filterNavItems],
+  );
   const filteredDetectionNavigation = useMemo(
     () => filterNavItems(detectionNavigation),
     [filterNavItems],
@@ -1061,9 +1050,7 @@ function MainAppShell({ children }: AppLayoutProps) {
     location.pathname.startsWith('/cases');
   const isDetectionActive = location.pathname.startsWith('/rules');
   const isHuntsActive = isUnder(location.pathname, '/hunts');
-  const isAutomationActive =
-    location.pathname.startsWith('/automation') ||
-    location.pathname.startsWith('/playbooks');
+  const isAutomationActive = location.pathname.startsWith('/automation');
   const isIngestionActive = filteredIngestionNavigation.some((item) =>
     location.pathname.startsWith(item.href),
   );
@@ -1078,7 +1065,7 @@ function MainAppShell({ children }: AppLayoutProps) {
 
   const hasRespondItems =
     Boolean(alertsItem) ||
-    filteredCasesNavigation.length > 0 ||
+    Boolean(casesItem) ||
     automationItems.length > 0 ||
     filteredHuntsNavigation.length > 0 ||
     Boolean(notebooksItem);
@@ -1094,7 +1081,6 @@ function MainAppShell({ children }: AppLayoutProps) {
   // Accordion state — one group open at a time, persisted in localStorage,
   // auto-opened when loading a route inside a group.
   const routeActiveSection = (): NavSection => {
-    if (isCasesActive) return 'cases';
     if (isDetectionActive) return 'detections';
     if (isHuntsActive) return 'hunts';
     if (isAutomationActive) return 'automation';
@@ -1126,7 +1112,6 @@ function MainAppShell({ children }: AppLayoutProps) {
     });
   }, []);
 
-  const casesOpen = openSection === 'cases';
   const detectionsOpen = openSection === 'detections';
   const huntsOpen = openSection === 'hunts';
   const ingestionOpen = openSection === 'ingestion';
@@ -1134,12 +1119,11 @@ function MainAppShell({ children }: AppLayoutProps) {
 
   // Auto-expand section when navigating into one of its pages.
   useEffect(() => {
-    if (isCasesActive) setOpenSection('cases');
-    else if (isDetectionActive) setOpenSection('detections');
+    if (isDetectionActive) setOpenSection('detections');
     else if (isHuntsActive) setOpenSection('hunts');
     else if (isAutomationActive) setOpenSection('automation');
     else if (isIngestionActive) setOpenSection('ingestion');
-  }, [isCasesActive, isDetectionActive, isHuntsActive, isAutomationActive, isIngestionActive]);
+  }, [isDetectionActive, isHuntsActive, isAutomationActive, isIngestionActive]);
 
   // Lazy hunts counts — preserved exact NAN-5844 / NAN-5850 fetch contract.
   const [huntsFlyoutOpen, setHuntsFlyoutOpen] = useState(false);
@@ -1148,6 +1132,19 @@ function MainAppShell({ children }: AppLayoutProps) {
   const huntsCounts: HuntsNavCounts = useHuntsNavCounts(
     (filteredHuntsNavigation.length > 0 && (isHuntsActive || huntsOpen || huntsFlyoutOpen)) ||
       (ruleIdeasVisible && (detectionsOpen || detectionsFlyoutOpen)),
+  );
+
+  // Every top-level page this user can open, and the first page of each group.
+  usePreloadWhenIdle(
+    [
+      casesItem,
+      ...filteredNavigation,
+      ...filteredSecondaryMainNavigation,
+      filteredDetectionNavigation[0],
+      filteredHuntsNavigation[0],
+      automationItems[0],
+      filteredIngestionNavigation[0],
+    ].flatMap((item) => item?.href ?? []),
   );
 
   // Live async readouts (strictly permission + capability gated; zero 403s).
@@ -1161,16 +1158,6 @@ function MainAppShell({ children }: AppLayoutProps) {
   });
 
   // Per-group readout maps & closed yellow action-count rollups.
-  const casesReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
-    if (!readouts.myCasesLabel) return {};
-    return {
-      '/inbox': {
-        text: `${readouts.myCasesLabel} mine`,
-        accessibleText: `${readouts.myCasesLabel} assigned to you`,
-      },
-    };
-  }, [readouts.myCasesLabel]);
-
   const automationReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
     const map: Partial<Record<string, NavItemReadout>> = {};
     if (automationNav.pendingApprovals) {
@@ -1328,12 +1315,39 @@ function MainAppShell({ children }: AppLayoutProps) {
     localStorage.getItem('nanosiem-sidebar-auto-collapsed') === 'true',
   );
 
-  useEffect(() => {
-    const enabled = localStorage.getItem('nanosiem-smart-sidebar') !== 'false';
-    if (!enabled) return;
+  const [smartSidebarEnabled, setSmartSidebarEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('nanosiem-smart-sidebar') !== 'false';
+    } catch {
+      return true;
+    }
+  });
 
-    const notebookVisible = notebook?.isOpen && !notebook?.isMinimized;
-    if (notebookVisible) {
+  useEffect(() => {
+    const syncSmartSidebar = () => {
+      try {
+        setSmartSidebarEnabled(localStorage.getItem('nanosiem-smart-sidebar') !== 'false');
+      } catch {
+        setSmartSidebarEnabled(true);
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'nanosiem-smart-sidebar') syncSmartSidebar();
+    };
+    window.addEventListener('nanosiem-smart-sidebar-changed', syncSmartSidebar);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('nanosiem-smart-sidebar-changed', syncSmartSidebar);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const pivtVisible = pivt.open === true && pivt.mode !== 'hidden';
+
+  useEffect(() => {
+    if (!smartSidebarEnabled) return;
+
+    if (pivtVisible) {
       setSidebarMode((prev) => {
         if (prev === 'expanded') {
           autoCollapsedRef.current = true;
@@ -1347,7 +1361,7 @@ function MainAppShell({ children }: AppLayoutProps) {
       localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
       setSidebarMode('expanded');
     }
-  }, [notebook?.isOpen, notebook?.isMinimized]);
+  }, [pivtVisible, smartSidebarEnabled]);
 
   useEffect(() => {
     localStorage.setItem('nanosiem-sidebar-mode', sidebarMode);
@@ -1491,7 +1505,16 @@ function MainAppShell({ children }: AppLayoutProps) {
         {!collapsed && <span className="truncate">{item.name}</span>}
         {!collapsed && item.beta && <BetaBadge className="ml-auto" />}
         {!collapsed && opts?.chip && (
-          <span className="nano-nav-end is-chip" data-testid="nav-alerts-chip">
+          <span
+            className="nano-nav-end is-chip"
+            data-testid={
+              item.href === '/alerts'
+                ? 'nav-alerts-chip'
+                : item.href === '/inbox'
+                  ? 'nav-cases-chip'
+                  : undefined
+            }
+          >
             {opts.chip}
           </span>
         )}
@@ -1510,22 +1533,11 @@ function MainAppShell({ children }: AppLayoutProps) {
           <span className="nano-nav-section-label">Respond</span>
           {alertsItem && renderFlatLink(alertsItem, { chip: readouts.alertsChip })}
 
-          {filteredCasesNavigation.length > 0 && (
-            <NavGroup
-              icon={NavLayers}
-              label="Cases"
-              items={filteredCasesNavigation}
-              isOpen={casesOpen}
-              isGroupActive={isCasesActive}
-              onToggle={() => toggleSection('cases')}
-              pathname={location.pathname}
-              handleNavClick={handleNavClick}
-              isItemActive={isCasesItemActive}
-              readouts={casesReadouts}
-              testId={isMobile ? undefined : 'nav-cases'}
-              itemsTestId={isMobile ? undefined : 'nav-cases-items'}
-            />
-          )}
+          {casesItem &&
+            renderFlatLink(casesItem, {
+              activeOverride: isCasesActive,
+              chip: readouts.myCasesLabel,
+            })}
 
           {automationItems.length > 0 && (
             <NavGroup
@@ -1637,7 +1649,7 @@ function MainAppShell({ children }: AppLayoutProps) {
 
   return (
     <div
-      className="h-screen text-foreground flex flex-col overflow-hidden"
+      className="relative h-screen text-foreground flex flex-col overflow-hidden"
       style={{ background: 'var(--background)' }}
     >
       <EnclaveContextBanner />
@@ -1739,6 +1751,7 @@ function MainAppShell({ children }: AppLayoutProps) {
 
           {/* Scrollable middle navigation list */}
           <nav
+            {...preloadOnIntent}
             ref={desktopNavRef}
             aria-label="Main"
             className="nano-nav-scroll scrollbar-thin"
@@ -1753,18 +1766,12 @@ function MainAppShell({ children }: AppLayoutProps) {
                     {alertsItem &&
                       renderFlatLink(alertsItem, { collapsed: true, chip: readouts.alertsChip })}
 
-                    {filteredCasesNavigation.length > 0 && (
-                      <CollapsedSectionFlyout
-                        icon={NavLayers}
-                        label="Cases"
-                        items={filteredCasesNavigation}
-                        isActive={isCasesActive}
-                        location={location}
-                        handleNavClick={handleNavClick}
-                        isItemActive={isCasesItemActive}
-                        readouts={casesReadouts}
-                      />
-                    )}
+                    {casesItem &&
+                      renderFlatLink(casesItem, {
+                        collapsed: true,
+                        activeOverride: isCasesActive,
+                        chip: readouts.myCasesLabel,
+                      })}
 
                     {automationItems.length > 0 && (
                       <div data-testid="nav-automation">
@@ -1977,7 +1984,7 @@ function MainAppShell({ children }: AppLayoutProps) {
               modGlyph={modGlyph}
             />
 
-            <div className="flex-1 flex min-w-0 overflow-hidden">
+            <div className="flex-1 flex min-h-0 min-w-0 overflow-hidden">
               {(() => {
                 const mainContent = (
                   <main className="flex-1 flex flex-col min-w-0 overflow-x-hidden md:[overflow-x:clip]">
@@ -1990,7 +1997,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                     <div
                       ref={scrollContainerRef}
                       style={{ scrollbarGutter: 'stable both-edges' }}
-                      className="flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
+                      className="relative flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
                     >
                       <ScrollContainerProvider value={scrollContainerRef}>
                         <SidebarCollapsedProvider value={sidebarCollapsed}>
@@ -2036,7 +2043,7 @@ function MainAppShell({ children }: AppLayoutProps) {
               )}
             </div>
 
-            <nav aria-label="Mobile navigation" className="nano-nav-scroll scrollbar-thin">
+            <nav {...preloadOnIntent} aria-label="Mobile navigation" className="nano-nav-scroll scrollbar-thin">
               {renderExpandedSections(true)}
             </nav>
 

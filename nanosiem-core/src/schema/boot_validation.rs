@@ -85,7 +85,7 @@ pub enum SchemaValidationError {
 /// the wrong table. Kept intentionally minimal (not the full field universe) so
 /// a benign column rename in the long tail does not fail boot.
 fn required_columns(profile: &dyn SchemaProfile) -> Vec<String> {
-    use super::types::FieldResolution;
+    use super::FieldResolution;
 
     // A PREWHERE entry may be an ALIAS, not a physical column — e.g. UDM's
     // `sourcetype` (alias of `source_type`) and other normalize_field_name

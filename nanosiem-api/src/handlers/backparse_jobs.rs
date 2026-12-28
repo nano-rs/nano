@@ -24,7 +24,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use nanosiem_core::auth::permissions;
-use nanosiem_core::log_sources::LogSource;
+use nanosiem_parsers::log_sources::LogSource;
 use nanosiem_core::typeid::{self, TypeIdParam};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -259,7 +259,7 @@ pub fn collect_log_source_backparse_types(source: &LogSource) -> Vec<String> {
     if !st.is_empty() && !is_generic_transport(st) {
         candidates.push(st.to_string());
     }
-    let route_key = nanosiem_core::log_sources::connect::source_route_key(source);
+    let route_key = nanosiem_parsers::log_sources::connect::source_route_key(source);
     if !route_key.trim().is_empty() {
         candidates.push(route_key);
     }
@@ -1889,7 +1889,9 @@ mod tests {
             validation_error: None,
             deployed: false,
             deployed_at: None,
+            first_deployed_at: None,
             enabled: false,
+            auto_heal_enabled: true,
             lifecycle_status: "draft".to_string(),
             stale_alert_enabled: false,
             stale_threshold_minutes: 60,
@@ -1905,6 +1907,7 @@ mod tests {
             source_parser_linked: false,
             created_at: now,
             updated_at: now,
+            pipeline_updated_at: None,
         };
 
         let s1 = make_ls("Vercel Edge Prod", "splunk_hec", Some(vec!["vercel_edge"]));

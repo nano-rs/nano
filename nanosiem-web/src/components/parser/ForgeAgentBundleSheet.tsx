@@ -13,6 +13,7 @@ import { useMemo } from 'react';
 import { Code, ShieldCheck, Terminal } from 'lucide-react';
 import { CopyButton } from '@/components/add-data/CopyButton';
 import { Button } from '@/components/ui/button';
+import { CodeBlock } from '@/components/ui/code-block';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import { Term } from '@/components/ui/term';
 import type { ForgeVerificationReport } from '@/lib/api/parsers-forge';
@@ -118,7 +119,7 @@ function ForgeAgentBundleSheetContent({
           <span className="tabular-nums">
             {bundle.sampleCountIncluded}/{bundle.sampleCountTotal} samples
           </span>
-          <span className="inline-flex items-center gap-1 text-emerald-500">
+          <span className="inline-flex items-center gap-1 text-success">
             <ShieldCheck className="w-3 h-3 shrink-0" strokeWidth={1.5} />
             {bundle.redactedCount > 0
               ? `${bundle.redactedCount} secret${bundle.redactedCount === 1 ? '' : 's'} redacted`
@@ -130,7 +131,7 @@ function ForgeAgentBundleSheetContent({
         <CopyButton
           text={bundle.markdown}
           label="Copy bundle"
-          className="h-6 text-[10.5px]"
+          className="h-7 text-[11.5px]"
         />
       }
       footer={
@@ -140,7 +141,7 @@ function ForgeAgentBundleSheetContent({
               type="button"
               variant="outline"
               size="sm"
-              className="h-7 gap-1.5 text-[11.5px]"
+              className="h-8 gap-1.5 text-[12px]"
               data-testid="agent-bundle-open-vrl"
               onClick={() => {
                 onOpenChange(false);
@@ -154,7 +155,7 @@ function ForgeAgentBundleSheetContent({
           <CopyButton
             text={bundle.markdown}
             label="Copy bundle"
-            className="h-7 px-2.5 text-[11.5px]"
+            className="h-8 px-2.5 text-[12px]"
           />
         </>
       }
@@ -162,43 +163,43 @@ function ForgeAgentBundleSheetContent({
     >
       <div className="space-y-3">
         <ol
-          className="rounded-md border border-border bg-background/60 px-3 py-2 space-y-1"
+          className="space-y-1"
           data-testid="forge-agent-bundle-steps"
         >
           <li className="grid grid-cols-[18px_minmax(0,1fr)] items-center gap-2 min-h-6 text-[11.5px]">
-            <span className="w-4 h-4 rounded-sm border border-border bg-card inline-flex items-center justify-center font-mono text-[10px] text-muted-foreground tabular-nums">
+            <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
               1
             </span>
             <span className="text-foreground">Copy the sanitized Markdown bundle below.</span>
           </li>
           <li className="grid grid-cols-[18px_minmax(0,1fr)] items-center gap-2 min-h-6 text-[11.5px]">
-            <span className="w-4 h-4 rounded-sm border border-border bg-card inline-flex items-center justify-center font-mono text-[10px] text-muted-foreground tabular-nums">
+            <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
               2
             </span>
             <span className="text-foreground">
               Paste it into your coding agent or run{' '}
-              <span className="font-mono text-[11px]">ocsf-forge</span> locally to pass all 5 Gates.
+              <span className="font-mono text-[11.5px]">ocsf-forge</span> locally to pass all 5 Gates.
             </span>
           </li>
           <li className="grid grid-cols-[18px_minmax(0,1fr)] items-center gap-2 min-h-6 text-[11.5px]">
-            <span className="w-4 h-4 rounded-sm border border-border bg-card inline-flex items-center justify-center font-mono text-[10px] text-muted-foreground tabular-nums">
+            <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
               3
             </span>
             <span className="text-foreground">
               Paste refined YAML/<Term id="vrl">VRL</Term> back into the editor, or call{' '}
-              <span className="font-mono text-[10.5px]">POST /api/parsers/forge/validate</span> &amp;{' '}
-              <span className="font-mono text-[10.5px]">/promote</span>.
+              <span className="font-mono text-[11.5px]">POST /api/parsers/forge/validate</span> &amp;{' '}
+              <span className="font-mono text-[11.5px]">/promote</span>.
             </span>
           </li>
         </ol>
 
-        <div className="rounded-md border border-border bg-background overflow-hidden">
-          <div className="flex items-center gap-2 px-3 h-7 border-b border-border bg-card/40">
-            <span className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-muted-foreground">
+        <div className="rounded-md border border-border overflow-hidden">
+          <div className="flex items-center gap-2 px-3 h-8 border-b border-border">
+            <span className="text-[12px] font-medium text-foreground">
               Sanitized Markdown bundle
             </span>
-            <span className="font-mono text-[10.5px] text-muted-foreground/70 tabular-nums">
-              {lineCount} lines · {bundle.markdown.length.toLocaleString()} chars
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              {lineCount} lines, {bundle.markdown.length.toLocaleString()} chars
             </span>
             <span className="flex-1" />
             <CopyButton
@@ -207,12 +208,15 @@ function ForgeAgentBundleSheetContent({
               aria-label="Copy sanitized Markdown bundle"
             />
           </div>
-          <pre
-            className="p-3 font-mono text-[11px] leading-[1.55] text-foreground/90 whitespace-pre-wrap break-words overflow-auto max-h-[54vh] scrollbar-thin"
+          <CodeBlock
+            language="markdown"
+            code={bundle.markdown}
+            borderless
+            wrap
+            maxHeightClassName="max-h-[54vh]"
+            preClassName="p-3 text-[11.5px] leading-[1.55] break-words scrollbar-thin"
             data-testid="forge-agent-bundle-preview"
-          >
-            {bundle.markdown}
-          </pre>
+          />
         </div>
       </div>
     </DetailSheet>

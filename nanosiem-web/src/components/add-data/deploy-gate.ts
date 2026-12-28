@@ -84,32 +84,32 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 function connectionCheck(input: DeployGateInput): GateCheck {
   if (input.transport === 'pull') {
-    if (input.transportReady === null) return { id: 'transport', status: 'pending', label: 'Transport · checking…' };
+    if (input.transportReady === null) return { id: 'transport', status: 'pending', label: 'Transport: checking…' };
     if (input.transportReady) return { id: 'transport', status: 'ok', label: 'Transport ready' };
     return {
       id: 'transport',
       status: 'warn',
-      label: input.transportLabel ?? 'Transport · not ready',
+      label: input.transportLabel ?? 'Transport: not ready',
       details: ["Events won't arrive until the source configuration is enabled and deployed."],
     };
   }
   const c = input.connection;
-  if (!c) return { id: 'transport', status: 'pending', label: 'Connection · checking…' };
+  if (!c) return { id: 'transport', status: 'pending', label: 'Connection: checking…' };
   if (c.eventsReceived > 0) {
-    return { id: 'transport', status: 'ok', label: `Connection · ${plural(c.eventsReceived, 'event')} received (24h)` };
+    return { id: 'transport', status: 'ok', label: `Connection: ${plural(c.eventsReceived, 'event')} received (24h)` };
   }
   if (c.activeTokens > 0) {
     return {
       id: 'transport',
       status: 'warn',
-      label: `Connection · ${plural(c.activeTokens, 'token')} issued · no events yet`,
+      label: `Connection: ${plural(c.activeTokens, 'token')} issued, no events yet`,
       details: ['Publishing is fine: events are parsed as soon as a sender uses the token.'],
     };
   }
   return {
     id: 'transport',
     status: 'warn',
-    label: 'Connection · no token issued',
+    label: 'Connection: no token issued',
     details: ['Nothing can send to this source until a token is issued (Connect step, or Ingestion → Ingest tokens).'],
     action: 'connect',
   };
@@ -122,21 +122,21 @@ export function computeDeployGate(input: DeployGateInput): DeployGate {
     checks.push({
       id: 'source',
       status: 'block',
-      label: input.transport === 'pull' ? 'Source · pick a source configuration and name in step 1' : 'Source · set its key and name in step 1',
+      label: input.transport === 'pull' ? 'Source: pick a source configuration and name in step 1' : 'Source: set its key and name in step 1',
       action: 'step1',
     });
   }
 
   const emptyParser = isEmptyVrl(input.vrl);
   if (emptyParser) {
-    checks.push({ id: 'parser', status: 'block', label: 'Parser · empty · draft or write one in step 3', action: 'step2' });
+    checks.push({ id: 'parser', status: 'block', label: 'Parser: empty, draft or write one in step 3', action: 'step2' });
   } else if (input.isValidating || input.syntaxValid === null) {
-    checks.push({ id: 'parser', status: 'pending', label: 'VRL syntax · checking…' });
+    checks.push({ id: 'parser', status: 'pending', label: 'VRL syntax: checking…' });
   } else if (input.errors > 0 || input.syntaxValid === false) {
     const n = Math.max(input.errors, 1);
-    checks.push({ id: 'parser', status: 'block', label: `VRL syntax · ${plural(n, 'error')} · fix in step 3`, action: 'step2' });
+    checks.push({ id: 'parser', status: 'block', label: `VRL syntax: ${plural(n, 'error')}, fix in step 3`, action: 'step2' });
   } else {
-    checks.push({ id: 'parser', status: 'ok', label: 'VRL syntax · valid' });
+    checks.push({ id: 'parser', status: 'ok', label: 'VRL syntax: valid' });
   }
 
   const samples = plural(input.sampleCount, 'sample');
@@ -144,26 +144,26 @@ export function computeDeployGate(input: DeployGateInput): DeployGate {
     checks.push({
       id: 'tests',
       status: 'block',
-      label: input.sampleCount > 0 ? `Tests · ${samples} waiting for a parser` : 'Tests · waiting for a parser',
+      label: input.sampleCount > 0 ? `Tests: ${samples} waiting for a parser` : 'Tests: waiting for a parser',
     });
   } else if (input.sampleCount > 0) {
     if (input.isTesting) {
-      checks.push({ id: 'tests', status: 'pending', label: `Tests · running ${samples}…` });
+      checks.push({ id: 'tests', status: 'pending', label: `Tests: running ${samples}…` });
     } else if (!input.testsRun) {
-      checks.push({ id: 'tests', status: 'block', label: `Tests · not run against ${samples}`, action: 'run-tests' });
+      checks.push({ id: 'tests', status: 'block', label: `Tests: not run against ${samples}`, action: 'run-tests' });
     } else if (input.failingTests > 0) {
       const total = input.passingTests + input.failingTests;
-      checks.push({ id: 'tests', status: 'block', label: `Tests · ${input.failingTests} of ${total} samples fail · fix in step 3`, action: 'step2' });
+      checks.push({ id: 'tests', status: 'block', label: `Tests: ${input.failingTests} of ${total} samples fail, fix in step 3`, action: 'step2' });
     } else {
-      checks.push({ id: 'tests', status: 'ok', label: `Tests · ${input.passingTests}/${input.passingTests} samples pass` });
+      checks.push({ id: 'tests', status: 'ok', label: `Tests: ${input.passingTests}/${input.passingTests} samples pass` });
     }
   } else if (input.strictOcsf) {
-    checks.push({ id: 'tests', status: 'block', label: 'Tests · OCSF publish needs one passing sample · add it in step 3', action: 'step2' });
+    checks.push({ id: 'tests', status: 'block', label: 'Tests: OCSF publish needs one passing sample, add it in step 3', action: 'step2' });
   } else {
     checks.push({
       id: 'tests',
       status: 'warn',
-      label: 'Tests · no samples · parser is syntax-checked only',
+      label: 'Tests: no samples, parser is syntax-checked only',
       details: ['Publish, send the first logs, then iterate the parser from that data.'],
     });
   }
@@ -172,17 +172,17 @@ export function computeDeployGate(input: DeployGateInput): DeployGate {
     const n = input.warningMessages.length;
     checks.push(
       n > 0
-        ? { id: 'diagnostics', status: 'warn', label: `Diagnostics · ${plural(n, 'warning')}`, details: input.warningMessages }
-        : { id: 'diagnostics', status: 'ok', label: 'Diagnostics · no warnings' },
+        ? { id: 'diagnostics', status: 'warn', label: `Diagnostics: ${plural(n, 'warning')}`, details: input.warningMessages }
+        : { id: 'diagnostics', status: 'ok', label: 'Diagnostics: no warnings' },
     );
   }
 
   checks.push(connectionCheck(input));
 
   if (input.namespaceValid === false) {
-    checks.push({ id: 'namespace', status: 'block', label: `Namespace · ${input.namespaceError ?? 'invalid'}`, action: 'step1' });
+    checks.push({ id: 'namespace', status: 'block', label: `Namespace: ${input.namespaceError ?? 'invalid'}`, action: 'step1' });
   } else if (input.namespaceValid === null) {
-    checks.push({ id: 'namespace', status: 'pending', label: 'Namespace · checking…' });
+    checks.push({ id: 'namespace', status: 'pending', label: 'Namespace: checking…' });
   } else {
     checks.push({ id: 'namespace', status: 'ok', label: 'Namespace valid' });
   }
@@ -194,8 +194,8 @@ export function computeDeployGate(input: DeployGateInput): DeployGate {
     ? 'Cleared to publish'
     : blocker
       ? blocker.status === 'pending'
-        ? `Waiting · ${blocker.label}`
-        : `Blocked · ${blocker.label}`
+        ? `Waiting. ${blocker.label}`
+        : `Blocked. ${blocker.label}`
       : 'Acknowledge the warnings above to publish';
   return { checks, warnings, blocker, canDeploy, status };
 }

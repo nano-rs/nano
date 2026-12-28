@@ -6,7 +6,7 @@ import { useNavigate } from 'react-router-dom';
 import * as Diff from 'diff';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
+import { StatusText } from '@/components/ui/status-text';
 import { Check, X, Minus, Plus, ArrowUpCircle, Rocket } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { api } from '@/lib/api';
@@ -79,21 +79,21 @@ function DiffViewer({ oldText, newText }: { oldText: string; newText: string }) 
   if (oldText === newText) {
     return (
       <div className="p-4 text-center text-muted-foreground bg-muted/30 rounded-md">
-        <Check className="w-5 h-5 mx-auto mb-2 text-green-500" />
+        <Check className="w-5 h-5 mx-auto mb-2 text-success" />
         No differences - VRL parsers are identical
       </div>
     );
   }
 
   return (
-    <div className="overflow-hidden rounded-md border">
-      <div className="flex items-center gap-4 px-3 py-2 bg-muted/50 border-b text-xs">
+    <div className="overflow-hidden rounded-md border border-border">
+      <div className="flex items-center gap-4 px-3 py-2 border-b border-border text-[11.5px]">
         <span className="text-muted-foreground">Changes:</span>
-        <span className="flex items-center gap-1 text-green-600 dark:text-green-400">
+        <span className="flex items-center gap-1 text-success">
           <Plus className="w-3 h-3" />
           {stats.added} added
         </span>
-        <span className="flex items-center gap-1 text-red-600 dark:text-red-400">
+        <span className="flex items-center gap-1 text-destructive">
           <Minus className="w-3 h-3" />
           {stats.removed} removed
         </span>
@@ -105,17 +105,17 @@ function DiffViewer({ oldText, newText }: { oldText: string; newText: string }) 
             key={idx}
             className={`flex ${
               line.type === 'added'
-                ? 'bg-green-500/15 text-foreground'
+                ? 'bg-success/15 text-foreground'
                 : line.type === 'removed'
-                ? 'bg-red-500/15 text-foreground'
+                ? 'bg-destructive/15 text-foreground'
                 : 'text-foreground'
             }`}
           >
             <div className={`w-6 flex-shrink-0 text-center select-none ${
               line.type === 'added'
-                ? 'bg-green-500/25 text-green-600'
+                ? 'bg-success/25 text-success'
                 : line.type === 'removed'
-                ? 'bg-red-500/25 text-red-600'
+                ? 'bg-destructive/25 text-destructive'
                 : 'bg-muted/50 text-muted-foreground'
             }`}>
               {line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '}
@@ -229,7 +229,7 @@ export function ParserUpstreamDiffModal({
   const vrlMatch = diff ? diff.current_vrl === diff.upstream_vrl : true;
   const hasApplicableChanges = diff ? (!vrlMatch || Boolean(diff.has_changes)) : false;
 
-  const btn = 'h-7 text-[11.5px]';
+  const btn = 'h-8 text-[12px]';
   const footer = !diffAccess.allowed ? (
     <Button size="sm" variant="outline" className={btn} onClick={() => handleClose(false)}>
       Close
@@ -255,7 +255,7 @@ export function ParserUpstreamDiffModal({
           disabled={publishing || !deployAccess.allowed}
         >
           {publishing ? (
-            <LoadingIcon className="h-3.5 w-3.5" />
+            <LoadingIcon variant="parse" className="h-3.5 w-3.5" />
           ) : (
             <Rocket className="h-3.5 w-3.5" />
           )}
@@ -281,7 +281,7 @@ export function ParserUpstreamDiffModal({
           }
         >
           {dismissMutation.isPending ? (
-            <LoadingIcon className="h-3.5 w-3.5" />
+            <LoadingIcon variant="parse" className="h-3.5 w-3.5" />
           ) : (
             <X className="h-3.5 w-3.5" />
           )}
@@ -301,7 +301,7 @@ export function ParserUpstreamDiffModal({
           }
         >
           {applyMutation.isPending ? (
-            <LoadingIcon className="h-3.5 w-3.5" />
+            <LoadingIcon variant="parse" className="h-3.5 w-3.5" />
           ) : (
             <ArrowUpCircle className="h-3.5 w-3.5" />
           )}
@@ -333,18 +333,18 @@ export function ParserUpstreamDiffModal({
           {diffAccess.reason}
         </div>
       ) : appliedNeedsDeploy ? (
-        <div className="flex items-start gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 p-3">
-          <Rocket className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-500" />
+        <div className="flex items-start gap-3 rounded-md border border-warning/30 bg-warning/10 p-3">
+          <Rocket className="mt-0.5 h-4 w-4 flex-shrink-0 text-warning" />
           <div className="text-[12px]">
-            <p className="font-medium text-amber-700 dark:text-amber-400">Parser draft updated. Publish to apply the changes.</p>
-            <p className="mt-1 text-amber-600/90 dark:text-amber-400/80">
+            <p className="font-medium text-warning">Parser draft updated. Publish to apply the changes.</p>
+            <p className="mt-1 text-warning/90">
               Saved as a draft. The ingest pipeline still runs the previous version until you publish.
             </p>
           </div>
         </div>
       ) : isLoading ? (
         <div className="flex items-center justify-center py-12">
-          <LoadingIcon className="h-6 w-6 text-muted-foreground" />
+          <LoadingIcon variant="parse" className="h-6 w-6 text-muted-foreground" />
         </div>
       ) : diff ? (
         <div className="space-y-3">
@@ -352,19 +352,12 @@ export function ParserUpstreamDiffModal({
           <div className="flex flex-wrap items-center gap-3 text-[12px]">
             {vrlMatch ? (
               diff.has_changes ? (
-                <Badge variant="outline" className="border-amber-600 text-amber-700 dark:text-amber-400">
-                  Metadata / routing changed (VRL unchanged)
-                </Badge>
+                <StatusText tone="warning">Metadata / routing changed (VRL unchanged)</StatusText>
               ) : (
-                <Badge variant="outline" className="border-green-600 text-green-700 dark:text-green-400">
-                  <Check className="mr-1 h-3 w-3" />
-                  VRL matches
-                </Badge>
+                <StatusText tone="success">VRL matches</StatusText>
               )
             ) : (
-              <Badge variant="outline" className="border-amber-600 text-amber-700 dark:text-amber-400">
-                VRL changed
-              </Badge>
+              <StatusText tone="warning">VRL changed</StatusText>
             )}
             {diff.upstream_display_name && (
               <span className="text-muted-foreground">
@@ -376,7 +369,7 @@ export function ParserUpstreamDiffModal({
           {/* Diff view */}
           <div className="space-y-2">
             <div className="flex items-center gap-2">
-              <h4 className="text-[12px] font-medium">VRL Changes</h4>
+              <h4 className="text-[12.5px] font-semibold">VRL Changes</h4>
               <span className="text-[11px] text-muted-foreground">
                 (Your version → Upstream version)
               </span>

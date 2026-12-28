@@ -56,7 +56,7 @@ use crate::{
     state::AppState,
 };
 #[cfg(feature = "enterprise")]
-use nanosiem_core::hunts::recon::PROFILE_BODY_LIMIT_BYTES;
+use nanosiem_hunts::recon::PROFILE_BODY_LIMIT_BYTES;
 use nanosiem_core::ip_allowlist::IpAllowlistScope;
 
 /// Create the API router with all routes
@@ -723,6 +723,15 @@ pub fn create_router(state: AppState) -> Router {
             "/api/rules/{id}/predicates",
             get(handlers::get_rule_predicates),
         )
+        // Per-stratum shadow quantile calibration for live bake-in rules (NAN-6167)
+        .route(
+            "/api/rules/{id}/calibration",
+            get(handlers::calibration::get_rule_calibration),
+        )
+        .route(
+            "/api/calibration/summary",
+            get(handlers::calibration::get_calibration_summary),
+        )
         // Alerts
         .route("/api/alerts", get(handlers::list_alerts))
         .route("/api/alerts/stream", get(handlers::stream_alerts))
@@ -807,6 +816,11 @@ pub fn create_router(state: AppState) -> Router {
                 "/api/cases/sla-settings",
                 get(handlers::cases::get_case_sla_settings::<AppState>),
             )
+            // NAN-6215: Shadow Investigator 2.0 per-model Wilson calibration report.
+            .route(
+                "/api/cases/shadow-calibration",
+                get(handlers::cases::get_shadow_calibration::<AppState>),
+            )
             // NAN-1093: Signal Inbox aggregation — per-tab counts + incident pills.
             .route(
                 "/api/cases/inbox-counts",
@@ -873,10 +887,30 @@ pub fn create_router(state: AppState) -> Router {
                 "/api/cases/{id}/status",
                 post(handlers::cases::change_case_status::<AppState>),
             )
+            // NAN-6155: AI-drafted closure summary note before closing.
+            .route(
+                "/api/cases/{id}/closure-summary/draft",
+                post(handlers::cases::draft_case_closure_summary::<AppState>),
+            )
+            // NAN-6158: real OCSF event co-occurrence entity graph.
+            .route(
+                "/api/cases/{id}/entity-graph",
+                get(handlers::cases::get_case_entity_graph::<AppState>),
+            )
             // NAN-5438: pivt case actions — list, approve/dismiss proposals, undo.
             .route(
                 "/api/cases/{id}/ai-actions",
                 get(handlers::cases::list_case_ai_actions::<AppState>),
+            )
+            // NAN-6215: Shadow Investigator 2.0 explicit human verdict ruling.
+            .route(
+                "/api/cases/{id}/ai-ruling",
+                post(handlers::cases::record_case_shadow_ai_ruling::<AppState>),
+            )
+            // NAN-6217: Shadow Investigator 2.0 Devil's-Advocate Judge gauntlet report.
+            .route(
+                "/api/cases/{id}/shadow-gauntlet",
+                get(handlers::cases::get_case_shadow_gauntlet::<AppState>),
             )
             .route(
                 "/api/cases/{id}/ai-actions/{action_id}/approve",
@@ -1171,6 +1205,10 @@ pub fn create_router(state: AppState) -> Router {
             post(handlers::connector_feeds::plan_connector_feed),
         )
         .route(
+            "/api/connector-feeds/test",
+            post(handlers::connector_feeds_test_pull::test_connector_feed),
+        )
+        .route(
             "/api/connector-feeds/{id}",
             get(handlers::connector_feeds::get_connector_feed)
                 .patch(handlers::connector_feeds::set_connector_feed_enabled)
@@ -1248,6 +1286,12 @@ pub fn create_router(state: AppState) -> Router {
             "/api/log-sources/{id}/health-series",
             get(handlers::log_source_health_series::get_health_series),
         )
+        // NAN-6187: per-source health alert rules ("Tell me when" on Source Detail).
+        .route(
+            "/api/log-sources/{id}/health-alerts",
+            get(handlers::log_source_alerts::get_health_alerts)
+                .put(handlers::log_source_alerts::update_health_alerts),
+        )
         // NAN-6112: saved Add Feed progress (save + resume).
         .route(
             "/api/log-sources/add-feed-sessions",
@@ -1275,6 +1319,15 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/log-sources/{id}/connect-status",
             get(handlers::log_source_connect::get_connect_status),
+        )
+        // NAN-6186: log source dependents discovery (preview + saved source)
+        .route(
+            "/api/log-sources/dependents-preview",
+            get(handlers::log_source_dependents::preview_log_source_dependents),
+        )
+        .route(
+            "/api/log-sources/{id}/dependents",
+            get(handlers::log_source_dependents::get_log_source_dependents),
         )
         .route(
             "/api/log-sources/{id}",
@@ -2543,6 +2596,11 @@ pub fn create_router(state: AppState) -> Router {
             patch(handlers::baseline_definitions::update_baseline_definition)
                 .delete(handlers::baseline_definitions::delete_baseline_definition),
         )
+        // NAN-6167: Per-stratum shadow quantile calibration for custom/shadow baselines.
+        .route(
+            "/api/baselines/{id}/calibration",
+            get(handlers::calibration::get_baseline_calibration),
+        )
         // Prevalence tracking
         .route(
             "/api/prevalence/hash/{hash}",
@@ -2776,11 +2834,15 @@ pub fn create_router(state: AppState) -> Router {
         // Autonomous OCSF 1.10.0 Parser Forge (NAN-6021) — authenticated & RBAC-gated.
         .route(
             "/api/parsers/forge/profile",
-            post(handlers::parsers_forge::forge_profile),
+            post(handlers::parsers_forge::forge_profile).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         .route(
             "/api/parsers/forge/compile-ir",
-            post(handlers::parsers_forge::forge_compile_ir),
+            post(handlers::parsers_forge::forge_compile_ir).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         .route(
             "/api/parsers/forge/schema",
@@ -2788,19 +2850,33 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route(
             "/api/parsers/forge/synth",
-            post(handlers::parsers_forge::forge_synth),
+            post(handlers::parsers_forge::forge_synth).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         .route(
             "/api/parsers/forge/validate",
-            post(handlers::parsers_forge::forge_validate),
+            post(handlers::parsers_forge::forge_validate).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         .route(
             "/api/parsers/forge/repair",
-            post(handlers::parsers_forge::forge_repair),
+            post(handlers::parsers_forge::forge_repair).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         .route(
             "/api/parsers/forge/status",
             get(handlers::parsers_forge::forge_status),
+        )
+        .route(
+            "/api/parsers/forge/samples",
+            get(handlers::parsers_forge::forge_samples),
+        )
+        .route(
+            "/api/parsers/forge/jobs/{job_id}",
+            get(handlers::parsers_forge::forge_get_job),
         )
         .route(
             "/api/parsers/forge/profiles",
@@ -2812,7 +2888,9 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route(
             "/api/parsers/forge/promote",
-            post(handlers::parsers_forge::forge_promote),
+            post(handlers::parsers_forge::forge_promote).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         // nano/etch parser change proposals, impact analysis & verified migrations
         .route(
@@ -2821,7 +2899,9 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route(
             "/api/parsers/forge/proposals/preview",
-            post(handlers::etch_impact::preview_etch_proposal_impact),
+            post(handlers::etch_impact::preview_etch_proposal_impact).layer(DefaultBodyLimit::max(
+                handlers::parsers_forge::MAX_FORGE_HTTP_BODY_BYTES,
+            )),
         )
         .route(
             "/api/parsers/forge/proposals/{id}",
@@ -2937,7 +3017,7 @@ pub fn create_router(state: AppState) -> Router {
     {
         // NAN-5548: make the `hunt_escalation` webhook stream subscribable
         // (the open-core webhooks module's generic extension seam).
-        nanosiem_core::hunts::handoff::register_webhook_stream();
+        nanosiem_hunts::handoff::register_webhook_stream();
         // Carbon-18 P1-4: mount enterprise Playbooks, Active Hunter, and
         // Playbook Repositories behind `licensed_surface_guard`.
         licensed_app = licensed_app
@@ -3219,6 +3299,10 @@ pub fn create_router(state: AppState) -> Router {
             .route("/api/hunts/campaigns/{id}/events", get(handlers::hunts::list_campaign_events))
             .route("/api/hunts/campaigns/{id}/rechecks", get(handlers::hunts::list_campaign_rechecks))
             .route("/api/hunts/campaign-candidates", get(handlers::hunts::list_campaign_candidates))
+            .route(
+                "/api/hunts/campaign-candidates/auto-file",
+                post(handlers::hunts::auto_file_campaign_candidates),
+            )
             .route("/api/hunts/leads/{id}/campaign", post(handlers::hunts::attach_finding_to_campaign))
             // NAN-5859 Actors (campaigns): timeline and undo, attributions, indicators,
             // notes, pin, reopen, unarchive, merge and split, case links, the review
@@ -3299,6 +3383,10 @@ pub fn create_router(state: AppState) -> Router {
             .route(
                 "/api/hunts/profile/run",
                 post(handlers::hunts::run_recon_profile),
+            )
+            .route(
+                "/api/hunts/profile/run/jobs/{job_id}",
+                get(handlers::hunts::get_recon_profile_job),
             )
             .route("/api/hunts/drafts", post(handlers::hunts::create_hunt_drafts))
             .route("/api/hunts/rule-ideas", get(handlers::hunts::list_rule_ideas))
@@ -4233,6 +4321,8 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
         .expose_headers([
             // Fable P2-11: expose byte-budget pagination truncation hint to cross-origin UIs.
             axum::http::header::HeaderName::from_static("x-nano-truncated"),
+            // NAN-6185: RFC 7240 Preference-Applied header on 202 async job responses.
+            axum::http::header::HeaderName::from_static("preference-applied"),
         ]);
 
     // Only allow wildcard CORS if explicitly configured with "*"

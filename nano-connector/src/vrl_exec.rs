@@ -48,7 +48,7 @@ pub const ALLOWED_FUNCTIONS: &[&str] = &[
     "to_unix_timestamp", "truncate", "unflatten", "unique", "unnest", "upcase", "values", "zip",
 ];
 
-/// Names the parser side excludes (`nanosiem-core/src/parsers/vrl_functions.rs`
+/// Names the parser side excludes (`nanosiem-parsers/src/parsers/vrl_functions.rs`
 /// `PARSER_EXCLUDED_VRL_FUNCTIONS`), plus what this engine additionally refuses.
 /// Tested to be disjoint from [`ALLOWED_FUNCTIONS`].
 pub const REFUSED_FUNCTIONS: &[&str] = &[
@@ -679,11 +679,11 @@ mod tests {
 
     /// The parser side's exclusions (`PARSER_EXCLUDED_VRL_FUNCTIONS`) must
     /// stay a subset of what this engine refuses. Read from source: this
-    /// crate does not depend on nanosiem-core.
+    /// crate does not depend on nanosiem-parsers.
     #[test]
     fn parser_denylist_is_refused_here_too() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nanosiem-core/src/parsers/vrl_functions.rs");
-        let src = std::fs::read_to_string(&path).expect("nanosiem-core vrl_functions.rs");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nanosiem-parsers/src/parsers/vrl_functions.rs");
+        let src = std::fs::read_to_string(&path).expect("nanosiem-parsers vrl_functions.rs");
         let start = src
             .find("PARSER_EXCLUDED_VRL_FUNCTIONS: &[&str] = &[")
             .expect("PARSER_EXCLUDED_VRL_FUNCTIONS");

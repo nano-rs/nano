@@ -1385,7 +1385,7 @@ async fn apply_surface_query_mutation(
                 }
                 // P2: Query-only update MUST NEVER accidentally activate a dormant
                 // cron-less scheduled rule by filling in `DEFAULT_SCHEDULE_CRON`!
-                if nanosiem_core::detection::DetectionService::update_activates_schedule(
+                if nanosiem_rules::detection::DetectionService::update_activates_schedule(
                     &old_rule, &update,
                 ) {
                     validate_dormant_detection_query(target_query)?;
@@ -1468,7 +1468,7 @@ async fn apply_surface_query_mutation(
                     ));
                 }
                 // P2: Never activate a dormant cron-less scheduled rule on query-only update!
-                if nanosiem_core::detection::DetectionService::update_activates_schedule(
+                if nanosiem_rules::detection::DetectionService::update_activates_schedule(
                     &old_rule, &update,
                 ) {
                     let _lock = state
@@ -1526,7 +1526,7 @@ async fn apply_surface_query_mutation(
         "hunt" => {
             #[cfg(feature = "enterprise")]
             {
-                use nanosiem_core::hunts::{HuntRepository, UpdateHuntRequest};
+                use nanosiem_hunts::{HuntRepository, UpdateHuntRequest};
 
                 let repo = HuntRepository::new(state.pool.clone());
                 let hunt = repo.get_hunt(item.object_id).await.map_err(|e| {
@@ -1827,7 +1827,7 @@ pub(crate) async fn snapshot_live_item_state(
         "hunt" => {
             #[cfg(feature = "enterprise")]
             {
-                use nanosiem_core::hunts::HuntRepository;
+                use nanosiem_hunts::HuntRepository;
 
                 let repo = HuntRepository::new(state.pool.clone());
                 let hunt = repo.get_hunt(item.object_id).await.map_err(|e| {
@@ -2466,8 +2466,7 @@ async fn revert_parser_with_revision_cas(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let log_source_store =
-            ServiceLogSourceStore::new_with_pool(&state.log_source_service, &state.pool);
+        let log_source_store = ServiceLogSourceStore::new(&state.log_source_service);
         let expected_state = match proposal.promoted_revision {
             Some(exp_rev) => {
                 match guarded_store

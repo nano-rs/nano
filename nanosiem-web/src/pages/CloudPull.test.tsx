@@ -144,7 +144,7 @@ it('lists only pull transports with targets, credentials, human status, and open
   renderCloudPull();
   const sources = await screen.findByTestId('cloud-pull-sources');
   expect(await within(sources).findByText('CloudTrail bucket')).toBeTruthy();
-  expect(within(sources).getByText('s3-notifications · us-east-1')).toBeTruthy();
+  expect(within(sources).getByText('s3-notifications (us-east-1)')).toBeTruthy();
   expect(within(sources).getByText('AWS prod')).toBeTruthy();
   expect(within(sources).getByText('Audit topic')).toBeTruthy();
   expect(within(sources).getByText('security-audit @ kafka.internal:9092')).toBeTruthy();

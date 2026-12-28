@@ -139,6 +139,64 @@ export interface CreateConnectorFeedRequest {
   set_up_log_sources?: boolean;
 }
 
+/** NAN-6187: Single structured check row from `POST /api/connector-feeds/test`. */
+export interface ConnectorTestCheck {
+  id: string;
+  status: 'passed' | 'failed' | 'skipped';
+  title: string;
+  detail: string;
+}
+
+/** NAN-6187: Vendor field to OCSF field mapping entry for a sample event. */
+export interface FieldMappingPreview {
+  source_field: string;
+  nano_field: string;
+  value: string;
+}
+
+/** NAN-6187: One sample event returned by pre-save connector live test. */
+export interface ConnectorTestSampleEvent {
+  raw: unknown;
+  parsed?: unknown;
+  parse_error?: string;
+  field_mappings: FieldMappingPreview[];
+}
+
+/** NAN-6187: Structured failure diagnosis with named missing permission and fix steps. */
+export interface ConnectorTestDiagnosis {
+  headline: string;
+  summary: string;
+  missing_permission?: string | null;
+  fix_steps: string[];
+  raw_error: string;
+}
+
+/** NAN-6187: Request body for `POST /api/connector-feeds/test` (zero DB writes). */
+export interface TestConnectorFeedRequest {
+  feed_id?: string;
+  connector?: string;
+  config?: Record<string, unknown>;
+  credential_id?: string;
+  credentials?: Record<string, string>;
+  max_samples?: number;
+}
+
+/** NAN-6187: Response from `POST /api/connector-feeds/test`. */
+export interface TestConnectorFeedResponse {
+  ok: boolean;
+  connector: string;
+  source_type: string;
+  latency_ms: number;
+  checks: ConnectorTestCheck[];
+  sample_events: ConnectorTestSampleEvent[];
+  parsed_count: number;
+  total_count: number;
+  newest_event_at?: string | null;
+  estimated_events_per_day?: number | null;
+  estimated_bytes_per_day?: number | null;
+  diagnosis?: ConnectorTestDiagnosis | null;
+}
+
 export class ConnectorFeedsApi {
   constructor(
     private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>,
@@ -205,6 +263,15 @@ export class ConnectorFeedsApi {
     return this.request(`/api/connector-feeds/${encodeURIComponent(id)}/reset`, {
       method: 'POST',
       body: JSON.stringify({ stream }),
+    });
+  }
+
+  /** NAN-6187: Test a draft or existing connector feed live without persisting anything. */
+  test(request: TestConnectorFeedRequest, signal?: AbortSignal): Promise<TestConnectorFeedResponse> {
+    return this.request('/api/connector-feeds/test', {
+      method: 'POST',
+      body: JSON.stringify(request),
+      ...(signal ? { signal } : {}),
     });
   }
 }

@@ -423,7 +423,7 @@ impl SchedulerService {
                 ))
             })?;
             let cred_repo =
-                crate::parsers::CredentialRepository::with_crypto(self.pool.clone(), crypto);
+                crate::credentials::CredentialRepository::with_crypto(self.pool.clone(), crypto);
             let payload = cred_repo.get_decrypted(cid).await.map_err(|e| {
                 SchedulerError::FetchError(format!(
                     "Failed to resolve vault connection {cid}: {e}"

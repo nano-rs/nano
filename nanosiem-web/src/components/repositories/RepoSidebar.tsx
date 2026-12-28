@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-504 — left-rail repo list. Port of design-ref/shadcn/repos-sidebar.jsx.
+// NAN-6165: inline repository header bar + 4 borderless typographic stats for
+// /rules/repositories. Keeps the exported `RepoSidebar` name and prop contract
+// for backward compatibility with write-control gating tests.
 
-import { FolderTree, GitBranch, RefreshCw, Clock, AlertTriangle } from 'lucide-react';
+import { Clock, FolderTree, GitBranch, RefreshCw } from 'lucide-react';
 import { SiGithub } from '@icons-pack/react-simple-icons';
 import { cn } from '@/lib/utils';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { RepoView } from './helpers';
 
 interface SidebarProps {
@@ -29,223 +30,205 @@ export function RepoSidebar({
   onConfigureFolders,
   syncingId,
 }: SidebarProps) {
+  const activeRepo = repos.find((r) => r.id === activeRepoId) ?? repos[0] ?? null;
+  if (!activeRepo) return null;
+
+  const isSyncing =
+    syncingId === activeRepo.id || activeRepo.raw.last_sync_status === 'syncing';
+  const syncFailed = activeRepo.lastSync.result === 'failed';
+  const hasCommit = Boolean(activeRepo.lastCommit.sha && activeRepo.lastCommit.sha !== '-');
+  const updatesCount = activeRepo.counts.needsUpdate;
+  const removedCount = activeRepo.counts.deleted;
+
+  const cadenceText =
+    activeRepo.autoSync !== 'off'
+      ? activeRepo.nextSync.in && activeRepo.nextSync.in !== '-'
+        ? `next in ${activeRepo.nextSync.in} (${activeRepo.nextSync.cadence})`
+        : activeRepo.nextSync.cadence
+      : 'manual sync';
+
   return (
-    <div className="flex flex-col h-full min-h-0 border-r border-border bg-card/30">
-      <div className="flex items-center px-3.5 h-[46px] border-b border-border shrink-0">
-        <div className="flex items-baseline gap-1.5">
-          <div className="text-[13px] font-semibold text-foreground">Repositories</div>
-          <div className="text-[10.5px] font-mono text-muted-foreground tabular-nums">
-            {repos.length}
-          </div>
+    <section aria-label="Active repository" className="mt-5">
+      {/* Multi-repository switcher pills (shown only when multiple repos exist) */}
+      {repos.length > 1 && (
+        <div
+          role="tablist"
+          aria-label="Rule repositories"
+          className="mb-3 flex flex-wrap items-center gap-1.5"
+        >
+          {repos.map((r) => {
+            const active = r.id === activeRepo.id;
+            const slug = r.org ? `${r.org}/${r.name}` : r.name;
+            return (
+              <button
+                key={r.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onActivate(r.id)}
+                className={cn(
+                  'h-8 px-2.5 rounded-md text-[13px] transition-colors inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  active
+                    ? 'bg-muted font-medium text-foreground'
+                    : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+                )}
+              >
+                <SiGithub className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="font-mono text-[12.5px]">{slug}</span>
+                <span className="font-mono text-[11.5px] text-muted-foreground">{r.branch}</span>
+              </button>
+            );
+          })}
         </div>
-      </div>
-
-      {/* min-h-0: without it `flex-1` sizes to content and never scrolls (NAN-2361). */}
-      <div className="flex-1 min-h-0 overflow-auto p-2 flex flex-col gap-1.5">
-        {repos.map((r) => (
-          <RepoCard
-            key={r.id}
-            repo={r}
-            active={activeRepoId === r.id}
-            syncing={syncingId === r.id}
-            onActivate={() => onActivate(r.id)}
-            onSyncNow={onSyncNow ? () => onSyncNow(r.id) : undefined}
-            onOpenHistory={() => onOpenHistory(r.id)}
-            onConfigureFolders={onConfigureFolders ? () => onConfigureFolders(r.id) : undefined}
-          />
-        ))}
-      </div>
-
-      <div className="border-t border-border px-3 py-2 shrink-0 flex items-center gap-2 text-[10.5px] text-muted-foreground font-mono">
-        <span className="w-1.5 h-1.5 rounded-full bg-success" />
-        <span>registry online</span>
-      </div>
-    </div>
-  );
-}
-
-interface RepoCardProps {
-  repo: RepoView;
-  active: boolean;
-  syncing: boolean;
-  onActivate: () => void;
-  onSyncNow?: () => void;
-  onOpenHistory: () => void;
-  onConfigureFolders?: () => void;
-}
-
-function RepoCard({
-  repo,
-  active,
-  syncing,
-  onActivate,
-  onSyncNow,
-  onOpenHistory,
-  onConfigureFolders,
-}: RepoCardProps) {
-  const pendingBadge = repo.counts.needsUpdate > 0;
-
-  return (
-    <div
-      onClick={onActivate}
-      className={cn(
-        'relative rounded-lg border px-3 pt-2.5 pb-2 cursor-pointer transition',
-        active
-          ? 'border-primary/40 bg-primary/5'
-          : 'border-border bg-card hover:border-border/80 hover:bg-muted/40',
       )}
-    >
-      <div className="flex items-start gap-2">
-        <div className="w-[26px] h-[26px] rounded-md border border-border bg-background flex items-center justify-center shrink-0 mt-[1px]">
-          <SiGithub className="w-[13px] h-[13px] text-muted-foreground" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5">
-            <div className="text-[11px] text-muted-foreground truncate">{repo.org}</div>
-          </div>
-          <div className="text-[12.5px] font-medium text-foreground leading-tight flex items-center gap-1.5 min-w-0">
-            <span className="truncate font-mono">{repo.name}</span>
-            {repo.visibility === 'private' && (
-              <span className="shrink-0 text-[9px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1 py-px">
-                priv
-              </span>
-            )}
-          </div>
-        </div>
-      </div>
 
-      <div className="grid grid-cols-2 gap-x-3 gap-y-2 mt-2.5">
-        <Stat v={repo.total} label="Total" />
-        <Stat v={repo.counts.imported} label="Imported" tone="good" />
-        <Stat v={repo.counts.needsUpdate} label="Updates" tone={repo.counts.needsUpdate > 0 ? 'warn' : 'muted'} />
-        <Stat
-          v={repo.counts.deleted}
-          label="Removed"
-          tone={repo.counts.deleted > 0 ? 'danger' : 'muted'}
-        />
-      </div>
+      {/* Active repository identity + sync status + actions */}
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 pb-4 border-b border-border">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+          <div className="inline-flex items-center gap-2 min-w-0">
+            <SiGithub className="w-4 h-4 text-muted-foreground shrink-0" aria-hidden="true" />
+            <span className="font-mono text-[13px] font-medium text-foreground truncate">
+              {activeRepo.org ? (
+                <>
+                  <span className="text-muted-foreground font-normal">{activeRepo.org} / </span>
+                  {activeRepo.name}
+                </>
+              ) : (
+                activeRepo.name
+              )}
+            </span>
+          </div>
 
-      <div className="mt-2.5 pt-2 border-t border-border flex items-center gap-2">
-        <div className="flex-1 min-w-0 text-[10px] text-muted-foreground font-mono leading-tight">
-          <div className="flex items-center gap-1">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[12px] text-muted-foreground">
+            <GitBranch className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+            <span>{activeRepo.branch}</span>
+            {hasCommit && <span className="text-muted-foreground/80">{activeRepo.lastCommit.sha}</span>}
+          </span>
+
+          <span className="inline-flex items-center gap-1.5 text-[12.5px] text-muted-foreground">
             <span
-              className={cn('w-1 h-1 rounded-full', repo.lastSync.result === 'failed' ? 'bg-destructive' : 'bg-success')}
-            />
-            synced {repo.lastSync.relative}
-          </div>
-          {repo.autoSync !== 'off' && (
-            <div className="truncate">
-              next in {repo.nextSync.in} · {repo.nextSync.cadence}
-            </div>
-          )}
-          {repo.autoSync === 'off' && <div className="truncate">manual sync</div>}
-        </div>
-        {onConfigureFolders && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onConfigureFolders();
-              }}
-              className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-              aria-label="Configure folders"
-            >
-              <FolderTree className="w-[12px] h-[12px]" strokeWidth={1.5} />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>Configure folders</TooltipContent>
-        </Tooltip>
-        )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenHistory();
-              }}
-              className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-              aria-label="Sync history"
-            >
-              <Clock className="w-[12px] h-[12px]" strokeWidth={1.5} />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>Sync history</TooltipContent>
-        </Tooltip>
-        {onSyncNow && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSyncNow();
-              }}
-              disabled={syncing}
+              aria-hidden="true"
               className={cn(
-                'h-[22px] px-2 rounded-md flex items-center gap-1 text-[10px] font-medium border transition',
-                syncing
-                  ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                  : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
+                'w-1.5 h-1.5 rounded-full shrink-0',
+                syncFailed
+                  ? 'bg-destructive'
+                  : activeRepo.lastSync.result === 'ok'
+                    ? 'bg-success'
+                    : 'bg-muted-foreground/60',
+              )}
+            />
+            <span className={cn(syncFailed && 'text-destructive')}>
+              {syncFailed ? 'Sync failed' : `Synced ${activeRepo.lastSync.relative}`}
+            </span>
+          </span>
+
+          <span className="text-[12.5px] text-muted-foreground">{cadenceText}</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onConfigureFolders && (
+            <button
+              type="button"
+              onClick={() => onConfigureFolders(activeRepo.id)}
+              aria-label="Configure folders"
+              className="h-8 px-2.5 rounded-md text-[13px] text-fg-2 hover:text-foreground hover:bg-muted/50 inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <FolderTree className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
+              Configure folders
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenHistory(activeRepo.id)}
+            aria-label="Last sync details"
+            className="h-8 px-2.5 rounded-md text-[13px] text-fg-2 hover:text-foreground hover:bg-muted/50 inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Clock className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
+            Last sync
+          </button>
+          {onSyncNow && (
+            <button
+              type="button"
+              onClick={() => onSyncNow(activeRepo.id)}
+              disabled={isSyncing}
+              className={cn(
+                'h-8 px-3 rounded-md border border-input-border bg-transparent text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                isSyncing
+                  ? 'text-muted-foreground cursor-not-allowed opacity-60'
+                  : 'text-foreground hover:bg-card/60',
               )}
             >
-              <RefreshCw className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')} strokeWidth={1.5} />
-              {syncing ? 'Syncing' : 'Sync'}
+              <RefreshCw
+                className={cn('w-3.5 h-3.5', isSyncing && 'animate-spin')}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+              {isSyncing ? 'Syncing' : 'Sync'}
             </button>
-          </TooltipTrigger>
-          <TooltipContent>{syncing ? 'Syncing…' : 'Sync now'}</TooltipContent>
-        </Tooltip>
-        )}
-      </div>
-
-      {pendingBadge && !syncing && (
-        <div
-          className="mt-2 rounded-md px-2 py-1 flex items-center gap-1.5 text-[10.5px] text-warning bg-warning/10"
-        >
-          <AlertTriangle className="w-[11px] h-[11px]" strokeWidth={2} />
-          {repo.counts.needsUpdate} {repo.counts.needsUpdate === 1 ? 'rule has' : 'rules have'} updates
+          )}
         </div>
-      )}
+      </div>
 
-      {/* Branch hint for the active card */}
-      {active && (
-        <div className="mt-1.5 flex items-center gap-1 text-[9.5px] font-mono text-muted-foreground">
-          <GitBranch className="w-[9px] h-[9px]" strokeWidth={1.5} />
-          {repo.branch} · {repo.lastCommit.sha}
+      {/* 4 open borderless typographic stats (visual sibling of RulesStatsStrip) */}
+      <div className="mt-4 flex flex-wrap gap-x-8 gap-y-4">
+        <div className="flex-1 basis-[180px] min-w-[160px]">
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[20px] leading-[26px] font-semibold tabular-nums text-foreground">
+              {activeRepo.total.toLocaleString()}
+            </span>
+            <span className="text-[13px] leading-5 text-foreground">Total</span>
+          </div>
+          <div className="mt-0.5 text-[12px] leading-4 text-muted-foreground">
+            In this repository
+          </div>
         </div>
-      )}
-    </div>
-  );
-}
 
-function Stat({
-  v,
-  label,
-  tone = 'muted',
-}: {
-  v: number;
-  label: string;
-  tone?: 'good' | 'warn' | 'danger' | 'muted';
-}) {
-  const color = {
-    good: 'var(--color-success)',
-    warn: 'var(--color-warning)',
-    danger: 'var(--color-destructive)',
-    muted: 'var(--color-foreground)',
-  }[tone];
-  return (
-    <div className="flex flex-col items-start">
-      <div
-        className="text-[12.5px] font-mono font-semibold tabular-nums leading-none"
-        style={{ color }}
-      >
-        {v}
+        <div className="flex-1 basis-[180px] min-w-[160px]">
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[20px] leading-[26px] font-semibold tabular-nums text-foreground">
+              {activeRepo.counts.imported.toLocaleString()}
+            </span>
+            <span className="text-[13px] leading-5 text-foreground">Imported</span>
+          </div>
+          <div className="mt-0.5 text-[12px] leading-4 text-muted-foreground">
+            In your detection library
+          </div>
+        </div>
+
+        <div className="flex-1 basis-[180px] min-w-[160px]">
+          <div className="flex items-baseline gap-1.5">
+            <span
+              className={cn(
+                'text-[20px] leading-[26px] font-semibold tabular-nums',
+                updatesCount > 0 ? 'text-warning' : 'text-foreground',
+              )}
+            >
+              {updatesCount.toLocaleString()}
+            </span>
+            <span className="text-[13px] leading-5 text-foreground">Updates</span>
+          </div>
+          <div className="mt-0.5 text-[12px] leading-4 text-muted-foreground">
+            {updatesCount > 0 ? 'Upstream changes ready' : 'All up to date'}
+          </div>
+        </div>
+
+        <div className="flex-1 basis-[180px] min-w-[160px]">
+          <div className="flex items-baseline gap-1.5">
+            <span
+              className={cn(
+                'text-[20px] leading-[26px] font-semibold tabular-nums',
+                removedCount > 0 ? 'text-destructive' : 'text-foreground',
+              )}
+            >
+              {removedCount.toLocaleString()}
+            </span>
+            <span className="text-[13px] leading-5 text-foreground">Removed</span>
+          </div>
+          <div className="mt-0.5 text-[12px] leading-4 text-muted-foreground">
+            {removedCount > 0 ? 'Deleted upstream' : 'None removed'}
+          </div>
+        </div>
       </div>
-      <div className="text-[9.5px] text-muted-foreground mt-[3px]">
-        {label}
-      </div>
-    </div>
+    </section>
   );
 }

@@ -28,7 +28,6 @@ import {
   Search as SearchIcon,
   ShieldCheck,
   Users as UsersIcon,
-  AlertCircle,
   Trash2,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -48,16 +47,9 @@ import {
 } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { SuggestionInput } from '@/components/ui/suggestion-input';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { PageHeader } from '@/components/ui/page-header';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetFooter,
-  SheetTitle,
-  SheetDescription,
-} from '@/components/ui/sheet';
 import {
   Select,
   SelectContent,
@@ -69,6 +61,8 @@ import { InfoTip } from '@/components/ui/info-tip';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { formatUTC } from '@/lib/date-utils';
 import { Term } from '@/components/ui/term';
+import { FormSheet } from '@/components/ui/detail-sheet';
+import { Notice } from '@/components/ui/notice';
 
 function isEveryone(groupId: string): boolean {
   return groupId === EVERYONE_GROUP_TYPEID || groupId === EVERYONE_GROUP_ID;
@@ -91,19 +85,13 @@ function RegistryItem({
 }) {
   return (
     <button
+      type="button"
       onClick={() => onSelect(source.source_type)}
       className={cn(
         'w-full text-left px-3 py-2.5 border-b border-border/60 flex items-start gap-2.5 transition-colors',
-        selected ? 'bg-foreground/[0.04]' : 'hover:bg-foreground/[0.025]',
+        selected ? 'bg-foreground/[0.04]' : 'hover:bg-card/50',
       )}
     >
-      <div className="w-6 h-6 rounded-md bg-card border border-border flex items-center justify-center shrink-0 mt-0.5">
-        {everyoneGranted ? (
-          <Eye className="w-[12px] h-[12px] text-muted-foreground" strokeWidth={1.5} />
-        ) : (
-          <EyeOff className="w-[12px] h-[12px] text-warn" strokeWidth={1.5} />
-        )}
-      </div>
       <div className="min-w-0 flex-1">
         <div className="font-mono text-[12px] text-foreground truncate leading-tight">
           {source.source_type}
@@ -113,11 +101,11 @@ function RegistryItem({
         )}
         <div className="flex items-center gap-1.5 mt-1">
           {everyoneGranted ? (
-            <StatusText tone="success" className="text-[10px] font-mono font-normal">
+            <StatusText tone="success" className="font-normal">
               Visible to everyone
             </StatusText>
           ) : (
-            <StatusText tone="warning" className="text-[10px] font-mono font-normal">
+            <StatusText tone="warning" className="font-normal">
               Restricted
             </StatusText>
           )}
@@ -155,19 +143,12 @@ function GrantsDetail({
       {/* Header */}
       <div className="px-6 pt-5 pb-4 border-b border-border">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-card border border-border flex items-center justify-center">
-            {everyoneGrant ? (
-              <Eye className="w-[15px] h-[15px] text-muted-foreground" strokeWidth={1.5} />
-            ) : (
-              <EyeOff className="w-[15px] h-[15px] text-warn" strokeWidth={1.5} />
-            )}
-          </div>
           <div className="min-w-0 flex-1">
-            <div className="font-mono text-[15px] font-semibold text-foreground tracking-tight leading-none truncate">
+            <div className="font-mono text-[12.5px] font-semibold text-foreground truncate">
               {source.source_type}
             </div>
             {source.description && (
-              <div className="text-[12px] text-muted-foreground mt-1 max-w-[520px]">
+              <div className="text-[12px] text-muted-foreground mt-1">
                 {source.description}
               </div>
             )}
@@ -175,9 +156,10 @@ function GrantsDetail({
           <div className="flex items-center gap-2 shrink-0">
             {canManage && (
               <Button
+                type="button"
                 size="sm"
                 variant="outline"
-                className="h-7 text-[11.5px] px-2.5"
+                className="h-8 text-[12px] px-2.5"
                 onClick={onAddGrant}
               >
                 <Plus className="w-[11px] h-[11px]" />
@@ -189,48 +171,42 @@ function GrantsDetail({
       </div>
 
       {/* Body */}
-      <div className="px-6 py-5 flex flex-col gap-6">
+      <div className="px-6 pt-5 pb-6 flex flex-col gap-6">
         {/* Effective-state banner */}
         {everyoneGrant ? (
-          <div className="rounded-md border border-border bg-panel/40 p-3 flex items-start gap-2.5">
-            <Eye className="w-[14px] h-[14px] text-muted-foreground shrink-0 mt-0.5" strokeWidth={1.5} />
-            <div className="text-[11.5px] text-foreground/80 leading-relaxed">
+          <Notice icon={<Eye className="h-3.5 w-3.5" strokeWidth={1.5} />}>
               Granted to <span className="text-foreground font-medium">Everyone</span>, so it is{' '}
               <span className="text-foreground font-medium">effectively un-restricted</span>. Revoke the
               Everyone grant to restrict it to the groups below.
-            </div>
-          </div>
+          </Notice>
         ) : (
-          <div className="rounded-md border border-warning/30 bg-warning/[0.06] p-3 flex items-start gap-2.5">
-            <EyeOff className="w-[14px] h-[14px] text-warn shrink-0 mt-0.5" strokeWidth={1.5} />
-            <div className="text-[11.5px] text-foreground/80 leading-relaxed">
+          <Notice tone="warning" icon={<EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />}>
               Hidden by default. Only members of the{' '}
               <span className="text-foreground font-medium">{grants.length}</span> granted group
               {grants.length === 1 ? '' : 's'} below can see events from this source.
-            </div>
-          </div>
+          </Notice>
         )}
 
         {/* Meta grid */}
-        <div className="grid grid-cols-3 gap-6">
+        <div className="flex flex-wrap gap-x-10 gap-y-4">
           <div>
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">
+            <div className="text-[11.5px] text-muted-foreground mb-1">
               Granted groups
             </div>
             <div className="font-mono text-[12px] text-foreground tabular-nums">{grants.length}</div>
           </div>
           <div>
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">
+            <div className="text-[11.5px] text-muted-foreground mb-1">
               Restricted since
             </div>
             <div className="font-mono text-[12px] text-foreground">{formatUTC(source.created_at)}</div>
           </div>
           <div>
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">
+            <div className="text-[11.5px] text-muted-foreground mb-1">
               Added by
             </div>
             <div className="font-mono text-[12px] text-foreground truncate">
-              {source.created_by || '—'}
+              {source.created_by || '-'}
             </div>
           </div>
         </div>
@@ -238,16 +214,10 @@ function GrantsDetail({
         {/* Grants table */}
         <div>
           <div className="flex items-center gap-2 mb-2">
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">
-              Group grants
-            </div>
-            <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">
-              {grants.length}
-            </span>
-            <div className="flex-1" />
+            <h2 className="text-[12.5px] font-semibold text-foreground">Group grants</h2>
           </div>
-          <div className="rounded-md border border-border overflow-hidden">
-            <div className="grid grid-cols-[20px_minmax(160px,2fr)_minmax(120px,1fr)_120px_28px] gap-3 px-3 py-1.5 bg-card/50 border-b border-border text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
+          <div>
+            <div className="grid grid-cols-[20px_minmax(160px,2fr)_minmax(120px,1fr)_120px_28px] gap-3 px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
               <span />
               <span>Group</span>
               <span>Granted by</span>
@@ -268,7 +238,7 @@ function GrantsDetail({
                 return (
                   <div
                     key={g.group_id}
-                    className="grid grid-cols-[20px_minmax(160px,2fr)_minmax(120px,1fr)_120px_28px] gap-3 items-center px-3 h-9 border-b border-border/60 last:border-b-0 hover:bg-foreground/[0.025] transition-colors"
+                    className="grid grid-cols-[20px_minmax(160px,2fr)_minmax(120px,1fr)_120px_28px] gap-3 items-center px-3 h-9 border-b border-border/60 last:border-b-0 hover:bg-card/50 transition-colors"
                   >
                     {everyone ? (
                       <Eye className="w-[13px] h-[13px] text-muted-foreground" strokeWidth={1.5} />
@@ -278,22 +248,23 @@ function GrantsDetail({
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-[12px] text-foreground truncate">{g.group_name}</span>
                       {everyone && (
-                        <span className="inline-flex items-center h-4 px-1.5 rounded-sm text-[9.5px] font-mono bg-foreground/[0.06] text-muted-foreground shrink-0">
+                        <span className="text-[11px] text-muted-foreground shrink-0">
                           Un-restricted
                         </span>
                       )}
                     </div>
-                    <div className="font-mono text-[10.5px] text-muted-foreground truncate">
-                      {g.created_by || '—'}
+                    <div className="font-mono text-[11px] text-muted-foreground truncate">
+                      {g.created_by || '-'}
                     </div>
-                    <div className="font-mono text-[10.5px] text-muted-foreground truncate">
+                    <div className="font-mono text-[11px] text-muted-foreground truncate">
                       {formatUTC(g.created_at)}
                     </div>
                     {canManage ? (
                       <button
+                        type="button"
                         onClick={() => onRevoke(g)}
                         className="w-6 h-6 rounded flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
-                        title={everyone ? 'Revoke — re-restrict this source' : 'Revoke grant'}
+                        title={everyone ? 'Revoke and restrict this source again' : 'Revoke grant'}
                       >
                         <Trash2 className="w-[12px] h-[12px]" />
                       </button>
@@ -309,16 +280,16 @@ function GrantsDetail({
 
         {/* Danger zone — remove restriction */}
         {canManage && (
-          <div className="rounded-md border border-destructive/25 bg-destructive/[0.05] p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-destructive shrink-0" />
-            <div className="flex-1 text-[11.5px] text-foreground/80">
+          <div className="border-t border-border pt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
+            <div className="text-[12px] text-muted-foreground">
               Removing the restriction deletes all grants and makes{' '}
               <span className="font-mono text-foreground">{source.source_type}</span> visible to
               everyone again.
             </div>
             <button
+              type="button"
               onClick={onRemoveRestricted}
-              className="text-[11px] text-destructive hover:underline shrink-0"
+              className="text-[12px] text-destructive hover:underline shrink-0"
             >
               Remove restriction
             </button>
@@ -369,90 +340,62 @@ function AddRestrictedDialog({
   const canSubmit = trimmed.length > 0 && !dup && !saving;
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-full sm:max-w-md gap-0 p-0 bg-card border-border flex flex-col"
-      >
-        <SheetHeader className="space-y-1.5 border-b border-border px-5 py-4 text-left">
-          <SheetTitle className="flex items-center gap-2 text-[14px] font-semibold">
-            <EyeOff className="w-[14px] h-[14px] text-warn" />
-            Restrict a source
-          </SheetTitle>
-          <SheetDescription className="text-[11.5px] leading-relaxed text-muted-foreground">
-            Hides a <span className="font-mono text-foreground/80">metadata.log_source</span> from everyone
-            until you grant groups.
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="px-5 py-4 flex flex-col gap-4 flex-1 overflow-y-auto">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="sm"
+      title="Restrict a source"
+      description={
+        <>
+          Hides a <span className="font-mono text-foreground/80">metadata.log_source</span> from everyone until you
+          grant groups.
+        </>
+      }
+      onSubmit={() => onCreate(trimmed, description.trim())}
+      submitOnEnter={false}
+      submitLabel="Restrict source"
+      submitDisabled={!canSubmit}
+      pending={saving}
+    >
+        <div className="flex flex-col gap-4">
           <div>
-            <label className="text-[11px] uppercase tracking-[0.1em] text-muted-foreground font-medium mb-1.5 block">
-              Log source (<span className="font-mono normal-case">metadata.log_source</span>)
+            <label className="text-[12px] text-foreground font-medium mb-1.5 block">
+              Log source (<span className="font-mono">metadata.log_source</span>)
             </label>
-            <Input
+            <SuggestionInput
               value={sourceType}
-              onChange={(e) => setSourceType(e.target.value)}
+              onValueChange={setSourceType}
+              options={suggestions}
               placeholder="e.g. aws_cloudtrail"
-              list="source-scopes-ingested-types"
-              className="font-mono text-[12px]"
+              className="h-8 font-mono text-[12px]"
+              optionClassName="font-mono text-[12px]"
               autoFocus
             />
-            <datalist id="source-scopes-ingested-types">
-              {suggestions.map((t) => (
-                <option key={t} value={t} />
-              ))}
-            </datalist>
             {dup ? (
-              <div className="text-[10.5px] text-warn mt-1">
+              <div className="text-[11px] text-warning mt-1">
                 This source is already restricted.
               </div>
             ) : (
-              <div className="text-[10.5px] text-muted-foreground/70 mt-1">
+              <div className="text-[11px] text-muted-foreground/70 mt-1">
                 Pick an ingested log source or type any <span className="font-mono">metadata.log_source</span> value.
               </div>
             )}
           </div>
 
           <div>
-            <label className="text-[11px] uppercase tracking-[0.1em] text-muted-foreground font-medium mb-1.5 block">
-              Description <span className="text-muted-foreground/60 normal-case">(optional)</span>
+            <label className="text-[12px] text-foreground font-medium mb-1.5 block">
+              Description <span className="text-muted-foreground/60">(optional)</span>
             </label>
             <Input
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Why is this source restricted?"
-              className="text-[12px]"
+              className="h-8 text-[12px]"
             />
           </div>
         </div>
 
-        <SheetFooter className="border-t border-border px-5 py-3">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={saving}
-          >
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 text-[11.5px] gap-1.5"
-            disabled={!canSubmit}
-            onClick={() => onCreate(trimmed, description.trim())}
-          >
-            {saving ? (
-              <LoadingIcon className="w-[12px] h-[12px]" />
-            ) : (
-              <EyeOff className="w-[12px] h-[12px]" />
-            )}
-            Restrict source
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 
@@ -492,25 +435,25 @@ function AddGrantDialog({
   const canSubmit = groupId.length > 0 && !saving;
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-full sm:max-w-md gap-0 p-0 bg-card border-border flex flex-col"
-      >
-        <SheetHeader className="space-y-1.5 border-b border-border px-5 py-4 text-left">
-          <SheetTitle className="flex items-center gap-2 text-[14px] font-semibold">
-            <UsersIcon className="w-[14px] h-[14px] text-muted-foreground" />
-            Grant group access
-          </SheetTitle>
-          <SheetDescription className="text-[11.5px] leading-relaxed text-muted-foreground">
-            Give a group visibility of{' '}
-            <span className="font-mono text-foreground/80">{sourceType}</span>.
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="px-5 py-4 flex flex-col gap-3 flex-1 overflow-y-auto">
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="sm"
+      title="Grant group access"
+      description={
+        <>
+          Give a group visibility of <span className="font-mono text-foreground/80">{sourceType}</span>.
+        </>
+      }
+      onSubmit={() => onGrant(groupId)}
+      submitOnEnter={false}
+      submitLabel="Grant access"
+      submitDisabled={!canSubmit}
+      pending={saving}
+    >
+        <div className="flex flex-col gap-4">
           <div>
-            <label className="text-[11px] uppercase tracking-[0.1em] text-muted-foreground font-medium mb-1.5 block">
+            <label className="text-[12px] text-foreground font-medium mb-1.5 block">
               Group
             </label>
             <Select value={groupId} onValueChange={setGroupId}>
@@ -524,7 +467,7 @@ function AddGrantDialog({
                   </div>
                 ) : (
                   available.map((g) => (
-                    <SelectItem key={g.id} value={g.id} className="text-[12px]">
+                    <SelectItem key={g.id} value={g.id}>
                       <span className="flex items-center gap-2">
                         {isEveryone(g.id) ? (
                           <Eye className="w-[12px] h-[12px] text-muted-foreground" strokeWidth={1.5} />
@@ -533,7 +476,7 @@ function AddGrantDialog({
                         )}
                         {g.name}
                         {g.is_system && (
-                          <span className="font-mono text-[9.5px] text-muted-foreground/70">
+                          <span className="font-mono text-[11px] text-muted-foreground/70">
                             system
                           </span>
                         )}
@@ -546,42 +489,14 @@ function AddGrantDialog({
           </div>
 
           {selectedIsEveryone && (
-            <div className="rounded-md border border-border bg-panel/40 p-2.5 flex items-start gap-2 text-[11px] text-foreground/80 leading-relaxed">
-              <Eye className="w-[13px] h-[13px] text-muted-foreground shrink-0 mt-0.5" strokeWidth={1.5} />
-              <span>
+            <Notice icon={<Eye className="h-3.5 w-3.5" strokeWidth={1.5} />}>
                 Granting <span className="font-medium text-foreground">Everyone</span> un-restricts
                 this source: every user sees its events again.
-              </span>
-            </div>
+            </Notice>
           )}
         </div>
 
-        <SheetFooter className="border-t border-border px-5 py-3">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 text-[11.5px]"
-            onClick={() => onOpenChange(false)}
-            disabled={saving}
-          >
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 text-[11.5px] gap-1.5"
-            disabled={!canSubmit}
-            onClick={() => onGrant(groupId)}
-          >
-            {saving ? (
-              <LoadingIcon className="w-[12px] h-[12px]" />
-            ) : (
-              <Plus className="w-[12px] h-[12px]" />
-            )}
-            Grant access
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    </FormSheet>
   );
 }
 
@@ -891,7 +806,7 @@ export function SourceScopes() {
             }
           />
           {sourceTypesWarning && (
-            <p role="status" className="text-[11px] text-warn mt-1">
+            <p role="status" className="text-[11px] text-warning mt-1">
               Log source suggestions unavailable: {sourceTypesWarning}
             </p>
           )}
@@ -904,19 +819,20 @@ export function SourceScopes() {
             style={{ background: 'var(--panel)' }}
           >
             <div className="shrink-0 px-3 py-3 flex items-center gap-2 border-b border-border">
-              <div className="h-7 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
+              <div className="h-8 flex-1 rounded-md border border-border bg-card flex items-center gap-2 px-2">
                 <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Filter restricted sources…"
-                  className="flex-1 bg-transparent outline-none text-[11.5px] text-foreground placeholder:text-muted-foreground/70"
+                  className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
                 />
               </div>
               {canManage && (
                 <button
+                  type="button"
                   onClick={() => setShowAddRestricted(true)}
-                  className="h-7 w-7 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
+                  className="h-8 w-8 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 flex items-center justify-center"
                   title="Restrict a source"
                 >
                   <Plus className="w-[12px] h-[12px]" />
@@ -934,7 +850,7 @@ export function SourceScopes() {
                   <div className="text-[12px] font-medium text-foreground">
                     {restricted.length === 0 ? 'Nothing restricted' : 'No matches'}
                   </div>
-                  <div className="text-[11px] text-muted-foreground mt-1 max-w-[220px] mx-auto leading-relaxed">
+                  <div className="text-[11px] text-muted-foreground mt-1 leading-relaxed">
                     {restricted.length === 0
                       ? 'Every source is visible to everyone. Restrict a source to scope it to specific groups.'
                       : 'No restricted sources match your filter.'}
@@ -952,7 +868,7 @@ export function SourceScopes() {
                 ))
               )}
             </div>
-            <div className="shrink-0 h-8 px-3 border-t border-border flex items-center font-mono text-[10.5px] text-muted-foreground">
+            <div className="shrink-0 h-8 px-3 border-t border-border flex items-center text-[11px] tabular-nums text-muted-foreground">
               {restricted.length} restricted
             </div>
           </div>
@@ -971,14 +887,15 @@ export function SourceScopes() {
           ) : (
             <div className="flex-1 flex items-center justify-center text-[12px] text-muted-foreground">
               {loading ? null : restricted.length === 0 ? (
-                <div className="text-center max-w-[360px] px-6">
+                <div className="text-center px-6">
                   <Eye className="w-7 h-7 text-muted-foreground/45 mx-auto mb-2.5" strokeWidth={1.5} />
-                  <div className="text-[13px] font-medium text-foreground">Allow-all</div>
+                  <div className="text-[12.5px] font-medium text-foreground">Allow-all</div>
                   <div className="text-[11.5px] text-muted-foreground mt-1 leading-relaxed">
                     No sources are restricted. Every user sees every source.
                   </div>
                   {canManage && (
                     <Button
+                      type="button"
                       size="sm"
                       className="h-8 text-[11.5px] gap-1.5 mt-4"
                       onClick={() => setShowAddRestricted(true)}

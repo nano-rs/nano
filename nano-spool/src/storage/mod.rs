@@ -9,22 +9,31 @@
 //! - Dual `BinaryFuse8` + segment-level `BinaryFuse16` filters (field-agnostic raw tokens w/ 0% `>40B` drop + targeted trigrams)
 //! - Scale-ready Metadata/Filter Packfiles (`OCSFPK02`: separated raw-token/trigram regions + `(day/week, class_uid)` support)
 
+pub mod adaptive_flush;
 pub mod behavior_definitions;
 pub mod behavior_ledger;
+pub mod behavior_sequence_signals;
+pub mod behavior_temporal;
+pub mod buffer_budget;
 pub mod catalog;
+pub(crate) mod clp_read;
 pub mod dremel;
 pub mod entity_directory;
 pub mod filter;
+pub mod hot_tail;
 pub mod live_store;
 pub mod multivm;
 pub mod object_store;
 pub mod otel_store;
 pub mod packfile;
+pub mod peer_cache;
+pub mod peer_groups;
 pub mod prevalence_disk;
 pub mod reader;
 #[forbid(unsafe_code)]
 pub mod seg_v3;
 pub mod writer;
+pub(crate) mod zstd_pool;
 
 use thiserror::Error;
 
@@ -231,6 +240,17 @@ pub enum StorageError {
 pub type Result<T> = std::result::Result<T, StorageError>;
 
 // Re-export primary public types at `crate::storage::*` for ergonomic imports.
+pub use adaptive_flush::{
+    next_disk_pressure_latch, resolve_hot_tail_max_flush_secs, AdaptiveFlushConfig,
+    AdaptiveFlushSnapshot, AdaptiveFlushTier, AdaptiveFlushTuner, HotTailPressureSample,
+    ADAPTIVE_BUF_PRESSURE_ENGAGE_PCT, ADAPTIVE_BUF_PRESSURE_RELEASE_PCT, ADAPTIVE_EWMA_ALPHA,
+    ADAPTIVE_HIGH_FLUSH_ROWS, ADAPTIVE_HIGH_FLUSH_SECS, ADAPTIVE_HIGH_TO_MEDIUM_DOWN_EPS,
+    ADAPTIVE_HOT_TAIL_LOW_FLUSH_SECS_CAP, ADAPTIVE_HOT_TAIL_MAX_FLUSH_SECS,
+    ADAPTIVE_HOT_TAIL_PRESSURE_ENGAGE_PCT, ADAPTIVE_HOT_TAIL_PRESSURE_RELEASE_PCT,
+    ADAPTIVE_LOW_FLUSH_ROWS, ADAPTIVE_LOW_FLUSH_SECS, ADAPTIVE_LOW_TO_MEDIUM_UP_EPS,
+    ADAPTIVE_MEDIUM_FLUSH_ROWS, ADAPTIVE_MEDIUM_FLUSH_SECS, ADAPTIVE_MEDIUM_TO_HIGH_UP_EPS,
+    ADAPTIVE_MEDIUM_TO_LOW_DOWN_EPS, ADAPTIVE_PRESSURE_RELEASE_PCT, DEFAULT_FLUSH_ROWS,
+};
 pub use behavior_definitions::{
     format_custom_subject_namespace, is_valid_slug, parse_custom_subject_namespace,
     resolve_builtin_relation, strip_custom_subject_namespace, BaselineDefinitionsSyncResponse,
@@ -268,17 +288,28 @@ pub use filter::{
     is_trigram_indexed_path, FuseFilter, FuseFilterRef, StripeFilters,
 };
 pub use object_store::{
-    hmac_sha256, parse_azure_uri, parse_gcs_uri, AzureAuth, AzureBlobConfig, AzureBlobObjectStore,
-    CachedObjectSource, ColdTierConfig, ColdTierFormat, ColdTierProbeResult, ColdTierProvider,
-    GcsAuth, GcsConfig,
-    GcsObjectStore, InMemoryObjectStore, LocalFileSource, LocalFsObjectStore, MemorySource,
-    NvmeCacheConfig, NvmeCacheMetrics, NvmeRangeCache, ObjectMeta, ObjectStore,
-    ObjectStoreTelemetry, ObjectStoreTelemetrySnapshot, ParsedAzureUri, ParsedGcsUri,
-    S3CompatObjectStore, S3Config, S3SseAlgorithm, SegmentByteSource, SimulatedS3Store,
-    AZURE_STORAGE_API_VERSION,
-    DEFAULT_AZURE_IMDS_TOKEN_URL, DEFAULT_COLD_CACHE_MAX_BYTES, DEFAULT_COLD_TIER_CHECK_SECS,
-    DEFAULT_COLD_TIER_HOT_DAYS, DEFAULT_GCS_ENDPOINT, DEFAULT_GCS_METADATA_TOKEN_URL,
-    DEFAULT_GCS_OAUTH_TOKEN_URL,
+    hmac_sha256, normalize_etag, parse_azure_uri, parse_gcs_uri, validate_object_key, AzureAuth,
+    AzureBlobConfig,
+    AzureBlobObjectStore, CachedObjectSource, ColdTierConfig, ColdTierFormat, ColdTierProbeResult,
+    ColdTierProvider, GcsAuth, GcsConfig, GcsObjectStore, InMemoryObjectStore, LocalFileSource,
+    LocalFsObjectStore, MemorySource, NvmeCacheConfig, NvmeCacheMetrics, NvmeRangeCache,
+    ObjectMeta, ObjectStore, ObjectStoreTelemetry, ObjectStoreTelemetrySnapshot, ParsedAzureUri,
+    ParsedGcsUri, S3CompatObjectStore, S3Config, S3SseAlgorithm, SegmentByteSource,
+    SimulatedS3Store, AZURE_STORAGE_API_VERSION, DEFAULT_AZURE_IMDS_TOKEN_URL,
+    DEFAULT_COLD_CACHE_MAX_BYTES, DEFAULT_COLD_TIER_CHECK_SECS, DEFAULT_COLD_TIER_HOT_DAYS,
+    DEFAULT_GCS_ENDPOINT, DEFAULT_GCS_METADATA_TOKEN_URL, DEFAULT_GCS_OAUTH_TOKEN_URL,
+    DEFAULT_RANGE_CACHE_DISK_HIGH_WATER_PCT, DEFAULT_RANGE_CACHE_DISK_LOW_WATER_PCT,
+    NANO_CACHE_DISK_HIGH_WATER_PCT_ENV, NANO_CACHE_DISK_LOW_WATER_PCT_ENV,
+};
+pub use peer_cache::{
+    process_peer_node_id, PeerCacheConfig, PeerCacheMetricsSnapshot, PeerEntry, PeerFetchOutcome,
+    PeerOwner, PeerRangeCacheClient, PeerRing, DEFAULT_PEER_CIRCUIT_COOLDOWN,
+    DEFAULT_PEER_CIRCUIT_FAILURE_THRESHOLD, DEFAULT_PEER_CONNECT_TIMEOUT,
+    DEFAULT_PEER_DNS_REFRESH_INTERVAL, DEFAULT_PEER_REQUEST_TIMEOUT, MAX_PEER_CACHE_RANGE_BYTES,
+    NANO_CACHE_STATUS_HEADER, NANO_PEER_HOP_HEADER, NANO_PEER_NODE_ID_HEADER,
+    NANO_SEARCH_PEERS_DNS_ENV, NANO_SEARCH_PEERS_ENV, NANO_SEARCH_PEERS_SCHEME_ENV,
+    NANO_SEARCH_PEER_CACHE_ENABLED_ENV, NANO_SEARCH_SELF_ADDRS_ENV, NANO_SEARCH_SELF_ADDR_ENV,
+    POD_IPS_ENV,
 };
 pub use packfile::{
     CandidateStripe, PackSegmentEntry, PackStripeEntry, PackfileBuilder, PackfileHeader,
@@ -302,21 +333,36 @@ pub use writer::{
 pub use catalog::{
     build_object_uri, configured_catalog_max_connections, format_utc_date, generate_ulid,
     rebuild_catalog_from_object_store, rebuild_catalog_from_object_store_with_uri_base,
+    resolve_compactor_batch_caps_from_env, resolve_compactor_batch_caps_from_lookup,
     sanitize_key_component, validate_sha256_hex, CachedSegmentFile, CatalogFilter,
     default_nvme_cache_pin_wait, CatalogRebuildReport, CatalogSegmentRecord, CatalogTier,
-    ColdCachePinnedFull, CompactorCycleReport,
-    CompactorGcConfig, DistributedCompactorGc, EphemeralCacheGuard, InMemorySegmentCatalog,
-    NvmeLruCache, NvmeLruCacheConfig, NvmeLruCacheMetrics, PgSegmentCatalog, PinnedSegmentFile,
+    ColdCachePinnedFull, CompactorCycleReport, CompactorGcConfig, DistributedCompactorGc,
+    EphemeralCacheGuard, InMemorySegmentCatalog, NvmeLruCache, NvmeLruCacheConfig,
+    NvmeLruCacheMetrics, PgSegmentCatalog, PinnedSegmentFile, ResolvedCompactorBatchCaps,
     SegmentCatalog, SegmentFormat, DEFAULT_CATALOG_MAX_CONNECTIONS,
     DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS, DEFAULT_MULTI_VM_GC_GRACE_SECS,
     DEFAULT_NVME_CACHE_PIN_WAIT_MS, NVME_CACHE_PIN_WAIT_ENV,
     DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS, DEFAULT_MULTI_VM_PREVALENCE_OBJECT_KEY,
     DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS, DEFAULT_NVME_CACHE_HIGH_WATER_PCT,
-    NANO_COMPACTOR_LOCK_KEY, PG_SCHEMA_STATEMENTS,
+    NANO_COMPACTOR_LOCK_KEY, PG_HOT_TAIL_SCHEMA_STATEMENTS, PG_SCHEMA_STATEMENTS,
+    ActiveIngestNode,
+};
+pub use hot_tail::{
+    configured_hot_tail_enabled, decode_hot_tail_poll_frame, encode_hot_tail_poll_frame,
+    normalize_ingest_base_url, resolve_static_ingest_base_urls_from_env, ActiveNodesFetcher,
+    CatalogSyncWakeCallback, HotTailChunk, HotTailChunkMeta, HotTailConfig, HotTailMirror,
+    HotTailPollBatch, HotTailPollHeader, HotTailQuerySnapshot, HotTailRing,
+    DEFAULT_HOT_TAIL_CHUNK_MAX_ROWS, DEFAULT_HOT_TAIL_CHUNK_MS, DEFAULT_HOT_TAIL_GRACE_SECS,
+    DEFAULT_HOT_TAIL_MAX_CHUNKS, DEFAULT_HOT_TAIL_NODE_TTL_SECS, HOT_TAIL_CHUNK_MAX_ROWS_ENV,
+    HOT_TAIL_CHUNK_MS_ENV, HOT_TAIL_ENABLED_ENV, HOT_TAIL_FRAME_MAGIC, HOT_TAIL_GRACE_SECS_ENV,
+    HOT_TAIL_MAX_BYTES_ENV, HOT_TAIL_MAX_CHUNKS_ENV, HOT_TAIL_NODE_TTL_SECS_ENV,
+    HOT_TAIL_SEARCH_MAX_BYTES_ENV, HOT_TAIL_WIRE_CONTENT_TYPE, MAX_HOT_TAIL_CHUNKS_PER_POLL,
+    MAX_HOT_TAIL_RESPONSE_BYTES, MAX_HOT_TAIL_WAIT_MS,
 };
 pub use multivm::{
     build_ingest_object_key, default_node_id, hot_swap_prevalence_builder,
-    resolve_prevalence_snapshot_object_key, run_compactor_daemon, serve_compactor_metrics,
+    resolve_next_compactor_cycle_delay, resolve_prevalence_snapshot_object_key,
+    run_compactor_daemon, serve_compactor_metrics, CompactorCycleDelay,
     serve_compactor_metrics_with_tls, serve_compactor_metrics_with_token,
     serve_compactor_metrics_with_tokens,
     serve_stateless_search, serve_stateless_search_with_token, serve_stateless_search_with_tls, serve_stateless_search_with_tokens,
@@ -335,6 +381,7 @@ pub use otel_store::{
     RemoteOtelGcPlan, RemoteOtelGcReport, DEFAULT_REMOTE_OTEL_GC_MAX_DELETES,
 };
 pub use live_store::*;
+pub use writer::{estimate_json_ast_heap_bytes, estimate_record_heap_bytes};
 
 /// Bounded Zstd bulk decompression (anti-zip-bomb cap at `MAX_DECOMPRESSED_CHUNK_BYTES`).
 pub(crate) fn zstd_decompress_bounded(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
@@ -346,7 +393,7 @@ pub(crate) fn zstd_decompress_bounded(compressed: &[u8], expected_len: usize) ->
             ),
         });
     }
-    Ok(zstd::bulk::decompress(compressed, expected_len)?)
+    Ok(zstd_pool::decompress(compressed, expected_len)?)
 }
 
 /// Bounded Zstd bulk decompression using a pre-initialized per-stripe dictionary `Decompressor`.

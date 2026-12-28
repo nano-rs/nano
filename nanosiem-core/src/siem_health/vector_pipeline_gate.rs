@@ -78,7 +78,7 @@ async fn report_stall_to(stall: &PipelineGateStall, fallback_dir: Option<&Path>)
     let primary = stall_path_for(&stall.marker_path);
     let fallback = fallback_dir.map(|d| d.join(STALL_FILE));
     if let Some(path) = &primary {
-        match crate::parsers::vector_tree_write::write_if_changed(path, body.clone()).await {
+        match crate::vector_env::write_bytes_if_changed(path, body.clone()).await {
             Ok(_) => {
                 // One live record: an older fallback one would outlive it.
                 if let Some(old) = &fallback {
@@ -92,7 +92,7 @@ async fn report_stall_to(stall: &PipelineGateStall, fallback_dir: Option<&Path>)
         }
     }
     if let Some(path) = &fallback {
-        if let Err(error) = crate::parsers::vector_tree_write::write_if_changed(path, body).await {
+        if let Err(error) = crate::vector_env::write_bytes_if_changed(path, body).await {
             tracing::warn!(%error, path = %path.display(), "could not record the Vector pipeline stall for SIEM Health");
         }
     }

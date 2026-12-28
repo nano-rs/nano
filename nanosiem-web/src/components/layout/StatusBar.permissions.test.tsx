@@ -31,7 +31,7 @@ afterEach(() => {
 
 test('a role without settings:system / log_sources:view sends neither read', async () => {
   perms.value = new Set(['search:view']);
-  render(<MemoryRouter><StatusBar /></MemoryRouter>);
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><StatusBar /></MemoryRouter></QueryClientProvider>);
   await new Promise(r => setTimeout(r, 0));
   expect(apiMock.getSiemHealthLatest).not.toHaveBeenCalled();
   expect(apiMock.getIngestionHistory).not.toHaveBeenCalled();
@@ -39,7 +39,7 @@ test('a role without settings:system / log_sources:view sends neither read', asy
 
 test('each read is sent once the role holds its permission', async () => {
   perms.value = new Set(['settings:system', 'log_sources:view']);
-  render(<MemoryRouter><StatusBar /></MemoryRouter>);
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><StatusBar /></MemoryRouter></QueryClientProvider>);
   await waitFor(() => expect(apiMock.getSiemHealthLatest).toHaveBeenCalled());
   expect(apiMock.getIngestionHistory).toHaveBeenCalledWith(1);
 });

@@ -82,6 +82,20 @@ def test_lookup_delete_in_use_refused_and_replace(
         # instead of being stored unrunnable (and logging an ERROR every sync).
         saved = api_expect(nano.api.get(f"/api/rules/{rule['id']}"), 200)
         assert saved.get("schedule_cron"), f"scheduled rule saved without a cron: {saved.get('schedule_cron')!r}"
+
+        # NAN-6249: clicking a lookup row opens the adjacent MasterDetailLayout InspectorCard cleanly.
+        page.goto("/rules/lookup-tables")
+        page.wait_text(table, exact=False, timeout_ms=30_000)
+        list_row = {"role": "row", "has": table}
+        page.click({"css": "td:nth-child(2)", "within": list_row})
+        page.wait_for({"testid": "lookup-inspector-card"}, timeout_ms=15_000)
+        page.wait_text("Open table", exact=False, timeout_ms=15_000)
+        page.check_layout("lookup-list-inspector")
+        page.check_a11y("lookup-list-inspector")
+        page.click({"testid": "lookup-inspector-close"})
+        assert page.count({"testid": "lookup-inspector-card"}) == 0
+        timeline.step("list inspector verified", table=table)
+
         _delete_from_list(page, table)
         page.wait_text("Failed to delete", exact=False, timeout_ms=30_000)
         page.wait_text(rule_name, exact=False)
@@ -105,6 +119,17 @@ def test_lookup_delete_in_use_refused_and_replace(
         for v in ("ws-1", "ws-2", "ws-3", "green"):
             page.wait_text(v, exact=False, timeout_ms=30_000)
         assert not page.contains("alice")
+
+        # NAN-6249: Details InspectorCard starts closed by default and opens on Details toggle.
+        assert page.count({"testid": "lookup-detail-inspector-card"}) == 0
+        page.click({"testid": "lookup-details-toggle"})
+        page.wait_for({"testid": "lookup-detail-inspector-card"}, timeout_ms=15_000)
+        page.wait_text(rule_name, exact=False, timeout_ms=15_000)
+        page.check_layout("lookup-detail-inspector")
+        page.check_a11y("lookup-detail-inspector")
+        page.click({"testid": "lookup-detail-inspector-close"})
+        assert page.count({"testid": "lookup-detail-inspector-card"}) == 0
+        timeline.step("detail inspector verified", table=table)
     finally:
         nano.api.delete(f"/api/rules/{rule['id']}")
 

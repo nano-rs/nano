@@ -12,7 +12,11 @@ impl SearchService {
     /// (unrestricted): it attributes rows, it never serves them to a viewer.
     ///
     /// An `Err` means the provenance is unknown; the caller fails closed.
-    pub(crate) async fn risk_finding_origins(
+    ///
+    /// Public for the detection engine only. Never return this to a viewer: it
+    /// ignores source scope.
+    #[doc(hidden)]
+    pub async fn risk_finding_origins(
         &self,
         horizon_start_us: i64,
         entities: Option<&[String]>,

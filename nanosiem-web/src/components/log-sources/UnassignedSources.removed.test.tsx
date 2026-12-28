@@ -70,7 +70,7 @@ it('shows a deleted source key as removed, never as an unassigned stream', async
   expect(keys[0]).toContain('fresh_sender');
   const removed = screen.getByTestId('unassigned-removed');
   expect(removed.textContent).toContain('e2e_0e0caa2a98');
-  expect(removed.textContent).toContain('removed · source deleted');
+  expect(removed.textContent).toContain('removed, source deleted');
   expect(removed.textContent).not.toContain('arriving');
   expect(removed.querySelector('button')).toBeNull();
   expect(screen.getByTestId('unassigned-removed-count').textContent).toContain('1 removed');

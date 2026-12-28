@@ -3,7 +3,7 @@
 // NAN-5312: `OCSF_ASSET_SEED_FIELDS` and `primaryIdentityKind` hand-mirror the
 // backend's entity field tables. No API exposes them, so this test parses the
 // Rust source and fails when the two drift:
-//   - nanosiem-core/src/schema/entities.rs: `ocsf_columns`,
+//   - nanosiem-query/src/schema/entities.rs: `ocsf_columns`,
 //     `ocsf_indexed_column`, `udm_keys` (what `EntityKind::from_field_name`
 //     accepts);
 //   - nanosiem-core/src/search/query_processing/command_extraction.rs:
@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { OCSF_ASSET_SEED_FIELDS, primaryIdentityKind } from './asset-pivot';
 
 const read = (rel: string) =>
-  readFileSync(fileURLToPath(new URL(`../../../nanosiem-core/src/${rel}`, import.meta.url)), 'utf8');
+  readFileSync(fileURLToPath(new URL(`../../../${rel}`, import.meta.url)), 'utf8');
 
 /** Body of `fn <name>` up to its closing brace at column 0. */
 function fnBody(src: string, name: string): string {
@@ -25,8 +25,8 @@ function fnBody(src: string, name: string): string {
 
 const strings = (list: string) => [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 
-const entities = read('schema/entities.rs');
-const extraction = read('search/query_processing/command_extraction.rs');
+const entities = read('nanosiem-query/src/schema/entities.rs');
+const extraction = read('nanosiem-core/src/search/query_processing/command_extraction.rs');
 
 /** EntityKind → canonical name, for the kinds `| asset` seeds from. */
 const CANONICAL: Record<string, string> = Object.fromEntries(

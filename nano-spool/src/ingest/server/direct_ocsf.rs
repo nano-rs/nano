@@ -24,8 +24,10 @@ const BATCH_POLICY_HEADER: &str = "x-nano-batch-policy";
 /// Response header emitted whenever one or more events in the batch were rejected, including on
 /// HTTP 200 partial-success responses and deduplicated retries of partial batches.
 const REJECTED_EVENTS_HEADER: &str = "x-nano-rejected-events";
-/// Longest source name taken from a header or an event. A longer one is ignored.
-const MAX_SOURCE_BYTES: usize = 128;
+/// Longest source name taken from a header or an event (aligned 1:1 with
+/// `source_scopes::MAX_SOURCE_TYPE_LEN = 100` / `canonicalize_strict_source_name`).
+const MAX_SOURCE_BYTES: usize =
+    crate::storage::behavior_sequence_signals::MAX_SOURCE_NAME_BYTES;
 /// Rejected events described in the response. `rejected` counts all of them.
 const MAX_REPORTED_ERRORS: usize = 20;
 
@@ -313,6 +315,22 @@ fn plain_response(status: StatusCode, text: &str, code: u32) -> axum::response::
     (status, Json(IngestResponse::standard(text, code, 0, 0, 0, 0))).into_response()
 }
 
+/// Extract and strictly validate the sender-declared source header (`x-nano-source-type`,
+/// falling back to raw untrimmed `x-source-type` / `x-splunk-sourcetype`) BEFORE any
+/// trimming (`Fable P0-2`).
+fn resolve_header_source(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(SOURCE_TYPE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_raw_source_hint_header(headers));
+    sanitize_untrusted_source_hint(
+        raw.and_then(crate::storage::behavior_sequence_signals::canonicalize_strict_source_name)
+            .filter(|s| s.len() <= MAX_SOURCE_BYTES),
+        false,
+    )
+}
+
 pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> axum::response::Response {
     // Authorize on the headers alone, before the body is read.
     let headers = req.headers().clone();
@@ -329,6 +347,32 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
                 "Forbidden: this token's ingest_mode is not direct_ocsf",
                 4,
             );
+        }
+    };
+    // P0-34: Distinguish intentionally unbound tokens (`None`) from tokens with an
+    // invalid configured `bound_source_type` (`Some(raw)` failing strict validation).
+    // NEVER collapse an invalid authoritative binding to `None`!
+    let bound_source = match auth.bound_source_type() {
+        None => None,
+        Some(raw) => {
+            let Some(canon) =
+                crate::storage::behavior_sequence_signals::canonicalize_strict_source_name(raw)
+                    .filter(|s| {
+                        s.len() <= MAX_SOURCE_BYTES
+                            && !crate::storage::behavior_sequence_signals::ocsf_outcome::is_reserved_source_name(s)
+                    })
+            else {
+                tracing::warn!(
+                    credential_id = ?auth.credential_id(),
+                    "rejecting direct-OCSF request: token has invalid authoritative source_type binding"
+                );
+                return plain_response(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden: this token's authoritative source_type binding is invalid",
+                    4,
+                );
+            };
+            Some(canon)
         }
     };
     if extract_replay_header(&headers) {
@@ -386,23 +430,12 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
         state.tenant_quota.refund_bytes(&tenant_id, quota_bytes);
         return tenant_quota_exceeded_response();
     }
-    let Some(guard) = state.acquire_for(&tenant_id, body.len()).await else {
+    let Some(guard) = state.acquire_for_logs(&tenant_id, body.len(), &headers).await else {
         state.tenant_quota.refund_bytes(&tenant_id, quota_bytes);
         return backpressure_response().into_response();
     };
 
-    let bound_source = auth.bound_source_type().map(str::to_owned);
-    let header_source = sanitize_untrusted_source_hint(
-        headers
-            .get(SOURCE_TYPE_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| extract_source_hint_header(&headers))
-            .filter(|s| s.len() <= MAX_SOURCE_BYTES),
-        false,
-    );
+    let header_source = resolve_header_source(&headers);
     let worker = state.clone();
     let quota_tenant = tenant_id.clone();
     let res = spawn_blocking_settling_with_outcome(
@@ -412,7 +445,10 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
             let guard = guard;
             let body = match decode_http_ingest_body(content_encoding, body, Some(&guard)) {
                 Ok(b) => b,
-                Err(resp) => return BatchOutcome::refused(resp),
+                Err(resp) => {
+                    let outcome = BatchFinalOutcome::undecodable(resp);
+                    return BatchOutcome { outcome, rejected: 0, errors: Vec::new() };
+                }
             };
             process_batch(
                 &worker,
@@ -658,9 +694,8 @@ pub(super) fn parse_wal_direct_ocsf_records(
 ) -> Result<Vec<OcsfRecord>, (StatusCode, String)> {
     let safe_header_source = sanitize_untrusted_source_hint(
         header_source
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_SOURCE_BYTES)
-            .map(str::to_owned),
+            .and_then(crate::storage::behavior_sequence_signals::canonicalize_strict_source_name)
+            .filter(|s| s.len() <= MAX_SOURCE_BYTES),
         false,
     );
     let events = match split_events(body, max_records_per_request) {
@@ -724,19 +759,23 @@ pub(super) fn parse_wal_direct_ocsf_records(
 }
 
 /// Token binding, then request header, then the event's own `metadata.log_source`.
+/// Validates raw `metadata.log_source` BEFORE trimming using `canonicalize_strict_source_name`
+/// (rejecting raw control chars, commas, and >100-byte raw values; `Fable P0-2`).
 fn resolve_source(bound: Option<&str>, header: Option<&str>, payload: &JsonValue) -> String {
     bound
-        .or(header)
+        .map(str::to_owned)
+        .or_else(|| header.map(str::to_owned))
         .or_else(|| {
             payload
                 .pointer("/metadata/log_source")
                 .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= MAX_SOURCE_BYTES)
+                .and_then(
+                    crate::storage::behavior_sequence_signals::canonicalize_strict_source_name,
+                )
+                .filter(|s| s.len() <= MAX_SOURCE_BYTES)
                 .filter(|s| !is_privileged_internal_source_type(s))
         })
-        .unwrap_or(FALLBACK_SOURCE_TYPE)
-        .to_string()
+        .unwrap_or_else(|| FALLBACK_SOURCE_TYPE.to_string())
 }
 
 #[derive(Debug)]
@@ -1346,5 +1385,199 @@ mod idempotency_tests {
             obj["unmapped"]["deviation"]["privileged"],
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn fable_r4_p0_2_direct_ocsf_validates_raw_source_before_trim() {
+        // Valid Unicode uppercase source canonicalizes via Unicode lowercase matching `source_scopes`.
+        let uni = serde_json::json!({ "metadata": { "log_source": "HR_ÜBER" } });
+        assert_eq!(resolve_source(None, None, &uni), "hr_über");
+
+        // Leading/trailing control chars, commas, and raw >100-byte values MUST NOT be
+        // transformed into a colliding source name; they fall back cleanly to `direct_ocsf`!
+        for bad in [
+            "\taws_cloudtrail".to_string(),
+            "aws_cloudtrail\n".to_string(),
+            "aws,cloudtrail".to_string(),
+            format!(" {} ", "a".repeat(99)), // raw len = 101 > 100!
+        ] {
+            let payload = serde_json::json!({ "metadata": { "log_source": bad } });
+            assert_eq!(
+                resolve_source(None, None, &payload),
+                FALLBACK_SOURCE_TYPE,
+                "invalid raw metadata.log_source {bad:?} must not silently transform"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fable_r5_p0_34_invalid_token_binding_rejected_and_never_falls_back_to_request_source() {
+        // 1. DynamicIngestTokenStore::replace_tokens MUST reject invalid source_type bindings,
+        //    including explicit blank/whitespace strings AND the canonical authorization sentinel
+        //    literal `"__nano:unresolved_source__"` (never downgrading to unbound!).
+        let store = DynamicIngestTokenStore::new();
+        for bad in [
+            "".to_string(),
+            "   ".to_string(),
+            " ".repeat(101),
+            "aws,cloudtrail".to_string(),
+            "\taws_cloudtrail".to_string(),
+            "a".repeat(101),
+            "unknown".to_string(),
+            "__nano:unresolved_source__".to_string(),
+            "__NANO:UNRESOLVED_SOURCE__".to_string(),
+        ] {
+            let mut tok = direct_token();
+            tok.source_type = Some(bad.clone());
+            assert!(
+                store.replace_tokens(vec![tok]).is_err(),
+                "replace_tokens must reject invalid authoritative source_type binding {bad:?}"
+            );
+        }
+
+        // ONLY `None` is unbound, and valid Unicode bindings canonicalize cleanly.
+        let mut unbound_tok = direct_token();
+        unbound_tok.source_type = None;
+        assert_eq!(store.replace_tokens(vec![unbound_tok]).unwrap(), 1);
+        let mut unicode_tok = direct_token();
+        unicode_tok.source_type = Some("HR_ÜBER".to_string());
+        assert_eq!(store.replace_tokens(vec![unicode_tok]).unwrap(), 1);
+
+        // 2. Handler-level defense-in-depth: even if an active token carries a legacy/corrupted
+        //    invalid `bound_source_type` in memory (comma, blank, or canonical sentinel literal),
+        //    `/ingest/ocsf` MUST return 403 Forbidden and accept ZERO records (NEVER falling back
+        //    to request header or payload log_source!).
+        for bad_binding in ["hr,corrupted", "", "   ", "__nano:unresolved_source__"] {
+            let written = Arc::new(AtomicUsize::new(0));
+            let written_sink = Arc::clone(&written);
+            let sink: FallibleIngestSink = Arc::new(move |batch| {
+                written_sink.fetch_add(batch.len(), Ordering::SeqCst);
+                Ok(())
+            });
+            let tokens = Arc::new(DynamicIngestTokenStore::new());
+            {
+                let mut tbl = tokens.inner.write().unwrap();
+                tbl.active_tokens.push(ActiveDynamicToken {
+                    id: format!("corrupt-{bad_binding}"),
+                    token_hash: sha256_hex(DIRECT_TOKEN.as_bytes()),
+                    source_type: Some(bad_binding.to_string()),
+                    tenant_id: Some(TENANT.to_string()),
+                    policy: IngestTokenPolicy {
+                        mode: IngestMode::DirectOcsf,
+                        skip_pipelines: false,
+                        skip_enrichment: false,
+                    },
+                });
+            }
+            let config = IngestServerConfig {
+                allow_unauthenticated_ingest: false,
+                dynamic_tokens: Some(tokens),
+                fallible_sink: Some(sink),
+                ..IngestServerConfig::for_unauthenticated_tests()
+            };
+            let server = serve_with_config(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::new(ParserRegistry::new()),
+                None,
+                config,
+            )
+            .await
+            .unwrap();
+
+            let client = reqwest::Client::new();
+            let url = format!("{}{PATH}", server.base_url());
+            let resp = client
+                .post(&url)
+                .bearer_auth(DIRECT_TOKEN)
+                .header(SOURCE_TYPE_HEADER, "edge_fw")
+                .body(sample_event("must-be-rejected"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "invalid authoritative token binding {bad_binding:?} MUST return 403 Forbidden"
+            );
+            assert_eq!(
+                written.load(Ordering::SeqCst),
+                0,
+                "zero records may be written when authoritative token binding {bad_binding:?} is invalid"
+            );
+            server.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn fable_r5_p0_2_secondary_headers_validated_raw_before_trim() {
+        // Secondary headers (`x-source-type`, `x-splunk-sourcetype`) MUST be validated RAW
+        // BEFORE trimming so leading/trailing HTAB, raw >100 bytes, and commas are rejected.
+        for hdr_name in ["x-source-type", "x-splunk-sourcetype"] {
+            for bad in [
+                "\taws_cloudtrail".to_string(),
+                "aws_cloudtrail\t".to_string(),
+                "aws,cloudtrail".to_string(),
+                format!(" {} ", "a".repeat(99)), // raw len = 101 > 100
+            ] {
+                let mut map = HeaderMap::new();
+                map.insert(
+                    axum::http::header::HeaderName::from_static(hdr_name),
+                    axum::http::HeaderValue::from_str(&bad).unwrap(),
+                );
+                assert_eq!(
+                    resolve_header_source(&map),
+                    None,
+                    "invalid raw secondary header {hdr_name}={bad:?} must be rejected before trim"
+                );
+            }
+            let mut valid = HeaderMap::new();
+            valid.insert(
+                axum::http::header::HeaderName::from_static(hdr_name),
+                axum::http::HeaderValue::from_static("Edge_FW"),
+            );
+            assert_eq!(resolve_header_source(&valid).as_deref(), Some("edge_fw"));
+        }
+
+        // Invalid primary header must NOT fall through to secondary header!
+        let mut both = HeaderMap::new();
+        both.insert(
+            SOURCE_TYPE_HEADER,
+            axum::http::HeaderValue::from_static("\tspoofed"),
+        );
+        both.insert(
+            "x-source-type",
+            axum::http::HeaderValue::from_static("allowed_src"),
+        );
+        assert_eq!(resolve_header_source(&both), None);
+    }
+
+    #[test]
+    fn fable_r5_p0_2_denied_sources_json_preserves_commas_and_fails_closed() {
+        // Lossless JSON preserves legacy comma-containing source names without CSV splitting.
+        let json_raw = serde_json::to_string(&vec!["HR,Payroll", "HR_ÜBER"]).unwrap();
+        let (parsed, used_json) =
+            parse_denied_sources_param(Some(&json_raw), Some("hr,payroll,hr_über"))
+                .expect("valid JSON array must parse");
+        assert!(used_json);
+        assert!(parsed.contains("hr,payroll"));
+        assert!(parsed.contains("hr_über"));
+        assert!(!parsed.contains("hr"));
+        assert!(!parsed.contains("payroll"));
+
+        // Present empty, whitespace-only, or malformed JSON MUST fail closed (Err -> 400),
+        // NEVER silently falling back to CSV!
+        for bad_json in ["", "   ", "{not-an-array", "null", "123"] {
+            assert!(
+                parse_denied_sources_param(Some(bad_json), Some("hr")).is_err(),
+                "present malformed/empty denied_sources_json {bad_json:?} must fail closed"
+            );
+        }
+
+        // Absent JSON (`None`) falls back cleanly to legacy CSV for N-1 compatibility.
+        let (legacy, used_legacy_json) =
+            parse_denied_sources_param(None, Some("AWS_CloudTrail, HR_ÜBER")).unwrap();
+        assert!(!used_legacy_json);
+        assert!(legacy.contains("aws_cloudtrail"));
+        assert!(legacy.contains("hr_über"));
     }
 }

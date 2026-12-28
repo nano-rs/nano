@@ -21,6 +21,15 @@ export type ForgeEnvelopeKind =
   | 'single_message_json'
   | string;
 
+import {
+  pollAsyncJob,
+  type AsyncJobCallOptions,
+  type AsyncJobProgress,
+  type AsyncJobStartResponse,
+} from './async-job-poll';
+
+export type { AsyncJobCallOptions, AsyncJobProgress, AsyncJobStartResponse };
+
 export type ForgeDetectedFormat =
   | { kind: 'csv'; headers: string[] }
   | { kind: string }
@@ -118,6 +127,8 @@ export interface PersistedForgedParser {
   status: 'active' | 'disabled' | string;
   fingerprint?: string | null;
   source_hint?: string | null;
+  log_source_id?: string | null;
+  has_ir?: boolean | null;
   updated_by?: string | null;
   created_at: string;
   updated_at: string;
@@ -165,6 +176,10 @@ export interface QuarantinedFingerprintEntry {
   tenant_id?: string | null;
   event_count: number;
   sample_lines?: string[];
+  /** Present when fetched with `includeSamples: false` (`Fable P2-6`). */
+  sample_count?: number;
+  /** Compact 1-line sample preview when fetched with `includeSamples: false` (`Fable P2-6`). */
+  sample_preview?: string | null;
   first_seen_ms?: number | null;
   last_seen_ms?: number | null;
   source_hint?: string | null;
@@ -565,6 +580,54 @@ export interface ForgeDeleteResponse {
   failed_nodes?: NodeSyncFailure[];
 }
 
+export type ForgeSampleMode = 'all' | 'unmatched' | 'drifted';
+
+export interface ForgeShapeSummary {
+  shape_hash: string;
+  shape_label: string;
+  total_count: number;
+  unmatched_count: number;
+  drifted_count: number;
+  exemplar_count: number;
+  first_seen_ms: number;
+  last_seen_ms: number;
+}
+
+export interface ForgeLiveSamplesResponse {
+  source_type: string;
+  mode: ForgeSampleMode | string;
+  source: 'live_catalog' | 'storage_fallback' | 'empty' | string;
+  total_shapes_seen: number;
+  unmatched_shapes_seen: number;
+  samples: string[];
+  shapes: ForgeShapeSummary[];
+}
+
+export interface ForgeLiveSamplesParams {
+  source_type: string;
+  log_source_id?: string | null;
+  mode?: ForgeSampleMode;
+  limit?: number;
+}
+
+export function buildForgeLiveSamplesUrl(params: ForgeLiveSamplesParams): string {
+  const query = new URLSearchParams();
+  if (params.source_type.trim()) {
+    query.set('source_type', params.source_type.trim());
+  }
+  if (params.log_source_id && params.log_source_id.trim()) {
+    query.set('log_source_id', params.log_source_id.trim());
+  }
+  if (params.mode) {
+    query.set('mode', params.mode);
+  }
+  if (params.limit !== undefined) {
+    query.set('limit', String(params.limit));
+  }
+  const qs = query.toString();
+  return qs ? `/api/parsers/forge/samples?${qs}` : '/api/parsers/forge/samples';
+}
+
 export interface ForgeProfileRequest {
   samples: string[];
 }
@@ -573,6 +636,8 @@ export interface ForgeProfileResponse {
   ocsf_version: string;
   profile: ForgeFeedProfile;
 }
+
+export type ForgeMergeMode = 'auto' | 'additive' | 'replace';
 
 export interface ForgeSynthRequest {
   samples: string[];
@@ -589,6 +654,8 @@ export interface ForgeSynthRequest {
   backparse_recent?: boolean;
   /** Start a throttled slow-lane job for all older unparsed `class_uid = 0` history when promoted. */
   backparse_all_historical?: boolean;
+  /** Evolution mode when an active forged parser already exists (`'auto'` additive default, `'additive'`, or `'replace'`). */
+  merge_mode?: ForgeMergeMode;
 }
 
 export interface ForgeSynthResponse {
@@ -624,6 +691,15 @@ export interface ForgeSynthResponse {
   log_source_activated?: boolean;
   log_source_id?: string | null;
   backparse?: ForgeBackparseSummary | null;
+  /** Additive evolution telemetry (`'create' | 'additive' | 'replace'`). */
+  evolution_mode?: 'create' | 'additive' | 'replace' | string;
+  prior_revision?: number | null;
+  branches_before?: number;
+  branches_after?: number;
+  branches_added?: number;
+  fields_added?: number;
+  golden_total?: number;
+  golden_passed?: number;
 }
 
 export interface ForgeValidateRequest {
@@ -673,6 +749,10 @@ export interface ForgeRepairResponse {
   blocked_reason?: string | null;
   golden_total: number;
   golden_passed: number;
+  branches_before?: number;
+  branches_after?: number;
+  branches_added?: number;
+  fields_added?: number;
   regression_errors: string[];
   backend_used?: string | null;
   verification?: ForgeVerificationReport | null;
@@ -1113,13 +1193,41 @@ export function selectBestForgeDraft(
   return { winner: aiResult, keptOffline: false, notice: null };
 }
 
+/**
+ * Fetch zero-scan stratified live raw log samples across all observed event shapes
+ * for a source via `GET /api/parsers/forge/samples` (`NAN-6207`).
+ */
+export async function fetchForgeLiveSamples(
+  params: ForgeLiveSamplesParams,
+  opts?: { signal?: AbortSignal },
+): Promise<ForgeLiveSamplesResponse> {
+  const { api } = await import('./index');
+  return api.parsersForge.samples(params, opts);
+}
+
 export class ParsersForgeApi {
   constructor(
-    private request: <T>(endpoint: string, options?: RequestInit, opts?: { timeoutMs?: number }) => Promise<T>,
+    private request: <T>(
+      endpoint: string,
+      options?: RequestInit,
+      opts?: { timeoutMs?: number; signal?: AbortSignal },
+    ) => Promise<T>,
   ) {}
 
-  async status(): Promise<ForgeStatusResponse> {
-    return this.request('/api/parsers/forge/status');
+  async status(opts?: { includeSamples?: boolean }): Promise<ForgeStatusResponse> {
+    const suffix = opts?.includeSamples === false ? '?include_samples=false' : '';
+    return this.request(`/api/parsers/forge/status${suffix}`);
+  }
+
+  async samples(
+    params: ForgeLiveSamplesParams,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ForgeLiveSamplesResponse> {
+    return this.request(
+      buildForgeLiveSamplesUrl(params),
+      undefined,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    );
   }
 
   async profile(req: ForgeProfileRequest): Promise<ForgeProfileResponse> {
@@ -1151,7 +1259,10 @@ export class ParsersForgeApi {
     return this.request(`/api/parsers/forge/schema?class_uid=${encodeURIComponent(String(classUid))}`);
   }
 
-  async synth(req: ForgeSynthRequest): Promise<ForgeSynthResponse> {
+  async synth(
+    req: ForgeSynthRequest,
+    opts?: AsyncJobCallOptions,
+  ): Promise<ForgeSynthResponse> {
     const payload: ForgeSynthRequest = {
       samples: req.samples,
       ...(req.source_hint !== undefined ? { source_hint: req.source_hint } : {}),
@@ -1164,16 +1275,26 @@ export class ParsersForgeApi {
       ...(req.backparse_all_historical !== undefined
         ? { backparse_all_historical: req.backparse_all_historical }
         : {}),
+      ...(req.merge_mode !== undefined ? { merge_mode: req.merge_mode } : {}),
     };
-    return this.request(
+    const started = await this.request<ForgeSynthResponse | AsyncJobStartResponse>(
       '/api/parsers/forge/synth',
       {
         method: 'POST',
+        headers: { Prefer: 'respond-async' },
         body: JSON.stringify(payload),
       },
-      // Backend FORGE_SYNTH_TIMEOUT_SECS is 180s; give the client 200s so it never
-      // aborts an in-flight multi-round AI synthesis before the server responds.
-      { timeoutMs: 200_000 },
+      // Backend FORGE_SYNTH_TIMEOUT_SECS is 180s; give the client 200s for legacy sync fallback.
+      opts?.signal ? { timeoutMs: 200_000, signal: opts.signal } : { timeoutMs: 200_000 },
+    );
+    return pollAsyncJob<ForgeSynthResponse>(
+      started,
+      (jobId) => `/api/parsers/forge/jobs/${encodeURIComponent(jobId)}`,
+      this.request,
+      {
+        ...opts,
+        failureMessage: 'Parser synthesis failed',
+      },
     );
   }
 
@@ -1184,7 +1305,10 @@ export class ParsersForgeApi {
     });
   }
 
-  async repair(req: ForgeRepairRequest): Promise<ForgeRepairResponse> {
+  async repair(
+    req: ForgeRepairRequest,
+    opts?: AsyncJobCallOptions,
+  ): Promise<ForgeRepairResponse> {
     const payload: ForgeRepairRequest = {
       ...(req.existing_yaml !== undefined ? { existing_yaml: req.existing_yaml } : {}),
       ...(req.parser_name !== undefined ? { parser_name: req.parser_name } : {}),
@@ -1194,14 +1318,24 @@ export class ParsersForgeApi {
       ...(req.provider !== undefined ? { provider: req.provider } : {}),
       ...(req.max_rounds !== undefined ? { max_rounds: req.max_rounds } : {}),
     };
-    return this.request(
+    const started = await this.request<ForgeRepairResponse | AsyncJobStartResponse>(
       '/api/parsers/forge/repair',
       {
         method: 'POST',
+        headers: { Prefer: 'respond-async' },
         body: JSON.stringify(payload),
       },
-      // Match backend FORGE_SYNTH_TIMEOUT_SECS (180s) with 20s transport headroom.
-      { timeoutMs: 200_000 },
+      // Match backend FORGE_SYNTH_TIMEOUT_SECS (180s) with 20s transport headroom for legacy sync fallback.
+      opts?.signal ? { timeoutMs: 200_000, signal: opts.signal } : { timeoutMs: 200_000 },
+    );
+    return pollAsyncJob<ForgeRepairResponse>(
+      started,
+      (jobId) => `/api/parsers/forge/jobs/${encodeURIComponent(jobId)}`,
+      this.request,
+      {
+        ...opts,
+        failureMessage: 'Drift repair failed',
+      },
     );
   }
 
@@ -1308,18 +1442,29 @@ export class ParsersForgeApi {
   async migrateProposal(
     id: string,
     body: EtchMigrateProposalRequest = {},
+    opts?: AsyncJobCallOptions,
   ): Promise<EtchMigrateProposalResponse> {
     const payload: EtchMigrateProposalRequest = {
       ...(body.item_id !== undefined ? { item_id: body.item_id } : {}),
       ...(body.use_pivt !== undefined ? { use_pivt: body.use_pivt } : {}),
     };
-    return this.request(
+    const started = await this.request<EtchMigrateProposalResponse | AsyncJobStartResponse>(
       `/api/parsers/forge/proposals/${encodeURIComponent(id)}/migrate`,
       {
         method: 'POST',
+        headers: { Prefer: 'respond-async' },
         body: JSON.stringify(payload),
       },
-      { timeoutMs: 200_000 },
+      opts?.signal ? { timeoutMs: 200_000, signal: opts.signal } : { timeoutMs: 200_000 },
+    );
+    return pollAsyncJob<EtchMigrateProposalResponse>(
+      started,
+      (jobId) => `/api/parsers/forge/jobs/${encodeURIComponent(jobId)}`,
+      this.request,
+      {
+        ...opts,
+        failureMessage: 'Query migration failed',
+      },
     );
   }
 

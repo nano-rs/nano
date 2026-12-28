@@ -1286,27 +1286,7 @@ impl<'a> SourceScopedClient<'a> {
 /// - Multiple members → `lower(col) NOT IN ('a', 'b', …)` in BTreeSet order.
 ///
 /// Values are lowercased and single-quote/backslash-escaped.
-pub fn source_scope_literal_predicate(
-    column_expr: &str,
-    deny_set: &BTreeSet<String>,
-) -> Option<String> {
-    use crate::sql_hygiene::escape_sql_string;
-
-    let mut values = deny_set
-        .iter()
-        .map(|v| escape_sql_string(&v.to_lowercase()));
-    let first = values.next()?;
-    if deny_set.len() == 1 {
-        return Some(format!("lower({column_expr}) != '{first}'"));
-    }
-    let mut list = format!("'{first}'");
-    for v in values {
-        list.push_str(", '");
-        list.push_str(&v);
-        list.push('\'');
-    }
-    Some(format!("lower({column_expr}) NOT IN ({list})"))
-}
+pub use nanosiem_query::scope::source_scope_literal_predicate;
 
 /// Strip everything after the first dot and lowercase. Mirror of the old
 /// `normalizeHostname` so `ws-sales-002.corp.local` and `ws-sales-002`

@@ -24,8 +24,8 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, PIPE_PREVIEWED, PIPE_RECENT_EVENTS_READ,
 };
 use nanosiem_core::auth::permissions::SEARCH_EXECUTE;
-use nanosiem_core::log_sources::{pipe_route_keys, LogSource, LogSourceServiceError, MAX_PIPE_SAMPLES};
-use nanosiem_core::parsers::pipe::{
+use nanosiem_parsers::log_sources::{pipe_route_keys, LogSource, LogSourceServiceError, MAX_PIPE_SAMPLES};
+use nanosiem_parsers::parsers::pipe::{
     self, native,
     preview::{
         PipePreviewEvent, PipePreviewRequest, PipePreviewResponse, PipePreviewSummary,
@@ -602,7 +602,7 @@ mod nanostore_pipe_tests {
     };
     use crate::error::ApiError;
     use axum::http::StatusCode;
-    use nanosiem_core::parsers::pipe::{Plan, Step};
+    use nanosiem_parsers::parsers::pipe::{Plan, Step};
     use serde_json::{json, Map};
 
     fn make_step(id: &str, name: &str, kind: &str, enabled: bool, config: serde_json::Value) -> Step {

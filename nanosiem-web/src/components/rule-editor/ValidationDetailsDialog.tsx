@@ -61,7 +61,7 @@ export function ValidationDetailsDialog({
             variant="outline"
             size="sm"
             onClick={() => onOpenChange(false)}
-            className="h-7 text-[11.5px]"
+            className="h-8 text-[11.5px]"
           >
             Close
           </Button>
@@ -72,7 +72,7 @@ export function ValidationDetailsDialog({
                 onOpenChange(false);
                 onRunTest();
               }}
-              className="h-7 text-[11.5px] gap-1.5"
+              className="h-8 text-[11.5px] gap-1.5"
             >
               <Zap className="w-[11px] h-[11px]" strokeWidth={1.5} />
               Run test
@@ -84,7 +84,7 @@ export function ValidationDetailsDialog({
       <div className="space-y-3">
         {validation?.error && (
           <section>
-            <div className="text-[10px] font-mono uppercase tracking-[0.12em] font-semibold text-[var(--destructive)] mb-1.5">
+            <div className="text-[11px] font-medium text-[var(--destructive)] mb-1.5">
               Error
             </div>
             <pre className="bg-[var(--card-2,var(--card))] border border-border rounded-md p-3 text-[11.5px] font-mono text-foreground whitespace-pre-wrap break-words leading-relaxed">
@@ -94,7 +94,7 @@ export function ValidationDetailsDialog({
         )}
         {validation?.warning && (
           <section>
-            <div className="text-[10px] font-mono uppercase tracking-[0.12em] font-semibold text-[var(--warning,_#D08770)] mb-1.5">
+            <div className="text-[11px] font-medium text-[var(--warning)] mb-1.5">
               Warning
             </div>
             <div className="text-[11.5px] leading-relaxed text-foreground">{validation.warning}</div>
@@ -102,7 +102,7 @@ export function ValidationDetailsDialog({
         )}
         {validation?.info && (
           <section>
-            <div className="text-[10px] font-mono uppercase tracking-[0.12em] font-semibold text-muted-foreground mb-1.5">
+            <div className="text-[11px] font-medium text-muted-foreground mb-1.5">
               Notes
             </div>
             <div className="text-[11.5px] leading-relaxed text-muted-foreground">{validation.info}</div>

@@ -201,11 +201,25 @@ describe('SavedQueriesPalette edit and delete (NAN-5695)', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Saved search not found'));
   });
 
-  it('a click on the backdrop still closes the palette', () => {
+  it('a click on the backdrop still closes the palette', async () => {
     const onOpenChange = vi.fn();
     render(<StatefulPalette onOpenChange={onOpenChange} onDeleteQuery={vi.fn(async () => undefined)} />);
-    const backdrop = screen.getByPlaceholderText(/Search saved queries/).closest('.fixed') as HTMLElement;
+    // Radix starts listening for outside presses one tick after opening.
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const backdrop = screen.getByRole('dialog').previousElementSibling as HTMLElement;
+    fireEvent.pointerDown(backdrop);
     fireEvent.click(backdrop);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('Escape leaves the editor first, then closes the palette', async () => {
+    const onOpenChange = vi.fn();
+    renderPalette({ onOpenChange });
+    fireEvent.click(within(row('failed logins')).getByRole('button', { name: 'Edit query' }));
+    fireEvent.keyDown(screen.getByLabelText('Name'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('saved-query-edit-form')).toBeNull());
+    expect(onOpenChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByLabelText('Search saved queries'), { key: 'Escape' });
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });

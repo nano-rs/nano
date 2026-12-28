@@ -624,6 +624,91 @@ pub fn current_active_search_lane() -> Option<SearchLane> {
     ACTIVE_SYNC_SEARCH_LANE.with(Cell::get)
 }
 
+static NEXT_LANE_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    static HELD_QUERY_LANE: (u64, QueryLane);
+}
+
+/// Scope `(controller_id, lane)` as already held on the current async task so nested
+/// view/helper queries invoked inside an already-admitted search (`| asset`, `| tree`,
+/// `| lateral`, `| cloud`, `| baseline`, `| retro`) reuse the outer admission permit on
+/// the SAME controller instead of double-acquiring and self-deadlocking a bounded lane.
+pub async fn scope_held_query_lane<F: std::future::Future>(
+    controller_id: u64,
+    lane: QueryLane,
+    fut: F,
+) -> F::Output {
+    HELD_QUERY_LANE.scope((controller_id, lane), fut).await
+}
+
+/// Return the currently held async `(controller_id, QueryLane)` on this task, if any.
+#[inline]
+pub fn current_held_query_lane() -> Option<(u64, QueryLane)> {
+    HELD_QUERY_LANE.try_with(|l| *l).ok()
+}
+
+thread_local! {
+    static ACTIVE_BLOCKING_HELD_QUERY_LANE: Cell<Option<(u64, QueryLane)>> = const { Cell::new(None) };
+}
+
+struct ActiveBlockingHeldQueryLaneGuard(Option<(u64, QueryLane)>);
+
+impl Drop for ActiveBlockingHeldQueryLaneGuard {
+    fn drop(&mut self) {
+        ACTIVE_BLOCKING_HELD_QUERY_LANE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Bind `(controller_id, lane)` as already held on the current synchronous blocking worker
+/// thread so nested helper/subsearch calls executing on the SAME controller reuse the outer
+/// permit instead of double-acquiring and self-deadlocking on bounded (`capacity = 1..=2`) lanes.
+pub fn with_held_blocking_query_lane<R>(
+    controller_id: u64,
+    lane: QueryLane,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev =
+        ACTIVE_BLOCKING_HELD_QUERY_LANE.with(|slot| slot.replace(Some((controller_id, lane))));
+    let _guard = ActiveBlockingHeldQueryLaneGuard(prev);
+    f()
+}
+
+/// Return the currently held synchronous `(controller_id, QueryLane)` on this worker thread, if any.
+#[inline]
+pub fn current_held_blocking_query_lane() -> Option<(u64, QueryLane)> {
+    ACTIVE_BLOCKING_HELD_QUERY_LANE.with(Cell::get)
+}
+
+/// Decide whether a task/thread already holding `held_lane` may reentrantly satisfy a
+/// nested acquisition targeting `requested_lane` on the SAME [`QueryLaneController`].
+///
+/// Safety invariants (`NAN-6196` Fable P2):
+/// - Same-lane reentrancy is always allowed (never consumes a second slot on the same lane).
+/// - Non-`Priority0` scopes can NEVER reentrantly enter `Priority0`.
+/// - Fast-lane scopes (`InteractiveTierA`, `InteractiveFastWave`) can NEVER reentrantly
+///   bypass `Interactive`, `Background`, or `Priority0` concurrency caps.
+/// - Core admitted scopes (`Priority0`, `Interactive`, `Background`) MAY satisfy nested
+///   `Interactive` / fast-lane view helper acquisitions on the same controller (and
+///   `Priority0` / `Interactive` may satisfy `Background` when `QueryClass::Agent` clamps
+///   nested view helpers).
+#[inline]
+fn may_reenter_query_lane(held_lane: QueryLane, requested_lane: QueryLane) -> bool {
+    if held_lane == requested_lane {
+        return true;
+    }
+    match (held_lane, requested_lane) {
+        (_, QueryLane::Priority0) => false,
+        (QueryLane::InteractiveTierA | QueryLane::InteractiveFastWave, _) => false,
+        (
+            QueryLane::Priority0 | QueryLane::Interactive | QueryLane::Background,
+            QueryLane::Interactive | QueryLane::InteractiveTierA | QueryLane::InteractiveFastWave,
+        ) => true,
+        (QueryLane::Priority0 | QueryLane::Interactive, QueryLane::Background) => true,
+        _ => false,
+    }
+}
+
 // ============================================================================
 // Priority parsing & fail-closed HTTP authentication boundary
 // ============================================================================
@@ -864,14 +949,32 @@ pub struct LaneHeadroomSnapshot {
     pub priority0_duckdb_inflight: usize,
     /// Configured capacity of the unified reserved Priority 0 DuckDB gate.
     pub priority0_duckdb_capacity: usize,
+    /// Queries currently waiting on the unified reserved Priority 0 DuckDB gate.
+    #[serde(default)]
+    pub priority0_duckdb_waiting: usize,
+    /// Age (seconds) of the oldest active execution on the Priority 0 DuckDB gate (`0` when idle).
+    #[serde(default)]
+    pub priority0_duckdb_oldest_inflight_secs: u64,
     /// Active DuckDB executions on the Interactive DuckDB gate.
     pub interactive_duckdb_inflight: usize,
     /// Configured capacity of the Interactive DuckDB gate.
     pub interactive_duckdb_capacity: usize,
+    /// Queries currently waiting on the Interactive DuckDB gate.
+    #[serde(default)]
+    pub interactive_duckdb_waiting: usize,
+    /// Age (seconds) of the oldest active execution on the Interactive DuckDB gate (`0` when idle).
+    #[serde(default)]
+    pub interactive_duckdb_oldest_inflight_secs: u64,
     /// Active DuckDB executions on the Background / HeavyLongHaul DuckDB gate.
     pub background_duckdb_inflight: usize,
     /// Configured capacity of the Background / HeavyLongHaul DuckDB gate.
     pub background_duckdb_capacity: usize,
+    /// Queries currently waiting on the Background / HeavyLongHaul DuckDB gate.
+    #[serde(default)]
+    pub background_duckdb_waiting: usize,
+    /// Age (seconds) of the oldest active execution on the Background / HeavyLongHaul DuckDB gate (`0` when idle).
+    #[serde(default)]
+    pub background_duckdb_oldest_inflight_secs: u64,
     /// Cumulative untrusted Priority 0 elevation attempts downgraded to Interactive.
     pub elevation_denied_total: u64,
 }
@@ -903,6 +1006,9 @@ enum WaiterWake {
 struct LaneWaiter {
     /// Mutated strictly under `LaneSlot::queue` mutex (`WAITING -> GRANTED` or `WAITING -> CANCELLED`).
     status: AtomicU8,
+    /// Permit ID assigned under `LaneSlot::queue` mutex on `WAITING -> GRANTED` handoff so
+    /// `cancel_waiter` and `QueryLanePermit::drop` keep `active_permits` exact.
+    granted_permit_id: AtomicU64,
     wake: WaiterWake,
 }
 
@@ -911,6 +1017,7 @@ impl LaneWaiter {
         let notify = Arc::new(Notify::new());
         let waiter = Arc::new(Self {
             status: AtomicU8::new(WAITER_WAITING),
+            granted_permit_id: AtomicU64::new(0),
             wake: WaiterWake::Async(Arc::clone(&notify)),
         });
         (waiter, notify)
@@ -920,6 +1027,7 @@ impl LaneWaiter {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let waiter = Arc::new(Self {
             status: AtomicU8::new(WAITER_WAITING),
+            granted_permit_id: AtomicU64::new(0),
             wake: WaiterWake::Blocking(Arc::clone(&gate)),
         });
         (waiter, gate)
@@ -940,7 +1048,30 @@ impl LaneWaiter {
 
 struct LaneQueueState {
     inflight: usize,
+    next_permit_id: u64,
+    /// Active `(permit_id, acquired_at)` pairs (size strictly `<= capacity`).
+    /// Reset to a fresh `Instant::now()` on every FIFO handoff so healthy back-to-back
+    /// turnover reports true per-query age while stuck/leaked slots age continuously.
+    active_permits: Vec<(u64, Instant)>,
     waiters: VecDeque<Arc<LaneWaiter>>,
+}
+
+impl LaneQueueState {
+    fn allocate_permit(&mut self) -> u64 {
+        let mut next = self.next_permit_id.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.next_permit_id = next;
+        self.active_permits.push((next, Instant::now()));
+        next
+    }
+
+    fn remove_permit(&mut self, permit_id: u64) {
+        if let Some(pos) = self.active_permits.iter().position(|(id, _)| *id == permit_id) {
+            self.active_permits.swap_remove(pos);
+        }
+    }
 }
 
 struct LaneSlot {
@@ -964,6 +1095,8 @@ impl LaneSlot {
             capacity: cap,
             queue: Mutex::new(LaneQueueState {
                 inflight: 0,
+                next_permit_id: 0,
+                active_permits: Vec::with_capacity(cap),
                 waiters: VecDeque::new(),
             }),
             inflight_atomic: AtomicUsize::new(0),
@@ -976,6 +1109,7 @@ impl LaneSlot {
 
     fn finish_admitted(
         self: &Arc<Self>,
+        permit_id: u64,
         now_inflight: usize,
         waited: Duration,
         fresh_increment: bool,
@@ -991,39 +1125,49 @@ impl LaneSlot {
         }
         histogram!("nano_search_lane_wait_seconds", "lane" => label).record(waited.as_secs_f64());
         QueryLanePermit {
-            slot: Arc::clone(self),
+            slot: Some(Arc::clone(self)),
+            lane: self.lane,
+            permit_id,
         }
     }
 
     fn try_acquire_fast(self: &Arc<Self>) -> Option<QueryLanePermit> {
-        let now_inflight = {
+        let (permit_id, now_inflight) = {
             let mut st = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if st.inflight < self.capacity && st.waiters.is_empty() {
                 st.inflight += 1;
+                let pid = st.allocate_permit();
                 self.inflight_atomic.store(st.inflight, Ordering::Release);
-                st.inflight
+                (pid, st.inflight)
             } else {
                 return None;
             }
         };
-        Some(self.finish_admitted(now_inflight, Duration::ZERO, true))
+        Some(self.finish_admitted(permit_id, now_inflight, Duration::ZERO, true))
     }
 
     /// Release one held permit: hand it directly in strict FIFO order to the front live
     /// waiter (async OR blocking, with zero barging), or decrement `inflight` if idle.
-    fn release_one(&self) {
+    fn release_one(&self, released_permit_id: u64) {
         let target = {
             let mut st = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            self.release_locked(&mut st)
+            self.release_locked(&mut st, released_permit_id)
         };
         if let Some(waiter) = target {
             waiter.wake();
         }
     }
 
-    fn release_locked(&self, st: &mut LaneQueueState) -> Option<Arc<LaneWaiter>> {
+    fn release_locked(
+        &self,
+        st: &mut LaneQueueState,
+        released_permit_id: u64,
+    ) -> Option<Arc<LaneWaiter>> {
+        st.remove_permit(released_permit_id);
         while let Some(waiter) = st.waiters.pop_front() {
             if waiter.status.load(Ordering::Acquire) == WAITER_WAITING {
+                let next_pid = st.allocate_permit();
+                waiter.granted_permit_id.store(next_pid, Ordering::Release);
                 waiter.status.store(WAITER_GRANTED, Ordering::Release);
                 return Some(waiter);
             }
@@ -1042,8 +1186,9 @@ impl LaneSlot {
             let mut st = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             match waiter.status.load(Ordering::Acquire) {
                 WAITER_GRANTED => {
+                    let granted_id = waiter.granted_permit_id.load(Ordering::Acquire);
                     waiter.status.store(WAITER_CANCELLED, Ordering::Release);
-                    self.release_locked(&mut st)
+                    self.release_locked(&mut st, granted_id)
                 }
                 WAITER_WAITING => {
                     waiter.status.store(WAITER_CANCELLED, Ordering::Release);
@@ -1056,6 +1201,19 @@ impl LaneSlot {
         if let Some(next_waiter) = handoff {
             next_waiter.wake();
         }
+    }
+
+    /// Age of the oldest currently in-flight permit in this lane, or `None` if idle.
+    fn oldest_inflight_age(&self) -> Option<Duration> {
+        if self.inflight_atomic.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let st = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        st.active_permits
+            .iter()
+            .map(|(_, at)| now.saturating_duration_since(*at))
+            .max()
     }
 
     fn record_rejected(&self) {
@@ -1131,21 +1289,43 @@ impl Drop for WaiterDropGuard<'_> {
 ///
 /// Hands its slot directly in strict FIFO order to the next waiting async or blocking
 /// caller (or decrements `inflight` and `nano_search_lane_inflight` if idle) on `Drop`.
+/// Nested acquisitions inside [`scope_held_query_lane`] / [`with_held_blocking_query_lane`]
+/// yield a zero-cost reentrant permit (`slot == None`) so views/subsearches never self-deadlock.
 pub struct QueryLanePermit {
-    slot: Arc<LaneSlot>,
+    slot: Option<Arc<LaneSlot>>,
+    lane: QueryLane,
+    permit_id: u64,
 }
 
 impl QueryLanePermit {
+    #[inline]
+    fn reentrant(lane: QueryLane) -> Self {
+        Self {
+            slot: None,
+            lane,
+            permit_id: 0,
+        }
+    }
+
     /// The lane this permit was admitted into.
     #[inline]
     pub fn lane(&self) -> QueryLane {
-        self.slot.lane
+        self.lane
+    }
+
+    /// Returns `true` when this permit reused an already-held outer permit on the
+    /// same task or blocking worker thread instead of consuming an additional slot.
+    #[inline]
+    pub fn is_reentrant(&self) -> bool {
+        self.slot.is_none()
     }
 }
 
 impl Drop for QueryLanePermit {
     fn drop(&mut self) {
-        self.slot.release_one();
+        if let Some(slot) = self.slot.take() {
+            slot.release_one(self.permit_id);
+        }
     }
 }
 
@@ -1153,6 +1333,7 @@ impl Drop for QueryLanePermit {
 /// `InteractiveTierA`, `InteractiveFastWave`, `Interactive`, and `Background` query lanes
 /// in `nanosiem-search`.
 pub struct QueryLaneController {
+    id: u64,
     config: QueryLaneConfig,
     fast_lane_config: FastLaneConfig,
     priority0: Arc<LaneSlot>,
@@ -1193,6 +1374,7 @@ impl QueryLaneController {
     /// `fast_wave_admission`), zero process-env reads.
     pub fn new_with_fast_lanes(config: QueryLaneConfig, fast_lane_config: FastLaneConfig) -> Self {
         Self {
+            id: NEXT_LANE_CONTROLLER_ID.fetch_add(1, Ordering::Relaxed),
             priority0: Arc::new(LaneSlot::new(
                 QueryLane::Priority0,
                 config.priority0_max_concurrent,
@@ -1252,6 +1434,13 @@ impl QueryLaneController {
         &self.priority0_duckdb_gate
     }
 
+    /// Unique process-local controller identifier used to scope reentrant permits strictly
+    /// to the owning [`QueryLaneController`] instance.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Active configuration for this controller.
     #[inline]
     pub fn config(&self) -> QueryLaneConfig {
@@ -1273,6 +1462,15 @@ impl QueryLaneController {
     /// `InteractiveTierA` and `InteractiveFastWave`).
     pub fn lane_status_snapshot(&self, lane: QueryLane) -> LaneStatusSnapshot {
         self.slot(lane).snapshot()
+    }
+
+    /// Age of the oldest currently in-flight permit in `lane`, or `None` when idle.
+    ///
+    /// Direct FIFO handoffs reset the handed-off permit's timestamp to `Instant::now()`, so
+    /// healthy back-to-back turnover reports true per-query age while wedged/leaked slots
+    /// grow continuously and surface in proactive headroom alerts.
+    pub fn lane_oldest_inflight_age(&self, lane: QueryLane) -> Option<Duration> {
+        self.slot(lane).oldest_inflight_age()
     }
 
     /// Current interactive query load across all three user-facing lanes (`Interactive`,
@@ -1304,8 +1502,29 @@ impl QueryLaneController {
         counter!("nano_search_lane_elevation_denied_total").increment(1);
     }
 
+    #[inline]
+    fn reentrant_held_lane(
+        &self,
+        requested_lane: QueryLane,
+        prefer_blocking: bool,
+    ) -> Option<QueryLane> {
+        let (held_ctrl_id, held_lane) = if prefer_blocking {
+            current_held_blocking_query_lane().or_else(current_held_query_lane)?
+        } else {
+            current_held_query_lane().or_else(current_held_blocking_query_lane)?
+        };
+        if held_ctrl_id != self.id || !may_reenter_query_lane(held_lane, requested_lane) {
+            return None;
+        }
+        Some(held_lane)
+    }
+
     /// Non-blocking attempt to acquire a permit in `lane`.
     pub fn try_acquire(&self, lane: QueryLane) -> Option<QueryLanePermit> {
+        let lane = Self::clamp_lane_for_query_class(lane);
+        if let Some(held) = self.reentrant_held_lane(lane, false) {
+            return Some(QueryLanePermit::reentrant(held));
+        }
         self.slot(lane).try_acquire_fast()
     }
 
@@ -1356,6 +1575,9 @@ impl QueryLaneController {
             return Err(SearchError::Cancelled);
         }
         let lane = Self::clamp_lane_for_query_class(lane);
+        if let Some(held) = self.reentrant_held_lane(lane, false) {
+            return Ok(QueryLanePermit::reentrant(held));
+        }
         let slot = self.slot(lane);
 
         // Single atomic lock: either admit immediately (zero allocs) or enqueue in FIFO order.
@@ -1364,10 +1586,11 @@ impl QueryLaneController {
             let mut st = slot.queue.lock().unwrap_or_else(|e| e.into_inner());
             if st.inflight < slot.capacity && st.waiters.is_empty() {
                 st.inflight += 1;
+                let permit_id = st.allocate_permit();
                 let now_inflight = st.inflight;
                 slot.inflight_atomic.store(now_inflight, Ordering::Release);
                 drop(st);
-                let permit = slot.finish_admitted(now_inflight, Duration::ZERO, true);
+                let permit = slot.finish_admitted(permit_id, now_inflight, Duration::ZERO, true);
                 if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
                     drop(permit);
                     return Err(SearchError::Cancelled);
@@ -1403,8 +1626,9 @@ impl QueryLaneController {
             }
             if waiter.status.load(Ordering::Acquire) == WAITER_GRANTED {
                 drop_guard.disarm();
+                let permit_id = waiter.granted_permit_id.load(Ordering::Acquire);
                 let inflight_now = slot.inflight_atomic.load(Ordering::Acquire);
-                return Ok(slot.finish_admitted(inflight_now, started.elapsed(), false));
+                return Ok(slot.finish_admitted(permit_id, inflight_now, started.elapsed(), false));
             }
 
             match (&cancel_notify, sleep_fut.as_mut().as_pin_mut()) {
@@ -1479,16 +1703,20 @@ impl QueryLaneController {
             return Err(SearchError::Cancelled);
         }
         let lane = Self::clamp_lane_for_query_class(lane);
+        if let Some(held) = self.reentrant_held_lane(lane, true) {
+            return Ok(QueryLanePermit::reentrant(held));
+        }
         let slot = self.slot(lane);
         let started = Instant::now();
         let (waiter, gate) = {
             let mut st = slot.queue.lock().unwrap_or_else(|e| e.into_inner());
             if st.inflight < slot.capacity && st.waiters.is_empty() {
                 st.inflight += 1;
+                let permit_id = st.allocate_permit();
                 let now_inflight = st.inflight;
                 slot.inflight_atomic.store(now_inflight, Ordering::Release);
                 drop(st);
-                let permit = slot.finish_admitted(now_inflight, Duration::ZERO, true);
+                let permit = slot.finish_admitted(permit_id, now_inflight, Duration::ZERO, true);
                 if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
                     drop(permit);
                     return Err(SearchError::Cancelled);
@@ -1522,8 +1750,9 @@ impl QueryLaneController {
             }
             if waiter.status.load(Ordering::Acquire) == WAITER_GRANTED {
                 drop_guard.disarm();
+                let permit_id = waiter.granted_permit_id.load(Ordering::Acquire);
                 let inflight_now = slot.inflight_atomic.load(Ordering::Acquire);
-                return Ok(slot.finish_admitted(inflight_now, started.elapsed(), false));
+                return Ok(slot.finish_admitted(permit_id, inflight_now, started.elapsed(), false));
             }
             let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
             if remaining.is_some_and(|r| r.is_zero()) {
@@ -1559,22 +1788,31 @@ impl QueryLaneController {
         }
     }
 
-    /// Return a lock-free point-in-time [`LaneHeadroomSnapshot`] covering all three
+    /// Return a point-in-time [`LaneHeadroomSnapshot`] covering all three
     /// query admission lanes and their corresponding DuckDB execution gates.
     pub fn lane_headroom_snapshot(&self) -> LaneHeadroomSnapshot {
         let p0_gate = &self.priority0_duckdb_gate;
         let int_gate = global_duckdb_concurrency_gate();
         let bg_gate = heavy_duckdb_concurrency_gate();
+        let (p0_inflight, p0_waiting, p0_oldest) = p0_gate.headroom_snapshot_counts();
+        let (int_inflight, int_waiting, int_oldest) = int_gate.headroom_snapshot_counts();
+        let (bg_inflight, bg_waiting, bg_oldest) = bg_gate.headroom_snapshot_counts();
         LaneHeadroomSnapshot {
             priority0: self.priority0.snapshot(),
             interactive: self.interactive.snapshot(),
             background: self.background.snapshot(),
-            priority0_duckdb_inflight: p0_gate.active_count(),
+            priority0_duckdb_inflight: p0_inflight,
             priority0_duckdb_capacity: p0_gate.max_concurrent(),
-            interactive_duckdb_inflight: int_gate.active_count(),
+            priority0_duckdb_waiting: p0_waiting,
+            priority0_duckdb_oldest_inflight_secs: p0_oldest,
+            interactive_duckdb_inflight: int_inflight,
             interactive_duckdb_capacity: int_gate.max_concurrent(),
-            background_duckdb_inflight: bg_gate.active_count(),
+            interactive_duckdb_waiting: int_waiting,
+            interactive_duckdb_oldest_inflight_secs: int_oldest,
+            background_duckdb_inflight: bg_inflight,
             background_duckdb_capacity: bg_gate.max_concurrent(),
+            background_duckdb_waiting: bg_waiting,
+            background_duckdb_oldest_inflight_secs: bg_oldest,
             elevation_denied_total: self.elevation_denied_total.load(Ordering::Relaxed),
         }
     }
@@ -2683,5 +2921,305 @@ mod tests {
         assert!(ctrl.is_interactive_idle());
         assert_eq!(ctrl.interactive_in_flight(), 0);
         drop((p0, bg));
+    }
+
+    #[tokio::test]
+    async fn reentrant_scope_prevents_self_deadlock_on_single_slot_lane_async_and_blocking() {
+        let ctrl = Arc::new(QueryLaneController::new(QueryLaneConfig {
+            priority0_max_concurrent: 1,
+            interactive_max_concurrent: 1,
+            background_max_concurrent: 1,
+            wait_timeout: Duration::from_millis(120),
+        }));
+
+        // Outer task holds the sole Background slot (1/1).
+        let outer = ctrl
+            .acquire_with_timeout(QueryLane::Background, None, None)
+            .await
+            .expect("outer background permit");
+        assert!(!outer.is_reentrant());
+        assert_eq!(ctrl.lane_status_snapshot(QueryLane::Background).inflight, 1);
+
+        // Nested async acquisition inside `scope_held_query_lane` MUST return immediately
+        // without deadlocking or incrementing inflight, even when requesting Interactive
+        // (e.g. `| asset` / `| cloud` / `| retro` view helpers calling `run_gated_product_view_blocking`).
+        let ctrl_async = Arc::clone(&ctrl);
+        let ctrl_id = ctrl.id();
+        scope_held_query_lane(ctrl_id, outer.lane(), async move {
+            let inner = ctrl_async
+                .acquire(QueryLane::Interactive, None)
+                .await
+                .expect("reentrant async permit must not deadlock");
+            assert!(inner.is_reentrant());
+            assert_eq!(inner.lane(), QueryLane::Background);
+            assert_eq!(
+                ctrl_async.lane_status_snapshot(QueryLane::Background).inflight,
+                1
+            );
+            assert_eq!(
+                ctrl_async
+                    .lane_status_snapshot(QueryLane::Interactive)
+                    .inflight,
+                0
+            );
+
+            // Cancelled nested calls must still fail closed with `SearchError::Cancelled`.
+            let cancelled = AgentLaneCancelToken::new();
+            cancelled.cancel();
+            let err = ctrl_async
+                .acquire(QueryLane::Interactive, Some(&cancelled))
+                .await;
+            assert!(matches!(err, Err(SearchError::Cancelled)));
+            drop(inner);
+        })
+        .await;
+
+        // Dropping the reentrant inner permit must NOT release the outer permit!
+        assert_eq!(ctrl.lane_status_snapshot(QueryLane::Background).inflight, 1);
+
+        // Nested synchronous acquisition inside `with_held_blocking_query_lane` also succeeds
+        // without double-acquiring or deadlocking.
+        let ctrl_blk = Arc::clone(&ctrl);
+        with_held_blocking_query_lane(ctrl_id, outer.lane(), || {
+            let inner_blk = ctrl_blk
+                .acquire_blocking_with_timeout(QueryLane::Background, None, None)
+                .expect("reentrant blocking permit must not deadlock");
+            assert!(inner_blk.is_reentrant());
+            assert_eq!(
+                ctrl_blk.lane_status_snapshot(QueryLane::Background).inflight,
+                1
+            );
+            let inner_try = ctrl_blk
+                .try_acquire(QueryLane::Background)
+                .expect("reentrant try_acquire must succeed");
+            assert!(inner_try.is_reentrant());
+            drop((inner_blk, inner_try));
+        });
+        assert_eq!(ctrl.lane_status_snapshot(QueryLane::Background).inflight, 1);
+
+        // Cross-controller isolation: holding a permit on `ctrl` MUST NOT bypass `other_ctrl`!
+        let other_ctrl = Arc::new(QueryLaneController::new(QueryLaneConfig {
+            priority0_max_concurrent: 1,
+            interactive_max_concurrent: 1,
+            background_max_concurrent: 1,
+            wait_timeout: Duration::from_millis(60),
+        }));
+        assert_ne!(ctrl.id(), other_ctrl.id());
+        let _other_sat = other_ctrl
+            .acquire(QueryLane::Background, None)
+            .await
+            .unwrap();
+        let other_clone = Arc::clone(&other_ctrl);
+        scope_held_query_lane(ctrl_id, QueryLane::Background, async move {
+            let cross = other_clone.acquire(QueryLane::Background, None).await;
+            assert!(
+                matches!(cross, Err(SearchError::AdmissionDenied(_))),
+                "controller A scope must NEVER bypass controller B admission"
+            );
+            assert!(other_clone.try_acquire(QueryLane::Background).is_none());
+        })
+        .await;
+        drop(_other_sat);
+
+        // Cross-lane isolation:
+        // 1. Background / Interactive scopes MUST NOT reentrantly elevate into Priority0!
+        let _p0_sat = ctrl.acquire(QueryLane::Priority0, None).await.unwrap();
+        let ctrl_p0 = Arc::clone(&ctrl);
+        scope_held_query_lane(ctrl_id, QueryLane::Background, async move {
+            let err = ctrl_p0.acquire(QueryLane::Priority0, None).await;
+            assert!(
+                matches!(err, Err(SearchError::AdmissionDenied(_))),
+                "Background scope must NOT reentrantly bypass Priority0 cap"
+            );
+        })
+        .await;
+        drop(_p0_sat);
+
+        // 2. Fast-lane scopes (`InteractiveTierA` / `InteractiveFastWave`) MUST NOT reentrantly
+        //    bypass `Interactive` or `Background` concurrency caps!
+        let _int_sat = ctrl.acquire(QueryLane::Interactive, None).await.unwrap();
+        let ctrl_fast = Arc::clone(&ctrl);
+        scope_held_query_lane(ctrl_id, QueryLane::InteractiveFastWave, async move {
+            let err_int = ctrl_fast.acquire(QueryLane::Interactive, None).await;
+            assert!(
+                matches!(err_int, Err(SearchError::AdmissionDenied(_))),
+                "InteractiveFastWave scope must NOT bypass Interactive cap"
+            );
+            let err_bg = ctrl_fast.acquire(QueryLane::Background, None).await;
+            assert!(
+                matches!(err_bg, Err(SearchError::AdmissionDenied(_))),
+                "InteractiveFastWave scope must NOT bypass Background cap"
+            );
+        })
+        .await;
+        drop(_int_sat);
+
+        // Releasing outer permit cleanly returns inflight to 0.
+        drop(outer);
+        assert_eq!(ctrl.lane_status_snapshot(QueryLane::Background).inflight, 0);
+        assert!(ctrl.lane_oldest_inflight_age(QueryLane::Background).is_none());
+    }
+
+    #[tokio::test]
+    async fn lane_oldest_inflight_age_tracks_held_slots_and_resets_on_fifo_handoff() {
+        let ctrl = Arc::new(QueryLaneController::new(QueryLaneConfig {
+            priority0_max_concurrent: 1,
+            interactive_max_concurrent: 1,
+            background_max_concurrent: 1,
+            wait_timeout: Duration::from_secs(2),
+        }));
+        assert!(ctrl.lane_oldest_inflight_age(QueryLane::Background).is_none());
+
+        let first = ctrl
+            .acquire(QueryLane::Background, None)
+            .await
+            .expect("first permit");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let age_before = ctrl
+            .lane_oldest_inflight_age(QueryLane::Background)
+            .expect("held slot must report age");
+        assert!(
+            age_before >= Duration::from_millis(50),
+            "expected held slot age >= 50ms, got {:?}",
+            age_before
+        );
+
+        // Queue a FIFO waiter, then drop `first` so the slot hands off directly without
+        // ever decrementing `inflight`. The handed-off permit MUST stamp a fresh timestamp!
+        let ctrl_waiter = Arc::clone(&ctrl);
+        let waiter_task = tokio::spawn(async move {
+            ctrl_waiter
+                .acquire_with_timeout(QueryLane::Background, None, None)
+                .await
+                .expect("waiter permit")
+        });
+        // Give waiter a moment to enqueue.
+        while ctrl.lane_status_snapshot(QueryLane::Background).waiting == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+
+        let second = waiter_task.await.unwrap();
+        let age_after_handoff = ctrl
+            .lane_oldest_inflight_age(QueryLane::Background)
+            .expect("handed-off slot must report fresh age");
+        assert!(
+            age_after_handoff < Duration::from_millis(45),
+            "FIFO handoff must reset oldest_inflight_age to fresh permit (got {:?}, prev {:?})",
+            age_after_handoff,
+            age_before
+        );
+
+        // Cancelled waiter after handoff must not leak active_permits or inflight.
+        let ctrl_cancel = Arc::clone(&ctrl);
+        let tok = Arc::new(AgentLaneCancelToken::new());
+        let tok_task = Arc::clone(&tok);
+        let cancel_task = tokio::spawn(async move {
+            ctrl_cancel
+                .acquire_with_timeout(QueryLane::Background, None, Some(tok_task.as_ref()))
+                .await
+        });
+        while ctrl.lane_status_snapshot(QueryLane::Background).waiting == 0 {
+            tokio::task::yield_now().await;
+        }
+        tok.cancel();
+        let cancel_res = cancel_task.await.unwrap();
+        assert!(matches!(cancel_res, Err(SearchError::Cancelled)));
+
+        drop(second);
+        assert_eq!(ctrl.lane_status_snapshot(QueryLane::Background).inflight, 0);
+        assert!(ctrl.lane_oldest_inflight_age(QueryLane::Background).is_none());
+    }
+
+    #[tokio::test]
+    async fn lane_headroom_snapshot_populates_duckdb_waiting_and_serde_defaults() {
+        // 1. Backwards-compatible serde deserialization when new DuckDB fields are absent.
+        let legacy_json = serde_json::json!({
+            "priority0": {
+                "lane": "priority0",
+                "inflight": 1,
+                "capacity": 2,
+                "waiting": 0,
+                "utilization_pct": 50.0,
+                "admitted_total": 10,
+                "rejected_total": 0,
+                "peak_inflight": 1
+            },
+            "interactive": {
+                "lane": "interactive",
+                "inflight": 0,
+                "capacity": 4,
+                "waiting": 0,
+                "utilization_pct": 0.0,
+                "admitted_total": 5,
+                "rejected_total": 0,
+                "peak_inflight": 1
+            },
+            "background": {
+                "lane": "background",
+                "inflight": 0,
+                "capacity": 2,
+                "waiting": 0,
+                "utilization_pct": 0.0,
+                "admitted_total": 1,
+                "rejected_total": 0,
+                "peak_inflight": 1
+            },
+            "priority0_duckdb_inflight": 1,
+            "priority0_duckdb_capacity": 1,
+            "interactive_duckdb_inflight": 1,
+            "interactive_duckdb_capacity": 1,
+            "background_duckdb_inflight": 0,
+            "background_duckdb_capacity": 1,
+            "elevation_denied_total": 0
+        });
+        let decoded: LaneHeadroomSnapshot =
+            serde_json::from_value(legacy_json).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(decoded.priority0_duckdb_waiting, 0);
+        assert_eq!(decoded.priority0_duckdb_oldest_inflight_secs, 0);
+        assert_eq!(decoded.interactive_duckdb_waiting, 0);
+        assert_eq!(decoded.interactive_duckdb_oldest_inflight_secs, 0);
+        assert_eq!(decoded.background_duckdb_waiting, 0);
+        assert_eq!(decoded.background_duckdb_oldest_inflight_secs, 0);
+
+        // 2. Live 1-slot DuckDB gate waiting count propagates through lane_headroom_snapshot().
+        let p0_gate = Arc::new(DuckDbConcurrencyGate::new(1).without_per_tenant_cap());
+        let ctrl = QueryLaneController::new(QueryLaneConfig {
+            priority0_max_concurrent: 2,
+            interactive_max_concurrent: 2,
+            background_max_concurrent: 1,
+            wait_timeout: Duration::from_secs(2),
+        })
+        .with_priority0_duckdb_gate(Arc::clone(&p0_gate));
+        let held = p0_gate.acquire_async().await;
+        let snap_no_waiters = ctrl.lane_headroom_snapshot();
+        assert_eq!(snap_no_waiters.priority0_duckdb_inflight, 1);
+        assert_eq!(snap_no_waiters.priority0_duckdb_capacity, 1);
+        assert_eq!(snap_no_waiters.priority0_duckdb_waiting, 0);
+
+        let g_wait = Arc::clone(&p0_gate);
+        let waiter = tokio::spawn(async move {
+            g_wait
+                .acquire_timeout_async(Duration::from_secs(2), None)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while ctrl.lane_headroom_snapshot().priority0_duckdb_waiting == 0
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(ctrl.lane_headroom_snapshot().priority0_duckdb_waiting, 1);
+
+        drop(held);
+        let permit = waiter.await.unwrap().expect("waiter must acquire slot");
+        assert_eq!(ctrl.lane_headroom_snapshot().priority0_duckdb_waiting, 0);
+        drop(permit);
+        assert_eq!(ctrl.lane_headroom_snapshot().priority0_duckdb_inflight, 0);
+        assert_eq!(
+            ctrl.lane_headroom_snapshot()
+                .priority0_duckdb_oldest_inflight_secs,
+            0
+        );
     }
 }

@@ -8,11 +8,9 @@ import {
   ChevronRight,
   Cloud,
   CloudDownload,
-  Copy,
   Database,
   Eye,
   EyeOff,
-  KeyRound,
   Lock,
   Play,
   Rocket,
@@ -20,10 +18,12 @@ import {
 } from 'lucide-react';
 
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { AwsExternalIdField, defaultAwsExternalId } from '@/components/credentials/AwsExternalIdField';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Notice } from '@/components/ui/notice';
 import { Textarea } from '@/components/ui/textarea';
 import {
   Select,
@@ -121,26 +121,10 @@ const AWS_REGIONS = [
 const PUBSUB_PATH_RE = /^projects\/([^/]+)\/subscriptions\/([^/]+)$/;
 const SQS_REGION_RE = /^https?:\/\/sqs\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?\//i;
 
-const FIELD_LABEL = 'text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground';
-const HELP_TEXT = 'text-[10.5px] text-muted-foreground leading-relaxed';
+const FIELD_LABEL = 'text-[11.5px] text-muted-foreground';
+const HELP_TEXT = 'text-[11px] text-muted-foreground leading-relaxed';
 const INPUT_MONO = 'h-8 text-[12px] font-mono bg-card';
 const INPUT_BASE = 'h-8 text-[12px] bg-card';
-
-function randomUuidV4(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
 
 function extractRegionFromSqsUrl(url: string): string | null {
   const m = SQS_REGION_RE.exec(url.trim());
@@ -193,7 +177,7 @@ export function summarizePullTarget(config: Pick<SourceConfiguration, 'config_ty
       const queueName = q.split('/').filter(Boolean).pop() || q;
       const region = String(c.region || '').trim();
       if (!queueName) return 'No SQS queue set';
-      return region ? `${queueName} · ${region}` : queueName;
+      return region ? `${queueName} (${region})` : queueName;
     }
     case 'aws_sqs':
     case 'crowdstrike_fdr': {
@@ -201,7 +185,7 @@ export function summarizePullTarget(config: Pick<SourceConfiguration, 'config_ty
       const queueName = q.split('/').filter(Boolean).pop() || q;
       const region = String(c.region || '').trim();
       if (!queueName) return 'No queue URL set';
-      return region ? `${queueName} · ${region}` : queueName;
+      return region ? `${queueName} (${region})` : queueName;
     }
     case 'gcp_pubsub': {
       const project = String(c.project || '').trim();
@@ -338,6 +322,7 @@ export function CloudPullSetup({
     if (editingConfig) return;
     setProvider(initialProvider);
     setConn(defaultConnectionConfig(initialProvider));
+    setAwsAuth(initialProvider === 'crowdstrike_fdr' ? 'keys' : 'role');
     setKafkaTopicsText('');
     setTestResult(null);
     setTestError(null);
@@ -370,11 +355,14 @@ export function CloudPullSetup({
   const [showSecret, setShowSecret] = useState(false);
 
   // Inline credential fields (kept strictly in local component state, never logged).
-  const [awsAuth, setAwsAuth] = useState<AwsInlineAuth>('keys');
+  // CrowdStrike FDR issues S3 access keys; generic AWS S3/SQS defaults to Cross-account IAM Role.
+  const [awsAuth, setAwsAuth] = useState<AwsInlineAuth>(() =>
+    startingProvider === 'crowdstrike_fdr' ? 'keys' : 'role',
+  );
   const [awsAccessKeyId, setAwsAccessKeyId] = useState('');
   const [awsSecretAccessKey, setAwsSecretAccessKey] = useState('');
   const [awsAssumeRoleArn, setAwsAssumeRoleArn] = useState('');
-  const [awsExternalId] = useState(() => `nano-${randomUuidV4()}`);
+  const [awsExternalId, setAwsExternalId] = useState<string>(defaultAwsExternalId);
 
   const [gcpServiceAccountJson, setGcpServiceAccountJson] = useState('');
   const gcpFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -438,19 +426,18 @@ export function CloudPullSetup({
         if (awsAuth === 'role') {
           const arn = awsAssumeRoleArn.trim();
           if (!arn) return undefined;
-          return { assume_role_arn: arn, external_id: awsExternalId };
+          const extId = awsExternalId.trim();
+          return extId
+            ? { assume_role_arn: arn, external_id: extId }
+            : { assume_role_arn: arn };
         }
         const ak = awsAccessKeyId.trim();
         const sk = awsSecretAccessKey.trim();
         if (!ak && !sk) return undefined;
-        const payload: Record<string, unknown> = {
+        return {
           access_key_id: ak,
           secret_access_key: sk,
         };
-        if (awsAssumeRoleArn.trim()) {
-          payload.assume_role_arn = awsAssumeRoleArn.trim();
-        }
-        return payload;
       }
       case 'gcp_pubsub': {
         const raw = gcpServiceAccountJson.trim();
@@ -748,7 +735,7 @@ export function CloudPullSetup({
           deployWarning ??
           (editingConfig
             ? `${finalConfig.name} changes saved${shouldDeploy ? ' and applied' : ''}.`
-            : `${finalConfig.name} is saved and pulling${testResult?.samples.length ? ` · ${testResult.samples.length} sample(s) ready` : ''}.`),
+            : `${finalConfig.name} is saved and pulling${testResult?.samples.length ? `, ${testResult.samples.length} sample(s) ready` : ''}.`),
         variant: deployWarning ? 'destructive' : 'default',
       });
 
@@ -770,6 +757,7 @@ export function CloudPullSetup({
     if (providerLocked || next === provider) return;
     setProvider(next);
     setConn(defaultConnectionConfig(next));
+    setAwsAuth(next === 'crowdstrike_fdr' ? 'keys' : 'role');
     setKafkaTopicsText('');
     setTestResult(null);
     setTestError(null);
@@ -800,7 +788,7 @@ export function CloudPullSetup({
     <div
       className={cn(
         'space-y-4',
-        compact && 'rounded-md border border-border bg-card/60 p-3.5',
+        compact && 'rounded-md border border-border p-3.5',
       )}
       data-testid="cloud-pull-setup"
     >
@@ -824,7 +812,7 @@ export function CloudPullSetup({
                     'flex items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
                     active
                       ? 'border-primary bg-primary/[0.07]'
-                      : 'border-border bg-card/40 hover:bg-muted/40',
+                      : 'border-border hover:bg-card/50',
                   )}
                 >
                   <Icon
@@ -835,7 +823,7 @@ export function CloudPullSetup({
                   />
                   <div className="min-w-0">
                     <div className="text-[12px] font-medium text-foreground">{item.label}</div>
-                    <div className="text-[10.5px] text-muted-foreground leading-snug mt-0.5">
+                    <div className="text-[11px] text-muted-foreground leading-snug mt-0.5">
                       {item.description}
                     </div>
                   </div>
@@ -848,11 +836,11 @@ export function CloudPullSetup({
 
       {/* 2. Essential connection fields (clean, human-first) */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-baseline gap-2">
           <Label className={FIELD_LABEL}>
             {providerLocked ? 'Connection details' : '2. Connection details'}
           </Label>
-          <span className="text-[10.5px] text-muted-foreground font-mono">
+          <span className="text-[11.5px] text-foreground">
             {PULL_PROVIDERS.find((p) => p.id === provider)?.label}
           </span>
         </div>
@@ -893,7 +881,7 @@ export function CloudPullSetup({
                   </SelectTrigger>
                   <SelectContent className="max-h-60">
                     {AWS_REGIONS.map((r) => (
-                      <SelectItem key={r} value={r} className="text-[12px] font-mono">
+                      <SelectItem key={r} value={r} className="font-mono">
                         {r}
                       </SelectItem>
                     ))}
@@ -953,7 +941,7 @@ export function CloudPullSetup({
                   </SelectTrigger>
                   <SelectContent className="max-h-60">
                     {AWS_REGIONS.map((r) => (
-                      <SelectItem key={r} value={r} className="text-[12px] font-mono">
+                      <SelectItem key={r} value={r} className="font-mono">
                         {r}
                       </SelectItem>
                     ))}
@@ -1012,9 +1000,9 @@ export function CloudPullSetup({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="beginning" className="text-[12px]">Everything on queue</SelectItem>
-                    <SelectItem value="now" className="text-[12px]">New batches only</SelectItem>
-                    <SelectItem value="cursor" className="text-[12px]">Resume from cursor</SelectItem>
+                    <SelectItem value="beginning">Everything on queue</SelectItem>
+                    <SelectItem value="now">New batches only</SelectItem>
+                    <SelectItem value="cursor">Resume from cursor</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1199,7 +1187,7 @@ export function CloudPullSetup({
             <ChevronRight className={cn('w-3 h-3 transition-transform', advancedOpen && 'rotate-90')} />
             <span>Advanced options (backlog, endpoint, tuning)</span>
           </CollapsibleTrigger>
-          <CollapsibleContent className="mt-2 rounded-md border border-border bg-muted/20 p-3 space-y-2.5">
+          <CollapsibleContent className="mt-2 space-y-2.5">
             {(provider === 'aws_s3' || provider === 'aws_sqs' || provider === 'gcp_pubsub') && (
               <label className="flex items-center gap-2 text-[11.5px] text-foreground cursor-pointer">
                 <Checkbox
@@ -1211,7 +1199,7 @@ export function CloudPullSetup({
                     }))
                   }
                 />
-                <span>Ingest existing backlog (off by default — starts point-forward)</span>
+                <span>Ingest existing backlog (off by default, so only new events are pulled)</span>
               </label>
             )}
             {(provider === 'aws_s3' || provider === 'aws_sqs' || provider === 'crowdstrike_fdr') && (
@@ -1259,10 +1247,10 @@ export function CloudPullSetup({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="auto" className="text-[12px]">Auto-detect</SelectItem>
-                    <SelectItem value="gzip" className="text-[12px]">Gzip</SelectItem>
-                    <SelectItem value="zstd" className="text-[12px]">Zstd</SelectItem>
-                    <SelectItem value="none" className="text-[12px]">None</SelectItem>
+                    <SelectItem value="auto">Auto-detect</SelectItem>
+                    <SelectItem value="gzip">Gzip</SelectItem>
+                    <SelectItem value="zstd">Zstd</SelectItem>
+                    <SelectItem value="none">None</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1290,8 +1278,8 @@ export function CloudPullSetup({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="latest" className="text-[12px]">Latest (new events only)</SelectItem>
-                      <SelectItem value="earliest" className="text-[12px]">Earliest (full topic backlog)</SelectItem>
+                      <SelectItem value="latest">Latest (new events only)</SelectItem>
+                      <SelectItem value="earliest">Earliest (full topic backlog)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -1335,22 +1323,21 @@ export function CloudPullSetup({
 
       {/* 3. Inline Credentials (zero tab-hopping!) */}
       <div className="space-y-2.5 pt-1 border-t border-border">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5">
-            <KeyRound className="w-3.5 h-3.5 text-muted-foreground" />
             <Label className={FIELD_LABEL}>
               {providerLocked ? 'Credentials' : '3. Credentials'}
             </Label>
           </div>
-          <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5 text-[11px]">
+          <div className="inline-flex items-center gap-1 text-[11.5px]">
             <button
               type="button"
               onClick={() => setCredMode('inline')}
               data-testid="cred-mode-inline"
               className={cn(
-                'px-2 py-0.5 rounded-[4px] transition-colors',
+                'h-7 px-2 rounded-md transition-colors',
                 credMode === 'inline'
-                  ? 'bg-background text-foreground shadow-xs font-medium'
+                  ? 'bg-muted text-foreground font-medium'
                   : 'text-muted-foreground hover:text-foreground',
               )}
             >
@@ -1362,9 +1349,9 @@ export function CloudPullSetup({
                 onClick={() => setCredMode('saved')}
                 data-testid="cred-mode-saved"
                 className={cn(
-                  'px-2 py-0.5 rounded-[4px] transition-colors',
+                  'h-7 px-2 rounded-md transition-colors',
                   credMode === 'saved'
-                    ? 'bg-background text-foreground shadow-xs font-medium'
+                    ? 'bg-muted text-foreground font-medium'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -1377,9 +1364,9 @@ export function CloudPullSetup({
                 onClick={() => setCredMode('ambient')}
                 data-testid="cred-mode-ambient"
                 className={cn(
-                  'px-2 py-0.5 rounded-[4px] transition-colors',
+                  'h-7 px-2 rounded-md transition-colors',
                   credMode === 'ambient'
-                    ? 'bg-background text-foreground shadow-xs font-medium'
+                    ? 'bg-muted text-foreground font-medium'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -1399,10 +1386,10 @@ export function CloudPullSetup({
                 </SelectTrigger>
                 <SelectContent>
                   {savedCredsForProvider.map((c) => (
-                    <SelectItem key={c.id} value={c.id} className="text-[12px]">
+                    <SelectItem key={c.id} value={c.id}>
                       <span className="font-medium">{c.name}</span>
                       {c.region && <span className="text-muted-foreground ml-1.5">({c.region})</span>}
-                      <span className="font-mono text-[10.5px] text-muted-foreground ml-1.5">
+                      <span className="font-mono text-[11px] text-muted-foreground ml-1.5">
                         v{c.active_version}
                       </span>
                     </SelectItem>
@@ -1410,7 +1397,7 @@ export function CloudPullSetup({
                 </SelectContent>
               </Select>
             ) : (
-              <div className="rounded-md border border-border bg-muted/20 px-3 py-2 text-[11.5px] text-muted-foreground flex items-center gap-2">
+              <div className="text-[11.5px] text-muted-foreground flex items-center gap-2">
                 <Lock className="w-3.5 h-3.5 shrink-0" />
                 <span>Keeping current saved credential (<span className="font-mono">••••</span>).</span>
               </div>
@@ -1420,11 +1407,11 @@ export function CloudPullSetup({
 
         {/* Mode: Ambient / Host IAM Role / No Auth */}
         {credMode === 'ambient' && (
-          <div className="rounded-md border border-border bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground leading-relaxed">
+          <div className="text-[11.5px] text-muted-foreground leading-relaxed">
             {credProvider === 'aws_s3' &&
-              'Nano will authenticate using the host IAM instance profile, EKS IRSA, or ECS task role — no static keys stored.'}
+              'Nano will authenticate using the host IAM instance profile, EKS IRSA, or ECS task role. No static keys stored.'}
             {credProvider === 'gcp_pubsub' &&
-              'Nano will authenticate using GCE/GKE ambient metadata credentials — no JSON key stored.'}
+              'Nano will authenticate using GCE/GKE ambient metadata credentials. No JSON key stored.'}
             {credProvider === 'azure_event_hubs' &&
               'Nano will authenticate using Azure Managed Identity on the host.'}
             {credProvider === 'kafka' &&
@@ -1438,27 +1425,27 @@ export function CloudPullSetup({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setAwsAuth('keys')}
-                className={cn(
-                  'h-6 px-2 text-[11px] rounded border transition-colors',
-                  awsAuth === 'keys'
-                    ? 'border-primary bg-primary/10 text-primary font-medium'
-                    : 'border-border text-muted-foreground hover:text-foreground',
-                )}
-              >
-                Access keys
-              </button>
-              <button
-                type="button"
                 onClick={() => setAwsAuth('role')}
                 className={cn(
-                  'h-6 px-2 text-[11px] rounded border transition-colors',
+                  'h-7 px-2 text-[11.5px] rounded-md transition-colors',
                   awsAuth === 'role'
-                    ? 'border-primary bg-primary/10 text-primary font-medium'
-                    : 'border-border text-muted-foreground hover:text-foreground',
+                    ? 'bg-muted text-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 Cross-account IAM Role
+              </button>
+              <button
+                type="button"
+                onClick={() => setAwsAuth('keys')}
+                className={cn(
+                  'h-7 px-2 text-[11.5px] rounded-md transition-colors',
+                  awsAuth === 'keys'
+                    ? 'bg-muted text-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                Access keys
               </button>
             </div>
             {awsAuth === 'keys' ? (
@@ -1498,7 +1485,7 @@ export function CloudPullSetup({
                 </div>
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="space-y-1">
                   <Label htmlFor="inline-aws-role" className={FIELD_LABEL}>IAM Role ARN *</Label>
                   <Input
@@ -1509,20 +1496,12 @@ export function CloudPullSetup({
                     className={INPUT_MONO}
                   />
                 </div>
-                <div className="flex items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-1.5 text-[11px]">
-                  <span className="text-muted-foreground">
-                    External ID: <code className="font-mono text-foreground">{awsExternalId}</code>
-                  </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-[10.5px] gap-1"
-                    onClick={() => void navigator.clipboard?.writeText(awsExternalId)}
-                  >
-                    <Copy className="w-3 h-3" /> Copy
-                  </Button>
-                </div>
+                <AwsExternalIdField
+                  id="inline-aws-external-id"
+                  value={awsExternalId}
+                  onChange={setAwsExternalId}
+                  labelClassName={FIELD_LABEL}
+                />
               </div>
             )}
           </div>
@@ -1530,7 +1509,7 @@ export function CloudPullSetup({
 
         {credMode === 'inline' && credProvider === 'gcp_pubsub' && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
               <Label htmlFor="inline-gcp-json" className={FIELD_LABEL}>Service Account JSON</Label>
               <div>
                 <input
@@ -1543,7 +1522,7 @@ export function CloudPullSetup({
                 <button
                   type="button"
                   onClick={() => gcpFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1 text-[10.5px] text-primary hover:underline"
+                  className="inline-flex items-center gap-1 text-[11.5px] text-primary hover:underline"
                 >
                   <Upload className="w-3 h-3" /> Upload key .json
                 </button>
@@ -1567,10 +1546,10 @@ export function CloudPullSetup({
                 type="button"
                 onClick={() => setAzureAuth('connection_string')}
                 className={cn(
-                  'h-6 px-2 text-[11px] rounded border transition-colors',
+                  'h-7 px-2 text-[11.5px] rounded-md transition-colors',
                   azureAuth === 'connection_string'
-                    ? 'border-primary bg-primary/10 text-primary font-medium'
-                    : 'border-border text-muted-foreground hover:text-foreground',
+                    ? 'bg-muted text-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 SAS Connection String
@@ -1579,10 +1558,10 @@ export function CloudPullSetup({
                 type="button"
                 onClick={() => setAzureAuth('entra')}
                 className={cn(
-                  'h-6 px-2 text-[11px] rounded border transition-colors',
+                  'h-7 px-2 text-[11.5px] rounded-md transition-colors',
                   azureAuth === 'entra'
-                    ? 'border-primary bg-primary/10 text-primary font-medium'
-                    : 'border-border text-muted-foreground hover:text-foreground',
+                    ? 'bg-muted text-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 Entra ID App
@@ -1614,7 +1593,7 @@ export function CloudPullSetup({
                 </div>
                 <div className="space-y-1">
                   <Label htmlFor="inline-eh-storage-cs" className={FIELD_LABEL}>
-                    Storage Connection String (optional · checkpoints)
+                    Storage Connection String (optional, for checkpoints)
                   </Label>
                   <Input
                     id="inline-eh-storage-cs"
@@ -1676,10 +1655,10 @@ export function CloudPullSetup({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="PLAIN" className="text-[12px]">PLAIN (Confluent / API Key)</SelectItem>
-                    <SelectItem value="SCRAM-SHA-256" className="text-[12px]">SCRAM-SHA-256</SelectItem>
-                    <SelectItem value="SCRAM-SHA-512" className="text-[12px]">SCRAM-SHA-512 (AWS MSK)</SelectItem>
-                    <SelectItem value="NONE" className="text-[12px]">None (TLS only)</SelectItem>
+                    <SelectItem value="PLAIN">PLAIN (Confluent / API Key)</SelectItem>
+                    <SelectItem value="SCRAM-SHA-256">SCRAM-SHA-256</SelectItem>
+                    <SelectItem value="SCRAM-SHA-512">SCRAM-SHA-512 (AWS MSK)</SelectItem>
+                    <SelectItem value="NONE">None (TLS only)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1722,23 +1701,23 @@ export function CloudPullSetup({
         )}
 
         {credMode === 'inline' && (
-          <p className="flex items-center gap-1.5 text-[10.5px] text-muted-foreground">
+          <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <Lock className="w-3 h-3 shrink-0" />
-            <span>Credentials are encrypted into the vault when you save — never logged or displayed again.</span>
+            <span>Credentials are encrypted into the vault when you save. They are never logged or displayed again.</span>
           </p>
         )}
       </div>
 
       {/* 4. Test & Pull Samples result banner */}
       {testError && (
-        <div
+        <Notice
+          tone="danger"
           role="alert"
           data-testid="test-pull-error"
-          className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11.5px] flex items-start gap-2"
+          icon={<AlertCircle className="w-4 h-4" strokeWidth={1.5} />}
         >
-          <AlertCircle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
-          <div className="min-w-0 text-foreground">{testError}</div>
-        </div>
+          {testError}
+        </Notice>
       )}
 
       {testResult && (
@@ -1747,14 +1726,14 @@ export function CloudPullSetup({
           className={cn(
             'rounded-md border px-3 py-2.5 text-[11.5px] space-y-2',
             testResult.ok
-              ? 'border-emerald-500/40 bg-emerald-500/[0.06]'
+              ? 'border-success/40 bg-success/[0.06]'
               : 'border-destructive/40 bg-destructive/[0.06]',
           )}
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-start gap-2 min-w-0">
               {testResult.ok ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                <CheckCircle2 className="w-4 h-4 text-success shrink-0 mt-0.5" />
               ) : (
                 <AlertCircle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
               )}
@@ -1769,7 +1748,7 @@ export function CloudPullSetup({
                 )}
               </div>
             </div>
-            <span className="font-mono text-[10px] text-muted-foreground shrink-0 px-1.5 py-0.5 rounded bg-background/60 border border-border">
+            <span className="font-mono text-[11px] text-muted-foreground shrink-0">
               {testResult.latency_ms}ms
             </span>
           </div>
@@ -1778,7 +1757,7 @@ export function CloudPullSetup({
             <Collapsible open={samplesExpanded} onOpenChange={setSamplesExpanded}>
               <CollapsibleTrigger
                 type="button"
-                className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                className="flex items-center gap-1.5 text-[11px] font-medium text-success hover:underline"
               >
                 <ChevronRight
                   className={cn('w-3 h-3 transition-transform', samplesExpanded && 'rotate-90')}
@@ -1797,13 +1776,9 @@ export function CloudPullSetup({
       )}
 
       {saveError && (
-        <div
-          role="alert"
-          data-testid="save-pull-error"
-          className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11.5px] text-foreground"
-        >
+        <Notice tone="danger" role="alert" data-testid="save-pull-error">
           {saveError}
-        </div>
+        </Notice>
       )}
 
       {/* 5. Action bar: Test & pull samples | Save & start pulling */}
@@ -1813,7 +1788,7 @@ export function CloudPullSetup({
             type="button"
             variant="outline"
             size="sm"
-            className="h-8 gap-1.5 text-[11.5px]"
+            className="h-8 gap-1.5 text-[12px]"
             disabled={testing || saving || Boolean(validationError)}
             onClick={() => void handleTestPull()}
             data-testid="test-pull-button"
@@ -1830,7 +1805,7 @@ export function CloudPullSetup({
               type="button"
               variant="ghost"
               size="sm"
-              className="h-8 text-[11.5px]"
+              className="h-8 text-[12px]"
               disabled={saving}
               onClick={onCancel}
             >
@@ -1850,7 +1825,7 @@ export function CloudPullSetup({
           <Button
             type="button"
             size="sm"
-            className="h-8 gap-1.5 text-[11.5px]"
+            className="h-8 gap-1.5 text-[12px]"
             disabled={
               saving ||
               testing ||

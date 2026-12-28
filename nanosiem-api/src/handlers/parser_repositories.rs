@@ -17,7 +17,7 @@ use nanosiem_core::audit::{
     ROUTING_RULE_CREATED,
 };
 use nanosiem_core::auth::{permissions, TargetEffect};
-use nanosiem_core::parser_repository::{
+use nanosiem_parsers::parser_repository::{
     ApplyUpstreamUpdateResult, BulkApplyUpstreamResult, NewParserRepository, ParserImportPreview,
     ParserImportRequest, ParserImportType, ParserRepository, ParserRepositoryService,
     RepositoryParser, RepositoryParserFilter, UpdateParserRepository,
@@ -184,7 +184,7 @@ pub struct BatchRemoveParsersResponse {
 /// Response for upstream updates
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ParserUpstreamUpdatesResponse {
-    pub updates: Vec<nanosiem_core::parser_repository::ParserUpstreamUpdate>,
+    pub updates: Vec<nanosiem_parsers::parser_repository::ParserUpstreamUpdate>,
 }
 
 /// Response for sync start
@@ -848,13 +848,13 @@ pub async fn batch_import_parsers(
             .await
         {
             Ok(_) => imported += 1,
-            Err(nanosiem_core::parser_repository::ParserRepositoryError::AlreadyImported {
+            Err(nanosiem_parsers::parser_repository::ParserRepositoryError::AlreadyImported {
                 ..
             }) => skipped += 1,
             // A target-capability denial is never a per-item soft failure: the
             // preflight should have rejected the whole request, so reaching here
             // means the outcome changed under a race. Fail the batch.
-            Err(e @ nanosiem_core::parser_repository::ParserRepositoryError::Forbidden(_)) => {
+            Err(e @ nanosiem_parsers::parser_repository::ParserRepositoryError::Forbidden(_)) => {
                 return Err(e.into());
             }
             Err(e) => {

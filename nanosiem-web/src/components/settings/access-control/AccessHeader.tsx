@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Access Control eyebrow + title block. Shared across every Access tab.
+ * Access Control title block. Shared across every Access tab.
  * Mirrors `design-ref/shadcn/settings-users.jsx` `AccessHeader`.
  */
 
-import { SECTION_BY_ID, GROUP_LABEL } from '@/components/layout/settings/sections';
 import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
 import { PageHeader } from '@/components/ui/page-header';
 import { Term } from '@/components/ui/term';
@@ -26,9 +25,6 @@ interface AccessHeaderProps {
 }
 
 export function AccessHeader({ tab }: AccessHeaderProps) {
-  // Use the registry to derive the breadcrumb group label so it tracks the rail.
-  const accessSection = SECTION_BY_ID['access'];
-  const groupLabel = accessSection ? GROUP_LABEL[accessSection.group] : 'Administration';
   // NAN-5274: SSO group mappings and SCIM provisioning exist only where SSO
   // does (licensed enterprise builds); open builds never claim them.
   const sso = useCapabilitiesOptional()?.capabilities.sso ?? false;
@@ -41,15 +37,8 @@ export function AccessHeader({ tab }: AccessHeaderProps) {
       : TAB_TITLES[tab];
 
   return (
-    <div className="px-5 pt-5 pb-2 shrink-0">
+    <div className="px-6 pt-5 pb-2 shrink-0">
       <PageHeader
-        breadcrumb={
-          <>
-            <span>{groupLabel}</span>
-            <span aria-hidden="true">/</span>
-            <span>Access Control</span>
-          </>
-        }
         title={titleEntry.term ? <Term id={titleEntry.term}>{titleEntry.label}</Term> : titleEntry.label}
         description={titleEntry.desc}
       />

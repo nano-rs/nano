@@ -37,7 +37,7 @@ it('pre-fills the existing name before the lookup fetch and sends replace on upl
   const file = new File(['id\n2\n'], 'replacement.csv', { type: 'text/csv' });
   fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
   await waitFor(() => expect(screen.getByDisplayValue('original')).toBeTruthy());
-  fireEvent.click(screen.getByRole('button', { name: 'replace data' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Replace data' }));
   await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
   expect(mocks.create.mock.calls[0][0].config).toMatchObject({ name: 'original', mode: 'replace' });
   expect(mocks.create.mock.calls[0][0].config.description).toBeUndefined();
@@ -53,7 +53,7 @@ it('sends replace from the name-collision dialog in the same click', async () =>
     target: { files: [new File(['id\n2\n'], 'original.csv', { type: 'text/csv' })] },
   });
   await waitFor(() => expect(screen.getByDisplayValue('original')).toBeTruthy());
-  fireEvent.click(screen.getByRole('button', { name: 'save table' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save table' }));
   await waitFor(() => expect(screen.getByText('Append into existing table?')).toBeTruthy());
   fireEvent.click(screen.getAllByRole('button', { name: 'Replace existing data' }).at(-1)!);
   await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
@@ -68,6 +68,6 @@ it('cleans up the placeholder table if upsertIngestion fails in URL mode', async
   fireEvent.click(screen.getByText('Import from URL'));
   fireEvent.change(screen.getByPlaceholderText('untitled_lookup_table'), { target: { value: 'bad_feed' } });
   fireEvent.change(screen.getByPlaceholderText('https://intel.example.com/feeds/ips.csv'), { target: { value: 'https://blocked.example/feed.csv' } });
-  fireEvent.click(screen.getByRole('button', { name: 'save table' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save table' }));
   await waitFor(() => expect(mocks.deleteTable).toHaveBeenCalledWith('bad_feed'));
 });

@@ -24,6 +24,10 @@ pub enum EnvelopeKind {
 pub enum DetectedFormat {
     #[default]
     Json,
+    /// Native already-OCSF JSON payload (`class_uid > 0`, `category_uid > 0`, `type_uid > 0`,
+    /// valid `time`, and `metadata` object). Deterministically compiled to a pass-through
+    /// normalizer preserving all native OCSF fields without hardcoded `_disc_routes` (`NAN-6222`).
+    NativeOcsf,
     Xml,
     ApacheCombined,
     ApacheCommon,
@@ -134,6 +138,9 @@ pub struct FeedProfile {
     pub total_samples: usize,
     /// Discriminator field path when conditional key mutual information detected multiplexed event types.
     pub discriminator_path: Option<Vec<String>>,
+    /// Optional O(1) discriminator normalizer detected during profiling (e.g. GCP `/logs/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discriminator_normalize: Option<crate::ir::DiscriminatorNormalize>,
     pub discriminator_mutual_info: f64,
     pub sub_clusters: Vec<SubClusterProfile>,
     pub unwrapped_samples: Vec<String>,
@@ -418,6 +425,9 @@ pub struct ForgeArtifact {
     /// Count of distinct non-envelope canonical OCSF leaf paths mapped across the feed.
     #[serde(default)]
     pub distinct_ocsf_paths_mapped: usize,
+    /// Optional additive evolution summary populated when synthesis evolved an existing prior IR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additive_summary: Option<crate::ir::AdditiveMergeSummary>,
 }
 
 #[cfg(test)]

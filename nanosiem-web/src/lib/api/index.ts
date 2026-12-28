@@ -235,6 +235,20 @@ export type {
 export { collectorManifest, streamNeedsAttention } from './integrations';
 export type { BackparseJobSnapshot, ForgeBackparseSummary } from './parsers-forge';
 export type {
+  DependentItem,
+  LogSourceDependentsResponse,
+  LogSourceHealthAlertConfig,
+  UpdateLogSourceHealthAlertRequest,
+} from './log-sources';
+export type {
+  ConnectorTestCheck,
+  FieldMappingPreview,
+  ConnectorTestSampleEvent,
+  ConnectorTestDiagnosis,
+  TestConnectorFeedRequest,
+  TestConnectorFeedResponse,
+} from './connector-feeds';
+export type {
   OnboardingStatus,
   TelemetryFlowState,
   SourceLiveTelemetry,
@@ -1776,7 +1790,7 @@ class ApiClient {
     return this._cases.escalateCase(caseId, request);
   }
 
-  async changeCaseStatus(caseId: string, request: import('./types').ChangeCaseStatusRequest): Promise<import('./types').Case> {
+  async changeCaseStatus(caseId: string, request: import('./types').ChangeCaseStatusRequest): Promise<import('./types').CaseStatusChangeResponse> {
     return this._cases.changeCaseStatus(caseId, request);
   }
 
@@ -1889,6 +1903,23 @@ class ApiClient {
 
   async updateCaseSettings(request: import('./types').UpdateCaseSettingsRequest): Promise<import('./types').CaseSettings> {
     return this._cases.updateCaseSettings(request);
+  }
+
+  async getCaseShadowGauntlet(caseId: string): Promise<import('./types').ShadowGauntletReport> {
+    return this._cases.getCaseShadowGauntlet(caseId);
+  }
+
+  async getShadowCalibration(
+    params?: import('./types').ShadowCalibrationQuery,
+  ): Promise<import('./types').ShadowCalibrationReport> {
+    return this._cases.getShadowCalibration(params);
+  }
+
+  async submitCaseAiRuling(
+    caseId: string,
+    request: import('./types').RecordShadowAiRulingRequest,
+  ): Promise<import('./types').RecordShadowAiRulingResponse> {
+    return this._cases.submitCaseAiRuling(caseId, request);
   }
 
   // NAN-426 / NAN-427 — Queues + routing rules. Read methods (listQueues /
@@ -2211,8 +2242,14 @@ class ApiClient {
     );
   }
 
-  async testLogSourceVrlLive(vrlCode: string, sourceType: string, currentVrl?: string, limit?: number): Promise<import('./types').LiveTestResult[]> {
-    return this._logSources.testLogSourceVrlLive(vrlCode, sourceType, currentVrl, limit);
+  async testLogSourceVrlLive(
+    vrlCode: string,
+    sourceType: string,
+    currentVrl?: string,
+    limit?: number,
+    unmatchedOnly?: boolean,
+  ): Promise<import('./types').LiveTestResult[]> {
+    return this._logSources.testLogSourceVrlLive(vrlCode, sourceType, currentVrl, limit, unmatchedOnly);
   }
 
   async deployAllLogSources(options?: import('./log-sources').DeployCallOptions): Promise<{ deployed: boolean }> {
@@ -2245,6 +2282,27 @@ class ApiClient {
 
   async getLogSourceDraftStatus(id: string): Promise<import('./types').LogSourceWithDraftStatus> {
     return this._logSources.getLogSourceDraftStatus(id);
+  }
+
+  async getLogSourceDependents(id: string): Promise<import('./log-sources').LogSourceDependentsResponse> {
+    return this._logSources.getLogSourceDependents(id);
+  }
+
+  async previewLogSourceDependents(
+    sourceTypes: string | string[],
+  ): Promise<import('./log-sources').LogSourceDependentsResponse> {
+    return this._logSources.previewLogSourceDependents(sourceTypes);
+  }
+
+  async getLogSourceHealthAlerts(id: string): Promise<import('./log-sources').LogSourceHealthAlertConfig> {
+    return this._logSources.getLogSourceHealthAlerts(id);
+  }
+
+  async updateLogSourceHealthAlerts(
+    id: string,
+    payload: import('./log-sources').UpdateLogSourceHealthAlertRequest,
+  ): Promise<import('./log-sources').LogSourceHealthAlertConfig> {
+    return this._logSources.updateLogSourceHealthAlerts(id, payload);
   }
 
   // Source Configurations

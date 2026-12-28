@@ -75,9 +75,36 @@ fn map_grant_err(e: crate::handlers::grant_authz::GrantErr) -> ApiError {
     }
 }
 
-/// Normalize a caller-supplied `source_type` to the stored form
-/// (`trim().to_lowercase()`), rejecting empty / over-long values with a 400.
+/// Normalize a caller-supplied `source_type` for CREATE/ADD registrations
+/// (`trim().to_lowercase()`), validating raw input BEFORE trimming to reject
+/// empty values, commas, control characters, and raw lengths over `MAX_SOURCE_TYPE_LEN`
+/// (aligned 1:1 with `nanosiem_behavior::canonicalize_strict_source_name`).
 fn normalize_source_type(raw: &str) -> Result<String, ApiError> {
+    if raw.contains(',') {
+        return Err(ApiError::BadRequest(
+            "source_type must not contain commas".to_string(),
+        ));
+    }
+    normalize_source_type_for_lookup_or_revoke(raw)
+}
+
+/// Normalize a caller-supplied `source_type` for read/revoke operations on
+/// already-persisted restrictions and grants (`Fable P0-2`).
+///
+/// Keeps strict raw length, control-character, empty, and reserved-sentinel
+/// validation while permitting legacy comma-containing identifiers so operators
+/// can inspect and revoke restrictions/grants created prior to strict comma rejection.
+fn normalize_source_type_for_lookup_or_revoke(raw: &str) -> Result<String, ApiError> {
+    if raw.len() > MAX_SOURCE_TYPE_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "source_type must be at most {MAX_SOURCE_TYPE_LEN} bytes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "source_type must not contain control characters".to_string(),
+        ));
+    }
     let normalized = raw.trim().to_lowercase();
     if normalized.is_empty() {
         return Err(ApiError::BadRequest(
@@ -86,7 +113,7 @@ fn normalize_source_type(raw: &str) -> Result<String, ApiError> {
     }
     if normalized.len() > MAX_SOURCE_TYPE_LEN {
         return Err(ApiError::BadRequest(format!(
-            "source_type must be at most {MAX_SOURCE_TYPE_LEN} characters"
+            "source_type must be at most {MAX_SOURCE_TYPE_LEN} bytes"
         )));
     }
     // NAN-2155: the unresolved-provenance sentinel is an internal marker, never
@@ -275,7 +302,7 @@ pub async fn remove_restricted(
 ) -> Result<StatusCode, ApiError> {
     ensure_permission(&auth, permissions::SOURCE_SCOPES_MANAGE)?;
 
-    let source_type = normalize_source_type(&source_type)?;
+    let source_type = normalize_source_type_for_lookup_or_revoke(&source_type)?;
     let grant_stamp =
         crate::handlers::grant_authz::ensure_can_mutate_source(&auth, &state.pool, &source_type)
             .await
@@ -329,7 +356,7 @@ pub async fn list_grants(
 ) -> Result<Json<SourceTypeGrantListResponse>, ApiError> {
     ensure_permission(&auth, permissions::SOURCE_SCOPES_VIEW)?;
 
-    let source_type = normalize_source_type(&source_type)?;
+    let source_type = normalize_source_type_for_lookup_or_revoke(&source_type)?;
 
     let grants = state
         .source_scope_repo
@@ -434,7 +461,7 @@ pub async fn remove_grant(
 ) -> Result<StatusCode, ApiError> {
     ensure_permission(&auth, permissions::SOURCE_SCOPES_MANAGE)?;
 
-    let source_type = normalize_source_type(&source_type)?;
+    let source_type = normalize_source_type_for_lookup_or_revoke(&source_type)?;
     let group_id = parse_group_id(&group_id_raw)?;
     // Carbon-22 P1-2: match `add_grant` / `set_grants` — caller must be permitted to mutate
     // this source_type (prevents strip-then-takeover chain).
@@ -652,5 +679,71 @@ mod tests {
         assert_eq!(val["group_id"], EVERYONE_TYPEID);
         let roundtrip: SourceTypeGrant = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip.group_id, everyone);
+    }
+
+    #[test]
+    fn fable_r3_p0_2_normalize_source_type_matches_strict_canonicalizer() {
+        // Unicode case folding matches `canonicalize_strict_source_name` 1:1.
+        assert_eq!(normalize_source_type("HR_ÜBER").unwrap(), "hr_über");
+        assert_eq!(
+            normalize_source_type("HR_ÜBER").unwrap(),
+            nanosiem_behavior::canonicalize_strict_source_name("HR_ÜBER").unwrap()
+        );
+        // Leading/trailing/embedded control chars MUST be rejected BEFORE trimming!
+        for bad in [
+            "\taws_cloudtrail",
+            "aws_cloudtrail\n",
+            "aws_cloudtrail\r",
+            "aws\0cloudtrail",
+            "aws,cloudtrail",
+        ] {
+            assert!(
+                matches!(normalize_source_type(bad), Err(ApiError::BadRequest(_))),
+                "control-char source {bad:?} must be rejected"
+            );
+            assert!(nanosiem_behavior::canonicalize_strict_source_name(bad).is_none());
+        }
+        // Raw length > 100 bytes MUST be rejected even when trimmed length is <= 100!
+        let padded_overlong = format!(" {} ", "a".repeat(99));
+        assert!(matches!(
+            normalize_source_type(&padded_overlong),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(
+            nanosiem_behavior::canonicalize_strict_source_name(&padded_overlong).is_none()
+        );
+    }
+
+    #[test]
+    fn fable_r5_p0_2_legacy_comma_source_rejected_on_create_allowed_on_revoke() {
+        // Strict registration validator still blocks creating new comma-containing sources.
+        assert!(matches!(
+            normalize_source_type("HR,Legacy"),
+            Err(ApiError::BadRequest(_))
+        ));
+        // Lookup/revoke path MUST allow revoking already-persisted legacy comma-containing
+        // restrictions and grants, while still rejecting control chars & >100-byte raw values!
+        assert_eq!(
+            normalize_source_type_for_lookup_or_revoke("HR,Legacy").unwrap(),
+            "hr,legacy"
+        );
+        assert_eq!(
+            normalize_source_type_for_lookup_or_revoke("HR_ÜBER,Payroll").unwrap(),
+            "hr_über,payroll"
+        );
+        for bad in [
+            "\thr,legacy".to_string(),
+            "hr,legacy\n".to_string(),
+            "a".repeat(101),
+            nanosiem_core::auth::UNRESOLVED_SOURCE_SENTINEL.to_string(),
+        ] {
+            assert!(
+                matches!(
+                    normalize_source_type_for_lookup_or_revoke(&bad),
+                    Err(ApiError::BadRequest(_))
+                ),
+                "lookup/revoke validator must still reject {bad:?}"
+            );
+        }
     }
 }

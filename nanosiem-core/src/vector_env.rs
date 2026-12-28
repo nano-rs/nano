@@ -362,11 +362,253 @@ pub fn quote_bare_placeholders(content: &str) -> String {
     out
 }
 
+/// NAN-5891 (review r3): the explicit opt-in that lets a Vector build with no
+/// `-nano.` release (an upstream or custom build) install this release's
+/// generations. Off by default; SIEM Health reports it when set.
+pub const ALLOW_CUSTOM_VECTOR_ENV: &str = "NANO_ALLOW_CUSTOM_VECTOR";
+
+/// Whether [`ALLOW_CUSTOM_VECTOR_ENV`] is set to `true`.
+pub fn custom_vector_allowed() -> bool {
+    std::env::var(ALLOW_CUSTOM_VECTOR_ENV).is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Where a role-split deploy stands across the ingest hosts (NAN-5279).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    /// Every ingest host installed the generation (or something newer).
+    Acknowledged,
+    /// Published; the hosts named in `pending_hosts` answered but have not
+    /// installed it yet. Not an error: they apply it on their next sync.
+    Pending,
+    /// A host refused it, saw Vector reject it, or rolled it back.
+    Rejected,
+    /// No host confirmed it and at least one could not be asked.
+    Unconfirmed,
+    /// Single-host delivery: there are no ingest hosts to ask.
+    NotApplicable,
+}
+
+/// The generation-delivery part of a deploy result (NAN-5279).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct GenerationDelivery {
+    pub state: DeliveryState,
+    /// The published Vector configuration generation.
+    pub generation: i64,
+    /// Ingest hosts asked.
+    pub host_count: usize,
+    /// Hosts that have not confirmed the generation yet.
+    #[serde(default)]
+    pub pending_hosts: Vec<String>,
+    /// How often the ingest consumers poll for a new generation.
+    pub sync_interval_secs: u64,
+    /// Re-check here: `GET <status_path>` returns a `GenerationDeliveryStatus`.
+    pub status_path: String,
+}
+
+fn atomic_temp_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::other(format!("{} has no parent directory", path.display()))
+    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other(format!("{} has no file name", path.display())))?
+        .to_string_lossy();
+    Ok(dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple())))
+}
+
+#[cfg(unix)]
+async fn old_file_mode(path: &std::path::Path) -> std::io::Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+    match tokio::fs::metadata(path).await {
+        Ok(m) => Ok(Some(m.permissions().mode() & 0o7777)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+async fn old_file_mode(_path: &std::path::Path) -> std::io::Result<Option<u32>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn old_file_mode_sync(path: &std::path::Path) -> std::io::Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some(m.permissions().mode() & 0o7777)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn old_file_mode_sync(_path: &std::path::Path) -> std::io::Result<Option<u32>> {
+    Ok(None)
+}
+
+/// Replace `path` atomically with `content`: exclusive dotfile temp in the
+/// same directory, then rename.
+///
+/// When `explicit_mode` is `Some(mode)` (e.g. `0o600` for disk credentials),
+/// that exact permission mode is applied on both first creation and
+/// replacement before rename (compensating for process umask). When
+/// `explicit_mode` is `None`, an existing destination's Unix permission mode
+/// is preserved while a missing destination (`ErrorKind::NotFound`) uses the
+/// process default; unexpected `metadata()` errors are propagated.
+pub async fn replace_atomically_with_mode(
+    path: &std::path::Path,
+    content: &[u8],
+    explicit_mode: Option<u32>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let tmp = atomic_temp_path(path)?;
+    let mode = match explicit_mode {
+        Some(m) => Some(m & 0o7777),
+        None => old_file_mode(path).await?,
+    };
+    let result = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            options.mode(mode);
+        }
+        let mut file = options.open(&tmp).await?;
+        file.write_all(content).await?;
+        file.flush().await?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).await?;
+        }
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+/// Replace `path` atomically with `content`: exclusive dotfile temp in the
+/// same directory preserving the existing file's mode, then rename.
+pub async fn replace_atomically(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    replace_atomically_with_mode(path, content, None).await
+}
+
+/// Write `content` to `path` atomically unless its current bytes are identical.
+pub async fn write_bytes_if_changed(
+    path: &std::path::Path,
+    content: impl AsRef<[u8]>,
+) -> std::io::Result<bool> {
+    let content = content.as_ref();
+    if let Ok(old) = tokio::fs::read(path).await {
+        if old == content {
+            return Ok(false);
+        }
+    }
+    replace_atomically(path, content).await?;
+    Ok(true)
+}
+
+/// Write `content` to `path` atomically with an explicit Unix permission mode
+/// (e.g. `0o600` for secrets). If the file already holds identical bytes, it
+/// is not rewritten, but its permissions are still enforced to `mode` when
+/// looser or different.
+pub async fn write_bytes_if_changed_with_mode(
+    path: &std::path::Path,
+    content: impl AsRef<[u8]>,
+    mode: u32,
+) -> std::io::Result<bool> {
+    let content = content.as_ref();
+    let target_mode = mode & 0o7777;
+    if let Ok(old) = tokio::fs::read(path).await {
+        if old == content {
+            #[cfg(unix)]
+            if old_file_mode(path).await? != Some(target_mode) {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(target_mode))
+                    .await?;
+            }
+            return Ok(false);
+        }
+    }
+    replace_atomically_with_mode(path, content, Some(target_mode)).await?;
+    Ok(true)
+}
+
+/// Synchronous atomic replace with an optional explicit Unix creation/target
+/// mode. Mirrors [`replace_atomically_with_mode`].
+pub fn replace_atomically_sync_with_mode(
+    path: &std::path::Path,
+    content: &[u8],
+    explicit_mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = atomic_temp_path(path)?;
+    let mode = match explicit_mode {
+        Some(m) => Some(m & 0o7777),
+        None => old_file_mode_sync(path)?,
+    };
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(content)?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Synchronous atomic replace preserving mode on Unix.
+pub fn replace_atomically_sync(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    replace_atomically_sync_with_mode(path, content, None)
+}
+
+/// Synchronous companion to [`write_bytes_if_changed_with_mode`].
+pub fn write_bytes_if_changed_sync_with_mode(
+    path: &std::path::Path,
+    content: impl AsRef<[u8]>,
+    mode: u32,
+) -> std::io::Result<bool> {
+    let content = content.as_ref();
+    let target_mode = mode & 0o7777;
+    if let Ok(old) = std::fs::read(path) {
+        if old == content {
+            #[cfg(unix)]
+            if old_file_mode_sync(path)? != Some(target_mode) {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(target_mode))?;
+            }
+            return Ok(false);
+        }
+    }
+    replace_atomically_sync_with_mode(path, content, Some(target_mode))?;
+    Ok(true)
+}
+
 /// Test helper: an integer TOML field as Vector 0.62 reads it after
 /// substitution: a TOML integer, or a string holding one (a quoted
 /// placeholder substitutes to `"52428800"`, which Vector coerces).
-#[cfg(test)]
-pub(crate) fn toml_integer(value: &toml::Value) -> Option<i64> {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn toml_integer(value: &toml::Value) -> Option<i64> {
     value
         .as_integer()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))

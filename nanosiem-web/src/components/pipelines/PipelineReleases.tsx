@@ -79,16 +79,16 @@ export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, 
             </PipelineNotice>
           )}
           {plan.steps.length > 0 && (
-            <div className="overflow-hidden rounded-md border border-border" data-testid="release-steps">
-              <div className="border-b border-border px-3 py-1.5 font-mono text-[10.5px] text-muted-foreground">Steps · {plan.steps.length}</div>
+            <div data-testid="release-steps">
+              <h3 className="flex items-baseline gap-1.5 border-b border-border pb-1.5 text-[12.5px] font-semibold text-foreground">Steps <span className="text-[11px] font-normal tabular-nums text-muted-foreground">{plan.steps.length}</span></h3>
               <table className="w-full text-left text-[11.5px]">
-                <tbody>
+                <tbody className="divide-y divide-border/60">
                   {plan.steps.map((step, index) => (
-                    <tr key={step.id} className={cn('h-6 border-b border-border last:border-0', !step.enabled && 'text-muted-foreground')}>
-                      <td className="w-8 pl-3 font-mono text-[10.5px] text-muted-foreground">{index + 1}</td>
+                    <tr key={step.id} className={cn('h-7', !step.enabled && 'text-muted-foreground')}>
+                      <td className="w-8 font-mono text-[11px] text-muted-foreground">{index + 1}</td>
                       <td className="truncate px-2">{step.name}</td>
-                      <td className="px-2 font-mono text-[10.5px] text-muted-foreground">{STEP_LABELS[step.kind]}</td>
-                      <td className="pr-3 text-right font-mono text-[10.5px]">{step.enabled ? (step.condition?.trim() ? 'conditional' : 'on') : 'off'}</td>
+                      <td className="px-2 text-[11.5px] text-muted-foreground">{STEP_LABELS[step.kind]}</td>
+                      <td className="text-right text-[11.5px]">{step.enabled ? (step.condition?.trim() ? 'conditional' : 'on') : 'off'}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -96,7 +96,7 @@ export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, 
             </div>
           )}
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            <ConfigPane title={`Active${plan.activeVersion === null ? '' : ` · v${plan.activeVersion}`}`} code={plan.activeVrl} />
+            <ConfigPane title={`Active${plan.activeVersion === null ? '' : ` (v${plan.activeVersion})`}`} code={plan.activeVrl} />
             <ConfigPane
               title="Publishing (saved parser)"
               code={[snapshot.parserVrl, ...(snapshot.extensionVrl && snapshot.extensionEnabled ? ['# Source extension (separate program)', snapshot.extensionVrl] : [])].join('\n\n')}
@@ -114,7 +114,7 @@ export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, 
 function ConfigPane({ title, code }: { title: string; code: string }) {
   return (
     <div className="min-w-0 overflow-hidden rounded-md border border-border">
-      <div className="border-b border-border px-3 py-1.5 font-mono text-[10.5px] text-muted-foreground">{title}</div>
+      <div className="border-b border-border px-3 py-1.5 text-[11.5px] font-medium text-muted-foreground">{title}</div>
       <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-all p-3 font-mono text-[11px] leading-5">{code || '# Nothing published yet'}</pre>
     </div>
   );
@@ -143,35 +143,35 @@ export function PipelineReleaseHistory({
         bodyClassName="p-0"
       >
         {(loadError || error) && (
-          <div className="space-y-2 p-3">
+          <div className="space-y-2 px-6 py-3">
             {loadError && <PipelineNotice title="Version history could not be loaded" tone="error">{loadError}</PipelineNotice>}
             {error && <PipelineNotice title="Rollback failed" tone="error">{error}</PipelineNotice>}
           </div>
         )}
         {releases.length === 0 ? (
-          <p className="p-4 text-[11.5px] text-muted-foreground">No <Term id="pipeline-release">published versions</Term> yet.</p>
+          <p className="px-6 py-4 text-[11.5px] text-muted-foreground">No <Term id="pipeline-release">published versions</Term> yet.</p>
         ) : (
           <table className="w-full text-left text-[11.5px]">
-            <thead className="font-mono text-[10px] uppercase text-muted-foreground">
-              <tr className="h-7 border-b border-border">
-                <th className="pl-4 font-medium">Version</th>
+            <thead className="text-[11.5px] text-muted-foreground">
+              <tr className="h-8 border-b border-border">
+                <th className="pl-6 font-medium">Version</th>
                 <th className="px-2 font-medium">State</th>
                 <th className="px-2 font-medium">Published / by</th>
                 <th className="px-2 font-medium">Reason</th>
-                <th className="pr-4"><span className="sr-only">Rollback</span></th>
+                <th className="pr-6"><span className="sr-only">Rollback</span></th>
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-border/60">
               {releases.map((release) => (
-                <tr key={release.id} className="h-7 border-b border-border align-middle">
-                  <td className="pl-4 font-mono">v{release.revision}</td>
-                  <td className="px-2">{release.active ? <PipelineStateBadge state="live" /> : <span className="font-mono text-[10.5px] text-muted-foreground">previous</span>}</td>
-                  <td className="px-2 font-mono text-[10.5px]">
+                <tr key={release.id} className="h-8 align-middle hover:bg-muted/40">
+                  <td className="pl-6 font-mono">v{release.revision}</td>
+                  <td className="px-2">{release.active ? <PipelineStateBadge state="live" /> : <span className="text-[11px] text-muted-foreground">previous</span>}</td>
+                  <td className="px-2 font-mono text-[11px]">
                     <time dateTime={release.createdAt} title={formatUTC(release.createdAt)}>{formatUTCShort(release.createdAt)}</time>
                     {release.actor && <span className="ml-2 text-muted-foreground">{release.actor}</span>}
                   </td>
-                  <td className="max-w-48 truncate px-2 text-[11px] text-muted-foreground" title={release.reason}>{release.reason ?? '—'}</td>
-                  <td className="pr-4 text-right">
+                  <td className="max-w-48 truncate px-2 text-[11px] text-muted-foreground" title={release.reason}>{release.reason ?? '-'}</td>
+                  <td className="pr-6 text-right">
                     <Button
                       variant="ghost"
                       className="h-6 px-2 text-[11px]"

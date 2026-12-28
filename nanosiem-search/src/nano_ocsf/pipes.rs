@@ -1659,12 +1659,17 @@ pub fn prepare_row_for_post_pipeline(
     is_raw_events: bool,
 ) -> Value {
     if !is_raw_events {
+        let has_explicit_id = row.contains_key("id");
         let mut obj = Map::with_capacity(row.len() + 2);
         for (k, v) in row {
             if k.starts_with("__nano_pred_") {
                 continue;
             }
-            obj.insert(k.clone(), v.clone());
+            if !has_explicit_id && k == "_id" {
+                obj.insert("id".to_string(), v.clone());
+            } else {
+                obj.insert(k.clone(), v.clone());
+            }
         }
         if let Some(bucket_ms) = extract_i64_btree(row, "_time_bucket_ms") {
             let iso = format_epoch_ms_rfc3339(bucket_ms);
@@ -1750,12 +1755,17 @@ pub fn prepare_row_for_post_pipeline_owned(
 ) -> Value {
     if !is_raw_events {
         let bucket_ms = extract_i64_btree(&row, "_time_bucket_ms");
+        let has_explicit_id = row.contains_key("id");
         let mut obj = Map::with_capacity(row.len() + 2);
         for (k, v) in row {
             if k.starts_with("__nano_pred_") {
                 continue;
             }
-            obj.insert(k, v);
+            if !has_explicit_id && k == "_id" {
+                obj.insert("id".to_string(), v);
+            } else {
+                obj.insert(k, v);
+            }
         }
         if let Some(ms) = bucket_ms {
             let iso = format_epoch_ms_rfc3339(ms);
@@ -1833,6 +1843,26 @@ pub fn prepare_row_for_post_pipeline_owned(
     }
 
     Value::Object(obj)
+}
+
+/// Rewrite projected `event_time_ms` -> RFC3339 `"timestamp"` on explicit prefix `| table`
+/// rows entering the post-pipeline (mirroring `cold_tier::normalize_table_projection_time`
+/// and `backend::format_columnar_table_for_ui_impl`), without synthesizing raw-event envelope
+/// fields (NAN-6241).
+pub fn normalize_post_pipeline_table_time(row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("timestamp") {
+        return;
+    }
+    if let Some(ms) = obj.get("event_time_ms").and_then(json_to_i64) {
+        obj.remove("event_time_ms");
+        obj.insert(
+            "timestamp".to_string(),
+            Value::String(format_epoch_ms_rfc3339(ms)),
+        );
+    }
 }
 
 /// Strip internal storage-only keys (`_id`, `event_time_ms`, `ingest_time_ms`) from final UI rows
@@ -2419,7 +2449,20 @@ fn single_non_system_value(row: &Value) -> Option<&Value> {
             found = Some(v);
         }
     }
-    found
+    if found.is_some() {
+        return found;
+    }
+    // When a subsearch explicitly projected a single `id` / `_id` column
+    // (e.g. `metadata.correlation_uid IN [ search ... | table id ]`), preserve it
+    // instead of stripping it as envelope metadata (NAN-6241).
+    if obj.len() == 1 {
+        if let Some((k, v)) = obj.iter().next() {
+            if matches!(k.as_str(), "id" | "_id") && !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn push_core_values_from_json(
@@ -2784,7 +2827,7 @@ pub fn execute_post_pipeline_with_runtime(
                     by_fields,
                     show_count,
                     show_percent,
-                    ..
+                    inject_bounds,
                 } => {
                     let max_groups = runtime.max_post_processing_groups.max(1);
                     let (top_rows, capped) = apply_top_rare_stage(
@@ -2795,6 +2838,7 @@ pub fn execute_post_pipeline_with_runtime(
                         *show_count,
                         *show_percent,
                         false,
+                        *inject_bounds,
                         max_groups,
                     );
                     rows = top_rows;
@@ -2817,7 +2861,7 @@ pub fn execute_post_pipeline_with_runtime(
                     by_fields,
                     show_count,
                     show_percent,
-                    ..
+                    inject_bounds,
                 } => {
                     let max_groups = runtime.max_post_processing_groups.max(1);
                     let (rare_rows, capped) = apply_top_rare_stage(
@@ -2828,6 +2872,7 @@ pub fn execute_post_pipeline_with_runtime(
                         *show_count,
                         *show_percent,
                         true,
+                        *inject_bounds,
                         max_groups,
                     );
                     rows = rare_rows;
@@ -7777,6 +7822,7 @@ fn apply_timechart_stage(
     Ok((out, capped))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_top_rare_stage(
     rows: &[Value],
     field: &str,
@@ -7785,13 +7831,56 @@ fn apply_top_rare_stage(
     show_count: bool,
     show_percent: bool,
     is_rare: bool,
+    inject_bounds: bool,
     max_groups: usize,
 ) -> (Vec<Value>, bool) {
     let max_groups = max_groups.max(1);
     let mut key_fields = by_fields.to_vec();
     key_fields.push(field.to_string());
 
-    let mut counts: HashMap<String, (Vec<(String, Value)>, u64)> = HashMap::new();
+    let extract_row_pos_ts = |row: &Value| -> Option<i64> {
+        for key in ["event_time_ms", "timestamp", "_time", "time"] {
+            let Some(val) = resolve_row_field(row, key) else {
+                continue;
+            };
+            match val.as_ref() {
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        if i > 0 {
+                            return Some(if i < 100_000_000_000 {
+                                i.saturating_mul(1_000)
+                            } else {
+                                i
+                            });
+                        }
+                    } else if let Some(f) = n.as_f64() {
+                        if f.is_finite() && f > 0.0 {
+                            let i = f as i64;
+                            if i > 0 {
+                                return Some(if i < 100_000_000_000 {
+                                    i.saturating_mul(1_000)
+                                } else {
+                                    i
+                                });
+                            }
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                        let ms = dt.timestamp_millis();
+                        if ms > 0 {
+                            return Some(ms);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+
+    let mut counts: HashMap<String, (Vec<(String, Value)>, u64, Option<i64>)> = HashMap::new();
     let mut group_key_bytes: usize = 0;
     let mut total = 0u64;
     let mut capped = false;
@@ -7803,9 +7892,17 @@ fn apply_top_rare_stage(
             continue;
         }
         total += 1;
+        let row_ts = if inject_bounds {
+            extract_row_pos_ts(row)
+        } else {
+            None
+        };
         let gk = bound_group_key(build_group_key(row, Some(&key_fields)));
         if let Some(entry) = counts.get_mut(&gk) {
             entry.1 += 1;
+            if let Some(ts) = row_ts {
+                entry.2 = Some(entry.2.map_or(ts, |prev| prev.max(ts)));
+            }
             continue;
         }
         if counts.len() >= max_groups {
@@ -7843,10 +7940,10 @@ fn apply_top_rare_stage(
             continue;
         }
         group_key_bytes = group_key_bytes.saturating_add(entry_bytes);
-        counts.insert(gk, (vals, 1));
+        counts.insert(gk, (vals, 1, row_ts));
     }
 
-    let mut ranked: Vec<(Vec<(String, Value)>, u64)> = counts.into_values().collect();
+    let mut ranked: Vec<(Vec<(String, Value)>, u64, Option<i64>)> = counts.into_values().collect();
     if is_rare {
         ranked.sort_by(|a, b| a.1.cmp(&b.1));
     } else {
@@ -7857,7 +7954,7 @@ fn apply_top_rare_stage(
     let denom = total.max(1) as f64;
     let out = ranked
         .into_iter()
-        .map(|(vals, cnt)| {
+        .map(|(vals, cnt, max_ts)| {
             let mut obj = Map::new();
             for (k, v) in vals {
                 obj.insert(k, v);
@@ -7867,6 +7964,11 @@ fn apply_top_rare_stage(
             }
             if show_percent {
                 obj.insert("percent".to_string(), json!((cnt as f64 / denom) * 100.0));
+            }
+            if inject_bounds {
+                if let Some(ts) = max_ts {
+                    obj.insert(super::detections::INTERNAL_MAX_TS_COL.to_string(), json!(ts));
+                }
             }
             Value::Object(obj)
         })
@@ -9148,21 +9250,44 @@ fn apply_rename_stage(rows: &mut [Value], mappings: &[FieldRename]) {
     for row in rows {
         if let Some(obj) = row.as_object_mut() {
             for m in mappings {
+                let is_id_alias =
+                    m.from.eq_ignore_ascii_case("id") || m.from.eq_ignore_ascii_case("_id");
+                let mut moved = false;
                 if let Some(val) = obj.remove(&m.from) {
                     obj.insert(m.to.clone(), val);
+                    moved = true;
                 } else {
                     let norm = normalize_post_field_name(&m.from);
                     if norm != m.from {
                         if let Some(val) = obj.remove(&norm) {
                             obj.insert(m.to.clone(), val);
-                            continue;
+                            moved = true;
                         }
                     }
-                    let mapped = map_udm_to_ocsf_field(&m.from);
-                    if mapped.as_ref() != m.from && mapped.as_ref() != norm {
-                        if let Some(val) = obj.remove(mapped.as_ref()) {
-                            obj.insert(m.to.clone(), val);
+                    if !moved {
+                        let mapped = map_udm_to_ocsf_field(&m.from);
+                        if mapped.as_ref() != m.from && mapped.as_ref() != norm {
+                            if let Some(val) = obj.remove(mapped.as_ref()) {
+                                obj.insert(m.to.clone(), val);
+                                moved = true;
+                            }
                         }
+                    }
+                    if !moved && is_id_alias {
+                        if let Some(val) = obj.remove("id").or_else(|| obj.remove("_id")) {
+                            obj.insert(m.to.clone(), val);
+                            moved = true;
+                        }
+                    }
+                }
+                // When `id` or `_id` is renamed away, also drop its paired envelope copy so
+                // `finalize_post_pipeline_row_for_ui` never resurrects `"id"` from `"_id"` (NAN-6241).
+                if moved && is_id_alias {
+                    if !m.to.eq_ignore_ascii_case("_id") {
+                        obj.remove("_id");
+                    }
+                    if !m.to.eq_ignore_ascii_case("id") {
+                        obj.remove("id");
                     }
                 }
             }
@@ -9243,6 +9368,13 @@ fn apply_fields_stage(rows: Vec<Value>, fields: &[String], keep: bool) -> Vec<Va
                         if f.contains('*') {
                             glob_matches(f, k)
                         } else if f == k {
+                            true
+                        } else if (f.eq_ignore_ascii_case("id") || f.eq_ignore_ascii_case("_id"))
+                            && (k == "id" || k == "_id")
+                        {
+                            // Dropping `id` or `_id` (case-insensitive) must drop both paired
+                            // envelope keys so `finalize_post_pipeline_row_for_ui` never
+                            // resurrects `"id"` from `"_id"` (NAN-6241).
                             true
                         } else if !obj.contains_key(f) {
                             let norm = normalize_post_field_name(f);
@@ -11167,14 +11299,24 @@ pub fn collect_post_stage_required_fields_with_derived(
                     derived.insert("_time".to_string());
                 }
                 Command::Top {
-                    field, by_fields, ..
+                    field,
+                    by_fields,
+                    inject_bounds,
+                    ..
                 }
                 | Command::Rare {
-                    field, by_fields, ..
+                    field,
+                    by_fields,
+                    inject_bounds,
+                    ..
                 } => {
                     insert_field(&mut fields, field, &derived, rename_targets);
                     for bf in by_fields {
                         insert_field(&mut fields, bf, &derived, rename_targets);
+                    }
+                    if *inject_bounds {
+                        fields.insert("event_time_ms".to_string());
+                        derived.insert(super::detections::INTERNAL_MAX_TS_COL.to_string());
                     }
                     derived.insert("count".to_string());
                     derived.insert("percent".to_string());
@@ -14535,6 +14677,7 @@ mod tests {
                 true,
                 false,
                 is_rare,
+                false,
                 MAX_POST_GROUPS,
             );
             assert!(!tr_capped);
@@ -15277,7 +15420,7 @@ mod tests {
 
     #[test]
     fn builtin_dns_tunneling_hunt_pivots_execute_end_to_end_on_routeros_rows() {
-        // Verbatim pivot queries from `nanosiem-core/src/hunts/templates/dns_tunneling.ocsf.md`
+        // Verbatim pivot queries from `nanosiem-hunts/src/templates/dns_tunneling.ocsf.md`
         // (`dns_parent_domain_shape` + `dns_tunnel_candidate_queries`), verifying `registered_domain`,
         // `mvindex(split(...), 0)`, `entropy`, `median`, `eventstats`, and `streamstats` end-to-end
         // on nano/spool (`pipes.rs` -> `post_processing::eval`).

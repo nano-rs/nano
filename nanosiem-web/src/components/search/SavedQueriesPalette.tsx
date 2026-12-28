@@ -17,14 +17,22 @@
  *   - skip `folder` and `freq` in the UI for now
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { enclaveStorageKey } from '@/lib/enclave-isolation';
+import {
+  loadPinnedSearchIds,
+  savePinnedSearchIds,
+  subscribePinnedSearchIds,
+} from './pinned-searches';
 import { X, Search, Bookmark, User, Users, Clock, Play, Edit3, Share2, CalendarClock, Trash2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { useReturnFocus } from '@/hooks/use-return-focus';
 import { cn } from '@/lib/utils';
 import { formatUTCDate } from '@/lib/date-utils';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { SavedSearch, SavedSearchTimeRange } from '@/lib/api';
 import { extractLogSource } from './saved-query-log-source';
 import { Term } from '@/components/ui/term';
+import { Kbd } from '@/components/ui/kbd';
 
 interface SavedQueriesPaletteProps {
   open: boolean;
@@ -57,23 +65,12 @@ export interface SavedQueryEdit {
   description: string;
 }
 
-const PINNED_KEY = 'nanosiem-saved-queries-pinned';
-
 function loadPinned(): Set<string> {
-  try {
-    const raw = localStorage.getItem(enclaveStorageKey(PINNED_KEY));
-    if (!raw) return new Set();
-    const arr = JSON.parse(raw);
-    return new Set(Array.isArray(arr) ? arr : []);
-  } catch {
-    return new Set();
-  }
+  return new Set(loadPinnedSearchIds());
 }
 
 function savePinned(set: Set<string>) {
-  try {
-    localStorage.setItem(enclaveStorageKey(PINNED_KEY), JSON.stringify(Array.from(set)));
-  } catch { /* ignore */ }
+  savePinnedSearchIds(set);
 }
 
 
@@ -202,78 +199,92 @@ function QueryRow({
       )}
     >
       <div className="flex items-center gap-2 mb-1.5">
-        <button
+        <Button
           type="button"
           onClick={(e) => { e.stopPropagation(); onTogglePin(); }}
+          variant="ghost"
+          size="icon-xs"
           className={cn(
-            'shrink-0 p-0.5 rounded transition-colors',
-            item.pinned ? 'text-primary hover:text-primary/80' : 'text-muted-foreground/40 hover:text-muted-foreground opacity-0 group-hover:opacity-100',
+            'h-5 w-5 shrink-0',
+            item.pinned
+              ? 'text-primary hover:text-primary/80'
+              : 'text-muted-foreground/60 opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100',
             selected && 'opacity-100',
           )}
           title={item.pinned ? 'Unpin' : 'Pin'}
           aria-label={item.pinned ? 'Unpin query' : 'Pin query'}
         >
           <Bookmark className="w-[11px] h-[11px]" fill={item.pinned ? 'currentColor' : 'none'} />
-        </button>
+        </Button>
         <span className="text-[13px] text-foreground font-medium truncate flex-1">{item.name}</span>
         <div
           className={cn(
             'flex items-center gap-0.5 shrink-0 transition-opacity',
-            selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+            selected ? 'opacity-100' : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100',
           )}
         >
-          <button
+          <Button
             type="button"
             onClick={(e) => { e.stopPropagation(); onSelect(); }}
-            className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+            variant="ghost"
+            size="icon-xs"
+            className="text-muted-foreground hover:text-foreground"
             title="Run"
             aria-label="Run query"
           >
             <Play className="w-[12px] h-[12px]" />
-          </button>
+          </Button>
           {onEdit && (
-            <button
+            <Button
               type="button"
               onClick={(e) => { e.stopPropagation(); onEdit(); }}
-              className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:text-foreground"
               title="Edit"
               aria-label="Edit query"
             >
               <Edit3 className="w-[12px] h-[12px]" />
-            </button>
+            </Button>
           )}
           {onShare && (
-            <button
+            <Button
               type="button"
               onClick={(e) => { e.stopPropagation(); onShare(); }}
-              className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:text-foreground"
               title="Share"
               aria-label="Share query"
             >
               <Share2 className="w-[12px] h-[12px]" />
-            </button>
+            </Button>
           )}
           {onSchedule && (
-            <button
+            <Button
               type="button"
               onClick={(e) => { e.stopPropagation(); onSchedule(); }}
-              className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:text-foreground"
               title="Schedule report"
               aria-label="Schedule report"
             >
               <CalendarClock className="w-[12px] h-[12px]" />
-            </button>
+            </Button>
           )}
           {onDelete && (
-            <button
+            <Button
               type="button"
               onClick={(e) => { e.stopPropagation(); onDelete(); }}
-              className="p-1 rounded hover:bg-red-500/10 text-muted-foreground hover:text-red-700 dark:hover:text-red-400"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
               title="Delete"
               aria-label="Delete query"
             >
               <Trash2 className="w-[12px] h-[12px]" />
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -293,7 +304,7 @@ function QueryRow({
         {item.shared && (
           <>
             <span className="w-0.5 h-0.5 rounded-full bg-muted-foreground/40" />
-            <span className="text-amber-300/80">shared</span>
+            <span className="text-primary/80">shared</span>
           </>
         )}
         <span className="w-0.5 h-0.5 rounded-full bg-muted-foreground/40" />
@@ -381,23 +392,25 @@ function QueryEditForm({
           className={cn(EDIT_FIELD_CLS, 'py-1.5 resize-none')}
         />
       </div>
-      {error && <div role="alert" className="text-[11px] text-red-700 dark:text-red-400">{error}</div>}
+      {error && <div role="alert" className="text-[11px] text-destructive">{error}</div>}
       <div className="flex items-center justify-end gap-1.5">
-        <button
+        <Button
           type="button"
           onClick={onCancel}
           disabled={saving}
-          className="h-7 px-2.5 rounded-md border border-border text-[11.5px] text-muted-foreground hover:text-foreground hover:bg-foreground/5"
+          variant="outline"
+          size="compact"
+          className="text-muted-foreground hover:text-foreground"
         >
           Cancel
-        </button>
-        <button
+        </Button>
+        <Button
           type="submit"
           disabled={!canSave}
-          className="h-7 px-2.5 rounded-md bg-primary text-primary-foreground text-[11.5px] font-medium disabled:opacity-50"
+          size="compact"
         >
           {saving ? 'Saving…' : 'Save'}
-        </button>
+        </Button>
       </div>
     </form>
   );
@@ -422,7 +435,9 @@ export function SavedQueriesPalette({
   const [scope, setScope] = useState<string>('all'); // 'all' | 'pinned' | 'mine' | 'shared' | 'recent' | `type:${st}`
   const [selIdx, setSelIdx] = useState(0);
   const [pinned, setPinned] = useState<Set<string>>(() => loadPinned());
+  useEffect(() => subscribePinnedSearchIds((ids) => setPinned(new Set(ids))), []);
   const inputRef = useRef<HTMLInputElement>(null);
+  const returnFocus = useReturnFocus(() => inputRef.current);
 
   // Merge saved + shared, dedup by id, then enrich
   const all = useMemo(() => {
@@ -476,10 +491,9 @@ export function SavedQueriesPalette({
   // Reset selection when results change
   useEffect(() => { setSelIdx(0); }, [filter, scope]);
 
-  // Focus input + reset state when opened
+  // Reset state when opened
   useEffect(() => {
     if (open) {
-      setTimeout(() => inputRef.current?.focus(), 30);
       setFilter('');
       setSelIdx(0);
       setEditingId(null);
@@ -487,16 +501,6 @@ export function SavedQueriesPalette({
       setDeleteError(null);
     }
   }, [open]);
-
-  // Close on Escape — unless an edit or a delete confirmation owns the key.
-  useEffect(() => {
-    if (!open || editingId || deleteTarget) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onOpenChange(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onOpenChange, editingId, deleteTarget]);
 
   // ConfirmDialog closes itself on confirm (the shared pattern), so a failed
   // delete is reported in the palette, above the list.
@@ -545,25 +549,22 @@ export function SavedQueriesPalette({
     }
   };
 
-  if (!open) return null;
-
   const selected = filtered[selIdx];
 
   return (
     <>
-    <div
-      className="fixed inset-0 z-[100] flex items-start justify-center pt-[6vh] bg-black/50 backdrop-blur-[2px]"
-      // Only a click on the backdrop itself closes the palette. React bubbles
-      // clicks out of portals (the delete confirmation) through this tree, and
-      // those must not close it: a failed delete reports its error here.
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !deleteTarget) onOpenChange(false);
-      }}
-    >
-      <div
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
         data-testid="saved-queries-palette"
-        onClick={(e) => e.stopPropagation()}
-        className="relative w-[860px] max-w-[90%] h-[540px] max-h-[85vh] bg-card border border-border rounded-xl shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden grid grid-cols-[220px_1fr]"
+        hideClose
+        className="h-[540px] max-h-[85vh] max-w-[860px] grid-cols-[minmax(0,140px)_minmax(0,1fr)] gap-0 overflow-hidden p-0 sm:grid-cols-[220px_minmax(0,1fr)]"
+        // While a query is being edited, Escape leaves the editor, not the palette.
+        onEscapeKeyDown={(e) => {
+          if (!editingId) return;
+          e.preventDefault();
+          setEditingId(null);
+        }}
+        {...returnFocus}
       >
         {/* Sidebar */}
         <div
@@ -571,10 +572,10 @@ export function SavedQueriesPalette({
           style={{ background: 'var(--panel)' }}
         >
           <div className="px-3 pt-3 pb-2 border-b border-border">
-            <div className="font-mono text-[10px] tracking-[0.16em] uppercase text-muted-foreground font-semibold mb-1">
+            <DialogTitle className="mb-1 font-mono text-[10px] font-semibold uppercase leading-normal tracking-[0.16em] text-muted-foreground">
               <Term id="saved-query">Saved queries</Term>
-            </div>
-            <div className="text-[10.5px] text-muted-foreground/70">{all.length} total</div>
+            </DialogTitle>
+            <DialogDescription className="text-[10.5px] text-muted-foreground/70">{all.length} total</DialogDescription>
           </div>
           <div className="flex-1 overflow-y-auto py-1.5 scrollbar-thin px-1">
             <SectionLabel>Smart groups</SectionLabel>
@@ -610,30 +611,33 @@ export function SavedQueriesPalette({
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               onKeyDown={onInputKey}
+              aria-label="Search saved queries"
               placeholder="Search saved queries by name, syntax, or log source…"
               className="w-full h-12 pl-10 pr-24 bg-transparent outline-none text-[13px] text-foreground placeholder:text-muted-foreground/70"
             />
             <div className="absolute right-3.5 top-1/2 -translate-y-1/2 font-mono text-[10px] text-muted-foreground flex items-center gap-1.5">
-              <kbd className="px-1.5 py-0.5 rounded border border-border bg-foreground/5 text-muted-foreground">esc</kbd>
+              <Kbd>esc</Kbd>
               {/* NAN-5778: the close lives in the header row, next to its esc hint,
                   so it can neither escape the palette nor paint over the hint. */}
-              <button
+              <Button
                 type="button"
                 onClick={() => onOpenChange(false)}
-                className="w-6 h-6 flex items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors"
+                variant="ghost"
+                size="icon-xs"
+                className="text-muted-foreground hover:text-foreground"
                 aria-label="Close"
               >
                 <X className="w-3.5 h-3.5" />
-              </button>
+              </Button>
             </div>
           </div>
 
           {deleteError && (
-            <div role="alert" className="mx-2 mt-2 px-2.5 py-1.5 rounded-sm border border-red-500/30 bg-red-500/5 text-[11px] text-red-700 dark:text-red-400 flex items-center gap-2">
+            <div role="alert" className="mx-2 mt-2 px-2.5 py-1.5 rounded-sm border border-destructive/30 bg-destructive/5 text-[11px] text-destructive flex items-center gap-2">
               <span className="flex-1 min-w-0 truncate">{deleteError}</span>
-              <button type="button" onClick={() => setDeleteError(null)} aria-label="Dismiss" className="shrink-0 hover:text-red-700 dark:hover:text-red-300">
+              <Button type="button" onClick={() => setDeleteError(null)} aria-label="Dismiss" variant="ghost" size="icon-xs" className="h-5 w-5 shrink-0 text-destructive hover:text-destructive">
                 <X className="w-3 h-3" />
-              </button>
+              </Button>
             </div>
           )}
           <div className="flex-1 overflow-y-auto scrollbar-thin p-2">
@@ -647,13 +651,15 @@ export function SavedQueriesPalette({
                   {filter ? 'Try a different name, folder, or tag.' : 'Save a query from the search bar to keep it here.'}
                 </div>
                 {filter && (
-                  <button
+                  <Button
                     type="button"
                     onClick={() => setFilter('')}
-                    className="mt-2 text-[11px] text-primary hover:text-primary/80 underline underline-offset-2"
+                    variant="link"
+                    size="inline"
+                    className="mt-2 text-[11px]"
                   >
                     Clear filter
-                  </button>
+                  </Button>
                 )}
               </div>
             ) : (
@@ -699,13 +705,13 @@ export function SavedQueriesPalette({
           <div className="border-t border-border px-3 py-2 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
             <div className="flex items-center gap-3">
               <span className="inline-flex items-center gap-1">
-                <kbd className="px-1 rounded border border-border bg-foreground/5">↑↓</kbd> navigate
+                <Kbd>↑↓</Kbd> navigate
               </span>
               <span className="inline-flex items-center gap-1">
-                <kbd className="px-1 rounded border border-border bg-foreground/5">↵</kbd> run
+                <Kbd>↵</Kbd> run
               </span>
               <span className="inline-flex items-center gap-1">
-                <kbd className="px-1 rounded border border-border bg-foreground/5">esc</kbd> close
+                <Kbd>esc</Kbd> close
               </span>
             </div>
             {selected && (
@@ -715,17 +721,14 @@ export function SavedQueriesPalette({
             )}
           </div>
         </div>
+      </DialogContent>
+    </Dialog>
 
-      </div>
-    </div>
-
-      {/* NAN-5695: delete confirmation, rendered outside the backdrop so its
-          clicks never reach the backdrop's close handler. The studio layer
-          sits above this palette's z-[100] overlay. */}
+      {/* NAN-5695: delete confirmation, a separate dialog on top of this one.
+          Closing it leaves the palette open, so a failed delete can report here. */}
       <ConfirmDialog
         open={deleteTarget !== null}
         onOpenChange={(o) => { if (!o) setDeleteTarget(null); }}
-        layer="studio"
         variant="danger"
         title="Delete saved query"
         description={

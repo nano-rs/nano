@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { connectorSecretFields } from './connector-credentials';
 
-const FIELD_LABEL = 'text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground';
+const FIELD_LABEL = 'text-[11px] text-muted-foreground';
 
 /** Provider-specific secret inputs of a connector credential (NAN-4914). */
 export function ConnectorCredentialFields({
@@ -28,7 +28,7 @@ export function ConnectorCredentialFields({
       <div
         role="alert"
         data-testid="connector-fields-error"
-        className="flex items-center justify-between gap-2 rounded-sm border border-red-500/40 bg-red-500/[0.06] px-2.5 py-2 text-[11px] text-red-600 dark:text-red-400"
+        className="flex items-center gap-3 rounded-md border border-destructive/40 bg-destructive/[0.06] px-2.5 py-2 text-[11px] text-destructive"
       >
         <span>
           Could not load connector schema: {specs.error instanceof Error ? specs.error.message : 'Request failed'}
@@ -40,7 +40,7 @@ export function ConnectorCredentialFields({
     );
   }
   if (fields.length === 0) {
-    return <div className="text-[11px] text-red-600 dark:text-red-400">No connector uses the {provider} provider.</div>;
+    return <div className="text-[11px] text-destructive">No connector uses the {provider} provider.</div>;
   }
   return (
     <div className="space-y-2.5">

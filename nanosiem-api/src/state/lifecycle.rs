@@ -871,13 +871,17 @@ impl AppState {
                                 Ok(Ok(rep))
                                     if rep.drift_repaired > 0
                                         || rep.drift_staged_for_review > 0
+                                        || rep.auto_finished > 0
                                         || rep.quarantine_forged > 0
+                                        || rep.unassigned_registered > 0
                                         || rep.attempted_failed > 0 =>
                                 {
                                     tracing::info!(
                                         drift_repaired = rep.drift_repaired,
                                         drift_staged_for_review = rep.drift_staged_for_review,
+                                        auto_finished = rep.auto_finished,
                                         quarantine_forged = rep.quarantine_forged,
+                                        unassigned_registered = rep.unassigned_registered,
                                         attempted_failed = rep.attempted_failed,
                                         last_action = ?rep.last_action,
                                         "nano/etch auto-heal cycle completed"
@@ -891,8 +895,11 @@ impl AppState {
                                     );
                                 }
                                 Err(_) => {
+                                    let total_timeout_secs =
+                                        (cycle_budget + grace_budget).as_secs();
                                     tracing::warn!(
-                                        "nano/etch auto-heal cycle timed out after 240s; will retry on next tick"
+                                        timeout_secs = total_timeout_secs,
+                                        "nano/etch auto-heal cycle timed out after {total_timeout_secs}s; will retry on next tick"
                                     );
                                 }
                             }
@@ -1067,6 +1074,9 @@ impl AppState {
     /// Waits for all tasks to complete, aborting any that take too long.
     pub async fn shutdown_all_tasks(&self) {
         tracing::info!("Initiating graceful shutdown of background tasks");
+        if let Some(ref nano) = self.nano_ocsf {
+            nano.stop_multi_vm_background_tasks();
+        }
         let handles = self.task_registry.begin_shutdown().await;
         let num_tasks = handles.len();
 
@@ -1361,7 +1371,7 @@ impl Drop for AbortOnDrop {
 /// unavailable during a primary switch) with capped exponential backoff, then
 /// run it until it ends.
 async fn run_signal_processor_until_started(
-    processor: Arc<nanosiem_core::detection::signal_processor::SignalProcessor>,
+    processor: Arc<nanosiem_rules::detection::signal_processor::SignalProcessor>,
 ) {
     let mut delay = std::time::Duration::from_secs(1);
     loop {

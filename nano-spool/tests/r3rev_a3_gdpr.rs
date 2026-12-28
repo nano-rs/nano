@@ -706,11 +706,13 @@ async fn astra_p0_05_gdpr_erasure_and_verify_include_legacy_empty_tenant_ids_def
         raw_wire_bytes: meta.raw_wire_bytes,
         source_type_ids: meta.source_type_ids.clone(),
         source_type_names: meta.source_type_names.clone(),
+        source_type_counts: std::collections::BTreeMap::new(),
         tenant_ids: Vec::new(),
         tier: CatalogTier::Hot,
         compaction_level: 1,
         created_at_ms: ts,
         tombstoned_at_ms: None,
+        flush_id: None,
     };
     catalog.register_segment(legacy_rec).await.unwrap();
 
@@ -1021,11 +1023,13 @@ async fn astra_p1_14_cold_partial_erasure_and_reparse_preserve_tenant_cold_key_c
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: meta.source_type_ids.clone(),
             source_type_names: meta.source_type_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["tenant-a".to_string()],
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         })
         .await
         .unwrap();
@@ -1147,11 +1151,13 @@ async fn astra_p1_14_cold_partial_erasure_and_reparse_preserve_tenant_cold_key_c
             raw_wire_bytes: rp_meta.raw_wire_bytes,
             source_type_ids: rp_meta.source_type_ids.clone(),
             source_type_names: rp_meta.source_type_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["tenant-a".to_string()],
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         })
         .await
         .unwrap();

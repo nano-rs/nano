@@ -70,8 +70,8 @@ function Avatar({ name, isSso }: { name: string; isSso?: boolean }) {
   return (
     <div
       className={cn(
-        'w-6 h-6 rounded-full flex items-center justify-center font-mono font-semibold text-[10px] shrink-0',
-        isSso ? 'bg-ai/15 text-ai' : 'bg-primary/15 text-primary',
+        'w-6 h-6 rounded-full flex items-center justify-center font-medium text-[11px] shrink-0',
+        'bg-muted text-muted-foreground',
       )}
       title={isSso ? 'Provisioned via SSO' : undefined}
     >
@@ -93,31 +93,31 @@ function UserRow({ user, selected, onSelect }: UserRowProps) {
     <button
       onClick={() => onSelect(user.id)}
       className={cn(
-        'group grid grid-cols-[28px_minmax(180px,2fr)_minmax(180px,2fr)_92px_minmax(160px,2fr)_minmax(120px,1fr)_18px] gap-3 items-center px-3 h-10 border-b border-border/60 text-left transition-colors w-full',
-        selected ? 'bg-foreground/[0.04]' : 'hover:bg-foreground/[0.025]',
+        'group grid grid-cols-[28px_minmax(180px,2fr)_minmax(180px,2fr)_92px_minmax(160px,2fr)_minmax(120px,1fr)_18px] gap-3 items-center px-6 h-8 border-b border-border/60 text-left transition-colors w-full',
+        selected ? 'bg-foreground/[0.04]' : 'hover:bg-card/50',
       )}
     >
       <Avatar name={user.name} isSso={!!user.oidc_provider} />
-      <div className="min-w-0">
+      <div className="min-w-0 flex items-baseline gap-2">
         <div className="text-[12.5px] text-foreground truncate leading-tight">{user.name}</div>
         {user.oidc_provider && (
-          <div className="text-[10px] text-muted-foreground/70 truncate leading-tight mt-0.5">via {user.oidc_provider}</div>
+          <div className="text-[11px] text-muted-foreground truncate leading-tight">via {user.oidc_provider}</div>
         )}
       </div>
       <div className="min-w-0 font-mono text-[11.5px] text-foreground/80 truncate">{user.email}</div>
       <div><StatusPill status={user.status} /></div>
-      <div className="min-w-0 flex items-center gap-1 flex-wrap">
+      <div className="min-w-0 flex items-center gap-x-3 flex-wrap">
         {user.groups.slice(0, 2).map(g => (
-          <span key={g.id} className="inline-flex items-center h-5 px-1.5 rounded-sm border border-border text-[10.5px] text-foreground/80 bg-card">
+          <span key={g.id} className="text-[11.5px] text-foreground">
             {g.name}
           </span>
         ))}
         {user.groups.length > 2 && (
-          <span className="text-[10.5px] text-muted-foreground">+{user.groups.length - 2}</span>
+          <span className="text-[11px] text-muted-foreground">+{user.groups.length - 2}</span>
         )}
       </div>
       <div className="min-w-0 font-mono text-[11px] text-muted-foreground tabular-nums truncate">
-        {user.last_login_at ? formatUTC(user.last_login_at) : '—'}
+        {user.last_login_at ? formatUTC(user.last_login_at) : '-'}
       </div>
       <ChevRight className="text-muted-foreground/70 group-hover:text-muted-foreground" />
     </button>
@@ -170,7 +170,7 @@ export function UserDrawer({
         <Avatar name={user.name} isSso={!!user.oidc_provider} />
         <div className="min-w-0 flex-1">
           <div className="text-[12px] font-medium text-foreground truncate leading-tight">{user.name}</div>
-          <div className="text-[10.5px] text-muted-foreground font-mono truncate">{user.email}</div>
+          <div className="text-[11px] text-muted-foreground font-mono truncate">{user.email}</div>
         </div>
         <button
           onClick={onClose}
@@ -197,11 +197,11 @@ export function UserDrawer({
         <div>
           <SectionLabel as="div" className="mb-1.5">Groups</SectionLabel>
           {user.groups.length === 0 ? (
-            <div className="text-[11.5px] text-muted-foreground italic">No groups</div>
+            <div className="text-[12px] text-muted-foreground">No groups</div>
           ) : (
-            <div className="flex items-center gap-1 flex-wrap">
+            <div className="flex items-center gap-x-3 gap-y-1 flex-wrap">
               {user.groups.map(g => (
-                <span key={g.id} className="inline-flex items-center h-5 px-1.5 rounded-sm border border-border text-[10.5px] text-foreground/80 bg-card">
+                <span key={g.id} className="text-[11.5px] text-foreground">
                   {g.name}
                 </span>
               ))}
@@ -212,7 +212,7 @@ export function UserDrawer({
         <div>
           <SectionLabel as="div" className="mb-1.5">Last login</SectionLabel>
           <div className="text-[12px] text-foreground font-mono">
-            {user.last_login_at ? formatUTC(user.last_login_at) : '—'}
+            {user.last_login_at ? formatUTC(user.last_login_at) : '-'}
           </div>
         </div>
 
@@ -225,12 +225,12 @@ export function UserDrawer({
       {anyAction && (
       <div className="shrink-0 border-t border-border px-3 py-2 flex items-center gap-2 flex-wrap">
         {actions.edit && (
-          <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={() => onEdit(user)}>
+          <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={() => onEdit(user)}>
             Edit
           </Button>
         )}
         {actions.unlock && (
-          <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={() => onUnlock(user)}>
+          <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={() => onUnlock(user)}>
             Unlock
           </Button>
         )}
@@ -239,7 +239,7 @@ export function UserDrawer({
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-[11.5px] px-2.5 text-warning hover:text-warning/90"
+            className="h-8 text-[12px] px-2.5 text-warning hover:text-warning/90"
             onClick={() => onDisable(user)}
           >
             Disable
@@ -249,7 +249,7 @@ export function UserDrawer({
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-[11.5px] px-2.5 text-success hover:text-success/90"
+            className="h-8 text-[12px] px-2.5 text-success hover:text-success/90"
             onClick={() => onEnable(user)}
           >
             Enable
@@ -259,7 +259,7 @@ export function UserDrawer({
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-[11.5px] px-2.5 text-destructive hover:text-destructive/90"
+            className="h-8 text-[12px] px-2.5 text-destructive hover:text-destructive/90"
             onClick={() => onDelete(user)}
           >
             Delete
@@ -424,7 +424,7 @@ export function UsersView() {
               landing on the user list. */}
           <MfaEnforcementPanel />
           {/* Filter bar */}
-          <div className="shrink-0 px-5 pt-4 pb-2.5 flex items-center gap-2 flex-wrap">
+          <div className="shrink-0 px-6 pt-4 pb-2.5 flex items-center gap-2 flex-wrap">
             <div className="h-8 rounded-md border border-border bg-card flex items-center gap-2 px-2.5 w-[300px]">
               <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
               <input
@@ -443,14 +443,14 @@ export function UsersView() {
                     key={f.id}
                     onClick={() => setStatusFilter(f.id)}
                     className={cn(
-                      'h-7 px-2.5 rounded-md border text-[11.5px] flex items-center gap-1.5 transition-colors',
+                      'h-8 px-2.5 rounded-md text-[12px] flex items-center gap-1.5 transition-colors',
                       active
-                        ? 'border-foreground/20 bg-foreground/[0.04] text-foreground'
-                        : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
+                        ? 'bg-muted text-foreground'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/50',
                     )}
                   >
                     <span>{f.label}</span>
-                    <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{n}</span>
+                    <span className="text-[11px] text-muted-foreground tabular-nums">{n}</span>
                   </button>
                 );
               })}
@@ -463,14 +463,14 @@ export function UsersView() {
                 limit={tierStatus.limits.max_team_members}
               />
             )}
-            <Button size="sm" variant="outline" className="h-7 text-[11.5px] px-2.5" onClick={exportCsv}>
+            <Button size="sm" variant="outline" className="h-8 text-[12px] px-2.5" onClick={exportCsv}>
               <Download className="w-[12px] h-[12px]" />
               Export CSV
             </Button>
             {canCreate && (
               <Button
                 size="sm"
-                className="h-7 text-[11.5px] px-2.5"
+                className="h-8 text-[12px] px-2.5"
                 onClick={() => setInviteOpen(true)}
               >
                 <Plus className="w-[12px] h-[12px]" />
@@ -480,7 +480,7 @@ export function UsersView() {
           </div>
 
           {/* Column header */}
-          <div className="shrink-0 grid grid-cols-[28px_minmax(180px,2fr)_minmax(180px,2fr)_92px_minmax(160px,2fr)_minmax(120px,1fr)_18px] gap-3 px-3 py-1.5 border-y border-border bg-card/50 text-[11px] text-muted-foreground font-medium">
+          <div className="shrink-0 grid grid-cols-[28px_minmax(180px,2fr)_minmax(180px,2fr)_92px_minmax(160px,2fr)_minmax(120px,1fr)_18px] gap-3 px-6 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
             <span />
             <span>Name</span>
             <span>Email</span>
@@ -513,7 +513,7 @@ export function UsersView() {
           </div>
 
           {/* Footer */}
-          <div className="shrink-0 h-8 px-5 border-t border-border flex items-center justify-between gap-4 text-[11px] text-muted-foreground tabular-nums">
+          <div className="shrink-0 h-8 px-6 border-t border-border flex items-center justify-between gap-4 text-[11px] text-muted-foreground tabular-nums">
             <span>{filtered.length} of {users.length} users</span>
             <MetaRow
               className="gap-x-3 text-[11px] tabular-nums"
